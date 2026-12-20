@@ -91,7 +91,29 @@ impl Task {
     }
 }
 
-pub type TaskId = usize;
+/// Generation-tagged task identity: slot plus the generation
+/// of that slot's current occupant. A stale id from a slot's
+/// previous life names nothing -- wake/kill/reap/inspect with
+/// it fail instead of acting on the recycled task (slot ABA).
+/// `from_raw_parts` models a shell presenting arbitrary
+/// integers; the scheduler validates generation on every use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TaskId {
+    slot: usize,
+    generation: u32,
+}
+
+impl TaskId {
+    pub const fn from_raw_parts(slot: usize, generation: u32) -> Self {
+        TaskId { slot, generation }
+    }
+    pub const fn slot(self) -> usize {
+        self.slot
+    }
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedError {
@@ -103,6 +125,9 @@ pub enum SchedError {
 
 pub struct Scheduler<const N: usize> {
     tasks: [Option<Task>; N],
+    /// Per-slot generation, bumped on every (re)spawn into the
+    /// slot. A slot at u32::MAX is retired, never wrapped.
+    generations: [u32; N],
     current: Option<TaskId>,
     last_picked: Option<TaskId>,
     ticks: u64,
@@ -113,6 +138,7 @@ impl<const N: usize> Scheduler<N> {
     pub const fn new() -> Self {
         Scheduler {
             tasks: [None; N],
+            generations: [0; N],
             current: None,
             last_picked: None,
             ticks: 0,
@@ -130,7 +156,22 @@ impl<const N: usize> Scheduler<N> {
         self.total_switches
     }
     pub fn task(&self, id: TaskId) -> Option<&Task> {
-        self.tasks.get(id).and_then(|t| t.as_ref())
+        if self.generations.get(id.slot) != Some(&id.generation) {
+            return None;
+        }
+        self.tasks.get(id.slot).and_then(|t| t.as_ref())
+    }
+    fn id_of(&self, slot: usize) -> TaskId {
+        TaskId {
+            slot,
+            generation: self.generations[slot],
+        }
+    }
+    fn task_mut(&mut self, id: TaskId) -> Option<&mut Task> {
+        if self.generations.get(id.slot) != Some(&id.generation) {
+            return None;
+        }
+        self.tasks.get_mut(id.slot).and_then(|t| t.as_mut())
     }
     pub fn task_count(&self) -> usize {
         self.tasks.iter().flatten().count()
@@ -151,32 +192,34 @@ impl<const N: usize> Scheduler<N> {
             return Err(SchedError::InvalidPriority);
         }
         // Prefer a never-used slot; reuse an exited slot only
-        // when none is fresh. TaskIds are bare slot indices,
-        // so immediate reuse makes a stale id held by the
-        // shell name the new task (wake/kill ABA) while fresh
-        // slots sit empty. Exited slots are still recycled
-        // eventually: they must not permanently exhaust the
-        // table.
+        // when none is fresh (keeps the shell's per-slot state
+        // from churning). Reuse is safe against stale ids
+        // either way: the slot generation bumps, so an id from
+        // the previous life validates against nothing. A slot
+        // whose generation would wrap is retired.
+        let reusable = |i: usize| self.generations[i] < u32::MAX;
         let chosen = self
             .tasks
             .iter()
-            .position(|slot| slot.is_none())
+            .enumerate()
+            .position(|(i, slot)| slot.is_none() && reusable(i))
             .or_else(|| {
-                self.tasks
-                    .iter()
-                    .position(|slot| slot.as_ref().is_some_and(|t| t.state == TaskState::Exited))
+                self.tasks.iter().enumerate().position(|(i, slot)| {
+                    slot.as_ref().is_some_and(|t| t.state == TaskState::Exited) && reusable(i)
+                })
             });
         let Some(i) = chosen else {
             return Err(SchedError::TableFull);
         };
-        if self.last_picked == Some(i) {
+        if self.last_picked.is_some_and(|id| id.slot == i) {
             // Round-robin must not skip the new task because
             // its slot was the last one picked in a prior life.
             self.last_picked = None;
         }
-        if self.current == Some(i) {
+        if self.current.is_some_and(|id| id.slot == i) {
             self.current = None;
         }
+        self.generations[i] += 1;
         self.tasks[i] = Some(Task {
             name,
             state: TaskState::Ready,
@@ -185,7 +228,7 @@ impl<const N: usize> Scheduler<N> {
             slice_remaining: Task::quantum(priority),
             ..Task::EMPTY
         });
-        Ok(i)
+        Ok(self.id_of(i))
     }
 
     /// Bootstrap: declare `id` the currently running task (the
@@ -203,14 +246,14 @@ impl<const N: usize> Scheduler<N> {
         // Demote any previous runner: exactly one Running task.
         if let Some(cur) = self.current {
             if cur != id {
-                if let Some(t) = self.tasks[cur].as_mut() {
+                if let Some(t) = self.tasks[cur.slot].as_mut() {
                     if t.state == TaskState::Running {
                         t.state = TaskState::Ready;
                     }
                 }
             }
         }
-        let t = self.tasks[id].as_mut().unwrap();
+        let t = self.tasks[id.slot].as_mut().unwrap();
         t.state = TaskState::Running;
         // Declaring a task running starts a fresh slice at its
         // base priority: carrying an aged effective priority in
@@ -235,7 +278,7 @@ impl<const N: usize> Scheduler<N> {
         let saturated = self.ticks == u64::MAX;
         self.ticks = self.ticks.saturating_add(1);
         if let Some(cur) = self.current {
-            if let Some(t) = self.tasks[cur].as_mut() {
+            if let Some(t) = self.tasks[cur.slot].as_mut() {
                 if t.state == TaskState::Running {
                     t.runtime_ticks = t.runtime_ticks.saturating_add(1);
                     t.slice_remaining = t.slice_remaining.saturating_sub(1);
@@ -305,7 +348,7 @@ impl<const N: usize> Scheduler<N> {
             self.current = None;
             return None;
         };
-        let start = self.last_picked.map(|id| id + 1).unwrap_or(0);
+        let start = self.last_picked.map(|id| id.slot + 1).unwrap_or(0);
         let mut chosen = None;
         for k in 0..N {
             let i = (start + k) % N;
@@ -318,10 +361,11 @@ impl<const N: usize> Scheduler<N> {
                 }
             }
         }
-        let chosen = chosen?;
+        let chosen_slot = chosen?;
+        let chosen = self.id_of(chosen_slot);
         if let Some(cur) = self.current {
             if cur != chosen {
-                if let Some(t) = self.tasks[cur].as_mut() {
+                if let Some(t) = self.tasks[cur.slot].as_mut() {
                     if t.state == TaskState::Running {
                         t.state = TaskState::Ready;
                         t.wait_ticks = 0;
@@ -329,7 +373,7 @@ impl<const N: usize> Scheduler<N> {
                 }
             }
         }
-        let t = self.tasks[chosen].as_mut().unwrap();
+        let t = self.tasks[chosen_slot].as_mut().unwrap();
         if t.slice_remaining == 0 || self.current != Some(chosen) {
             t.slice_remaining = Task::quantum(t.base_priority);
         }
@@ -351,7 +395,7 @@ impl<const N: usize> Scheduler<N> {
         // No running current task: nothing yielded, so do not
         // pick a task and report it as the yield result.
         let cur = self.current?;
-        match self.tasks[cur].as_mut() {
+        match self.tasks[cur.slot].as_mut() {
             Some(t) if t.state == TaskState::Running => t.slice_remaining = 0,
             _ => return None,
         }
@@ -362,7 +406,9 @@ impl<const N: usize> Scheduler<N> {
     pub fn sleep_current(&mut self, ticks: u64) -> Result<Option<TaskId>, SchedError> {
         let cur = self.current.ok_or(SchedError::NoCurrentTask)?;
         let deadline = self.ticks.checked_add(ticks.max(1));
-        let t = self.tasks[cur].as_mut().ok_or(SchedError::InvalidTask)?;
+        let t = self.tasks[cur.slot]
+            .as_mut()
+            .ok_or(SchedError::InvalidTask)?;
         if t.state != TaskState::Running {
             return Err(SchedError::InvalidTask);
         }
@@ -376,7 +422,9 @@ impl<const N: usize> Scheduler<N> {
 
     pub fn block_current(&mut self) -> Result<Option<TaskId>, SchedError> {
         let cur = self.current.ok_or(SchedError::NoCurrentTask)?;
-        let t = self.tasks[cur].as_mut().ok_or(SchedError::InvalidTask)?;
+        let t = self.tasks[cur.slot]
+            .as_mut()
+            .ok_or(SchedError::InvalidTask)?;
         if t.state != TaskState::Running {
             return Err(SchedError::InvalidTask);
         }
@@ -385,11 +433,7 @@ impl<const N: usize> Scheduler<N> {
     }
 
     pub fn wake(&mut self, id: TaskId) -> Result<(), SchedError> {
-        let t = self
-            .tasks
-            .get_mut(id)
-            .and_then(|t| t.as_mut())
-            .ok_or(SchedError::InvalidTask)?;
+        let t = self.task_mut(id).ok_or(SchedError::InvalidTask)?;
         match t.state {
             TaskState::Blocked | TaskState::Sleeping => {
                 t.state = TaskState::Ready;
@@ -407,7 +451,9 @@ impl<const N: usize> Scheduler<N> {
 
     pub fn exit_current(&mut self) -> Result<Option<TaskId>, SchedError> {
         let cur = self.current.ok_or(SchedError::NoCurrentTask)?;
-        let t = self.tasks[cur].as_mut().ok_or(SchedError::InvalidTask)?;
+        let t = self.tasks[cur.slot]
+            .as_mut()
+            .ok_or(SchedError::InvalidTask)?;
         if t.state != TaskState::Running {
             return Err(SchedError::InvalidTask);
         }
@@ -421,15 +467,11 @@ impl<const N: usize> Scheduler<N> {
     /// (or nothing is current yet), pick the next task like
     /// `exit_current`; otherwise the current task keeps running.
     pub fn kill(&mut self, id: TaskId) -> Result<Option<TaskId>, SchedError> {
-        let t = self
-            .tasks
-            .get_mut(id)
-            .and_then(|t| t.as_mut())
-            .ok_or(SchedError::InvalidTask)?;
+        let was_current = self.current == Some(id);
+        let t = self.task_mut(id).ok_or(SchedError::InvalidTask)?;
         if t.state == TaskState::Exited {
             return Err(SchedError::InvalidTask);
         }
-        let was_current = self.current == Some(id);
         t.state = TaskState::Exited;
         if was_current || self.current.is_none() {
             Ok(self.pick_next())
@@ -448,19 +490,18 @@ impl<const N: usize> Scheduler<N> {
             Some(t) if matches!(t.state, TaskState::Ready | TaskState::Running) => {}
             _ => return false,
         }
-        self.tasks
-            .iter()
-            .enumerate()
-            .all(|(i, t)| i == except || t.as_ref().is_none_or(|t| t.state == TaskState::Exited))
+        self.tasks.iter().enumerate().all(|(i, t)| {
+            i == except.slot || t.as_ref().is_none_or(|t| t.state == TaskState::Exited)
+        })
     }
 
     /// Free an exited task's slot explicitly.
     pub fn reap(&mut self, id: TaskId) -> Result<(), SchedError> {
-        match self.tasks.get(id).and_then(|t| t.as_ref()) {
+        match self.task(id) {
             Some(t) if t.state == TaskState::Exited => {}
             _ => return Err(SchedError::InvalidTask),
         }
-        self.tasks[id] = None;
+        self.tasks[id.slot] = None;
         if self.last_picked == Some(id) {
             self.last_picked = None;
         }
@@ -591,7 +632,7 @@ mod tests {
         let b = s.spawn("b", 0).unwrap();
         s.set_current(idle).unwrap();
         assert_eq!(s.pick_next(), Some(a));
-        let mut sequence = [0usize; 6];
+        let mut sequence = [idle; 6];
         for slot in sequence.iter_mut() {
             *slot = s.current().unwrap();
             // Busy-wait a full quantum; no yield anywhere.
@@ -675,11 +716,11 @@ mod hostile_round4_tests {
         // used to report "everything else exited" — the shell
         // loop breaks on that as successful completion.
         let s = Scheduler::<4>::new();
-        assert!(!s.all_exited_except(0));
+        assert!(!s.all_exited_except(TaskId::from_raw_parts(0, 1)));
         let mut s = Scheduler::<4>::new();
         let idle = s.spawn("idle", PRIORITY_IDLE).unwrap();
         let a = s.spawn("a", 2).unwrap();
-        assert!(!s.all_exited_except(99));
+        assert!(!s.all_exited_except(TaskId::from_raw_parts(99, 1)));
         assert_eq!(s.pick_next(), Some(a));
         s.exit_current().unwrap();
         assert!(s.all_exited_except(idle));
@@ -760,10 +801,10 @@ mod hostile_round4_tests {
                     let _ = s.block_current();
                 }
                 5 => {
-                    let _ = s.wake((next() % 10) as usize);
+                    let _ = s.wake(TaskId::from_raw_parts((next() % 10) as usize, 1));
                 }
                 6 => {
-                    let _ = s.kill((next() % 10) as usize);
+                    let _ = s.kill(TaskId::from_raw_parts((next() % 10) as usize, 1));
                 }
                 _ => {
                     let _ = s.need_resched();
@@ -772,7 +813,10 @@ mod hostile_round4_tests {
             // Exactly the current task (if any) is Running, and a
             // current task is always Running.
             let running = (0..8)
-                .filter(|&i| s.task(i).is_some_and(|t| t.state == TaskState::Running))
+                .filter(|&i| {
+                    s.task(s.id_of(i))
+                        .is_some_and(|t| t.state == TaskState::Running)
+                })
                 .count();
             match s.current() {
                 Some(cur) => {
@@ -782,7 +826,7 @@ mod hostile_round4_tests {
                 None => assert_eq!(running, 0),
             }
             for i in 0..8 {
-                if let Some(t) = s.task(i) {
+                if let Some(t) = s.task(s.id_of(i)) {
                     assert!(t.base_priority < PRIORITY_LEVELS);
                     assert!(t.effective_priority <= t.base_priority);
                 }
@@ -838,11 +882,11 @@ mod proof12_tests {
 
     #[test]
     fn proof12_spawn_prefers_fresh_slot_over_exited_reuse() {
-        // TaskIds are bare slot indices: immediately reusing an
-        // exited task's slot makes a stale id held by the shell
-        // name the new task (wake/kill ABA) even while fresh
-        // slots sit empty, and last_picked then points at the
-        // new task so round-robin skips it first.
+        // Immediately reusing an exited task's slot churns the
+        // shell's per-slot state while fresh slots sit empty,
+        // and last_picked then points at the new task so
+        // round-robin skips it first. (Stale-id ABA itself is
+        // closed by generation-tagged TaskIds, proof13.)
         let mut s = Scheduler::<8>::new();
         let a = s.spawn("a", 2).unwrap();
         assert_eq!(s.pick_next(), Some(a));
@@ -855,5 +899,35 @@ mod proof12_tests {
         );
         assert_eq!(s.pick_next(), Some(c));
         assert_eq!(s.yield_current(), Some(d));
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_stale_task_id_cannot_name_recycled_slot() {
+        // Fill the table, exit a, spawn c into a's slot: a stale
+        // id for a must not wake/kill/inspect c (slot ABA).
+        let mut s = Scheduler::<2>::new();
+        let a = s.spawn("a", 2).unwrap();
+        let b = s.spawn("b", 2).unwrap();
+        assert_eq!(s.pick_next(), Some(a));
+        assert_eq!(s.exit_current().unwrap(), Some(b));
+        let c = s.spawn("c", 2).unwrap();
+        assert_ne!(c, a, "recycled slot reissued the stale TaskId");
+        assert!(s.task(a).is_none(), "stale id inspects the new task");
+        assert!(s.wake(a).is_err(), "stale id wakes the new task");
+        assert!(s.kill(a).is_err(), "stale id kills the new task");
+        assert!(s.reap(a).is_err(), "stale id reaps the new task");
+        assert_eq!(s.task(c).unwrap().name, "c");
+        // Reap + respawn cycles keep generations distinct.
+        assert_eq!(s.pick_next(), Some(c));
+        s.exit_current().unwrap();
+        s.reap(c).unwrap();
+        let d = s.spawn("d", 2).unwrap();
+        assert_ne!(d, c);
+        assert!(s.task(c).is_none());
     }
 }

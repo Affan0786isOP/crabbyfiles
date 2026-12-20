@@ -1067,6 +1067,13 @@ struct Grant {
     pid: u32,
     personality: Personality,
     live: bool,
+    /// Derivation-tree parent: (slot, generation) of the grant
+    /// this one was attenuated/delegated from. `None` for
+    /// kernel-minted roots (mint/open/spawn). A derived grant
+    /// validates only while every ancestor is live at the
+    /// pinned generation, so revoking (or exiting) a parent
+    /// invalidates the whole subtree beneath it.
+    parent: Option<(u16, u32)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1356,11 +1363,59 @@ impl PersonalityKernel {
     }
 
     fn has_grant_slot(&self) -> bool {
-        self.grants.iter().any(|g| {
+        self.grants.iter().enumerate().any(|(i, g)| {
             g.is_none()
-                || ((!g.unwrap().live || self.object(g.unwrap().object).is_none())
+                || ((!self.grant_chain_live(i) || self.object(g.unwrap().object).is_none())
                     && g.unwrap().generation < u32::MAX)
         })
+    }
+
+    /// Grant at `slot` and every derivation ancestor live at
+    /// their pinned generations. Bounded walk: a forged cycle
+    /// (slot reuse can only break generations, never close a
+    /// loop) still terminates.
+    fn grant_chain_live(&self, slot: usize) -> bool {
+        let mut cur = slot;
+        for _ in 0..=MAX_GRANTS {
+            let Some(grant) = self.grants.get(cur).copied().flatten() else {
+                return false;
+            };
+            if !grant.live {
+                return false;
+            }
+            match grant.parent {
+                None => return true,
+                Some((parent_slot, parent_generation)) => {
+                    match self.grants.get(parent_slot as usize).copied().flatten() {
+                        Some(parent) if parent.generation == parent_generation => {
+                            cur = parent_slot as usize;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Mark every grant whose derivation chain is broken dead,
+    /// so revoked subtrees free their slots instead of
+    /// lingering as live-flagged corpses.
+    fn cascade_revoked(&mut self) {
+        loop {
+            let mut changed = false;
+            for i in 0..MAX_GRANTS {
+                if self.grants[i].is_some_and(|g| g.live) && !self.grant_chain_live(i) {
+                    if let Some(g) = &mut self.grants[i] {
+                        g.live = false;
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
     fn has_handle_slot(&self) -> bool {
         self.handles.iter().any(|h| h.is_none())
@@ -1411,7 +1466,7 @@ impl PersonalityKernel {
         if obj.owner != binding.personality && !obj.shared {
             return Err(KernelError::AccessDenied);
         }
-        self.install_grant(binding, object.0, rights)
+        self.install_grant(binding, object.0, rights, None)
     }
 
     fn install_grant(
@@ -1419,6 +1474,7 @@ impl PersonalityKernel {
         binding: ProcessBinding,
         object: u64,
         rights: Rights,
+        parent: Option<(u16, u32)>,
     ) -> Result<CapabilityToken, KernelError> {
         // Reuse a dead slot with a bumped generation, so tokens
         // from the slot's previous life stay invalid.
@@ -1439,7 +1495,7 @@ impl PersonalityKernel {
                 // never reused, so it can never name a live
                 // object again.
                 Some(grant)
-                    if (!grant.live || self.object(grant.object).is_none())
+                    if (!self.grant_chain_live(i) || self.object(grant.object).is_none())
                         && grant.generation < u32::MAX
                         && chosen.is_none() =>
                 {
@@ -1460,6 +1516,7 @@ impl PersonalityKernel {
             pid: binding.pid,
             personality: binding.personality,
             live: true,
+            parent,
         });
         Ok(self.token_for(idx as u16, generation, object, rights, binding))
     }
@@ -1505,6 +1562,8 @@ impl PersonalityKernel {
             if let Some(Some(grant)) = self.grants.get_mut(token.slot as usize) {
                 grant.live = false;
             }
+            // Derived grants die with their parent.
+            self.cascade_revoked();
         }
     }
 
@@ -1554,6 +1613,7 @@ impl PersonalityKernel {
             ProcessBinding::new(grant.pid, grant.personality),
         );
         let ok = grant.live
+            && self.grant_chain_live(token.slot as usize)
             && grant.generation == token.generation
             && grant.object == token.object
             && grant.rights.0 == token.rights
@@ -1625,7 +1685,12 @@ impl PersonalityKernel {
         if !rights.is_known() || rights == Rights::NONE || !rights.is_subset_of(grant.rights) {
             return Err(KernelError::AccessDenied);
         }
-        self.install_grant_deduped(binding, grant.object, rights)
+        self.install_grant_deduped(
+            binding,
+            grant.object,
+            rights,
+            Some((token.slot, token.generation)),
+        )
     }
 
     fn install_grant_deduped(
@@ -1633,11 +1698,18 @@ impl PersonalityKernel {
         binding: ProcessBinding,
         object: u64,
         rights: Rights,
+        parent: Option<(u16, u32)>,
     ) -> Result<CapabilityToken, KernelError> {
-        // Identical live grant: return its token, no new slot.
+        // Identical live grant *from the same parent*: return
+        // its token, no new slot. Dedupe across parents would
+        // merge derivations, so revoking one parent would kill
+        // (or spare) a token derived from another; an
+        // ancestry-dead grant must never be handed back.
         for (i, g) in self.grants.iter().enumerate() {
             if let Some(g) = g {
                 if g.live
+                    && g.parent == parent
+                    && self.grant_chain_live(i)
                     && g.object == object
                     && g.rights == rights
                     && g.pid == binding.pid
@@ -1647,17 +1719,21 @@ impl PersonalityKernel {
                 }
             }
         }
-        // Per-binding quota (quarter of the table).
+        // Per-binding quota (quarter of the table), counting
+        // only grants whose derivation chain is still live.
         let live = self
             .grants
             .iter()
-            .flatten()
-            .filter(|g| g.live && g.pid == binding.pid && g.personality == binding.personality)
+            .enumerate()
+            .filter(|(i, g)| {
+                g.is_some_and(|g| g.pid == binding.pid && g.personality == binding.personality)
+                    && self.grant_chain_live(*i)
+            })
             .count();
         if live >= MAX_GRANTS / 4 {
             return Err(KernelError::TableFull);
         }
-        self.install_grant(binding, object, rights)
+        self.install_grant(binding, object, rights, parent)
     }
 
     /// Delegate a narrowed token to another live binding. The
@@ -1685,7 +1761,12 @@ impl PersonalityKernel {
             if obj.owner != recipient.personality && !obj.shared {
                 return Err(KernelError::AccessDenied);
             }
-            self.install_grant_deduped(recipient, grant.object, rights)
+            self.install_grant_deduped(
+                recipient,
+                grant.object,
+                rights,
+                Some((token.slot, token.generation)),
+            )
         })();
         let outcome = if result.is_ok() {
             AuditOutcome::Allowed
@@ -2092,6 +2173,9 @@ impl PersonalityKernel {
                         g.live = false;
                     }
                 }
+                // Grants delegated to other bindings derive
+                // from the dead ones and die with them.
+                self.cascade_revoked();
                 Ok(DispatchOutcome::value(code as i64))
             }
             CommonRequest::Open {
@@ -2181,9 +2265,15 @@ impl PersonalityKernel {
                 // per Open leaked one slot per open/close
                 // cycle. An identical live grant returns its
                 // existing token instead.
-                let capability = match self.grants.iter().enumerate().find(|(_, g)| {
+                // Roots only: deduping to an attenuated grant
+                // would hand back authority that dies with a
+                // parent the opener never presented (or is
+                // already ancestry-dead).
+                let capability = match self.grants.iter().enumerate().find(|(i, g)| {
                     g.is_some_and(|g| {
                         g.live
+                            && g.parent.is_none()
+                            && self.grant_chain_live(*i)
                             && g.object == object_id
                             && g.rights == rights
                             && g.pid == binding.pid
@@ -2193,7 +2283,7 @@ impl PersonalityKernel {
                     Some((i, Some(g))) => {
                         self.token_for(i as u16, g.generation, object_id, rights, binding)
                     }
-                    _ => self.install_grant(binding, object_id, rights)?,
+                    _ => self.install_grant(binding, object_id, rights, None)?,
                 };
                 let handle = self.install_handle(binding, object_id)?;
                 let mut out = DispatchOutcome::value(handle.raw as i64);
@@ -2355,8 +2445,12 @@ impl PersonalityKernel {
                 self.audit_object = Some(object_id);
                 let undo =
                     self.record_undo(binding, Inverse::TerminateSpawned { object: object_id });
-                let capability =
-                    self.install_grant(binding, object_id, Rights::WAIT.union(Rights::QUERY))?;
+                let capability = self.install_grant(
+                    binding,
+                    object_id,
+                    Rights::WAIT.union(Rights::QUERY),
+                    None,
+                )?;
                 let handle = self.install_handle(binding, object_id)?;
                 let mut out = DispatchOutcome::value(child_pid as i64);
                 out.capability = Some(capability);
@@ -2419,6 +2513,7 @@ impl PersonalityKernel {
                                 g.live = false;
                             }
                         }
+                        self.cascade_revoked();
                         if let Some(slot) = self
                             .objects
                             .iter_mut()
@@ -4260,5 +4355,111 @@ mod proof12_tests {
         // Re-registering the exited binding reported success
         // while every dispatch for it stayed UnknownProcess.
         assert!(kernel.register_process(LINUX).is_err());
+    }
+
+    #[test]
+    fn proof13_revoking_parent_invalidates_derived_grants() {
+        // Derivation tree: attenuate/delegate children (and
+        // grandchildren) must die with the grant they were
+        // derived from, or revocation is theatre.
+        let (mut kernel, cap) = setup();
+        let opened = open_notes(&mut kernel, cap);
+        let file_cap = opened.capability.unwrap();
+        let handle = opened.handle.unwrap();
+        let child = kernel.attenuate(LINUX, file_cap, Rights::READ).unwrap();
+        let grandchild = kernel.attenuate(LINUX, child, Rights::READ).unwrap();
+        let other = ProcessBinding::new(11, Personality::Linux);
+        kernel.register_process(other).unwrap();
+        let delegated = kernel
+            .delegate(LINUX, file_cap, other, Rights::READ, &mut NullAuditSink)
+            .unwrap();
+        let read = CommonRequest::Read { handle, len: 1 };
+        assert!(kernel
+            .dispatch(LINUX, Some(child), read, &mut NullAuditSink)
+            .is_ok());
+        kernel.revoke(file_cap);
+        assert_eq!(
+            kernel
+                .dispatch(LINUX, Some(child), read, &mut NullAuditSink)
+                .err(),
+            Some(KernelError::InvalidCapability),
+            "attenuated child survived parent revoke"
+        );
+        assert_eq!(
+            kernel
+                .dispatch(LINUX, Some(grandchild), read, &mut NullAuditSink)
+                .err(),
+            Some(KernelError::InvalidCapability),
+            "grandchild survived parent revoke"
+        );
+        assert!(
+            kernel.attenuate(other, delegated, Rights::READ).is_err(),
+            "delegated child survived parent revoke"
+        );
+        // Dedupe must not merge derivations from different
+        // parents: revoking one root kills only its child.
+        let (mut kernel, cap) = setup();
+        let opened = open_notes(&mut kernel, cap);
+        let file_cap = opened.capability.unwrap();
+        let root2 = kernel
+            .mint_capability(LINUX, file_cap.object(), Rights::READ.union(Rights::WRITE))
+            .unwrap();
+        let child1 = kernel.attenuate(LINUX, file_cap, Rights::READ).unwrap();
+        let child2 = kernel.attenuate(LINUX, root2, Rights::READ).unwrap();
+        assert_ne!(child1, child2, "dedupe merged distinct derivations");
+        kernel.revoke(file_cap);
+        let read = CommonRequest::Read {
+            handle: opened.handle.unwrap(),
+            len: 1,
+        };
+        assert!(kernel
+            .dispatch(LINUX, Some(child1), read, &mut NullAuditSink)
+            .is_err());
+        assert!(
+            kernel
+                .dispatch(LINUX, Some(child2), read, &mut NullAuditSink)
+                .is_ok(),
+            "sibling derivation killed by unrelated revoke"
+        );
+        // Open dedupe must not hand back an ancestry-dead grant.
+        let (mut kernel, cap) = setup();
+        let opened = open_notes(&mut kernel, cap);
+        let file_cap = opened.capability.unwrap();
+        // Open-for-read rights are READ|QUERY; attenuate to
+        // exactly that, then revoke the parent.
+        let derived = kernel
+            .attenuate(LINUX, file_cap, Rights::READ.union(Rights::QUERY))
+            .unwrap();
+        kernel.revoke(file_cap);
+        // Revoke the root open grant too via a fresh open is
+        // impossible; instead check the derived token is dead
+        // and a re-open returns a token that validates. The
+        // original open grant is the revoked one, so re-open
+        // must mint/dedupe to something live.
+        assert!(kernel.attenuate(LINUX, derived, Rights::READ).is_err());
+        let reopened = kernel
+            .dispatch(
+                LINUX,
+                Some(cap),
+                CommonRequest::Open {
+                    name: normalize_posix_path(b"notes.txt").unwrap(),
+                    access: AccessMode::Read,
+                    create: false,
+                    create_exclusive: false,
+                    truncate: false,
+                },
+                &mut NullAuditSink,
+            )
+            .unwrap();
+        let read = CommonRequest::Read {
+            handle: reopened.handle.unwrap(),
+            len: 1,
+        };
+        assert!(
+            kernel
+                .dispatch(LINUX, reopened.capability, read, &mut NullAuditSink)
+                .is_ok(),
+            "re-open handed back a dead deduped grant"
+        );
     }
 }
