@@ -890,7 +890,16 @@ impl PrefixRegistry {
             .components()
             .filter(|c| matches!(c, std::path::Component::Normal(_)))
             .count();
-        if !windows_drive && normal_depth < 2 {
+        // Lexical depth as spelled, too: a symlinked ancestor
+        // canonicalizes deeper than the spelling (`/home` is
+        // `/System/Volumes/Data/home` on macOS), which would
+        // let `/home/u/..` pass as deep when it names the
+        // shallow `/home`.
+        let lexical_depth = lexical_normalize(&prefix.path)
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .count();
+        if !windows_drive && (normal_depth < 2 || lexical_depth < 2) {
             return Err(format!(
                 "prefix path {} is too shallow to be a managed prefix",
                 prefix.path.display()
@@ -3073,7 +3082,8 @@ mod tests {
     #[test]
     fn proof22_c_drive_missing_or_misdirected_is_not_initialized() {
         let home = fixture_dir("prefix-c-drive");
-        let cases: Vec<(&str, Box<dyn Fn(&Path)>)> = vec![
+        #[cfg_attr(target_os = "macos", allow(unused_mut))]
+        let mut cases: Vec<(&str, Box<dyn Fn(&Path)>)> = vec![
             (
                 "missing",
                 Box::new(|root: &Path| {
@@ -3102,13 +3112,18 @@ mod tests {
                         .unwrap();
                 }),
             ),
-            (
-                "duplicate-case",
-                Box::new(|root: &Path| {
-                    std::os::unix::fs::symlink("/etc", root.join("dosdevices/C:")).unwrap();
-                }),
-            ),
         ];
+        // Case-variant duplicate drive: only constructible on
+        // a case-sensitive filesystem. Default APFS is
+        // case-insensitive, so `C:` already exists as `c:`
+        // there and the duplicate cannot occur either.
+        #[cfg(not(target_os = "macos"))]
+        cases.push((
+            "duplicate-case",
+            Box::new(|root: &Path| {
+                std::os::unix::fs::symlink("/etc", root.join("dosdevices/C:")).unwrap();
+            }),
+        ));
         for (tag, mutate) in cases {
             let root = home.join(tag);
             make_wine_prefix(&root, true);
@@ -3204,7 +3219,9 @@ mod tests {
         // Any drive mapped to / exposes the whole host fs, not
         // just z:.
         std::os::unix::fs::symlink("/", root.join("dosdevices/d:")).unwrap();
-        // Case-variant duplicate of an existing letter.
+        // Case-variant duplicate of an existing letter
+        // (not constructible on case-insensitive APFS).
+        #[cfg(not(target_os = "macos"))]
         std::os::unix::fs::symlink("/etc", root.join("dosdevices/D:")).unwrap();
         // A non-symlink drive entry is ignored by Wine; say so.
         std::fs::write(root.join("dosdevices/e:"), "not a link").unwrap();
@@ -3216,6 +3233,7 @@ mod tests {
             "{:?}",
             got.warnings
         );
+        #[cfg(not(target_os = "macos"))]
         assert!(
             got.warnings.iter().any(|w| w.contains("duplicate")),
             "{:?}",

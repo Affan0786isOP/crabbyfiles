@@ -1086,8 +1086,12 @@ pub fn run_client_with_files(
                     }
                     return Err("timed out waiting for the host file verdict".into());
                 }
+                // Clamp to >=1ms: a sub-microsecond remainder
+                // truncates to a zero timeval, which macOS
+                // rejects with EINVAL (Linux reads it as no
+                // timeout); the read then times out cleanly.
                 stream
-                    .set_read_timeout(Some(remaining))
+                    .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
                     .map_err(|e| format!("cannot set wait timeout: {e}"))?;
                 let msg = match read_frame(&mut stream) {
                     Ok(Some(msg)) => msg,
@@ -1643,10 +1647,9 @@ mod tests {
 
     #[cfg(unix)]
     fn temp_socket(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "crabby-guest-agent-client-{}-{name}",
-            std::process::id()
-        ));
+        // Short prefix: macOS SUN_LEN is 104 and its temp
+        // prefix is ~49 bytes, so long names fail to bind.
+        let dir = std::env::temp_dir().join(format!("cb-gac-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("agent.sock")

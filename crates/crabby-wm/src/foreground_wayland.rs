@@ -911,8 +911,9 @@ impl WaylandForeground {
             if remaining.is_zero() {
                 return Ok(None);
             }
+            // >=1ms: zero timeval is EINVAL on macOS.
             self.stream
-                .set_read_timeout(Some(remaining))
+                .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
                 .map_err(|e| format!("cannot set Wayland socket timeouts: {e}"))?;
             let mut chunk = [0u8; 8192];
             match self.stream.read(&mut chunk) {
@@ -1651,13 +1652,13 @@ mod tests {
         }
 
         fn temp_socket(tag: &str) -> (PathBuf, UnixListener) {
+            // Short name + counter: macOS SUN_LEN is 104 and
+            // its temp prefix is ~49 bytes (see wayland_enum).
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let dir = std::env::temp_dir().join(format!(
-                "crabby-wm-wayland-{tag}-{}-{}",
+                "cb-wmwl-{tag}-{}-{}",
                 std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
             std::fs::create_dir_all(&dir).unwrap();
             let socket = dir.join("wayland-test");
