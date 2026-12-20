@@ -271,13 +271,43 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
                 }
                 boot_values.push(value.clone().unwrap_or_default());
             }
-            "persistence"
-            | "persistence-encryption"
+            // persistence/nopersistence/persistence-read-only
+            // are bare flags; the other persistence-* options
+            // take a value. The opposite spelling (a valued
+            // bare flag, an empty/missing option value) is
+            // undefined evidence: fail closed, never guess
+            // whether persistence was meant on or off.
+            "persistence" | "persistence-read-only" => {
+                persistence = true;
+                if value.is_some() {
+                    inconsistent = true;
+                    findings.push(format!(
+                        "{key} is a bare flag but carries a value; refusing to guess the boot mode"
+                    ));
+                }
+            }
+            "persistence-encryption"
             | "persistence-media"
             | "persistence-path"
-            | "persistence-label"
-            | "persistence-read-only" => persistence = true,
-            "nopersistence" => no_persistence = true,
+            | "persistence-label" => {
+                persistence = true;
+                if value.as_deref().map(|v| v.is_empty()).unwrap_or(true) {
+                    inconsistent = true;
+                    findings.push(format!(
+                        "{key} needs a non-empty value; refusing to guess the boot mode"
+                    ));
+                }
+            }
+            "nopersistence" => {
+                no_persistence = true;
+                if value.is_some() {
+                    inconsistent = true;
+                    findings.push(
+                        "nopersistence is a bare flag but carries a value; refusing to guess the boot mode"
+                            .into(),
+                    );
+                }
+            }
             "crabby.smoke" => smoke_values.push(value.clone().unwrap_or_default()),
             "crabby.recovery" => recovery_values.push(value.clone().unwrap_or_default()),
             "root" => roots.push(value.clone().unwrap_or_default()),
@@ -683,6 +713,40 @@ mod hostile_audit_tests {
         assert_eq!(
             boot_status_from_cmdline("root= crabby.recovery=1").mode,
             BootMode::Inconsistent
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_valued_bare_persistence_flags_fail_closed() {
+        // persistence/nopersistence are bare live-boot flags and
+        // the persistence-* options take values; the opposite
+        // spelling is undefined evidence, not a guessed mode.
+        for cmdline in [
+            "persistence=0",
+            "persistence=1 crabby.recovery=1",
+            "nopersistence=0 crabby.recovery=1",
+            "persistence-label= crabby.recovery=1",
+            "persistence-encryption crabby.recovery=1",
+        ] {
+            assert_eq!(
+                boot_status_from_cmdline(cmdline).mode,
+                BootMode::Inconsistent,
+                "{cmdline}"
+            );
+        }
+        // Canonical forms keep classifying.
+        assert_eq!(
+            boot_status_from_cmdline("boot=live persistence persistence-label=usb").mode,
+            BootMode::Normal
+        );
+        assert_eq!(
+            boot_status_from_cmdline("boot=live nopersistence crabby.recovery=1").mode,
+            BootMode::Recovery
         );
     }
 }

@@ -32,26 +32,51 @@ impl Prefs {
         }
         // A BOM (Windows-edited prefs) must not eat the first key.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        // A duplicated key with conflicting (or valid-then-
+        // invalid) values is ambiguous evidence: that key
+        // falls back to its default instead of last-wins.
+        // Identical duplicates are not a conflict.
+        fn fold<T: PartialEq + Copy>(
+            slot: &mut T,
+            seen: &mut Option<Option<T>>,
+            parsed: Option<T>,
+            default: T,
+        ) {
+            match seen {
+                None => {
+                    *seen = Some(parsed);
+                    if let Some(v) = parsed {
+                        *slot = v;
+                    }
+                }
+                Some(first) if *first == parsed => {}
+                Some(_) => *slot = default,
+            }
+        }
+        let (mut theme_seen, mut section_seen, mut locale_seen) = (None, None, None);
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
             match (k.trim(), v.trim()) {
-                ("theme", v) => {
-                    if let Some(t) = crate::parse_theme(v) {
-                        p.theme = t;
-                    }
-                }
-                ("section", v) => {
-                    if let Some(s) = Section::parse(v) {
-                        p.section = s;
-                    }
-                }
-                ("locale", v) => {
-                    if let Some(l) = Locale::parse(v) {
-                        p.locale = l;
-                    }
-                }
+                ("theme", v) => fold(
+                    &mut p.theme,
+                    &mut theme_seen,
+                    crate::parse_theme(v),
+                    ThemeChoice::Glass,
+                ),
+                ("section", v) => fold(
+                    &mut p.section,
+                    &mut section_seen,
+                    Section::parse(v),
+                    Section::Points,
+                ),
+                ("locale", v) => fold(
+                    &mut p.locale,
+                    &mut locale_seen,
+                    Locale::parse(v),
+                    Locale::En,
+                ),
                 _ => {}
             }
         }
@@ -405,5 +430,35 @@ mod tests {
             Prefs::default()
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_duplicate_conflicting_keys_fall_back_to_default() {
+        // Last-wins on a duplicated key is ambiguous evidence:
+        // the conflicting key falls back to its default, other
+        // keys still apply, identical duplicates are fine.
+        let p = Prefs::parse("theme=dark\ntheme=light\nsection=drive\nlocale=fr\nlocale=de\n");
+        assert_eq!(p.theme, ThemeChoice::Glass);
+        assert_eq!(p.section, Section::Drive);
+        assert_eq!(p.locale, Locale::En);
+        // Valid then invalid (or the reverse) is still a conflict.
+        assert_eq!(
+            Prefs::parse("theme=dark\ntheme=bogus\n").theme,
+            ThemeChoice::Glass
+        );
+        assert_eq!(
+            Prefs::parse("section=bogus\nsection=reset\n").section,
+            Section::Points
+        );
+        // Identical duplicates and case-variant spellings of the
+        // same value are not conflicts.
+        let p = Prefs::parse("theme=dark\ntheme=DARK\nlocale=fr\nlocale=fr_FR.UTF-8\n");
+        assert_eq!(p.theme, ThemeChoice::Dark);
+        assert_eq!(p.locale, Locale::Fr);
     }
 }
