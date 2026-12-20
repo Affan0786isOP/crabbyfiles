@@ -159,9 +159,10 @@ pub struct IommuGroup {
 /// entries, duplicate groups/devices, vendor/device/class
 /// attributes that are missing, unreadable, non-hex, or out of
 /// range (vendor/device must fit u16 without truncation, class
-/// must be 24-bit), a `boot_vga` attribute that exists but is
-/// unreadable/a fifo/not `0`/`1` (a *missing* `boot_vga` is the
-/// normal non-VGA case), and a driver name that fails
+/// must be 24-bit), a `boot_vga` attribute that is
+/// unreadable/a fifo/not `0`/`1`, or *missing* on a VGA-class
+/// device (missing is only the normal case for devices that
+/// cannot be the boot display), and a driver name that fails
 /// [`driver_name_safe`]. Planning from a partial group picture
 /// is how a sibling device gets split from its group or the
 /// boot display gets passed through, so none of it is guessed.
@@ -281,9 +282,13 @@ pub fn probe_iommu_groups_checked(sysfs_root: &Path) -> Result<Vec<IommuGroup>, 
                     ))
                 }
             };
-            // Missing boot_vga is normal for non-VGA devices;
-            // present-but-unreadable (fifo, oversized, garbage)
-            // means we cannot prove this is not the boot
+            // Missing boot_vga is normal for devices that cannot
+            // be the boot display (network, 3D controllers, ...).
+            // A VGA-class device (0300xx) always carries the
+            // attribute in real sysfs, so its absence there is an
+            // incomplete picture, not proof of not-boot-display.
+            // Present-but-unreadable (fifo, oversized, garbage)
+            // likewise means we cannot prove this is not the boot
             // display, so the device is unplannable.
             let boot_vga =
                 match crate::textfmt::read_bounded_text(&dir.join("boot_vga"), MAX_ATTR_BYTES) {
@@ -296,7 +301,16 @@ pub fn probe_iommu_groups_checked(sysfs_root: &Path) -> Result<Vec<IommuGroup>, 
                         ))
                         }
                     },
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if class_code >> 8 == 0x0300 {
+                            return Err(format!(
+                                "device {address} is VGA-class but has no boot_vga \
+                                 attribute; cannot prove it is not the boot display, \
+                                 unplannable"
+                            ));
+                        }
+                        false
+                    }
                     Err(e) => {
                         return Err(format!(
                             "device {address} boot_vga attribute unreadable: {e}; unplannable"
@@ -1714,9 +1728,10 @@ mod tests {
             assert!(probe_iommu_groups(&root).is_empty(), "{tag}");
             let _ = std::fs::remove_dir_all(&root);
         }
-        // Missing boot_vga (normal non-VGA) still probes fine.
+        // Missing boot_vga on a non-VGA device still probes fine.
         let root = fixture_dir("vfio-probe-ok");
         let dev = plant_probe_device(&root, 1, "0000:01:00.0");
+        std::fs::write(dev.join("class"), "0x020000\n").unwrap();
         std::fs::remove_file(dev.join("boot_vga")).unwrap();
         let groups = probe_iommu_groups_checked(&root).unwrap();
         assert_eq!(groups.len(), 1);
@@ -2008,6 +2023,53 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
         // A plain regular file still opens.
         assert!(open_sysfs_target(&victim).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+
+    fn plant(root: &Path, class: &str, boot_vga: Option<&str>) -> PathBuf {
+        let dev = root.join("kernel/iommu_groups/1/devices/0000:01:00.0");
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("vendor"), "0x10de\n").unwrap();
+        std::fs::write(dev.join("device"), "0x2684\n").unwrap();
+        std::fs::write(dev.join("class"), format!("{class}\n")).unwrap();
+        if let Some(v) = boot_vga {
+            std::fs::write(dev.join("boot_vga"), format!("{v}\n")).unwrap();
+        }
+        dev
+    }
+
+    #[test]
+    fn proof23_vga_class_missing_boot_vga_is_unplannable() {
+        // Seeded: a VGA-class (0300xx) device with no boot_vga
+        // attribute probed as proven-not-boot-display and was
+        // passable. Missing is only the normal case for devices
+        // that cannot be the boot display.
+        let root = fixture_dir("vfio-proof23-vga-missing");
+        plant(&root, "0x030000", None);
+        let err = probe_iommu_groups_checked(&root).unwrap_err();
+        assert!(err.contains("boot_vga"), "{err}");
+        assert!(probe_iommu_groups(&root).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 3D controller (0302xx, the usual dGPU class) and
+        // network devices legitimately have no boot_vga.
+        for (tag, class) in [("3d", "0x030200"), ("net", "0x020000")] {
+            let root = fixture_dir(&format!("vfio-proof23-{tag}-missing"));
+            plant(&root, class, None);
+            let groups = probe_iommu_groups_checked(&root).unwrap();
+            assert!(!groups[0].devices[0].boot_vga, "{tag}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // VGA with explicit boot_vga=0 still probes.
+        let root = fixture_dir("vfio-proof23-vga-zero");
+        plant(&root, "0x030000", Some("0"));
+        assert_eq!(probe_iommu_groups_checked(&root).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

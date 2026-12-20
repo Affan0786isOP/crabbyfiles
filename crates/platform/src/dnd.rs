@@ -684,10 +684,17 @@ mod tests {
     #[test]
     fn parse_skips_comments_and_remote() {
         let data = "# comment\r\nfile:///tmp/x.txt\r\nfile://otherhost/share/y\r\nhttps://example.com/z\r\n/plain/path\r\n";
-        assert_eq!(
-            parse_uri_list(data),
-            vec![PathBuf::from("/tmp/x.txt"), PathBuf::from("/plain/path")]
-        );
+        // A file:// host is a remote host on Unix (skipped)
+        // and a UNC share on Windows (kept as \\host\\share).
+        #[cfg(not(windows))]
+        let expected = vec![PathBuf::from("/tmp/x.txt"), PathBuf::from("/plain/path")];
+        #[cfg(windows)]
+        let expected = vec![
+            PathBuf::from("/tmp/x.txt"),
+            PathBuf::from(r"\\otherhost\share\y"),
+            PathBuf::from("/plain/path"),
+        ];
+        assert_eq!(parse_uri_list(data), expected);
         assert_eq!(
             parse_uri_list("file://localhost/tmp/a"),
             vec![PathBuf::from("/tmp/a")]
@@ -870,11 +877,24 @@ mod tests {
 
     #[test]
     fn uri_list_hostile_inputs() {
-        // Remote / lookalike hosts never become local paths.
-        assert!(parse_uri_list("file://evil.example/etc/passwd\r\n").is_empty());
-        assert!(parse_uri_list("file://localhostevil/etc/passwd\r\n").is_empty());
+        // Remote / lookalike hosts never become local paths
+        // on Unix. On Windows a file:// host is by definition
+        // a UNC share, so it stays an explicitly remote
+        // \\host\\share path, never a local one.
+        #[cfg(not(windows))]
+        {
+            assert!(parse_uri_list("file://evil.example/etc/passwd\r\n").is_empty());
+            assert!(parse_uri_list("file://localhostevil/etc/passwd\r\n").is_empty());
+            assert!(
+                parse_uri_list("file://\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}/etc/passwd\r\n").is_empty()
+            );
+        }
+        #[cfg(windows)]
+        assert_eq!(
+            parse_uri_list("file://evil.example/etc/passwd\r\n"),
+            vec![PathBuf::from(r"\\evil.example\etc\passwd")]
+        );
         assert!(parse_uri_list("file://localhost\r\n").is_empty());
-        assert!(parse_uri_list("file://\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}/etc/passwd\r\n").is_empty());
         assert_eq!(
             parse_uri_list("file://LOCALHOST/tmp/a%20b\r\n"),
             vec![PathBuf::from("/tmp/a b")]

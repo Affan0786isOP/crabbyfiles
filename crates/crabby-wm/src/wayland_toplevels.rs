@@ -2141,8 +2141,9 @@ impl WaylandWm {
             if remaining.is_zero() {
                 return Ok(None);
             }
+            // >=1ms: zero timeval is EINVAL on macOS.
             self.stream
-                .set_read_timeout(Some(remaining))
+                .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
                 .map_err(|e| format!("cannot set Wayland socket timeouts: {e}"))?;
             let mut chunk = [0u8; 8192];
             match self.stream.read(&mut chunk) {
@@ -2711,8 +2712,7 @@ mod tests {
         use std::path::PathBuf;
 
         fn temp_socket(tag: &str) -> (PathBuf, UnixListener) {
-            let dir = std::env::temp_dir()
-                .join(format!("crabby-wm-wayland-{tag}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("cb-wmt-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let socket = dir.join("wayland-0");

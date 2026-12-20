@@ -202,6 +202,12 @@ impl IntegrityRecord {
         if !self.healthy && self.failures == 0 {
             return Err("an unhealthy record must count at least one failure".into());
         }
+        if self.checked_files == 0 {
+            return Err("a verification record that checked no files proves nothing".into());
+        }
+        if self.failures > self.checked_files {
+            return Err("a verification record cannot fail more files than it checked".into());
+        }
         Ok(())
     }
 
@@ -229,6 +235,8 @@ pub enum VerifyDueState {
     NoSchedule,
     Disabled,
     NeverVerified,
+    /// Latest record failed; never reported as current.
+    Failed,
     Ok,
     Due,
     Overdue,
@@ -251,6 +259,7 @@ impl VerifyAssessment {
             VerifyDueState::NoSchedule => "no verification schedule set",
             VerifyDueState::Disabled => "verification schedule off",
             VerifyDueState::NeverVerified => "never verified under this schedule",
+            VerifyDueState::Failed => "latest verification failed",
             VerifyDueState::Ok => "verification current",
             VerifyDueState::Due => "verification due",
             VerifyDueState::Overdue => "verification overdue",
@@ -314,14 +323,25 @@ impl VerifyHistory {
                 Some(last) => {
                     let interval = u64::from(s.interval_days) * 86_400;
                     let due = last.at_unix.saturating_add(interval);
-                    let state = if now_unix < due {
-                        VerifyDueState::Ok
-                    } else if now_unix < due.saturating_add(interval) {
-                        VerifyDueState::Due
+                    // A failed, future-dated, or weaker-tier-than-
+                    // scheduled latest record is not currency:
+                    // future/weak evidence is due again now.
+                    if !last.healthy {
+                        (VerifyDueState::Failed, Some(now_unix))
+                    } else if last.at_unix > now_unix
+                        || (s.tier == VerifyTier::FullHash && last.tier == VerifyTier::Manifest)
+                    {
+                        (VerifyDueState::Due, Some(now_unix))
                     } else {
-                        VerifyDueState::Overdue
-                    };
-                    (state, Some(due))
+                        let state = if now_unix < due {
+                            VerifyDueState::Ok
+                        } else if now_unix < due.saturating_add(interval) {
+                            VerifyDueState::Due
+                        } else {
+                            VerifyDueState::Overdue
+                        };
+                        (state, Some(due))
+                    }
                 }
             },
         };
@@ -695,5 +715,67 @@ mod tests {
             assert!(save_verify_history(&dir, &h).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    fn hist(rec: IntegrityRecord) -> VerifyHistory {
+        let mut h = VerifyHistory::default();
+        h.set_schedule(VerifySchedule::parse("weekly").unwrap())
+            .unwrap();
+        h.record(rec).unwrap();
+        h
+    }
+    fn rec(
+        at: u64,
+        tier: VerifyTier,
+        healthy: bool,
+        checked: usize,
+        failures: usize,
+    ) -> IntegrityRecord {
+        IntegrityRecord {
+            at_unix: at,
+            snapshot_id: "snap-1".into(),
+            tier,
+            healthy,
+            checked_files: checked,
+            failures,
+        }
+    }
+    #[test]
+    fn proof23_failed_future_and_weak_tier_are_not_current() {
+        // Latest verification failed yesterday: not "current".
+        let h = hist(rec(1_000_000, VerifyTier::FullHash, false, 10, 2));
+        let a = h.assess(1_000_000 + 86_400);
+        assert_ne!(a.state, VerifyDueState::Ok, "{}", a.summary());
+        assert!(
+            !a.summary().contains("verification current"),
+            "{}",
+            a.summary()
+        );
+        // Future-dated healthy record cannot prove currency now.
+        let h = hist(rec(2_000_000, VerifyTier::FullHash, true, 10, 0));
+        assert_ne!(h.assess(1_000_000).state, VerifyDueState::Ok);
+        // Schedule wants full-hash; a manifest-only record is weaker evidence.
+        let h = hist(rec(1_000_000, VerifyTier::Manifest, true, 10, 0));
+        assert_ne!(h.assess(1_000_000 + 86_400).state, VerifyDueState::Ok);
+    }
+    #[test]
+    fn proof23_empty_or_impossible_records_refuse() {
+        assert!(
+            rec(1, VerifyTier::FullHash, true, 0, 0).validate().is_err(),
+            "healthy over zero files"
+        );
+        assert!(
+            rec(1, VerifyTier::FullHash, false, 2, 3)
+                .validate()
+                .is_err(),
+            "more failures than checked"
+        );
+        assert!(rec(1, VerifyTier::FullHash, false, 0, 1)
+            .validate()
+            .is_err());
     }
 }

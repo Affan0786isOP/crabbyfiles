@@ -47,7 +47,7 @@
 //! [`FUTURE_STAMP_TOLERANCE_SECS`] is `clock-skew`, not
 //! brand-new: writer and reader clocks disagree, so no
 //! age computed from that stamp means anything. Pid
-//! existence is read from `/proc`, which does not cross
+//! existence is probed with `kill(pid, 0)`, which does not cross
 //! pid namespaces: a reader inside a container (or a
 //! different namespace than the writer) can see a live
 //! writer as gone, or an unrelated in-namespace process
@@ -380,9 +380,9 @@ impl GuestServeStatus {
     /// (`Listening`/`Serving`) and older than it, the
     /// verdict is `StaleAge` — a terminal run is supposed
     /// to be old and is never `StaleAge`. Anything else is
-    /// `Live`. Writer liveness on unix is `/proc/<pid>`
-    /// existing — a reused pid therefore reads as `Live`,
-    /// and `/proc` does not cross pid namespaces, so a
+    /// `Live`. Writer liveness on unix is `kill(pid, 0)`
+    /// — a reused pid therefore reads as `Live`, and the
+    /// probe does not cross pid namespaces, so a
     /// containerised reader may judge a live writer gone
     /// (or an unrelated in-namespace process live): `Live`
     /// is "not proven gone", not proof of identity. On
@@ -591,14 +591,33 @@ impl GuestServeStatus {
 }
 
 /// Whether `pid` currently exists. On unix this is
-/// `/proc/<pid>` existing, with the pid-reuse caveat noted
-/// on [`GuestServeStatus::freshness`]; on non-unix there
-/// is no portable check here, so the writer is treated as
+/// `kill(pid, 0)`: success or `EPERM` (exists, owned by
+/// someone else) is alive, `ESRCH` is gone. That works on
+/// macOS too, which has no `/proc` — the old `/proc/<pid>`
+/// check read every macOS writer as gone. A pid outside
+/// the `pid_t` range cannot exist, so it is gone rather
+/// than wrapped into a process-group signal. The
+/// pid-reuse caveat is noted on
+/// [`GuestServeStatus::freshness`]; on non-unix there is
+/// no portable check here, so the writer is treated as
 /// alive.
 fn writer_alive(pid: u64) -> bool {
     #[cfg(unix)]
     {
-        Path::new(&format!("/proc/{pid}")).exists()
+        if pid == 0 || pid > i32::MAX as u64 {
+            return false;
+        }
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: signal 0 sends nothing; it only probes
+        // existence/permission for the named pid.
+        if unsafe { kill(pid as i32, 0) } == 0 {
+            return true;
+        }
+        // EPERM (1 on Linux and macOS): exists but not ours
+        // to signal. Anything else (ESRCH) is gone.
+        std::io::Error::last_os_error().raw_os_error() == Some(1)
     }
     #[cfg(not(unix))]
     {

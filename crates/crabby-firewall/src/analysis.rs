@@ -645,15 +645,19 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
     };
     let mut id = None;
     let mut name = None;
-    let mut enabled = true;
+    let mut enabled = None;
     let mut action = None;
     let mut direction = None;
     let mut protocol = None;
     let mut ports = None;
     let mut app = None;
     let mut remote = None;
-    let mut profile = Profile::All;
-    let mut backend = Backend::None;
+    let mut profile = None;
+    let mut backend = None;
+    // Fields whose value may legitimately be null still must be
+    // present: a truncated import must not default to an enabled,
+    // all-profiles rule.
+    let (mut seen_ports, mut seen_app, mut seen_remote) = (false, false, false);
 
     r.expect(b'{')?;
     if r.peek() == Some(b'}') {
@@ -674,10 +678,10 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
                 "name" => name = Some(r.string()?),
                 "enabled" => {
                     if r.literal("true").is_ok() {
-                        enabled = true;
+                        enabled = Some(true);
                     } else {
                         r.literal("false")?;
-                        enabled = false;
+                        enabled = Some(false);
                     }
                 }
                 "action" => {
@@ -703,6 +707,7 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
                         Some(Protocol::parse(&s).ok_or_else(|| format!("unknown protocol {s:?}"))?);
                 }
                 "ports" => {
+                    seen_ports = true;
                     if r.literal("null").is_err() {
                         r.expect(b'[')?;
                         let a = r.number()?;
@@ -715,27 +720,30 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
                     }
                 }
                 "app" => {
+                    seen_app = true;
                     if r.literal("null").is_err() {
                         app = Some(r.string()?);
                     }
                 }
                 "remote" => {
+                    seen_remote = true;
                     if r.literal("null").is_err() {
                         remote = Some(r.string()?);
                     }
                 }
                 "profile" => {
-                    profile = match r.string()?.as_str() {
+                    profile = Some(match r.string()?.as_str() {
                         "Home" => Profile::Home,
                         "Public" => Profile::Public,
                         "All profiles" | "All" => Profile::All,
                         other => return Err(format!("unknown profile {other:?}")),
-                    }
+                    })
                 }
                 "backend" => {
                     let s = r.string()?;
-                    backend =
-                        backend_from_label(&s).ok_or_else(|| format!("unknown backend {s:?}"))?;
+                    backend = Some(
+                        backend_from_label(&s).ok_or_else(|| format!("unknown backend {s:?}"))?,
+                    );
                 }
                 other => return Err(format!("unknown rule field {other:?}")),
             }
@@ -757,19 +765,22 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
             return Err("rule id is too long or contains control characters".into());
         }
     }
+    if !(seen_ports && seen_app && seen_remote) {
+        return Err("rule JSON is missing ports/app/remote fields".into());
+    }
     let name = name.ok_or("rule JSON has no name")?;
     let rule = Rule {
-        id: id.unwrap_or_else(|| format!("imported:{name}")),
+        id: id.ok_or("rule JSON has no id")?,
         name,
-        enabled,
+        enabled: enabled.ok_or("rule JSON has no enabled field")?,
         action: action.ok_or("rule JSON has no action")?,
         direction: direction.ok_or("rule JSON has no direction")?,
         protocol: protocol.ok_or("rule JSON has no protocol")?,
         ports,
         app,
         remote,
-        profile,
-        backend,
+        profile: profile.ok_or("rule JSON has no profile")?,
+        backend: backend.ok_or("rule JSON has no backend")?,
         handle: None,
         number: None,
         raw: String::new(),
@@ -1017,7 +1028,21 @@ mod tests {
         let bad = format!("{{\"name\":\"x\",\"action\":\"Allow\",\"direction\":\"Inbound\",\"protocol\":\"Any\",\"app\":\"/bin/a{}b\"}}", '\u{1}');
         assert!(rule_from_json(&bad).is_err());
         assert!(rule_from_json(r#"{"id":"a\nb","name":"x","action":"Allow","direction":"Inbound","protocol":"TCP","ports":[80,80]}"#).is_err());
-        let r = rule_from_json(r#"{"name":"x","action":"Allow","direction":"Inbound","protocol":"Any","app":"/bin/\ud83d\ude00"}"#).unwrap();
+        let r = rule_from_json(r#"{"id":"i","name":"x","enabled":true,"action":"Allow","direction":"Inbound","protocol":"Any","ports":null,"app":"/bin/\ud83d\ude00","remote":null,"profile":"All","backend":"ufw"}"#).unwrap();
         assert_eq!(r.app.as_deref(), Some("/bin/\u{1f600}"));
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+    #[test]
+    fn proof23_truncated_rule_json_does_not_default_enabled_all_profiles() {
+        // Missing enabled/profile/backend/ports/app/remote must not
+        // silently become an enabled, all-profiles rule.
+        let truncated = r#"{"name":"x","action":"Allow","direction":"Inbound","protocol":"TCP"}"#;
+        assert!(rule_from_json(truncated).is_err());
+        let no_enabled = r#"{"id":"i","name":"x","action":"Allow","direction":"Inbound","protocol":"TCP","ports":[80,80],"app":null,"remote":null,"profile":"Home","backend":"ufw"}"#;
+        assert!(rule_from_json(no_enabled).is_err());
     }
 }

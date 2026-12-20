@@ -211,6 +211,13 @@ pub fn map_page_4k<S: TableStore>(
     if leaf_flags & flags::USER != 0 && leaf_flags & flags::GLOBAL != 0 {
         return Err(PagingError::InvalidFlags(leaf_flags));
     }
+    // A USER leaf in the kernel half would make kernel-half
+    // addresses ring-3 accessible (and upgrade the shared
+    // kernel-half intermediates to USER): user mappings belong
+    // in the user half only, mirroring user_accessible.
+    if leaf_flags & flags::USER != 0 && va >> 47 != 0 {
+        return Err(PagingError::InvalidFlags(leaf_flags));
+    }
     let (i4, i3, i2, i1) = indices(va);
     // Existing path entries must be encodable: reserved bits or
     // NX on an intermediate would fault/block the leaf we are
@@ -1285,5 +1292,87 @@ mod proof2_tests {
             flags::PRESENT | flags::USER | flags::GLOBAL,
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof23_tests {
+    use super::*;
+
+    struct FakeStore {
+        frames: [[u64; 512]; 24],
+        next: usize,
+    }
+
+    impl TableStore for FakeStore {
+        fn alloc_table(&mut self) -> Option<u64> {
+            if self.next >= self.frames.len() {
+                return None;
+            }
+            let phys = self.next as u64 * PAGE_SIZE;
+            self.frames[self.next] = [0; 512];
+            self.next += 1;
+            Some(phys)
+        }
+        fn table_mut(&mut self, phys: u64) -> &mut [u64; 512] {
+            &mut self.frames[(phys / PAGE_SIZE) as usize]
+        }
+        fn table(&self, phys: u64) -> &[u64; 512] {
+            &self.frames[(phys / PAGE_SIZE) as usize]
+        }
+    }
+
+    #[test]
+    fn proof23_user_leaf_in_kernel_half_is_refused() {
+        // Seeded: map_page_4k accepted a USER leaf at a
+        // kernel-half canonical VA, creating a ring-3-accessible
+        // mapping (and USER intermediates) in the half
+        // user_accessible already refuses to vouch for. A user
+        // leaf is only legitimate in the user half.
+        let mut store = FakeStore {
+            frames: [[0; 512]; 24],
+            next: 0,
+        };
+        let stats = build_identity(&mut store, 4).unwrap();
+        for va in [STACK_VA_BASE, 0xFFFF_FFFF_FFFF_F000] {
+            assert_eq!(
+                map_page_4k(
+                    &mut store,
+                    stats.root_phys,
+                    va,
+                    0x20_0000,
+                    flags::PRESENT | flags::USER | flags::WRITABLE | flags::NO_EXECUTE,
+                ),
+                Err(PagingError::InvalidFlags(
+                    flags::PRESENT | flags::USER | flags::WRITABLE | flags::NO_EXECUTE
+                )),
+                "va {va:#x}"
+            );
+            assert_eq!(translate(&store, stats.root_phys, va), None, "va {va:#x}");
+        }
+        // Supervisor kernel-half and USER user-half still map.
+        map_page_4k(
+            &mut store,
+            stats.root_phys,
+            kernel_stack_base_va(),
+            0x20_0000,
+            flags::PRESENT | flags::WRITABLE | flags::NO_EXECUTE,
+        )
+        .unwrap();
+        map_page_4k(
+            &mut store,
+            stats.root_phys,
+            0x40_0000,
+            0x21_0000,
+            flags::PRESENT | flags::USER | flags::NO_EXECUTE,
+        )
+        .unwrap();
+        assert!(user_accessible(
+            &store,
+            stats.root_phys,
+            0x40_0000,
+            false,
+            false
+        ));
     }
 }

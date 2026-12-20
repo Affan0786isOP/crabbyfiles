@@ -246,7 +246,7 @@ fn registry_header_ok(path: &Path) -> bool {
 /// Proton compatdata `version` contents Wine/Steam actually
 /// write: one short token such as `9.0-4`. Empty, multi-line,
 /// spaced, or digit-free contents are not version evidence.
-fn valid_proton_version(text: &str) -> Option<String> {
+pub(crate) fn valid_proton_version(text: &str) -> Option<String> {
     let value = text.trim();
     let ok = !value.is_empty()
         && value.len() <= 64
@@ -408,8 +408,31 @@ fn inspect_wine_tree(
         if let Ok(rd) = std::fs::read_dir(root.join("dosdevices")) {
             // Only drive letters matter (at most 26 mappings); cap
             // the listing so a planted dosdevices with millions of
-            // entries is not collected whole.
-            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).take(4096).collect();
+            // entries is not collected whole. A truncated or
+            // partially unreadable listing is incomplete evidence:
+            // a duplicate C: or root drive past the cap would be
+            // invisible, so it must never read as a clean,
+            // initialized dosdevices.
+            const MAX_DOSDEVICES_ENTRIES: usize = 4096;
+            let mut entries: Vec<PathBuf> = Vec::new();
+            let mut listing_incomplete = false;
+            for entry in rd {
+                if entries.len() >= MAX_DOSDEVICES_ENTRIES {
+                    listing_incomplete = true;
+                    break;
+                }
+                match entry {
+                    Ok(e) => entries.push(e.path()),
+                    Err(_) => listing_incomplete = true,
+                }
+            }
+            if listing_incomplete {
+                warnings.push(format!(
+                    "dosdevices listing is truncated or unreadable past \
+                     {MAX_DOSDEVICES_ENTRIES} entries; drive mappings cannot \
+                     be fully verified"
+                ));
+            }
             entries.sort();
             let mut seen_letters: Vec<char> = Vec::new();
             let mut c_entries: Vec<PathBuf> = Vec::new();
@@ -452,7 +475,8 @@ fn inspect_wine_tree(
             }
             #[cfg(unix)]
             {
-                c_drive_evidence = c_entries.len() == 1
+                c_drive_evidence = !listing_incomplete
+                    && c_entries.len() == 1
                     && marker_present("drive_c")
                     && std::fs::canonicalize(&c_entries[0])
                         .ok()
@@ -830,12 +854,21 @@ impl PrefixRegistry {
         // Shallow targets the delete plan would refuse are
         // not registrable either (a `..` spelling of the root
         // is caught by the normalized-depth check below).
-        let windows_shallow = windows_drive
-            && path_text[3..]
+        // Lexical depth after `.`/`..` resolution, so a
+        // `C:/a/../..` spelling of the drive root is shallow
+        // too, not merely a short segment count.
+        let windows_depth = if windows_drive {
+            path_text[3..]
                 .split(['/', '\\'])
-                .filter(|seg| !seg.is_empty())
-                .count()
-                < 2;
+                .fold(0usize, |depth, seg| match seg {
+                    "" | "." => depth,
+                    ".." => depth.saturating_sub(1),
+                    _ => depth + 1,
+                })
+        } else {
+            0
+        };
+        let windows_shallow = windows_drive && windows_depth < 2;
         if path_text.is_empty()
             || !(prefix.path.has_root() || windows_drive)
             || prefix.path.parent().is_none()
@@ -872,7 +905,25 @@ impl PrefixRegistry {
             return Err(format!("prefix id {:?} already exists", prefix.id));
         }
         let normalized = normalized_path_for_compare(&prefix.path);
-        if !windows_drive && normalized.components().count() < 3 {
+        // Depth in real directory names only: counting every
+        // component let a Windows rooted path (`/home/u/..`
+        // canonicalizing under `\\?\C:\home`) pass on its
+        // Prefix+RootDir components where the Unix spelling
+        // of the same shallow target is refused.
+        let normal_depth = normalized
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .count();
+        // Lexical depth as spelled, too: a symlinked ancestor
+        // canonicalizes deeper than the spelling (`/home` is
+        // `/System/Volumes/Data/home` on macOS), which would
+        // let `/home/u/..` pass as deep when it names the
+        // shallow `/home`.
+        let lexical_depth = lexical_normalize(&prefix.path)
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .count();
+        if !windows_drive && (normal_depth < 2 || lexical_depth < 2) {
             return Err(format!(
                 "prefix path {} is too shallow to be a managed prefix",
                 prefix.path.display()
@@ -1238,9 +1289,14 @@ pub struct PrefixPlan {
 }
 
 fn shallow_or_root(path: &Path) -> bool {
-    // Refuse /, /home, /home/<user> style targets for create/delete:
-    // a prefix must be a dedicated directory below a base.
-    path.components().count() < 3
+    // Refuse /, /home, C:\, C:\base style targets for
+    // create/delete: a prefix must be a dedicated directory
+    // below a base. Count real directory names only, so a
+    // Windows Prefix+RootDir does not inflate the depth.
+    path.components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count()
+        < 2
 }
 
 pub fn plan_create_prefix(
@@ -2978,12 +3034,19 @@ mod tests {
         let got = inspect_prefix(&root);
         assert_ne!(got.health, PrefixHealth::Initialized, "{got:?}");
         let missing = partial_missing(&got);
-        for name in [
+        // `dosdevices/c:` evidence is waived off Unix (the
+        // name cannot exist there), so it is only expected
+        // in the missing list on Unix.
+        #[cfg(unix)]
+        let expected = [
             "system.reg",
             "user.reg",
             "drive_c/windows/system32",
             "dosdevices/c:",
-        ] {
+        ];
+        #[cfg(not(unix))]
+        let expected = ["system.reg", "user.reg", "drive_c/windows/system32"];
+        for name in expected {
             assert!(missing.contains(&name), "missing {missing:?} lacks {name}");
         }
         assert_eq!(got.arch, None);
@@ -3043,7 +3106,8 @@ mod tests {
     #[test]
     fn proof22_c_drive_missing_or_misdirected_is_not_initialized() {
         let home = fixture_dir("prefix-c-drive");
-        let cases: Vec<(&str, Box<dyn Fn(&Path)>)> = vec![
+        #[cfg_attr(target_os = "macos", allow(unused_mut))]
+        let mut cases: Vec<(&str, Box<dyn Fn(&Path)>)> = vec![
             (
                 "missing",
                 Box::new(|root: &Path| {
@@ -3072,13 +3136,18 @@ mod tests {
                         .unwrap();
                 }),
             ),
-            (
-                "duplicate-case",
-                Box::new(|root: &Path| {
-                    std::os::unix::fs::symlink("/etc", root.join("dosdevices/C:")).unwrap();
-                }),
-            ),
         ];
+        // Case-variant duplicate drive: only constructible on
+        // a case-sensitive filesystem. Default APFS is
+        // case-insensitive, so `C:` already exists as `c:`
+        // there and the duplicate cannot occur either.
+        #[cfg(not(target_os = "macos"))]
+        cases.push((
+            "duplicate-case",
+            Box::new(|root: &Path| {
+                std::os::unix::fs::symlink("/etc", root.join("dosdevices/C:")).unwrap();
+            }),
+        ));
         for (tag, mutate) in cases {
             let root = home.join(tag);
             make_wine_prefix(&root, true);
@@ -3174,7 +3243,9 @@ mod tests {
         // Any drive mapped to / exposes the whole host fs, not
         // just z:.
         std::os::unix::fs::symlink("/", root.join("dosdevices/d:")).unwrap();
-        // Case-variant duplicate of an existing letter.
+        // Case-variant duplicate of an existing letter
+        // (not constructible on case-insensitive APFS).
+        #[cfg(not(target_os = "macos"))]
         std::os::unix::fs::symlink("/etc", root.join("dosdevices/D:")).unwrap();
         // A non-symlink drive entry is ignored by Wine; say so.
         std::fs::write(root.join("dosdevices/e:"), "not a link").unwrap();
@@ -3186,6 +3257,7 @@ mod tests {
             "{:?}",
             got.warnings
         );
+        #[cfg(not(target_os = "macos"))]
         assert!(
             got.warnings.iter().any(|w| w.contains("duplicate")),
             "{:?}",
@@ -3225,6 +3297,44 @@ mod tests {
                 got.warnings
             );
         }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod proof23_tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+
+    #[test]
+    fn proof23_dosdevices_listing_truncation_is_not_initialized() {
+        // Seeded: the dosdevices scan capped at 4096 entries in
+        // raw readdir order and silently treated the truncated
+        // listing as complete evidence, so a duplicate C: (or
+        // root drive) past the cap was invisible and the prefix
+        // still reported Initialized.
+        let home = fixture_dir("prefix-proof23-dosdevices-cap");
+        let root = home.join("pfx");
+        std::fs::create_dir_all(root.join("drive_c/windows/system32")).unwrap();
+        std::fs::create_dir_all(root.join("drive_c/windows/syswow64")).unwrap();
+        std::fs::write(root.join("system.reg"), "WINE REGISTRY\n").unwrap();
+        std::fs::write(root.join("user.reg"), "WINE REGISTRY\n").unwrap();
+        std::fs::create_dir_all(root.join("dosdevices")).unwrap();
+        std::os::unix::fs::symlink("../drive_c", root.join("dosdevices/c:")).unwrap();
+        std::os::unix::fs::symlink("/etc", root.join("dosdevices/C:")).unwrap();
+        // Junk entries push the listing past the scan cap; the
+        // duplicate may or may not be seen, but the listing is
+        // provably incomplete either way.
+        for n in 0..4096 {
+            std::fs::write(root.join(format!("dosdevices/junk-{n:04}")), "").unwrap();
+        }
+        let got = inspect_prefix(&root);
+        assert_ne!(got.health, PrefixHealth::Initialized, "{got:?}");
+        assert!(
+            got.warnings.iter().any(|w| w.contains("truncat")),
+            "{:?}",
+            got.warnings
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 }
