@@ -1880,7 +1880,7 @@ impl App {
                 if self.editor.doc_mut().toggle_comment() {
                     self.status = "Toggled comment".into();
                 } else {
-                    self.status = "No line comment in this language".into();
+                    self.status = "No line comment toggled".into();
                 }
             }
             Action::Duplicate => self.editor.doc_mut().duplicate_line(),
