@@ -1163,6 +1163,11 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
                     i += 1;
                 }
             };
+            if end == entropy_at {
+                // SOS immediately followed by EOI: no entropy
+                // data, no MCU, no image to strip clean.
+                return Err("strip metadata: JPEG scan has no entropy data".into());
+            }
             out.extend_from_slice(&data[entropy_at..end]);
             if end >= data.len() {
                 // Entropy to EOF with no EOI is a truncated
@@ -1211,8 +1216,11 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             // JFIF APP0 is kept only without a thumbnail:
             // thumbnail width/height at bytes 12/13, and the
             // JFXX extension APP0 is a thumbnail outright.
+            // Exact 14-byte no-thumbnail form only: extra
+            // bytes after a JFIF header are smuggled payload
+            // a privacy strip must not carry through.
             0xE0 if seg.starts_with(b"JFIF\0")
-                && seg.len() >= 14
+                && seg.len() == 14
                 && seg[12] == 0
                 && seg[13] == 0 =>
             {
@@ -1241,7 +1249,11 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             0xEE => Some("APP14 metadata"),
             0xFE => Some("comment"),
             0xE3..=0xEF => Some("APPn metadata"),
-            _ => None,
+            // Coding segments the decoder needs.
+            0xC0..=0xCF | 0xDB | 0xDC | 0xDD => None,
+            // Unknown/reserved markers (JPGn, RES, ...) are
+            // descriptive payload, not image data.
+            _ => Some("unknown JPEG segment"),
         };
         match label {
             Some(name) => {
@@ -1273,6 +1285,7 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
     let mut removed = Vec::new();
     let mut pos = 8usize;
     let mut first = true;
+    let mut seen_idat = false;
     loop {
         if pos + 8 > data.len() {
             return Err("strip metadata: truncated PNG".into());
@@ -1304,11 +1317,14 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
             // other ancillary chunk (private/unknown ones
             // included) is descriptive data a privacy strip
             // must not carry through verbatim.
+            b"sPLT" => Some("suggested palette"),
             b"IHDR" | b"PLTE" | b"IDAT" | b"IEND" | b"tRNS" | b"gAMA" | b"cHRM" | b"sRGB"
-            | b"sBIT" | b"bKGD" | b"hIST" | b"pHYs" | b"sPLT" | b"acTL" | b"fcTL" | b"fdAT"
-            | b"iCCP" => None,
+            | b"sBIT" | b"bKGD" | b"hIST" | b"pHYs" | b"acTL" | b"fcTL" | b"fdAT" | b"iCCP" => None,
             _ if kind[0].is_ascii_lowercase() => Some("ancillary chunk"),
-            _ => None,
+            // Unknown critical chunk: audit errors on it and
+            // decoders reject it; keeping it would smuggle
+            // arbitrary payload through a privacy strip.
+            _ => Some("unknown critical chunk"),
         };
         match label {
             Some(name) => {
@@ -1318,6 +1334,9 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
             }
             None => out.extend_from_slice(&data[pos..end]),
         }
+        if kind == b"IDAT" && len > 0 {
+            seen_idat = true;
+        }
         pos = end;
         if kind == b"IEND" {
             if pos < data.len() {
@@ -1325,6 +1344,9 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
             }
             break;
         }
+    }
+    if !seen_idat {
+        return Err("strip metadata: PNG has no image data".into());
     }
     let bytes_after = out.len();
     Ok((
@@ -1363,7 +1385,7 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             .and_then(|v| v.checked_add(padded))
             .filter(|&e| e <= end_limit)
             .ok_or("strip metadata: truncated WebP chunk")?;
-        if matches!(kind, b"VP8 " | b"VP8L" | b"ANMF") {
+        if (matches!(kind, b"VP8 " | b"VP8L") && len > 0) || (kind == b"ANMF" && len >= 16) {
             seen_image = true;
         }
         let label = match kind {
@@ -1403,6 +1425,35 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
     }
     if !seen_image {
         return Err("strip metadata: WebP has no image chunk".into());
+    }
+    // VP8X flags must describe the chunks that remain: a
+    // header claiming ICC/alpha/animation with no such
+    // chunk made the "clean" output audit as flag-without-
+    // chunk. Recompute from the kept chunk stream.
+    if chunks.len() >= 18 && &chunks[0..4] == b"VP8X" {
+        let mut flags = 0u8;
+        let mut scan = 0usize;
+        while scan + 8 <= chunks.len() {
+            let kind = &chunks[scan..scan + 4];
+            let len = u32::from_le_bytes(chunks[scan + 4..scan + 8].try_into().unwrap()) as usize;
+            match kind {
+                b"ICCP" => flags |= 0b0010_0000,
+                b"ALPH" => flags |= 0b0001_0000,
+                b"EXIF" => flags |= 0b0000_1000,
+                b"XMP " => flags |= 0b0000_0100,
+                b"ANIM" | b"ANMF" => flags |= 0b0000_0010,
+                _ => {}
+            }
+            scan += 8 + len + (len & 1);
+        }
+        // Preserve the reserved/alpha bit only as computed;
+        // VP8L alpha is in the bitstream, not a chunk, so
+        // keep an original alpha flag when no ALPH exists
+        // only if a VP8L chunk is present.
+        if chunks.windows(4).any(|w| w == b"VP8L") && chunks[8] & 0b0001_0000 != 0 {
+            flags |= 0b0001_0000;
+        }
+        chunks[8] = flags;
     }
     let mut out = Vec::with_capacity(12 + chunks.len());
     out.extend_from_slice(b"RIFF");
@@ -1640,6 +1691,9 @@ fn embed_jpeg(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
                     i += 1;
                 }
             };
+            if end == pos {
+                return Err("embed XMP: JPEG scan has no entropy data".into());
+            }
             out.extend_from_slice(&data[pos..end]);
             pos = end;
         }
@@ -1713,7 +1767,7 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
         if is_old_xmp {
             replaced = true;
         } else {
-            if kind == b"IDAT" && !inserted {
+            if kind == b"IDAT" && len > 0 && !inserted {
                 out.extend_from_slice(&itxt);
                 inserted = true;
             }
@@ -1760,12 +1814,18 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
             .and_then(|v| v.checked_add(padded))
             .filter(|&e| e <= end_limit)
             .ok_or("embed XMP: truncated WebP chunk")?;
-        if matches!(kind, b"VP8 " | b"VP8L" | b"ANMF") {
+        if (matches!(kind, b"VP8 " | b"VP8L") && len > 0) || (kind == b"ANMF" && len >= 16) {
             seen_image = true;
         }
         if kind == b"XMP " {
             replaced = true;
-        } else if kind == b"VP8X" && len >= 1 {
+        } else if kind == b"VP8X" {
+            // A VP8X that is short, duplicated, or not first
+            // produces output our own XMP reader rejects;
+            // refuse instead of reporting a false embed.
+            if len != 10 || has_vp8x || pos != 12 {
+                return Err("embed XMP: WebP VP8X chunk is malformed".into());
+            }
             has_vp8x = true;
             let mut chunk = data[pos..end].to_vec();
             chunk[8] |= 0b0000_0100; // XMP feature flag
@@ -1785,10 +1845,27 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
         // which a simple file cannot validly carry anyway).
         let (width, height, alpha) = webp_simple_canvas(&chunks)
             .ok_or("embed XMP: WebP has no VP8X and its VP8/VP8L header is unreadable")?;
+        // Promotion flags must describe every chunk being
+        // copied: EXIF/ICCP present with flags clear made
+        // output our own readers reject.
+        let mut flags = 0b0000_0100 | if alpha { 0b0001_0000 } else { 0 };
+        let mut scan = 0usize;
+        while scan + 8 <= chunks.len() {
+            let kind = &chunks[scan..scan + 4];
+            let len = u32::from_le_bytes(chunks[scan + 4..scan + 8].try_into().unwrap()) as usize;
+            match kind {
+                b"ICCP" => flags |= 0b0010_0000,
+                b"EXIF" => flags |= 0b0000_1000,
+                b"ALPH" => flags |= 0b0001_0000,
+                b"ANIM" | b"ANMF" => flags |= 0b0000_0010,
+                _ => {}
+            }
+            scan += 8 + len + (len & 1);
+        }
         let mut vp8x = Vec::with_capacity(18);
         vp8x.extend_from_slice(b"VP8X");
         vp8x.extend_from_slice(&10u32.to_le_bytes());
-        vp8x.push(0b0000_0100 | if alpha { 0b0001_0000 } else { 0 });
+        vp8x.push(flags);
         vp8x.extend_from_slice(&[0, 0, 0]);
         vp8x.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
         vp8x.extend_from_slice(&(height - 1).to_le_bytes()[..3]);

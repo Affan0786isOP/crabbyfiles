@@ -148,14 +148,25 @@ pub fn black_scholes(
         } else {
             0.0
         };
-        return Some(OptionQuote {
+        // Same finite invariant as the vol > 0 branch:
+        // strike * disc can overflow (put price = inf,
+        // rho = -inf) although every input is finite.
+        let quote = OptionQuote {
             price: forward_intrinsic,
             delta,
             gamma: 0.0,
             vega: 0.0,
             theta: 0.0,
             rho,
-        });
+        };
+        if [quote.price, quote.delta, quote.rho]
+            .iter()
+            .all(|v| fin(*v))
+            && quote.price >= 0.0
+        {
+            return Some(quote);
+        }
+        return None;
     }
     let sqrt_t = years.sqrt();
     let d1 = ((spot / strike).ln() + (rate + 0.5 * vol * vol) * years) / (vol * sqrt_t);

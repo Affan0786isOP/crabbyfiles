@@ -105,8 +105,11 @@ impl ListingHealth {
     pub fn summary(&self) -> String {
         if self.is_clean() {
             return match self.savings_ratio {
-                Some(r) if self.total_unpacked > 0 => {
+                Some(r) if self.total_unpacked > 0 && r >= 0.0 => {
                     format!("Clean · {:.0}% smaller packed", r * 100.0)
+                }
+                Some(r) if self.total_unpacked > 0 => {
+                    format!("Clean · {:.0}% larger packed", -r * 100.0)
                 }
                 _ => "Clean listing".into(),
             };
@@ -389,6 +392,15 @@ pub(crate) fn destination_fold(name: &str) -> String {
         if !out.is_empty() {
             out.push('/');
         }
+        if comp.is_ascii() {
+            // Fast path: no decomposition or combining marks
+            // exist in ASCII, and ASCII case folding is
+            // to_ascii_lowercase. Listing-scale folds (100k
+            // entries x several surfaces) paid the full
+            // Unicode path for plain names.
+            out.extend(comp.bytes().map(|b| b.to_ascii_lowercase() as char));
+            continue;
+        }
         let mut decomposed = String::new();
         for c in comp.chars() {
             decompose_latin(c, &mut decomposed);
@@ -424,7 +436,11 @@ pub(crate) fn destination_fold(name: &str) -> String {
                 while i < folded.len() && ('\u{0300}'..='\u{036f}').contains(&folded[i]) {
                     i += 1;
                 }
-                folded[start..i].sort_by_key(|&c| (class(c), c));
+                // Stable sort by class only: marks of one class
+                // keep their order (a+acute+grave is not
+                // a+grave+acute), different classes reorder
+                // into canonical order.
+                folded[start..i].sort_by_key(|&c| class(c));
             } else {
                 i += 1;
             }
@@ -623,6 +639,13 @@ pub enum CreateProblem {
     WindowsHostile(String),
     /// A directory item carrying data every writer would drop.
     DirWithData(String),
+    /// A file item named like a folder (`folder/`): ZIP/7z
+    /// would store it as a directory and drop/flip its kind.
+    FolderShapedFile(String),
+    /// More items than the writer's in-memory cap.
+    TooManyItems,
+    /// Total bytes over the writer's in-memory cap.
+    TooLarge,
     /// Further problems past the retained cap, counted so the
     /// truncation is stated, never silent. A hostile create
     /// set must not make the problem list (or its summary) a
@@ -651,6 +674,19 @@ impl std::fmt::Display for CreateProblem {
             Self::DirWithData(n) => {
                 write!(f, "folder {n} carries data that would be dropped")
             }
+            Self::FolderShapedFile(n) => {
+                write!(f, "file {n} is named like a folder")
+            }
+            Self::TooManyItems => write!(
+                f,
+                "more than {} items for one archive",
+                crate::MAX_CREATE_ITEMS
+            ),
+            Self::TooLarge => write!(
+                f,
+                "items exceed the {} in-memory create limit",
+                crate::format_size(crate::MAX_CREATE_BYTES)
+            ),
             Self::Truncated(n) => {
                 write!(f, "... and {n} more problem(s) (truncated)")
             }
@@ -694,10 +730,41 @@ impl CreatePreflight {
 /// Windows-hostile name check (see `CreateProblem::WindowsHostile`),
 /// shared with the strict audit so both judge identically.
 pub(crate) fn windows_hostile_name(name: &str) -> bool {
-    const RESERVED: [&str; 24] = [
-        "CON", "PRN", "AUX", "NUL", "COM0", "LPT0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
-        "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+    const RESERVED: [&str; 32] = [
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "COM0",
+        "LPT0",
+        "COM1",
+        "COM2",
+        "COM3",
+        "COM4",
+        "COM5",
+        "COM6",
+        "COM7",
+        "COM8",
+        "COM9",
+        "LPT1",
+        "LPT2",
+        "LPT3",
+        "LPT4",
+        "LPT5",
+        "LPT6",
+        "LPT7",
+        "LPT8",
         "LPT9",
+        // Console device names and superscript-digit serial/
+        // printer aliases Windows also reserves.
+        "CONIN$",
+        "CONOUT$",
+        "COM\u{00b9}",
+        "COM\u{00b2}",
+        "COM\u{00b3}",
+        "LPT\u{00b9}",
+        "LPT\u{00b2}",
+        "LPT\u{00b3}",
     ];
     // Backslash is a separator on Windows, so judge both
     // spellings; a reserved name smuggled as `dir\\CON.txt`
@@ -735,6 +802,22 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
         pf.problems.push(CreateProblem::Empty);
         return pf;
     }
+    if items.len() > crate::MAX_CREATE_ITEMS {
+        // The writer refuses this set; the preflight the GUI
+        // shows must not call it ready. Count and stop: name
+        // judging an over-cap set is unbounded work for a
+        // verdict that is already refusal.
+        for item in items {
+            if item.is_dir {
+                pf.directories += 1;
+            } else {
+                pf.files += 1;
+                pf.total_bytes = pf.total_bytes.saturating_add(item.data.len() as u64);
+            }
+        }
+        pf.problems.push(CreateProblem::TooManyItems);
+        return pf;
+    }
     // Bounded problem retention (see CreateProblem::Truncated).
     let mut suppressed = 0usize;
     macro_rules! push_problem {
@@ -749,11 +832,22 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
     let mut exact: BTreeMap<String, usize> = BTreeMap::new();
     let mut folded: BTreeMap<String, String> = BTreeMap::new();
     let mut file_names: Vec<String> = Vec::new();
+    let mut item_folds: Vec<String> = Vec::with_capacity(items.len());
     for item in items {
         // Destination-equivalence key (see `destination_key`):
         // `./a.txt` and `a.txt` are one destination.
         let key = destination_key(&item.archive_name);
         let root_dir = item.is_dir && key.is_empty();
+        if !item.is_dir
+            && (item.archive_name.ends_with(['/', '\\'])
+                || item
+                    .archive_name
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|last| last == "."))
+        {
+            push_problem!(CreateProblem::FolderShapedFile(item.archive_name.clone()));
+        }
         if !root_dir && (key.is_empty() || unsafe_entry_name(&item.archive_name)) {
             push_problem!(CreateProblem::UnsafeName(item.archive_name.clone()));
         } else if !root_dir && windows_hostile_name(&key) {
@@ -764,14 +858,19 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
         if *count == 2 {
             push_problem!(CreateProblem::DuplicateName(key.clone()));
         }
-        match folded.get(&destination_fold(&item.archive_name)) {
+        // One fold per item, reused for the collision map,
+        // the file set, and ancestor judging below (this was
+        // three folds per item at listing scale).
+        let fold = destination_fold(&item.archive_name);
+        match folded.get(&fold) {
             Some(prev) if *prev != key => {
                 push_problem!(CreateProblem::CaseCollision(prev.clone(), key.clone()));
             }
             _ => {
-                folded.insert(destination_fold(&item.archive_name), key.clone());
+                folded.insert(fold.clone(), key.clone());
             }
         }
+        item_folds.push(fold);
         if item.is_dir {
             pf.directories += 1;
             if !item.data.is_empty() {
@@ -780,7 +879,7 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
         } else {
             pf.files += 1;
             pf.total_bytes = pf.total_bytes.saturating_add(item.data.len() as u64);
-            file_names.push(destination_fold(&item.archive_name));
+            file_names.push(item_folds.last().cloned().unwrap_or_default());
         }
     }
     // Ancestor lookup in a set, not items x files: at the
@@ -788,11 +887,10 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
     // comparisons on attacker-chosen names.
     let file_set: HashSet<&str> = file_names.iter().map(|f| f.as_str()).collect();
     let mut reported_parents: HashSet<String> = HashSet::new();
-    for item in items {
+    for key in &item_folds {
         // Folded ancestors: `Docs` file + `docs/child` is
         // file-is-parent on case-insensitive filesystems,
         // and NFC/NFD spellings are one tree on APFS.
-        let key = destination_fold(&item.archive_name);
         let mut ancestor = key.as_str();
         while let Some((parent, _)) = ancestor.rsplit_once('/') {
             if file_set.contains(parent) && reported_parents.insert(parent.to_string()) {
@@ -800,6 +898,9 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
             }
             ancestor = parent;
         }
+    }
+    if pf.total_bytes > crate::MAX_CREATE_BYTES {
+        push_problem!(CreateProblem::TooLarge);
     }
     if suppressed > 0 {
         pf.problems.push(CreateProblem::Truncated(suppressed));

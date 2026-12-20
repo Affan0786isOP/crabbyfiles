@@ -192,35 +192,68 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
 
 /// Count WebP ANMF frames + VP8X canvas without decoding,
 /// for the same pre-allocation budget refusal as GIF.
-fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
-    let riff_len = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
-    let end = if riff_len == 0 {
-        data.len()
-    } else {
-        8usize.checked_add(riff_len)?.min(data.len())
-    };
+/// Returns (frames, canvas_w, canvas_h, frame_rect_pixels).
+/// The scan covers the whole buffer, not just the declared
+/// RIFF length: the render decoder ignores a RIFF size lie
+/// and decodes ANMF chunks appended past it, so preflight
+/// counting only inside the declared end let a small RIFF
+/// header smuggle 100k frames past the budget. Frame rect
+/// pixels are summed too: a 1x1 canvas with 10000 frames
+/// each declaring a 10000x10000 sub-image passed a
+/// canvas-only budget while the decoder decoded each
+/// sub-image in full. Duplicate VP8X/ANIM or a short ANIM
+/// are structural lies the decoder resolves last-wins;
+/// preflight reports them over-budget so no animation is
+/// claimed from them.
+fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
+    let end = data.len();
     let mut pos = 12usize;
     let (mut frames, mut canvas) = (0usize, None);
+    let mut rect_pixels: u64 = 0;
+    let (mut seen_vp8x, mut seen_anim) = (false, false);
+    let mut invalid = false;
     while pos + 8 <= end {
         let kind = &data[pos..pos + 4];
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
         let body = data.get(pos + 8..pos.checked_add(8)?.checked_add(len)?)?;
-        if kind == b"VP8X" && len == 10 {
-            let w = (body[4] as u32 | (body[5] as u32) << 8 | (body[6] as u32) << 16) + 1;
-            let h = (body[7] as u32 | (body[8] as u32) << 8 | (body[9] as u32) << 16) + 1;
-            canvas = Some((w, h));
+        if kind == b"VP8X" {
+            if seen_vp8x || len < 10 {
+                invalid = true;
+            }
+            seen_vp8x = true;
+            if len >= 10 {
+                let w = (body[4] as u32 | (body[5] as u32) << 8 | (body[6] as u32) << 16) + 1;
+                let h = (body[7] as u32 | (body[8] as u32) << 8 | (body[9] as u32) << 16) + 1;
+                canvas = Some((w, h));
+            }
+        }
+        if kind == b"ANIM" {
+            if seen_anim || len < 6 {
+                invalid = true;
+            }
+            seen_anim = true;
         }
         if kind == b"ANMF" {
             frames += 1;
-            if frames > MAX_ANIM_FRAMES {
-                let (w, h) = canvas?;
-                return Some((frames, w, h));
+            if body.len() >= 16 {
+                let fw = (body[6] as u64 | (body[7] as u64) << 8 | (body[8] as u64) << 16) + 1;
+                let fh = (body[9] as u64 | (body[10] as u64) << 8 | (body[11] as u64) << 16) + 1;
+                rect_pixels = rect_pixels.saturating_add(fw.saturating_mul(fh));
+            } else {
+                invalid = true;
+            }
+            if frames > MAX_ANIM_FRAMES || rect_pixels > MAX_ANIM_TOTAL_PIXELS {
+                let (w, h) = canvas.unwrap_or((1, 1));
+                return Some((frames, w, h, rect_pixels));
             }
         }
         pos = pos.checked_add(8 + len + (len & 1))?;
     }
+    if invalid {
+        return Some((MAX_ANIM_FRAMES + 1, 1, 1, rect_pixels));
+    }
     let (w, h) = canvas?;
-    Some((frames, w, h))
+    Some((frames, w, h, rect_pixels))
 }
 
 pub fn decode_animation(data: &[u8]) -> Option<Animation> {
@@ -255,8 +288,10 @@ pub fn decode_animation(data: &[u8]) -> Option<Animation> {
         });
     }
     if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        if let Some((frames, w, h)) = webp_preflight(data) {
-            if frames >= 2 && !within_anim_budget(frames, w, h) {
+        if let Some((frames, w, h, rect_pixels)) = webp_preflight(data) {
+            if frames >= 2
+                && (!within_anim_budget(frames, w, h) || rect_pixels > MAX_ANIM_TOTAL_PIXELS)
+            {
                 return None;
             }
         }
@@ -547,6 +582,14 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
         return None;
     }
     if specs.iter().any(|f| f.data.is_empty()) {
+        return None;
+    }
+    // Header chunks are copied into every rebuilt frame
+    // PNG and re-parsed/CRC-checked there: 1 MiB of header
+    // x 10000 frames was ~10 GiB of work from a ~1.2 MB
+    // file while the pixel budget passed. Bound the
+    // product, not just each factor.
+    if (header_bytes as u64).saturating_mul(specs.len() as u64) > 64 * 1024 * 1024 {
         return None;
     }
 

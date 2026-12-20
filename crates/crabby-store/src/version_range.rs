@@ -547,6 +547,12 @@ fn parse_comparator(token: &str) -> Option<Vec<Comparator>> {
 
 impl VersionRange {
     pub fn parse(text: &str) -> Option<Self> {
+        // Range syntax is ASCII. Refuse anything else up front:
+        // `trim`/`split_whitespace` honour Unicode whitespace, so
+        // "\u{3000}*" would otherwise silently become `*`.
+        if !text.is_ascii() {
+            return None;
+        }
         let raw = text.trim().to_string();
         if raw.is_empty() || raw.len() > MAX_RANGE_TEXT_LEN {
             return None;
@@ -2119,5 +2125,412 @@ mod tests {
             a.union(&empty).unwrap().canonical(),
             a.simplify().canonical()
         );
+    }
+}
+
+/// Issue #772: an edge corpus pinning `VersionRange` parsing and
+/// matching — prerelease ordering, caret/tilde/wildcard forms,
+/// empty and whitespace input, overflowing components and
+/// non-ASCII input — plus total-order sanity for `Version`.
+#[cfg(test)]
+mod edge_corpus {
+    use super::*;
+
+    const MAX: &str = "18446744073709551615";
+
+    fn v(s: &str) -> Version {
+        Version::parse(s).unwrap_or_else(|| panic!("test version {s:?} must parse"))
+    }
+
+    /// The only spellings that may produce the any-range.
+    const ANY_SPELLINGS: [&str; 7] = ["*", "x", "X", "^*", "~*", "^x", "~x"];
+
+    /// Deterministic xorshift64*; no wall clock, no OS entropy.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[(self.next() % items.len() as u64) as usize]
+        }
+    }
+
+    /// (range, version, expected match).
+    const MATCH_CASES: &[(&str, &str, bool)] = &[
+        // Prerelease ordering (semver 2.0 section 11 chain).
+        (">=1.0.0-alpha <1.0.0", "1.0.0-alpha.1", true),
+        (">=1.0.0-alpha.1 <1.0.0", "1.0.0-alpha", false),
+        (">1.0.0-alpha.1", "1.0.0-alpha.beta", true),
+        (">1.0.0-alpha.beta", "1.0.0-beta", true),
+        (">1.0.0-beta.2", "1.0.0-beta.11", true),
+        ("<1.0.0-beta.11", "1.0.0-beta.2", true),
+        (">1.0.0-rc.1", "1.0.0", true),
+        ("<1.0.0-rc.1", "1.0.0-beta", true),
+        (">=1.0.0-0", "1.0.0-alpha", true),
+        (">1.0.0-alpha", "1.0.0-0", false),
+        (
+            ">1.0.0-99999999999999999999",
+            "1.0.0-100000000000000000000",
+            true,
+        ),
+        // Prerelease gate: only a set naming the same triple.
+        ("<1.0.0", "1.0.0-rc.1", false),
+        ("*", "0.0.0-0", false),
+        (">=0.0.0", "0.0.1-alpha", false),
+        ("^1.2.3-beta.2", "1.2.3-beta.10", true),
+        ("^1.2.3-beta.2", "1.2.4-beta", false),
+        ("^1.2.3-beta.2", "1.2.4", true),
+        ("~1.2.3-rc.1", "1.2.3-rc.0", false),
+        ("1.2.3-beta", "1.2.3-beta", true),
+        ("=1.2.3-beta", "1.2.3-beta.0", false),
+        ("1.0.0-alpha - 1.0.0", "1.0.0-beta", true),
+        // Caret, tilde and wildcard forms.
+        ("^0.0", "0.0.9", true),
+        ("^0.0", "0.1.0", false),
+        ("^0", "0.9.9", true),
+        ("^0", "1.0.0", false),
+        ("^1.x", "1.9.0", true),
+        ("^1.x", "2.0.0", false),
+        ("~1.2", "1.2.99", true),
+        ("~1.2", "1.3.0", false),
+        ("~0.0.1", "0.0.9", true),
+        ("~1.2.x", "1.2.5", true),
+        ("1.*", "1.0.0", true),
+        ("1.*", "2.0.0", false),
+        ("1.2.X", "1.2.7", true),
+        ("X", "3.0.0", true),
+        ("=1.2", "1.2.5", true),
+        ("=1.2", "1.3.0", false),
+        ("<=1", "1.99.0", true),
+        ("<=1", "2.0.0", false),
+        (">1", "2.0.0", true),
+        (">1", "1.99.99", false),
+        ("v1.2.3", "1.2.3", true),
+        ("1.2.3 - 2", "2.99.0", true),
+        ("1.2.3 - 2", "3.0.0", false),
+        (">=1.0.0, <2.0.0", "1.5.0", true),
+        ("!=1.0.0 >=1.0.0", "1.0.0", false),
+        // Surrounding and repeated ASCII whitespace.
+        ("  \t^1.0.0\n ", "1.4.0", true),
+        (">=1.0.0    <2.0.0", "1.0.0", true),
+        // Components at the u64 edge stay exact.
+        ("18446744073709551615.0.0", "18446744073709551615.0.0", true),
+        (
+            ">=18446744073709551615.18446744073709551615.18446744073709551615",
+            "18446744073709551615.18446744073709551615.18446744073709551615",
+            true,
+        ),
+        ("^18446744073709551614", "18446744073709551614.5.0", true),
+        ("^18446744073709551614", "18446744073709551615.0.0", false),
+    ];
+
+    #[test]
+    fn match_corpus_pins_expected_results() {
+        for (range, version, expected) in MATCH_CASES {
+            let parsed =
+                VersionRange::parse(range).unwrap_or_else(|| panic!("{range:?} must parse"));
+            assert_eq!(
+                parsed.matches(&v(version)),
+                *expected,
+                "{range:?} vs {version} (canonical {})",
+                parsed.canonical()
+            );
+        }
+    }
+
+    /// Inputs that must be refused (`None`), never a range.
+    fn error_cases() -> Vec<String> {
+        let mut cases: Vec<String> = [
+            // Empty and whitespace-only.
+            "",
+            " ",
+            "\t\n\r",
+            // Structural junk.
+            "||",
+            "1.0.0 ||",
+            "|| 1.0.0",
+            "1.0.0 || || 2.0.0",
+            "=",
+            ">=",
+            "^",
+            "~",
+            ">= 1.0.0",
+            "!=1.2",
+            "!=*",
+            "<x",
+            "1.0.0 - ",
+            "* - 2.0.0",
+            "1.0.0 - *",
+            "1.0.0 -2.0.0",
+            "1 .0.0",
+            // Wildcards that are not one of the explicit spellings.
+            "x.x",
+            "*.*.*",
+            "v*",
+            "*,*",
+            "* *",
+            "^*,",
+            // Malformed versions.
+            "vv1.0.0",
+            "V1.0.0",
+            "-1.0.0",
+            "1.2-beta",
+            "1.2.x-beta",
+            "1.2.3-",
+            "1.2.3-beta..1",
+            "1.2.3-01",
+            "01.2.3",
+            "1.02.3",
+            "1.2.3.4",
+            "1.2.3+build",
+            "1.2.3-beta+exp",
+            // Overflowing components and bumps past u64::MAX.
+            "18446744073709551616.0.0",
+            "1.18446744073709551616",
+            "^18446744073709551615",
+            "~1.18446744073709551615.0",
+            ">18446744073709551615",
+            "<=1.18446744073709551615",
+            "=18446744073709551615.18446744073709551615",
+            "1.0.0 - 18446744073709551615",
+            "18446744073709551615.x",
+            // Non-ASCII: digits, operators, identifiers, marks.
+            "\u{FF11}.\u{FF12}.\u{FF13}",
+            "\u{0661}.\u{0662}.\u{0663}",
+            "1.2.3-\u{03B2}eta",
+            "\u{2265}1.0.0",
+            "^1.0.0\u{0301}",
+            "\u{FEFF}1.0.0",
+            "*\u{200B}",
+            "1.0.0 \u{2013} 2.0.0",
+            // Non-ASCII whitespace must not be trimmed or split
+            // into a valid (or match-everything) range.
+            "\u{3000}*",
+            "\u{A0}*\u{A0}",
+            "x\u{85}",
+            "1.0.0\u{3000}",
+            ">=1.0.0\u{2003}<2.0.0",
+            "^1.0.0\u{A0}||\u{A0}^2.0.0",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Length and count caps.
+        cases.push("1".repeat(65));
+        cases.push(format!(">=1.0.0{}", " ".repeat(MAX_RANGE_TEXT_LEN)) + "<2.0.0");
+        cases.push(
+            (0..=MAX_RANGE_ALTERNATIVES)
+                .map(|i| format!("={i}.0.0"))
+                .collect::<Vec<_>>()
+                .join(" || "),
+        );
+        cases.push(
+            (0..=MAX_RANGE_COMPARATORS)
+                .map(|i| format!("!={i}.0.0"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        cases
+    }
+
+    #[test]
+    fn error_corpus_is_refused() {
+        let accepted: Vec<(String, String)> = error_cases()
+            .into_iter()
+            .filter_map(|text| VersionRange::parse(&text).map(|r| (text, r.canonical())))
+            .collect();
+        assert!(accepted.is_empty(), "must be refused: {accepted:?}");
+    }
+
+    #[test]
+    fn corpus_meets_the_size_floor() {
+        assert!(MATCH_CASES.len() + error_cases().len() >= 40);
+    }
+
+    #[test]
+    fn caps_are_inclusive_limits_not_off_by_one() {
+        let alts = (0..MAX_RANGE_ALTERNATIVES)
+            .map(|i| format!("={i}.0.0"))
+            .collect::<Vec<_>>()
+            .join(" || ");
+        assert!(VersionRange::parse(&alts).is_some());
+        let comps = (0..MAX_RANGE_COMPARATORS)
+            .map(|i| format!("!={i}.0.0"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(VersionRange::parse(&comps).is_some());
+    }
+
+    #[test]
+    fn match_everything_needs_an_explicit_spelling() {
+        // Each explicit spelling really is the any-range.
+        for text in ANY_SPELLINGS {
+            assert!(VersionRange::parse(text).unwrap().is_any(), "{text}");
+        }
+        // Near misses that a typo or a stripped field could
+        // produce are errors, not `*`.
+        for text in [
+            "",
+            " ",
+            ",",
+            ",,",
+            "||",
+            "^",
+            "~",
+            "v",
+            "*.*",
+            "x.x.x",
+            "**",
+            "^^*",
+            "~^*",
+            "\u{3000}",
+            "\u{3000}*",
+            "* ,",
+            "=*",
+            ">=*",
+            "<*",
+        ] {
+            let parsed = VersionRange::parse(text);
+            assert!(
+                parsed.as_ref().is_none_or(|r| !r.is_any()),
+                "{text:?} silently became {:?}",
+                parsed.map(|r| r.canonical())
+            );
+        }
+        // Seeded fuzz over near-miss fragments: whatever parses
+        // to the any-range is spelled, alternative by
+        // alternative, as one of the explicit forms; nothing
+        // non-ASCII parses at all; nothing panics.
+        let fragments = [
+            "*", "x", "X", "^", "~", ">=", "<", "<=", ">", "=", "!=", "v", "0", "1", "2", ".", "-",
+            " ", " ", "||", ",", " - ", "beta", "0", MAX, "\u{3000}", "\u{A0}", "\t", "\u{FF11}",
+        ];
+        let probes: Vec<Version> = ["0.0.0", "1.0.0", "1.2.3-beta", "2.5.0"]
+            .iter()
+            .map(|t| v(t))
+            .collect();
+        let mut rng = Rng(0x772_0772_0772_0772);
+        let mut parsed_count = 0;
+        for _ in 0..20_000 {
+            let len = 1 + rng.next() % 6;
+            let text: String = (0..len).map(|_| rng.pick(&fragments)).collect();
+            let Some(range) = VersionRange::parse(&text) else {
+                continue;
+            };
+            parsed_count += 1;
+            assert!(text.is_ascii(), "non-ASCII {text:?} parsed");
+            if range.is_any() {
+                for alt in text.trim().split("||") {
+                    assert!(
+                        ANY_SPELLINGS.contains(&alt.trim()),
+                        "{text:?} is the any-range without an explicit spelling"
+                    );
+                }
+            }
+            // Every API stays total on whatever parsed.
+            let _ = range.canonical();
+            let _ = range.signed_text();
+            let _ = range.is_empty();
+            let simplified = range.simplify();
+            for probe in &probes {
+                assert_eq!(simplified.matches(probe), range.matches(probe), "{text:?}");
+                let _ = range.explain_mismatch(probe);
+            }
+        }
+        assert!(parsed_count > 100, "fuzz too narrow: {parsed_count}");
+    }
+
+    fn random_version(rng: &mut Rng) -> String {
+        let parts = ["0", "1", "2", MAX];
+        let ids = [
+            "alpha",
+            "beta",
+            "rc",
+            "0",
+            "1",
+            "2",
+            "11",
+            "a-b",
+            "99999999999999999999",
+        ];
+        let mut text = format!(
+            "{}.{}.{}",
+            rng.pick(&parts),
+            rng.pick(&parts),
+            rng.pick(&parts)
+        );
+        let pre = rng.next() % 4;
+        for i in 0..pre {
+            text.push(if i == 0 { '-' } else { '.' });
+            text.push_str(rng.pick(&ids));
+        }
+        text
+    }
+
+    /// `n` distinct-draw versions that fit `Version`'s 64-byte cap.
+    fn random_versions(rng: &mut Rng, n: usize) -> Vec<Version> {
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            if let Some(version) = Version::parse(&random_version(rng)) {
+                out.push(version);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn version_order_is_a_total_order() {
+        let mut rng = Rng(0x0000_0772_dead_beef);
+        let versions = random_versions(&mut rng, 60);
+        for a in &versions {
+            assert_eq!(a.cmp(a), std::cmp::Ordering::Equal, "{a}");
+            for b in &versions {
+                // Antisymmetry, and Eq agrees with Ord.
+                assert_eq!(a.cmp(b), b.cmp(a).reverse(), "{a} vs {b}");
+                assert_eq!(a == b, a.cmp(b) == std::cmp::Ordering::Equal);
+                for c in &versions {
+                    // Transitivity.
+                    if a <= b && b <= c {
+                        assert!(a <= c, "{a} <= {b} <= {c} but not {a} <= {c}");
+                    }
+                }
+            }
+        }
+        let mut sorted = versions.clone();
+        sorted.sort();
+        assert!(sorted.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn comparator_matching_agrees_with_version_order() {
+        let mut rng = Rng(0x0772_cafe_f00d_0001);
+        let versions = random_versions(&mut rng, 40);
+        for bound in &versions {
+            for (op, holds) in [
+                (
+                    ">=",
+                    std::cmp::Ordering::is_ge as fn(std::cmp::Ordering) -> bool,
+                ),
+                (">", std::cmp::Ordering::is_gt),
+                ("<=", std::cmp::Ordering::is_le),
+                ("<", std::cmp::Ordering::is_lt),
+                ("=", std::cmp::Ordering::is_eq),
+            ] {
+                let range = VersionRange::parse(&format!("{op}{}", bound.raw)).unwrap();
+                for candidate in &versions {
+                    let gated = candidate.prerelease.is_empty()
+                        || (!bound.prerelease.is_empty() && candidate.parts == bound.parts);
+                    assert_eq!(
+                        range.matches(candidate),
+                        holds(candidate.cmp(bound)) && gated,
+                        "{op}{bound} vs {candidate}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -21,12 +21,7 @@ use crate::{AgentPolicy, AuditLog, Category, Check, PrivacySettings, QuarantineS
 /// (or rejects the file). Their presence in judged config text
 /// bars a Protected claim.
 fn format_char(c: char) -> bool {
-    (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
-        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{17b4}' | '\u{17b5}'
-            | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
-            | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffc}'
-            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+    crate::is_format_char(c)
 }
 
 // ------------------------------------------------------------ SSH server
@@ -1085,13 +1080,17 @@ impl PersistedState {
             );
         }
         if let Some(head) = head_text {
+            // Writer-canonical anchor only ("<count> <hash>\n",
+            // canonical count): "+0 genesis" or extra whitespace
+            // shapes were not written by save().
             let mut parts = head.split_whitespace();
             let count: usize = parts
                 .next()
-                .and_then(|v| v.parse().ok())
+                .and_then(crate::parse_u64_canonical)
+                .and_then(|v| usize::try_from(v).ok())
                 .ok_or_else(|| "corrupt audit-head.txt; refusing to load".to_string())?;
             let hash = parts.next().unwrap_or("");
-            if parts.next().is_some() {
+            if parts.next().is_some() || head != format!("{count} {hash}\n") {
                 return Err("corrupt audit-head.txt; refusing to load".into());
             }
             let actual_hash = state
@@ -1122,6 +1121,30 @@ impl PersistedState {
     /// a torn set. There is no multi-file transaction here and
     /// none is claimed.
     pub fn save(&self, dir: &Path) -> Result<(), String> {
+        // Refuse to persist an incoherent generation the next
+        // load would reject (public fields can smuggle a
+        // non-delegable grant, a flipped locked toggle, or a
+        // malformed quarantine entry past the mutators): saving
+        // it would overwrite good state with unloadable state.
+        {
+            let defaults = Self::default();
+            if self.privacy.toggles.len() != defaults.privacy.toggles.len() {
+                return Err("refusing to save privacy state with missing/extra toggles".into());
+            }
+            validate_privacy_text(&defaults, &self.privacy.serialize())
+                .map_err(|e| format!("refusing to save incoherent privacy state: {e}"))?;
+            let mut scopes = Vec::new();
+            for permission in &self.policy.permissions {
+                if scopes.contains(&permission.scope) {
+                    return Err("refusing to save agent policy with duplicate scopes".into());
+                }
+                scopes.push(permission.scope);
+            }
+            AgentPolicy::parse_serialized(&self.policy.serialize())
+                .map_err(|e| format!("refusing to save incoherent agent policy: {e}"))?;
+            QuarantineStore::parse(&self.quarantine.serialize())
+                .map_err(|e| format!("refusing to save incoherent quarantine registry: {e}"))?;
+        }
         if std::fs::symlink_metadata(dir)
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false)
@@ -1857,5 +1880,76 @@ mod proof73_tests {
             check_from_ssh_key_perms(Some(0o40700), &[("id".into(), 0o100600)]).status,
             Status::Protected
         );
+    }
+}
+
+#[cfg(test)]
+mod proof87_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-security-proof87-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn proof87_save_refuses_incoherent_self_state() {
+        // Non-delegable grant smuggled into the public vec: save
+        // must not persist a generation the next load rejects.
+        let dir = temp_dir("policy");
+        let mut state = PersistedState::default();
+        state.policy.permissions.push(crate::AgentPermission {
+            scope: crate::AgentScope::ChangePermissions,
+            granted: true,
+            expires_at_unix: None,
+        });
+        assert!(state.save(&dir).is_err());
+        assert!(!dir.join("agent-policy.txt").exists());
+
+        // Locked privacy toggle flipped via public fields.
+        let dir = temp_dir("privacy");
+        let mut state = PersistedState::default();
+        state.privacy.toggles[0].enabled = true;
+        assert!(state.save(&dir).is_err());
+        assert!(!dir.join("privacy.txt").exists());
+
+        // Quarantine entry the registry parser would reject.
+        let dir = temp_dir("quarantine");
+        let mut state = PersistedState::default();
+        state.quarantine.entries.push(crate::QuarantineEntry {
+            id: 1,
+            original_path: PathBuf::from("/tmp/a"),
+            stored_path: None,
+            sha256: "not-a-hash".into(),
+            size: 1,
+            reason: "fixture".into(),
+            quarantined_unix: 1,
+            state: crate::QuarantineState::Held,
+        });
+        assert!(state.save(&dir).is_err());
+        assert!(!dir.join("quarantine.txt").exists());
+    }
+
+    #[test]
+    fn proof87_audit_head_noncanonical_count_refused() {
+        let dir = temp_dir("head");
+        let state = PersistedState::default();
+        state.save(&dir).unwrap();
+        std::fs::write(dir.join("audit-head.txt"), "+0 genesis\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                dir.join("audit-head.txt"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
+        assert!(PersistedState::load(&dir).is_err());
     }
 }

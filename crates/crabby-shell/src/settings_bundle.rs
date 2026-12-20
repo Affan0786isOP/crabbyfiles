@@ -562,18 +562,25 @@ pub fn language_picker_label_for_name(name: &str) -> String {
 /// `shipping` (which merely contain those letters) are not.
 const SENSITIVE_SEGMENTS: &[&str] = &[
     "password",
+    "passwords",
     "passwd",
     "passphrase",
+    "passcode",
+    "passcodes",
     "secret",
     "secrets",
     "token",
+    "tokens",
     "credential",
     "credentials",
     "pin",
+    "pins",
     "key",
+    "keys",
     "auth",
     "bearer",
     "cookie",
+    "cookies",
     "totp",
     "otp",
     "psk",
@@ -600,18 +607,51 @@ const SENSITIVE_PHRASES: &[&str] = &[
     "remote_desktop",
     "nearby_discoverable",
     "activity_history",
+    "pass_code",
+    "pass_word",
+    "sign_in",
 ];
 
 pub fn is_sensitive_key(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
-    if SENSITIVE_PHRASES.iter().any(|m| k.contains(m)) {
-        return true;
+    // Segment on camelCase boundaries too, so `accessToken`,
+    // `clientSecret` and `proxyUser` cannot walk past the
+    // segment list by spelling the same words without a
+    // separator; a trailing digit run (`password1`) is not a
+    // different word either. Whole-segment matching stays:
+    // `keyboard`/`author`/`shipping` remain exportable.
+    let mut spaced = String::with_capacity(key.len() + 4);
+    let mut prev_lower_or_digit = false;
+    for c in key.chars() {
+        if c.is_ascii_uppercase() && prev_lower_or_digit {
+            spaced.push('_');
+        }
+        prev_lower_or_digit = c.is_ascii_lowercase() || c.is_ascii_digit();
+        spaced.push(c);
     }
+    let k = spaced.to_ascii_lowercase();
     let segments: Vec<&str> = k
         .split(['.', '_', '-'])
         .filter(|seg| !seg.is_empty())
         .collect();
-    if segments.iter().any(|seg| SENSITIVE_SEGMENTS.contains(seg)) {
+    // Phrases match whole segment sequences, never raw
+    // substrings: `design_input` is not `sign_in` and
+    // `catalog_index` is not a login key.
+    fn stem(seg: &str) -> &str {
+        seg.trim_end_matches(|c: char| c.is_ascii_digit())
+    }
+    if SENSITIVE_PHRASES.iter().any(|phrase| {
+        let parts: Vec<&str> = phrase.split('_').collect();
+        segments
+            .windows(parts.len())
+            .any(|w| w.iter().zip(&parts).all(|(seg, part)| stem(seg) == *part))
+    }) {
+        return true;
+    }
+    let segment_sensitive = |seg: &str| {
+        let stem = seg.trim_end_matches(|c: char| c.is_ascii_digit());
+        SENSITIVE_SEGMENTS.contains(&seg) || SENSITIVE_SEGMENTS.contains(&stem)
+    };
+    if segments.iter().any(|seg| segment_sensitive(seg)) {
         return true;
     }
     // Family child data: names, limits, bedtimes and app lists
@@ -646,13 +686,49 @@ pub fn is_sensitive_key(key: &str) -> bool {
 /// sensitive whatever key holds it — the classic case is a
 /// proxy URL. Checked on export (redact) and import (refuse).
 pub fn value_has_url_credentials(value: &str) -> bool {
-    let Some((_, rest)) = value.split_once("://") else {
-        return false;
+    // Every URL in the value is checked, not just the first:
+    // a benign first URL must not launder a credentialed
+    // second one, and a protocol-relative `//user:pass@host`
+    // carries the same userinfo without a scheme.
+    let authority_has_userinfo = |rest: &str| {
+        let authority = rest
+            .split(['/', '\\', '?', '#', ' ', '\t', '\n', '\r', '"', '\''])
+            .next()
+            .unwrap_or("");
+        // userinfo is everything before the last '@' in the
+        // authority; a bare host never contains one.
+        authority.contains('@')
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    // userinfo is everything before the last '@' in the
-    // authority; a bare host never contains one.
-    authority.contains('@')
+    let mut rest = value;
+    while let Some(pos) = rest.find("//") {
+        let after = &rest[pos + 2..];
+        // `//` only opens an authority after a scheme colon
+        // or at a token boundary (start, whitespace, quote,
+        // bracket, `=`); a path like `a//b@c` is not a URL.
+        let before = &rest[..pos];
+        let boundary = before.is_empty()
+            || before.ends_with(':')
+            || before.ends_with(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '[' | '{' | '=' | '<')
+            });
+        if boundary && authority_has_userinfo(after) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Recursive form for typed config values: an array (or
+/// nested array) holding a credentialed URL string is just
+/// as sensitive as the bare string.
+pub fn config_value_has_url_credentials(value: &ConfigValue) -> bool {
+    match value {
+        ConfigValue::String(v) => value_has_url_credentials(v),
+        ConfigValue::Array(items) => items.iter().any(config_value_has_url_credentials),
+        ConfigValue::Table(table) => table.values().any(config_value_has_url_credentials),
+        _ => false,
+    }
 }
 
 pub const REDACTED: &str = "<redacted>";
@@ -670,9 +746,7 @@ pub const MAX_VALUE_CHARS: usize = 4096;
 pub fn export_text(cfg: &Config) -> String {
     let mut clean = Config::new();
     for (key, value) in cfg.flatten() {
-        if is_sensitive_key(&key)
-            || matches!(&value, ConfigValue::String(v) if value_has_url_credentials(v))
-        {
+        if is_sensitive_key(&key) || config_value_has_url_credentials(&value) {
             clean.set(&key, ConfigValue::String(REDACTED.into()));
         } else {
             clean.set(&key, value);
@@ -935,9 +1009,7 @@ pub fn import_preview(current: &Config, text: &str) -> Result<ImportPreview, Str
     let mut refused = Vec::new();
     let mut unchanged = 0;
     for (key, value) in incoming.flatten() {
-        if is_sensitive_key(&key)
-            || matches!(&value, ConfigValue::String(v) if value_has_url_credentials(v))
-        {
+        if is_sensitive_key(&key) || config_value_has_url_credentials(&value) {
             refused.push(key);
         } else if current.get(&key) == Some(&value) {
             unchanged += 1;
@@ -962,9 +1034,7 @@ pub fn import_apply(current: &Config, text: &str) -> Result<(Config, ImportPrevi
     let incoming = validate_import(text)?;
     let mut out = current.clone();
     for (key, value) in incoming.flatten() {
-        if !is_sensitive_key(&key)
-            && !matches!(&value, ConfigValue::String(v) if value_has_url_credentials(v))
-        {
+        if !is_sensitive_key(&key) && !config_value_has_url_credentials(&value) {
             out.set(&key, value);
         }
     }
@@ -1356,12 +1426,20 @@ fn sanitize_field(s: &str) -> String {
 /// One history line: `<unix>\t<id>\t<value>` with sensitive values
 /// redacted at write time, never merely hidden on read.
 pub fn history_line(unix_secs: i64, id: &str, value: &str) -> String {
-    let v = if is_sensitive_key(id) || value_has_url_credentials(value) {
+    // Check the sanitised id as well as the raw one:
+    // stripping a bidi/format char must not turn a
+    // non-sensitive spelling into a sensitive key whose
+    // value was written in clear.
+    let clean_id = sanitize_field(id);
+    let v = if is_sensitive_key(id)
+        || is_sensitive_key(&clean_id)
+        || value_has_url_credentials(value)
+    {
         REDACTED.to_string()
     } else {
         sanitize_field(value)
     };
-    format!("{unix_secs}\t{}\t{v}", sanitize_field(id))
+    format!("{unix_secs}\t{clean_id}\t{v}")
 }
 
 pub fn parse_history(text: &str) -> Vec<HistoryEntry> {
@@ -1378,7 +1456,15 @@ pub fn parse_history(text: &str) -> Vec<HistoryEntry> {
             let mut parts = line.splitn(3, '\t');
             let unix_secs: i64 = parts.next()?.trim().parse().ok()?;
             let id = sanitize_field(parts.next()?.trim());
-            let value = sanitize_field(parts.next().unwrap_or(""));
+            let raw_value = parts.next().unwrap_or("");
+            // Redact on parse too: a hand-edited log must not
+            // become a disclosure channel, for sensitive keys
+            // or credentialed URL values alike.
+            let value = if is_sensitive_key(&id) || value_has_url_credentials(raw_value) {
+                REDACTED.to_string()
+            } else {
+                sanitize_field(raw_value)
+            };
             if id.is_empty() {
                 return None;
             }
@@ -1405,7 +1491,7 @@ pub fn record_history(id: &str, value: &str) -> std::io::Result<()> {
     entries.push(HistoryEntry {
         unix_secs: unix,
         id: sanitize_field(id),
-        value: if is_sensitive_key(id) {
+        value: if is_sensitive_key(id) || value_has_url_credentials(value) {
             REDACTED.into()
         } else {
             sanitize_field(value)
@@ -1462,6 +1548,12 @@ pub fn record_history(id: &str, value: &str) -> std::io::Result<()> {
 fn read_history_tail(path: &std::path::Path) -> String {
     use std::io::{Read, Seek, SeekFrom};
     const MAX_HISTORY_BYTES: u64 = 256 * 1024;
+    // Regular files only: opening a planted FIFO would
+    // block the Settings panel forever.
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => {}
+        _ => return String::new(),
+    }
     let Ok(mut f) = std::fs::File::open(path) else {
         return String::new();
     };
@@ -1491,7 +1583,7 @@ pub fn recent_history(limit: usize) -> Vec<HistoryEntry> {
     // Redact again on read: a hand-edited log must not become a
     // disclosure channel for sensitive values.
     for e in &mut entries {
-        if is_sensitive_key(&e.id) {
+        if is_sensitive_key(&e.id) || value_has_url_credentials(&e.value) {
             e.value = REDACTED.into();
         }
         e.id = sanitize_field(&e.id);
@@ -2406,5 +2498,62 @@ mod tests {
                 .unwrap();
         assert!(report.steps.is_empty(), "{report:?}");
         assert_eq!(runner.calls().len(), calls_before, "{:?}", runner.calls());
+    }
+
+    #[test]
+    fn proof4_sensitive_key_spelling_variants() {
+        for key in [
+            "account.passcode",
+            "account.pass_code",
+            "sync.accessToken",
+            "sync.clientSecret",
+            "sync.passwords",
+            "sync.tokens",
+            "sync.password1",
+            "accounts.sign_in",
+            "accounts.signIn",
+            "network.proxyUser",
+        ] {
+            assert!(is_sensitive_key(key), "{key} must be sensitive");
+        }
+        for key in ["keyboard.layout", "author.name", "shipping.method"] {
+            assert!(!is_sensitive_key(key), "{key} must stay exportable");
+        }
+    }
+
+    #[test]
+    fn proof4_url_credentials_anywhere_in_value() {
+        assert!(value_has_url_credentials(
+            "mirror http://example.com then ftp://user:pass@host/x"
+        ));
+        assert!(value_has_url_credentials("//user:pass@host/x"));
+        assert!(!value_has_url_credentials("http://example.com/@user"));
+        // Array values cannot smuggle credentials past
+        // export/import either.
+        let mut c = Config::new();
+        c.set(
+            "network.mirrors",
+            ConfigValue::Array(vec![ConfigValue::String("http://user:pass@host/x".into())]),
+        );
+        assert!(!export_text(&c).contains("pass@host"));
+        let preview = import_preview(
+            &Config::new(),
+            "network.mirrors = [\"http://user:pass@host/x\"]\n",
+        )
+        .unwrap();
+        assert_eq!(preview.refused, vec!["network.mirrors"]);
+        assert!(preview.changed.is_empty());
+    }
+
+    #[test]
+    fn proof4_history_bidi_id_and_planted_url_redacted() {
+        // Sanitising strips the bidi char, turning the id
+        // into a sensitive key; the value must be redacted
+        // based on the sanitised id too.
+        let line = history_line(42, "account.pass\u{200b}word", "hunter2");
+        assert!(!line.contains("hunter2"), "{line}");
+        let planted = "43\tnetwork.proxy\thttp://user:pass@host/x\n";
+        let entries = parse_history(planted);
+        assert_eq!(entries[0].value, REDACTED);
     }
 }

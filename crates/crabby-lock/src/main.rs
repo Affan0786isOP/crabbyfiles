@@ -513,23 +513,14 @@ impl App {
     /// user by id. Demo data is never refreshed from the OS.
     fn refresh_feeds(&mut self) {
         self.last_feed_refresh = Instant::now();
-        let selected_id = self.controller.current_user().map(|u| u.id.clone());
         let (users, users_source, current_user) = discover_users();
         self.users_source = users_source;
         self.current_user = current_user;
-        if users.iter().map(|u| &u.id).collect::<Vec<_>>()
-            != self
-                .controller
-                .users
-                .iter()
-                .map(|u| &u.id)
-                .collect::<Vec<_>>()
-        {
-            self.controller.users = users;
-            self.controller.selected = selected_id
-                .and_then(|id| self.controller.users.iter().position(|u| u.id == id))
-                .unwrap_or(0);
-        }
+        // Always reconcile full rows; if the selected
+        // identity vanished, the controller clears the
+        // typed secret and relocks instead of transferring
+        // them to whoever is now first.
+        self.controller.reconcile_users(users);
         let (notifications, source) = read_notifications();
         self.notifications = notifications;
         self.notifications_source = source;

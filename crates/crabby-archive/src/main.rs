@@ -523,6 +523,37 @@ impl App {
                 .unwrap_or("archive")
                 .to_string()
         };
+        // The display name is archive-controlled at the API
+        // level: the destination folder name must be one
+        // sanitized component, never a path the name smuggles
+        // in (`../../x.zip` extracting beside the archive is
+        // the caller's choice; escaping it is not).
+        let stem: String = stem
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("archive")
+            .chars()
+            .map(|c| {
+                if c.is_control()
+                    || matches!(c,
+                        '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}')
+                {
+                    '-'
+                } else {
+                    c
+                }
+            })
+            .take(200)
+            .collect();
+        let stem = stem.trim_end_matches(['.', ' ']);
+        let stem = if stem.is_empty() || stem == "." || stem == ".." {
+            "archive"
+        } else {
+            stem
+        };
         base.join(format!("{stem}-extracted"))
     }
     fn extract(&mut self, only_selected: bool) {
@@ -644,7 +675,15 @@ impl App {
         }
     }
     fn convert_plan(&self) -> ConvertPlan {
-        self.doc.convert_plan(self.convert_indices().as_deref())
+        let mut plan = self.doc.convert_plan(self.convert_indices().as_deref());
+        if self.spec.format == CreateFormat::TarGz && !self.spec.level.compresses() {
+            // convert() refuses this spec; the dialog plan
+            // must not call it ready first.
+            plan.problems.push(
+                "TAR.GZ at Store level would be plain TAR; pick TAR or a compression level".into(),
+            );
+        }
+        plan
     }
     /// Collision-free output path beside the source archive
     /// (or the working directory for the sample): the writer
@@ -2451,6 +2490,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 QueueState::Missing => ("Missing", t.danger),
                 QueueState::Duplicate => ("Duplicate name", t.danger),
                 QueueState::Symlink => ("Symlink skipped", t.danger),
+                QueueState::Unsupported => ("Unsupported", t.danger),
             };
             if item.is_dir {
                 draw_folder(&mut p, sx, sy - 13.0);

@@ -406,11 +406,50 @@ pub fn looks_sensitive(text: &str) -> bool {
     if encoded_benign_prose(text.trim()) {
         return false;
     }
+    // An open-network Wi-Fi QR payload (`WIFI:T:nopass;...`
+    // with no non-empty `P:` field) is a long mixed token
+    // to the core rule but carries no credential. Only a
+    // well-formed payload (single-letter fields) earns the
+    // exemption, so a secret smuggled in a free-form field
+    // still goes through the full detector.
+    {
+        let t = text.trim();
+        if t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("wifi:"))
+            && t.ends_with(";;")
+            && t[5..].split(';').all(|field| {
+                let field = field.trim();
+                field.is_empty()
+                    || (field.len() >= 2
+                        && field.as_bytes()[0].is_ascii_alphabetic()
+                        && field.as_bytes()[1] == b':'
+                        && !(field.as_bytes()[0].eq_ignore_ascii_case(&b'P')
+                            && !field[2..].trim().is_empty())
+                        // No secret-naming content smuggled in
+                        // a field value (`X:password=...`);
+                        // the `T:` security type (`nopass`)
+                        // is exempt from the marker check.
+                        && (field.as_bytes()[0].eq_ignore_ascii_case(&b'T')
+                            || !has_secret_marker(&field[2..])))
+            })
+        {
+            return false;
+        }
+    }
     if looks_sensitive_core(text) {
         return true;
     }
-    let normalized = normalize_for_detection(text);
-    if normalized.as_ref() != text && looks_sensitive_core(&normalized) {
+    // Normalise repeatedly (bounded): double-encoded forms
+    // (`password%253D...`, `&amp;#112;assword...`) only
+    // reveal the assignment after the second pass.
+    let mut normalized = normalize_for_detection(text).into_owned();
+    for _ in 0..2 {
+        let next = normalize_for_detection(&normalized);
+        if next.as_ref() == normalized {
+            break;
+        }
+        normalized = next.into_owned();
+    }
+    if normalized != text && looks_sensitive_core(&normalized) {
         return true;
     }
     // Key-naming / structural shapes the fixed name list in
@@ -421,6 +460,7 @@ pub fn looks_sensitive(text: &str) -> bool {
         || has_secret_table_column(&normalized)
         || has_secret_xml_element(&normalized)
         || has_password_form_field(&normalized)
+        || has_secret_name_value_pair(&normalized)
     {
         return true;
     }
@@ -545,10 +585,57 @@ pub(crate) fn secret_key_strength(key: &str) -> Option<SecretKeyStrength> {
     // (a 256 KiB run of one letter) is prose/data, and
     // marker-scanning it per assignment candidate is
     // quadratic on save/load paths.
-    if key.len() > 128 || !has_secret_marker(key) {
+    if key.len() > 128 {
         return None;
     }
-    let parts = secret_key_parts(key);
+    // Leet spellings (`p4ssw0rd`, `s3cret`, `api_k3y`,
+    // `p@ssword`) name the same secret. Fold a leet
+    // character only when letters flank it, so trailing
+    // digits (`auth0`, `token2024`) keep their parts.
+    // Keys without leet characters skip the fold (and its
+    // allocation) entirely: this runs per identifier on
+    // save/load scan paths.
+    if !key
+        .bytes()
+        .any(|b| matches!(b, b'0' | b'1' | b'3' | b'4' | b'5' | b'7' | b'@' | b'$'))
+    {
+        if !has_secret_marker(key) {
+            return None;
+        }
+        return secret_key_strength_parts(secret_key_parts(key));
+    }
+    let key_chars: Vec<char> = key.chars().collect();
+    let folded: String = key_chars
+        .iter()
+        .enumerate()
+        .map(|(idx, &c)| {
+            let flanked = idx > 0
+                && key_chars[idx - 1].is_ascii_alphabetic()
+                && key_chars
+                    .get(idx + 1)
+                    .is_some_and(|n| n.is_ascii_alphabetic());
+            if flanked {
+                match c {
+                    '0' => 'o',
+                    '1' => 'i',
+                    '3' => 'e',
+                    '4' | '@' => 'a',
+                    '5' | '$' => 's',
+                    '7' => 't',
+                    _ => c,
+                }
+            } else {
+                c
+            }
+        })
+        .collect();
+    if !has_secret_marker(&folded) {
+        return None;
+    }
+    secret_key_strength_parts(secret_key_parts(&folded))
+}
+
+fn secret_key_strength_parts(parts: Vec<String>) -> Option<SecretKeyStrength> {
     if parts.is_empty() {
         return None;
     }
@@ -577,6 +664,9 @@ pub(crate) fn secret_key_strength(key: &str) -> Option<SecretKeyStrength> {
                     | "method"
                     | "required"
                     | "length"
+                    | "rotation"
+                    | "file"
+                    | "path"
             )
         )
     {
@@ -658,17 +748,21 @@ pub(crate) fn secret_key_strength(key: &str) -> Option<SecretKeyStrength> {
         }
         return Some(SecretKeyStrength::Strong);
     }
-    if parts
-        .iter()
-        .any(|p| matches!(p.as_str(), "otp" | "totp" | "pin" | "cvv" | "cvc"))
-        || parts.windows(2).any(|pair| {
-            pair[1] == "code"
-                && matches!(
-                    pair[0].as_str(),
-                    "verification" | "security" | "authentication" | "auth" | "one" | "time"
-                )
-        })
-    {
+    if parts.iter().any(|p| {
+        matches!(
+            p.as_str(),
+            "otp" | "totp" | "pin" | "cvv" | "cvc" | "passcode"
+        )
+    }) || matches!(
+        joined.as_str(),
+        "authcode" | "verificationcode" | "securitycode" | "onetimecode"
+    ) || parts.windows(2).any(|pair| {
+        pair[1] == "code"
+            && matches!(
+                pair[0].as_str(),
+                "verification" | "security" | "authentication" | "auth" | "one" | "time"
+            )
+    }) {
         return Some(SecretKeyStrength::Code);
     }
     // Glued names whose secret word is a suffix:
@@ -691,6 +785,23 @@ pub(crate) fn secret_key_strength(key: &str) -> Option<SecretKeyStrength> {
         || parts
             .windows(2)
             .any(|pair| pair[0] == "session" && pair[1] == "id")
+        // `<secret>value` (`tokenvalue`, `secretvalue`):
+        // the value carrier glued onto the secret word.
+        || joined.strip_suffix("value").is_some_and(|head| {
+            ["password", "passwd", "secret", "token", "apikey"]
+                .iter()
+                .any(|w| head == *w || (head.len() > w.len() && head.ends_with(w)))
+        })
+        // Known glued `pass` names (`SSHPASS`, `dbpass`,
+        // `userpass`); a bare `pass` suffix is not enough
+        // (`compass`, `bypass`, `surpass` stay visible).
+        || joined.strip_suffix("pass").is_some_and(|prefix| {
+            matches!(
+                prefix,
+                "ssh" | "db" | "user" | "admin" | "root" | "login" | "ftp" | "smtp" | "mail"
+                    | "http" | "proxy" | "sys" | "system" | "app" | "web" | "api"
+            )
+        })
     {
         return Some(SecretKeyStrength::Strong);
     }
@@ -737,12 +848,228 @@ fn is_placeholder_value(value: &str) -> bool {
         || v.chars().all(|c| c == '*')
 }
 
+/// Does the text right after a secret-naming identifier
+/// (at byte `after`) carry an assignment of a real value?
+/// Handles `=`, `:`, `:=`, `=>`, `->`, a closing quote,
+/// and bracket notation (`config["password"] = ...`).
+fn assignment_value_counts(
+    text: &str,
+    start: usize,
+    after: usize,
+    strength: SecretKeyStrength,
+    spaced_label: bool,
+) -> bool {
+    let bytes = text.as_bytes();
+    let rest = text[after..].trim_start_matches(['"', '\'', ' ', '\t']);
+    // Bracket notation: the identifier was a quoted
+    // subscript; the assignment follows the `]`.
+    let rest = match rest.strip_prefix(']') {
+        Some(tail) => tail.trim_start_matches([' ', '\t']),
+        None => rest,
+    };
+    let Some(value) = rest
+        .strip_prefix(":=")
+        .or_else(|| rest.strip_prefix("=>"))
+        .or_else(|| rest.strip_prefix("->"))
+        .or_else(|| rest.strip_prefix('='))
+        .or_else(|| rest.strip_prefix(':'))
+    else {
+        return false;
+    };
+    let value = value.trim_start_matches([' ', '\t']);
+    // The value on this line, unquoted.
+    let line = value.lines().next().unwrap_or("");
+    let bare = line.trim().trim_start_matches(['"', '\'', '`']);
+    if is_placeholder_value(bare) {
+        return false;
+    }
+    let token: String = bare
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, ',' | ';' | '}' | ']' | ')'))
+        .collect();
+    let token = token.trim_end_matches(['"', '\'', '`']);
+    if token.is_empty() || is_placeholder_value(token) {
+        return false;
+    }
+    // A GraphQL variable type annotation
+    // (`$credential_value: String`) names a type, not
+    // a value.
+    if start > 0
+        && bytes[start - 1] == b'$'
+        && matches!(token, "String" | "Int" | "Float" | "Boolean" | "ID")
+    {
+        return false;
+    }
+    match strength {
+        SecretKeyStrength::Strong => {
+            let shaped = token.chars().next().is_some_and(|c| {
+                c.is_alphanumeric()
+                    || matches!(c, '<' | '*' | '_' | '-' | '|' | '>' | '&' | '!' | '[' | '{')
+            }) && !token.starts_with('{')
+                && !token.starts_with('[');
+            if !spaced_label {
+                return shaped;
+            }
+            // A spaced label (`master key: ...`) is also
+            // ordinary prose (`master key: the one for the
+            // front door` stays visible): the value must be
+            // credential-shaped, or the whole rest of the
+            // line (a lone value, not a sentence).
+            let credential_shaped = token.len() >= 12
+                || token.bytes().any(|b| b.is_ascii_digit())
+                || token.bytes().any(|b| !b.is_ascii_alphanumeric())
+                || (token.bytes().any(|b| b.is_ascii_lowercase())
+                    && token.bytes().any(|b| b.is_ascii_uppercase()));
+            let lone_value = bare[token.len()..]
+                .trim()
+                .trim_matches(['"', '\'', '`', ';', ','])
+                .is_empty();
+            shaped && (credential_shaped || lone_value)
+        }
+        SecretKeyStrength::Medium => {
+            // A spaced medium label is prose/config shape
+            // (`proxy_pass https://backend` — the colon
+            // belongs to the URL, not an assignment).
+            if spaced_label {
+                return false;
+            }
+            // `pass: the salt`, `auth: Alice` are prose;
+            // a credential value is longer or digit-mixed.
+            token.len() >= 6 || (token.len() >= 4 && token.bytes().any(|b| b.is_ascii_digit()))
+        }
+        SecretKeyStrength::Code => {
+            (3..=8).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_digit())
+        }
+        SecretKeyStrength::Cookie => {
+            // `Cookie: session=abc...` / `cookie: <long>`.
+            (token.contains('=')
+                && token
+                    .split_once('=')
+                    .is_some_and(|(name, val)| !name.is_empty() && val.len() >= 4))
+                || token.len() >= 12
+        }
+    }
+}
+
 /// Generic secret-key assignment scan: an identifier whose
-/// parts name a secret, followed by `=`/`:`/`:=`/`=>` and a
+/// parts name a secret, followed by an assignment and a
 /// non-placeholder value. Covers `secretKey: ...`,
-/// `db_pass = ...`, `"accessKey": "..."`, `Cookie: a=b`.
+/// `db_pass = ...`, `"accessKey": "..."`, `Cookie: a=b`,
+/// bracket notation, and spaced compound labels whose
+/// secret word is the second word (`API key: ...`,
+/// `secret key: ...`, `session id: ...`,
+/// `one time code: 123456`) — the spaced forms name the
+/// same credential as their glued spellings, and the
+/// assignment must follow the full label, so
+/// `api key policy: rotate` stays visible.
 fn has_secret_key_assignment(text: &str) -> bool {
     let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        // Collect up to three space-separated identifiers
+        // forming one label, with each identifier's end.
+        let mut label_ends: Vec<usize> = Vec::new();
+        let mut cursor = i;
+        loop {
+            while cursor < bytes.len()
+                && (bytes[cursor].is_ascii_alphanumeric() || matches!(bytes[cursor], b'_' | b'-'))
+            {
+                cursor += 1;
+            }
+            label_ends.push(cursor);
+            if label_ends.len() >= 3 {
+                break;
+            }
+            // A following label word: spaces/tabs only (a
+            // newline starts a new field), then an
+            // identifier start.
+            let mut next = cursor;
+            while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') {
+                next += 1;
+            }
+            if next == cursor
+                || next >= bytes.len()
+                || !(bytes[next].is_ascii_alphabetic() || bytes[next] == b'_')
+            {
+                break;
+            }
+            cursor = next;
+        }
+        i = label_ends[0];
+        for &end in &label_ends {
+            let label = &text[start..end];
+            if let Some(strength) = secret_key_strength(label) {
+                let spaced_label = label.contains([' ', '\t']);
+                if assignment_value_counts(text, start, end, strength, spaced_label) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Name/value pair shapes: the secret is named by a
+/// `name`/`key`/`id` carrier and carried by a neighbouring
+/// `value`/`content` field — .NET/XML config
+/// (`<add key="api_key" value="..."/>`), Kubernetes env
+/// entries (`- name: DB_PASSWORD` / `value: ...`), JSON
+/// pair objects, and CSRF meta tags
+/// (`<meta name="csrf-token" content="..."/>`). Neither
+/// field alone is a secret assignment. The value must
+/// follow within a short window with no intervening
+/// carrier or tag end, so an empty value cannot borrow
+/// the next pair's.
+fn has_secret_name_value_pair(text: &str) -> bool {
+    if !has_secret_marker(text) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    // Parse `ident`, optional quote/space, `=`/`:`/`: =`,
+    // then the value token (quoted or bare) starting at
+    // or after byte `at`. Returns (value, end_index).
+    let parse_assignment = |at: usize| -> Option<(String, usize)> {
+        let mut j = at;
+        while j < bytes.len()
+            && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-'))
+        {
+            j += 1;
+        }
+        let rest = lower[j..].trim_start_matches(['"', '\'', ' ', '\t']);
+        let value = rest
+            .strip_prefix(":=")
+            .or_else(|| rest.strip_prefix("=>"))
+            .or_else(|| rest.strip_prefix('='))
+            .or_else(|| rest.strip_prefix(':'))?;
+        let value_at = lower.len() - value.len();
+        let value = value.trim_start_matches([' ', '\t']);
+        let value_at = value_at + (lower[value_at..].len() - value.len());
+        let (token, consumed) =
+            if let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+                let inner = &value[quote.len_utf8()..];
+                let end = inner.find(quote)?;
+                (
+                    inner[..end].to_string(),
+                    quote.len_utf8() + end + quote.len_utf8(),
+                )
+            } else {
+                let token: String = value
+                    .chars()
+                    .take_while(|c| {
+                        !c.is_whitespace() && !matches!(c, ',' | ';' | '}' | ']' | ')' | '>')
+                    })
+                    .collect();
+                let consumed = token.len();
+                (token, consumed)
+            };
+        Some((token, value_at + consumed))
+    };
     let mut i = 0;
     while i < bytes.len() {
         if !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
@@ -755,73 +1082,51 @@ fn has_secret_key_assignment(text: &str) -> bool {
         {
             i += 1;
         }
-        let ident = &text[start..i];
-        // A longer identifier glued to the left (the tail of
-        // a word) was already scanned as part of that word.
-        let Some(strength) = secret_key_strength(ident) else {
-            continue;
-        };
-        // Optional closing quote, spaces/tabs, assignment.
-        let rest = text[i..].trim_start_matches(['"', '\'', ' ', '\t']);
-        let Some(value) = rest
-            .strip_prefix(":=")
-            .or_else(|| rest.strip_prefix("=>"))
-            .or_else(|| rest.strip_prefix('='))
-            .or_else(|| rest.strip_prefix(':'))
-        else {
-            continue;
-        };
-        let value = value.trim_start_matches([' ', '\t']);
-        // The value on this line, unquoted.
-        let line = value.lines().next().unwrap_or("");
-        let bare = line.trim().trim_start_matches(['"', '\'', '`']);
-        if is_placeholder_value(bare) {
+        let ident = &lower[start..i];
+        if !matches!(ident, "name" | "key" | "id") {
             continue;
         }
-        let token: String = bare
-            .chars()
-            .take_while(|c| !c.is_whitespace() && !matches!(c, ',' | ';' | '}' | ']' | ')'))
-            .collect();
-        let token = token.trim_end_matches(['"', '\'', '`']);
-        if token.is_empty() || is_placeholder_value(token) {
+        let Some((named, after_named)) = parse_assignment(start) else {
             continue;
-        }
-        // A GraphQL variable type annotation
-        // (`$credential_value: String`) names a type, not
-        // a value.
-        if start > 0
-            && bytes[start - 1] == b'$'
-            && matches!(token, "String" | "Int" | "Float" | "Boolean" | "ID")
-        {
-            continue;
-        }
-        let counts = match strength {
-            SecretKeyStrength::Strong => {
-                token.chars().next().is_some_and(|c| {
-                    c.is_alphanumeric()
-                        || matches!(c, '<' | '*' | '_' | '-' | '|' | '>' | '&' | '!' | '[' | '{')
-                }) && !token.starts_with('{')
-                    && !token.starts_with('[')
-            }
-            SecretKeyStrength::Medium => {
-                // `pass: the salt`, `auth: Alice` are prose;
-                // a credential value is longer or digit-mixed.
-                token.len() >= 6 || (token.len() >= 4 && token.bytes().any(|b| b.is_ascii_digit()))
-            }
-            SecretKeyStrength::Code => {
-                (3..=8).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_digit())
-            }
-            SecretKeyStrength::Cookie => {
-                // `Cookie: session=abc...` / `cookie: <long>`.
-                (token.contains('=')
-                    && token
-                        .split_once('=')
-                        .is_some_and(|(name, val)| !name.is_empty() && val.len() >= 4))
-                    || token.len() >= 12
-            }
         };
-        if counts {
-            return true;
+        if secret_key_strength(&named).is_none() {
+            continue;
+        }
+        // Search the following window for the value
+        // carrier, stopping at a tag end, a blank line,
+        // or the next name/key/id carrier.
+        let window_end = (after_named + 512).min(lower.len());
+        let window = &lower[after_named..window_end];
+        let mut search = 0;
+        while search < window.len() {
+            let Some(rel) = window[search..].find(|c: char| c.is_ascii_alphabetic() || c == '_')
+            else {
+                break;
+            };
+            let at = search + rel;
+            if window[..at].contains('>') || window[..at].contains("\n\n") {
+                break;
+            }
+            let mut end = at;
+            while end < window.len()
+                && (window.as_bytes()[end].is_ascii_alphanumeric()
+                    || matches!(window.as_bytes()[end], b'_' | b'-'))
+            {
+                end += 1;
+            }
+            let word = &window[at..end];
+            if matches!(word, "name" | "key" | "id") {
+                break;
+            }
+            if matches!(word, "value" | "content") {
+                if let Some((carried, _)) = parse_assignment(after_named + at) {
+                    if !carried.is_empty() && !is_placeholder_value(&carried) {
+                        return true;
+                    }
+                }
+                break;
+            }
+            search = end;
         }
     }
     false
@@ -840,7 +1145,7 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
         text,
         &[
             "sshpass", "mysql", "mariadb", "docker", "curl", "wget", "password", "mnemonic",
-            "seed", "recovery", "passcode", "code",
+            "seed", "recovery", "passcode", "code", "wifi", "machine",
         ],
     ) {
         return false;
@@ -854,8 +1159,63 @@ fn has_secret_phrase_or_cli(text: &str) -> bool {
     let word = |i: usize| -> &str { lower.get(i).map(|t| t.trim_end_matches(':')).unwrap_or("") };
     let real_value =
         |v: &str| -> bool { !v.is_empty() && !v.starts_with('$') && !is_placeholder_value(v) };
+    // Wi-Fi QR payload: `WIFI:T:WPA;S:net;P:secret;;`.
+    // The `P:` field is the passphrase; an open network
+    // (`T:nopass`, no `P:`) and an empty `P:` stay visible.
+    if let Some(wifi_at) = text.to_ascii_lowercase().find("wifi:") {
+        for field in text[wifi_at..].split(';') {
+            let field = field.trim();
+            if field.len() > 2
+                && field.as_bytes()[0].eq_ignore_ascii_case(&b'P')
+                && field.as_bytes()[1] == b':'
+                && real_value(field[2..].trim())
+            {
+                return true;
+            }
+        }
+    }
     for i in 0..tokens.len() {
         let tok = lower[i].as_str();
+        // netrc: `machine host login user password secret`
+        // (space-separated, no assignment punctuation).
+        if tok == "machine" || tok == "default" {
+            // `default password policy ...` is prose; a
+            // netrc `default` entry names a login/account
+            // before its password.
+            let mut saw_login = tok == "machine";
+            for j in i + 1..(i + 10).min(tokens.len()) {
+                if matches!(word(j), "login" | "account") {
+                    saw_login = true;
+                }
+                if saw_login
+                    && word(j) == "password"
+                    && tokens.get(j + 1).is_some_and(|v| real_value(v))
+                {
+                    return true;
+                }
+                if word(j) == "machine" {
+                    break;
+                }
+            }
+        }
+        // Prose: `the password is hunter2secret`. The
+        // value must be credential-shaped (digit, symbol
+        // or mixed case, or long), so `the password is
+        // required/incorrect/expired` stays visible.
+        if matches!(word(i), "password" | "passphrase") && word(i + 1) == "is" {
+            if let Some(value) = tokens.get(i + 2) {
+                let value = value.trim_end_matches(['.', ',', ';']);
+                let credential_shaped = value.len() >= 6
+                    && (value.bytes().any(|b| b.is_ascii_digit())
+                        || value.bytes().any(|b| !b.is_ascii_alphanumeric())
+                        || (value.bytes().any(|b| b.is_ascii_lowercase())
+                            && value.bytes().any(|b| b.is_ascii_uppercase()))
+                        || value.len() >= 16);
+                if credential_shaped && real_value(value) {
+                    return true;
+                }
+            }
+        }
         // Seed / mnemonic / recovery phrase: label plus a
         // BIP39-shaped run of at least 12 plain words.
         let label_len = match (word(i), word(i + 1)) {
@@ -1360,6 +1720,62 @@ fn encoded_form_looks_sensitive(t: &str) -> bool {
                 return true;
             }
         }
+    } else {
+        // Embedded or line-wrapped encodings: a base64/hex
+        // token inside prose (`note: <b64 of password=...>`)
+        // or wrapped across lines is the same secret with
+        // framing. Each candidate token is decoded once;
+        // total work is linear in the (bounded) text, and
+        // the decoded form must itself look sensitive, so
+        // encoded benign prose stays visible.
+        let mut wrapped = String::new();
+        let mut all_lines_encoded = true;
+        for line in t.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.len() >= 8
+                && line.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+                })
+            {
+                wrapped.push_str(line);
+            } else {
+                all_lines_encoded = false;
+            }
+        }
+        if all_lines_encoded && wrapped.len() >= 16 {
+            if let Some(decoded) = decode_base64_token(&wrapped) {
+                if decoded_looks_sensitive(&decoded) {
+                    return true;
+                }
+            }
+            if let Some(decoded) = decode_hex_token(&wrapped) {
+                if decoded_looks_sensitive(&decoded) {
+                    return true;
+                }
+            }
+        }
+        for token in t.split(|c: char| {
+            !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
+        }) {
+            if token.len() < 16 {
+                continue;
+            }
+            if token.len() % 2 == 0 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if let Some(decoded) = decode_hex_token(token) {
+                    if decoded_looks_sensitive(&decoded) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(decoded) = decode_base64_token(token) {
+                if decoded_looks_sensitive(&decoded) {
+                    return true;
+                }
+            }
+        }
     }
     // ROT13 / reversed prose: only when the transformed
     // text contains a secret assignment shape, which
@@ -1606,6 +2022,16 @@ fn looks_sensitive_core(text: &str) -> bool {
                 if !user.is_empty() && password.len() >= 3 {
                     return true;
                 }
+            } else if userinfo.len() >= 24
+                && userinfo
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                // Token-as-username (`https://<PAT>@host`):
+                // a 24+ char single-component userinfo is a
+                // credential, not a login name (`alice@host`
+                // stays visible).
+                return true;
             }
         }
     }

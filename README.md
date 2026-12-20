@@ -589,7 +589,9 @@ contributor, whose keyboard-shortcuts verification
 first contributor through the agent-ready issue funnel, whose
 three mutation-checked test PRs (#778, #779, #780) merged the
 day the issues opened, followed by three fix PRs (#784, #785, #786)
-closing the findings those tests surfaced. Merged contributors are also named in `CHANGELOG.md` and
+closing the findings those tests surfaced, then six more claimed
+issues the same day (#787, #790, #791, #799, #800, #801) — twelve
+merged PRs in one day. Merged contributors are also named in `CHANGELOG.md` and
 release notes.
 
 Want your avatar here? Claim a

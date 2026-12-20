@@ -314,6 +314,7 @@ pub mod procedural;
 pub mod project;
 pub mod proof2;
 pub mod proof3;
+pub mod proof4;
 pub mod pyramid;
 pub mod quantize;
 pub mod raster;

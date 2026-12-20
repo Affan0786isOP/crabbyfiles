@@ -72,6 +72,7 @@ pub mod metadata;
 pub mod prefs;
 pub mod proof2;
 pub mod proof3;
+pub mod proof4;
 pub mod recents;
 pub mod safeio;
 pub mod slideshow;
@@ -176,37 +177,37 @@ fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
         if page == 0 {
             formats::decode_ico(data)
         } else {
-            Err(format!("ICO has no page {}", page + 1))
+            Err(format!("ICO has no page {}", page.saturating_add(1)))
         }
     } else if formats::is_pam(data) {
         if page == 0 {
             formats::decode_pam(data)
         } else {
-            Err(format!("PAM has no page {}", page + 1))
+            Err(format!("PAM has no page {}", page.saturating_add(1)))
         }
     } else if formats::is_pfm(data) {
         if page == 0 {
             formats::decode_pfm(data)
         } else {
-            Err(format!("PFM has no page {}", page + 1))
+            Err(format!("PFM has no page {}", page.saturating_add(1)))
         }
     } else if formats::is_farbfeld(data) {
         if page == 0 {
             formats::decode_farbfeld(data)
         } else {
-            Err(format!("farbfeld has no page {}", page + 1))
+            Err(format!("farbfeld has no page {}", page.saturating_add(1)))
         }
     } else if formats::is_pcx(data) {
         if page == 0 {
             formats::decode_pcx(data)
         } else {
-            Err(format!("PCX has no page {}", page + 1))
+            Err(format!("PCX has no page {}", page.saturating_add(1)))
         }
     } else if formats::is_qoi(data) {
         if page == 0 {
             formats::decode_qoi(data)
         } else {
-            Err(format!("QOI has no page {}", page + 1))
+            Err(format!("QOI has no page {}", page.saturating_add(1)))
         }
     } else if tiff::is_tiff(data) {
         tiff::decode_tiff_page(data, page)
@@ -226,7 +227,7 @@ fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
         Err(format!(
             "{} has no page {} (only TIFF is multi-page)",
             exif::format_name(data),
-            page + 1
+            page.saturating_add(1)
         ))
     }
 }
@@ -236,6 +237,11 @@ fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
 /// by seed so a demo gallery looks like distinct shots. Also used by
 /// tests that need a non-trivial image without fixture files.
 pub fn synthetic_photo(seed: u32, width: u32, height: u32) -> Image {
+    // Over-cap geometry: width*height overflowed u32 and
+    // the push loop ran billions of iterations.
+    if width as u64 * height as u64 > 100_000_000 {
+        return Image::new(0, 0, Vec::new());
+    }
     let palettes: [((u8, u8, u8), (u8, u8, u8), (u8, u8, u8)); 6] = [
         ((0x2b, 0x5e, 0xa7), (0xf2, 0xa6, 0x5a), (0x1e, 0x3a, 0x5f)), // dusk coast
         ((0x7e, 0xc8, 0xe3), (0xff, 0xf3, 0xb0), (0x2d, 0x6a, 0x4f)), // alpine noon
@@ -249,7 +255,7 @@ pub fn synthetic_photo(seed: u32, width: u32, height: u32) -> Image {
     let sun_y = height as f32 * (0.24 + 0.05 * (seed % 3) as f32);
     let sun_r = height as f32 * 0.11;
     let phase = seed as f32 * 1.7;
-    let mut pixels = Vec::with_capacity((width * height) as usize);
+    let mut pixels = Vec::with_capacity((width as u64 * height as u64) as usize);
     for y in 0..height {
         let t = y as f32 / height.max(1) as f32;
         for x in 0..width {

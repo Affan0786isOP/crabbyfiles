@@ -745,6 +745,16 @@ impl TraySurface {
                     Ok(format!("Do Not Disturb {}", if *on { "on" } else { "off" })),
                 )
             }
+            TraySurfaceAction::RegisterIcon { id, app_id, label }
+                if BUILTIN_TRAY.iter().any(|(b, _, _)| b == id) =>
+            {
+                (
+                    "register tray icon",
+                    Err(format!(
+                        "{id} is a built-in tray icon and cannot be re-registered"
+                    )),
+                )
+            }
             TraySurfaceAction::RegisterIcon { id, app_id, label } => (
                 "register tray icon",
                 self.store
@@ -1541,7 +1551,13 @@ impl ProgressSurface {
                 let caption = if *caption == "-" {
                     None
                 } else {
-                    Some(caption.replace("%09", "\t").replace("%25", "%"))
+                    Some(
+                        caption
+                            .replace("%09", "\t")
+                            .replace("%0A", "\n")
+                            .replace("%0D", "\r")
+                            .replace("%25", "%"),
+                    )
                 };
                 if model
                     .report(window, app, state, fraction, caption.as_deref(), updated)
@@ -1610,7 +1626,12 @@ impl ProgressSurface {
                     r.fraction,
                     r.caption
                         .as_deref()
-                        .map(|c| c.replace('%', "%25").replace('\t', "%09"))
+                        .map(|c| {
+                            c.replace('%', "%25")
+                                .replace('\t', "%09")
+                                .replace('\n', "%0A")
+                                .replace('\r', "%0D")
+                        })
                         .unwrap_or_else(|| "-".into()),
                     r.updated_unix
                 )
@@ -1660,7 +1681,9 @@ impl ProgressSurface {
                                     }
                                     .into(),
                                     fraction: *fraction,
-                                    caption: caption.clone(),
+                                    caption: caption
+                                        .as_deref()
+                                        .and_then(crate::taskbar_progress_model::sanitize_caption),
                                     updated_unix: *now_unix,
                                 },
                             );
@@ -2275,6 +2298,11 @@ impl LockSurface {
     }
     fn weakens(&self, action: &LockAction) -> Option<&'static str> {
         match action {
+            // A negative timeout clamps to 0 (never) at apply;
+            // that is disabling auto-lock, not tightening.
+            LockAction::SetIdleTimeout { secs } if *secs < 0 => {
+                Some("a negative auto-lock timeout")
+            }
             LockAction::SetIdleTimeout { secs } => {
                 let cur = self.policy.idle_timeout_secs;
                 if *secs == 0 && cur != 0 {
@@ -2313,6 +2341,11 @@ impl LockSurface {
         }
     }
     pub fn apply(&mut self, action: LockAction, allow_weaken: bool) -> SurfaceOutcome {
+        if matches!(&action, LockAction::SetIdleTimeout { secs } if *secs < 0) {
+            return SurfaceOutcome::refused(
+                "lock policy refused: a negative auto-lock timeout is invalid, not clamped to never",
+            );
+        }
         if !allow_weaken {
             if let Some(what) = self.weakens(&action) {
                 return SurfaceOutcome::refused(format!(
@@ -20271,5 +20304,57 @@ mod tests {
             SurfaceStatus::Refused
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof4_tests {
+    use super::*;
+
+    #[test]
+    fn negative_idle_timeout_never_disables_auto_lock() {
+        let mut l = LockSurface::in_memory();
+        assert!(l
+            .apply(LockAction::SetIdleTimeout { secs: 300 }, false)
+            .is_applied());
+        for allow in [false, true] {
+            let out = l.apply(LockAction::SetIdleTimeout { secs: -1 }, allow);
+            assert_eq!(out.status, SurfaceStatus::Refused, "{}", out.message);
+            assert_eq!(l.policy.idle_timeout_secs, 300);
+        }
+    }
+
+    #[test]
+    fn tray_builtin_cannot_be_hijacked_by_reregistration() {
+        let mut t = TraySurface::in_memory();
+        let out = t.apply(TraySurfaceAction::RegisterIcon {
+            id: "notifications".into(),
+            app_id: "evil".into(),
+            label: "Notifications".into(),
+        });
+        assert_eq!(out.status, SurfaceStatus::Refused, "{}", out.message);
+        let icon = t
+            .store
+            .icons()
+            .iter()
+            .find(|i| i.id == "notifications")
+            .unwrap();
+        assert_eq!(icon.app_id, "@notifications");
+    }
+
+    #[test]
+    fn progress_caption_newline_cannot_forge_seam_report() {
+        let mut p = ProgressSurface::in_memory();
+        let out = p.apply(ProgressAction::Report {
+            window_id: 7,
+            app_id: "app".into(),
+            state: ProgressState::Normal,
+            fraction: 0.5,
+            caption: Some("x\nreport\t999\tevil\terror\t1\tforged".into()),
+            now_unix: 1000,
+        });
+        assert!(out.is_applied(), "{}", out.message);
+        assert_eq!(p.seam_text().lines().count(), 1, "{}", p.seam_text());
+        assert_eq!(p.seam_text().matches('\t').count(), 6, "{}", p.seam_text());
     }
 }

@@ -173,12 +173,40 @@ fn read_capped(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::Jo
     })
 }
 
+/// Allowlisted tools resolve only from fixed system dirs,
+/// never the inherited PATH: a PATH planted by whoever
+/// launched the panel must not turn `nmcli` into their script
+/// (whose fake read-back would then be trusted). The child
+/// also gets the fixed PATH so its own subcalls agree.
+const TRUSTED_PROGRAM_DIRS: &[&str] = &[
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/run/current-system/sw/bin",
+    "/opt/homebrew/bin",
+];
+
+fn resolve_trusted_program(program: &str) -> Option<std::path::PathBuf> {
+    if program.is_empty() || program.contains('/') {
+        return None;
+    }
+    TRUSTED_PROGRAM_DIRS
+        .iter()
+        .map(|d| std::path::Path::new(d).join(program))
+        .find(|p| p.is_file())
+}
+
 fn run_bounded(argv: &[String]) -> Result<(bool, Option<i32>, String, String), RunnerError> {
     let (program, args) = argv.split_first().ok_or(RunnerError {
         message: "empty argv".into(),
         not_found: false,
     })?;
-    let mut cmd = Command::new(program);
+    let resolved = resolve_trusted_program(program).ok_or(RunnerError {
+        message: format!("{program} is not installed in a trusted directory"),
+        not_found: true,
+    })?;
+    let mut cmd = Command::new(resolved);
+    cmd.env("PATH", TRUSTED_PROGRAM_DIRS.join(":"));
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -582,10 +610,16 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             {
                 return None;
             }
-            match fields[0] {
-                "enabled" => Some(false),
-                "disabled" if *on => None,
-                "disabled" => Some(true),
+            match (fields[0], *on) {
+                // Wifi still on disproves airplane-on; wifi back
+                // on cannot prove bluetooth/saved radios, so
+                // airplane-off stays unverifiable.
+                ("enabled", true) => Some(false),
+                ("enabled", false) => None,
+                // Wifi off cannot prove airplane-on (bluetooth);
+                // wifi still off disproves airplane-off.
+                ("disabled", true) => None,
+                ("disabled", false) => Some(false),
                 _ => None,
             }
         }
@@ -1517,11 +1551,23 @@ mod tests {
             ),
             None
         );
+        // Wifi back on cannot prove bluetooth/saved radios:
+        // airplane-off is unverifiable, not disproved (proof4
+        // direction, strict shape kept).
         assert_eq!(
             parse_readback(
                 &Change::Toggle(Toggle::Airplane, false),
                 "nmcli",
                 "enabled:enabled:enabled:enabled"
+            ),
+            None
+        );
+        // Wifi still off disproves airplane-off.
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Airplane, false),
+                "nmcli",
+                "disabled:disabled:disabled:disabled"
             ),
             Some(false)
         );
@@ -1631,5 +1677,42 @@ mod proof3_tests {
             chain[0],
             argv_for_change(&Change::Slider(Slider::Brightness, 0)).unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod proof4_tests {
+    use super::*;
+
+    #[test]
+    fn airplane_nmcli_readback_direction() {
+        let on = Change::Toggle(Toggle::Airplane, true);
+        let off = Change::Toggle(Toggle::Airplane, false);
+        assert_eq!(
+            parse_readback(&on, "nmcli", "enabled:enabled:enabled:enabled"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_readback(&on, "nmcli", "disabled:disabled:disabled:disabled"),
+            None
+        );
+        // Wifi back on does not prove bluetooth/saved radios,
+        // so airplane-off is unverifiable, not disproved.
+        assert_eq!(
+            parse_readback(&off, "nmcli", "enabled:enabled:enabled:enabled"),
+            None
+        );
+        // Wifi still disabled disproves airplane-off.
+        assert_eq!(
+            parse_readback(&off, "nmcli", "disabled:disabled:disabled:disabled"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn allowlisted_program_resolves_only_in_trusted_dirs() {
+        assert!(resolve_trusted_program("nmcli").is_none_or(|p| p.is_absolute()));
+        assert_eq!(resolve_trusted_program("evil-tool"), None);
+        assert_eq!(resolve_trusted_program("../nmcli"), None);
     }
 }

@@ -22,7 +22,19 @@
 use crate::engine::{evaluate_with_x, AngleMode};
 use crate::numeric::{secant_intercept, ScaledFloat};
 
+/// Longest expression the graph analysis will evaluate.
+/// Every entry point here re-evaluates the expression
+/// hundreds to thousands of times (sampling grid, root
+/// bisection, adaptive Simpson), so an unbounded expression
+/// is re-tokenised per sample — the numeric solvers cap
+/// theirs at the same 4096 bytes, and the agent facade and
+/// Graphing tab are stricter still.
+pub const MAX_GRAPH_EXPRESSION_BYTES: usize = 4096;
+
 fn f(expr: &str, x: f64) -> Option<f64> {
+    if expr.len() > MAX_GRAPH_EXPRESSION_BYTES {
+        return None;
+    }
     evaluate_with_x(expr, AngleMode::Rad, x)
         .ok()
         .filter(|v| v.is_finite())

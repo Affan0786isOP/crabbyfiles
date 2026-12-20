@@ -819,6 +819,15 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
                 .warnings
                 .push("strong encryption flag set; decryption is not supported".into());
         }
+        if z.encrypted_entries.is_none() && z.entries_total > 0 && !z.multi_disk {
+            // The directory could not be walked (over the
+            // probe cap, or forged extents): encryption state
+            // is unknown, and saying nothing beside the other
+            // findings read as "not encrypted".
+            probe
+                .warnings
+                .push("encryption state unknown: central directory could not be walked".into());
+        }
         if let Some(n) = z.encrypted_entries {
             if n > 0 {
                 probe.warnings.push(format!(

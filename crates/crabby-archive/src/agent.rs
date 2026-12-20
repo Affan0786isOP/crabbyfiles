@@ -589,9 +589,18 @@ impl AgentApi {
             mk(
                 "convert",
                 "Convert entries to a new archive under allowed_root (never overwrites; output is not encrypted)",
-                control_allowed,
+                // The facade refuses encrypted entries outright
+                // (it holds no password and must not strip
+                // protection), so the catalog must not call
+                // convert allowed on an encrypted archive.
+                control_allowed && !self.doc.has_encrypted(),
                 self.permissions.require_confirmation,
-                control_reason,
+                if self.doc.has_encrypted() {
+                    "permission denied: encrypted entries refuse agent convert (never strips encryption)"
+                        .to_string()
+                } else {
+                    control_reason
+                },
             ),
         ]
     }
@@ -858,6 +867,16 @@ impl AgentApi {
             Some(idxs) => idxs.to_vec(),
             None => (0..self.doc.entries.len()).collect(),
         };
+        if selected.is_empty() {
+            self.log(
+                now,
+                action,
+                "refused: empty selection".into(),
+                false,
+                "no state changed",
+            );
+            return Err("empty extract selection".into());
+        }
         for idx in &selected {
             if let Some(entry_name) = self.doc.entries.get(*idx).map(|e| e.name.clone()) {
                 let rel = PathBuf::from(entry_name.replace('\\', "/"));
@@ -945,9 +964,91 @@ impl AgentApi {
         for src in paths {
             confined.push(self.gate_source("create_archive", &root_abs, src, now)?);
         }
+        // No silent drops through this facade: a duplicate
+        // source, a duplicate-basename source the queue marks
+        // Duplicate, or a symlink/special descendant expansion
+        // would skip must refuse the whole create, not report
+        // success for a partial archive. (The GUI shows queue
+        // states and warnings; an agent caller sees only the
+        // result, so the result must be all-or-nothing.)
+        {
+            let mut unique = std::collections::HashSet::new();
+            if confined.iter().any(|path| !unique.insert(path.clone())) {
+                self.log(
+                    now,
+                    "create_archive",
+                    "refused: duplicate source path".into(),
+                    false,
+                    "no state changed",
+                );
+                return Err("duplicate source path".into());
+            }
+        }
         let mut queue = DropQueue::new();
         queue.add_paths(&confined);
-        match queue.create_file(spec, &out) {
+        if let Some(item) = queue
+            .items
+            .iter()
+            .find(|item| item.state != crate::QueueState::Ready)
+        {
+            let reason = format!(
+                "source {} is not archivable as-is ({:?}); refusing to drop it silently",
+                item.path.display(),
+                item.state
+            );
+            self.log(
+                now,
+                "create_archive",
+                format!("refused: {reason}"),
+                false,
+                "no state changed",
+            );
+            return Err(reason);
+        }
+        let expanded = queue.expand().map_err(|e| e.to_string());
+        let (items, warnings) = match expanded {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.log(
+                    now,
+                    "create_archive",
+                    format!("{}: {e}", out.display()),
+                    false,
+                    "no file written (existing files are never overwritten)",
+                );
+                return Err(e);
+            }
+        };
+        if !warnings.is_empty() {
+            let reason = format!(
+                "expansion would skip entries ({}); refusing to drop them silently",
+                warnings.join("; ")
+            );
+            self.log(
+                now,
+                "create_archive",
+                format!("refused: {reason}"),
+                false,
+                "no state changed",
+            );
+            return Err(reason);
+        }
+        let write_result = (|| -> Result<u64, String> {
+            let bytes = crate::create_archive(spec, &items).map_err(|e| e.to_string())?;
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out)
+                .map_err(|e| e.to_string())?;
+            if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = std::fs::remove_file(&out);
+                return Err(e.to_string());
+            }
+            Ok(bytes.len() as u64)
+        })();
+        match write_result.map(|bytes| (bytes, warnings)) {
             Ok((bytes, warnings)) => {
                 self.log(
                     now,
@@ -1203,7 +1304,25 @@ impl AgentApi {
                     let confined = self.gate_source("edit", &root_abs, path, now)?;
                     let mut queue = DropQueue::new();
                     queue.add_paths(std::slice::from_ref(&confined));
-                    let (items, _warnings) = queue.expand().map_err(|e| e.to_string())?;
+                    let (items, warnings) = queue.expand().map_err(|e| e.to_string())?;
+                    if !warnings.is_empty() {
+                        // Same all-or-nothing rule as agent
+                        // create: skipped symlink/special
+                        // descendants refuse the edit.
+                        let reason = format!(
+                            "add source {} would skip entries ({}); refusing to drop them silently",
+                            path.display(),
+                            warnings.join("; ")
+                        );
+                        self.log(
+                            now,
+                            "edit",
+                            format!("refused: {reason}"),
+                            false,
+                            "no state changed",
+                        );
+                        return Err(reason);
+                    }
                     if items.is_empty() {
                         return Err(format!("nothing to add from {}", path.display()));
                     }
@@ -1215,7 +1334,22 @@ impl AgentApi {
                     let confined = self.gate_source("edit", &root_abs, path, now)?;
                     let mut queue = DropQueue::new();
                     queue.add_paths(std::slice::from_ref(&confined));
-                    let (items, _warnings) = queue.expand().map_err(|e| e.to_string())?;
+                    let (items, warnings) = queue.expand().map_err(|e| e.to_string())?;
+                    if !warnings.is_empty() {
+                        let reason = format!(
+                            "replace source {} would skip entries ({}); refusing to drop them silently",
+                            path.display(),
+                            warnings.join("; ")
+                        );
+                        self.log(
+                            now,
+                            "edit",
+                            format!("refused: {reason}"),
+                            false,
+                            "no state changed",
+                        );
+                        return Err(reason);
+                    }
                     let files: Vec<_> = items.into_iter().filter(|i| !i.is_dir).collect();
                     if files.len() != 1 {
                         return Err(format!(
