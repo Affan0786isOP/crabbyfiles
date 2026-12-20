@@ -527,20 +527,32 @@ pub fn parent_disk_name(partition: &str) -> Option<String> {
     if partition.starts_with("dm-") {
         return None;
     }
-    // Names whose disk part ends in a digit use a `p` separator.
+    // Kernel partition numbers start at 1 and never carry leading
+    // zeros; "sda0"/"sda01" are not partitions of sda.
+    fn canonical_part_num(num: &str) -> bool {
+        !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) && !num.starts_with('0')
+    }
+    fn digits(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    }
+    // Names whose disk part ends in a digit use a `p` separator,
+    // with a per-family disk grammar: nvme<ctl>n<ns>, the rest
+    // <prefix><digits>. "nvmen1p1"/"mmcblk0n1p1" name no disk.
     for prefix in ["nvme", "mmcblk", "pmem", "loop", "nbd", "ram"] {
-        if partition.starts_with(prefix) {
-            if let Some(idx) = partition.rfind('p') {
-                let (disk, num) = partition.split_at(idx);
+        if let Some(rest) = partition.strip_prefix(prefix) {
+            if let Some(idx) = rest.rfind('p') {
+                let (disk_rest, num) = rest.split_at(idx);
                 let num = &num[1..];
-                if disk.len() > prefix.len()
-                    && disk[prefix.len()..]
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || c == 'n')
-                    && !num.is_empty()
-                    && num.chars().all(|c| c.is_ascii_digit())
-                {
-                    return Some(disk.to_string());
+                let disk_ok = if prefix == "nvme" {
+                    match disk_rest.split_once('n') {
+                        Some((ctl, ns)) => digits(ctl) && digits(ns),
+                        None => false,
+                    }
+                } else {
+                    digits(disk_rest)
+                };
+                if disk_ok && canonical_part_num(num) {
+                    return Some(format!("{prefix}{disk_rest}"));
                 }
             }
             return None;
@@ -551,6 +563,7 @@ pub fn parent_disk_name(partition: &str) -> Option<String> {
     if trimmed.len() < partition.len()
         && trimmed.chars().all(|c| c.is_ascii_alphabetic())
         && !trimmed.is_empty()
+        && canonical_part_num(&partition[trimmed.len()..])
     {
         return Some(trimmed.to_string());
     }
@@ -3324,6 +3337,32 @@ mod tests {
         assert_eq!(classify_disk("vdc"), DiskKind::Virtual);
         assert_eq!(classify_disk("dm-0"), DiskKind::DeviceMapper);
         assert_eq!(classify_disk("loop0"), DiskKind::Loop);
+    }
+
+    #[test]
+    fn proof116_partition_names_canonical() {
+        // Kernel partition numbers start at 1 and never carry
+        // leading zeros; disk-part grammar is per-family.
+        for bad in [
+            "sda0",
+            "sda01",
+            "nvme0n1p0",
+            "nvme0n1p01",
+            "nvmen1p1",
+            "nvme0np1",
+            "nvme0n1n2p1",
+            "nvme0p1",
+            "mmcblk0n1p1",
+            "mmcblkp1",
+            "loop0p0",
+            "pmem0p01",
+        ] {
+            assert_eq!(parent_disk_name(bad), None, "{bad}");
+            assert_eq!(partition_number(bad), None, "{bad}");
+        }
+        assert_eq!(partition_number("nvme10n2p3"), Some(3));
+        assert_eq!(partition_number("mmcblk1p12"), Some(12));
+        assert_eq!(partition_number("sdaa10"), Some(10));
     }
 
     #[test]

@@ -203,7 +203,16 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
         let Some((num, rest)) = line.split_once(':') else {
             continue;
         };
-        let Ok(number) = num.trim().parse::<u32>() else {
+        // diskutil prints plain row numbers; "+1"/"01" are another
+        // writer and must not mint rows (incl. the whole-disk row).
+        let num = num.trim_matches(|c| c == ' ' || c == '\t');
+        if num.is_empty()
+            || !num.bytes().all(|b| b.is_ascii_digit())
+            || (num.len() > 1 && num.starts_with('0'))
+        {
+            continue;
+        }
+        let Ok(number) = num.parse::<u32>() else {
             continue;
         };
         let tokens: Vec<&str> = rest.split_whitespace().collect();
@@ -656,6 +665,25 @@ mod tests {
         );
         assert_eq!(parse_diskutil_size("524.3", "MB"), Some(524_300_000));
         assert_eq!(parse_diskutil_size("*500.3", "GB"), Some(500_300_000_000));
+    }
+
+    #[test]
+    fn proof116_diskutil_row_number_canonical() {
+        // diskutil prints plain row numbers; +1/01 are another writer
+        // and must not mint partition rows (or the whole-disk row).
+        for bad in ["+1", "01", "+0", "00"] {
+            let text = format!(
+                "/dev/disk0 (internal, physical):\n   0:      GUID_partition_scheme                        *500.3 GB   disk0\n   {bad}:             Apple_APFS Container disk3         494.4 GB   disk0s2\n"
+            );
+            let disks = parse_diskutil_list(&text);
+            assert_eq!(disks.len(), 1, "{bad}");
+            assert!(
+                disks[0].partitions.is_empty(),
+                "{bad}: {:?}",
+                disks[0].partitions
+            );
+            assert_eq!(disks[0].size_bytes, 500_300_000_000, "{bad}");
+        }
     }
 
     #[test]
