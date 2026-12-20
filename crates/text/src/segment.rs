@@ -190,7 +190,7 @@ fn is_control(c: char) -> bool {
     matches!(c as u32, 0x0000..=0x0009 | 0x000B..=0x000C | 0x000E..=0x001F
         | 0x007F..=0x009F | 0x00AD | 0x061C | 0x180E | 0x200B | 0x200E..=0x200F
         | 0x2028..=0x2029 | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
-        | 0xFEFF | 0xFFF0..=0xFFFB | 0x1BCA0..=0x1BCA3
+        | 0xFEFF | 0xFFF0..=0xFFFB | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
         | 0x1D173..=0x1D17A | 0xE0001)
         && c != '\u{200D}'
 }
@@ -554,5 +554,55 @@ mod proof82_tests {
         assert_eq!(graphemes("a\u{094D}\u{0915}").len(), 2);
         assert_eq!(graphemes("\u{0915}\u{094D}\u{0937}").len(), 1);
         assert_eq!(graphemes("\u{0915}\u{093C}\u{094D}\u{0937}").len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod proof115_tests {
+    use super::*;
+    #[test]
+    fn proof115_segment_egyptian_format_controls_are_gcb_control() {
+        // GraphemeBreakProperty: 13430..1343F is Control, like the
+        // already-listed FFF0..FFF8 specials: GB4/GB5 break around
+        // it, so a following combining mark does not attach to it.
+        for c in ['\u{13430}', '\u{1343f}', '\u{fff0}', '\u{fff8}'] {
+            assert!(is_control(c), "{c:?}");
+            assert!(!is_combining_mark(c), "{c:?}");
+        }
+        assert_eq!(
+            graphemes("a\u{13430}\u{301}b"),
+            vec!["a", "\u{13430}", "\u{301}", "b"]
+        );
+    }
+    #[test]
+    fn proof115_segment_noncharacters_are_gcb_other_pins() {
+        // FDD0..FDEF and plane *FFFE/*FFFF are GCB Other, not
+        // Extend/Control: they are not combining marks, and a
+        // following combining mark attaches to them. Widening
+        // is_combining_mark/is_control to the canonical refuse
+        // set would break UAX #29 here.
+        for c in [
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(!is_combining_mark(c), "{c:?}");
+            assert!(!is_control(c), "{c:?}");
+            assert!(!is_spacing_mark(c), "{c:?}");
+            assert!(!is_prepend(c), "{c:?}");
+        }
+        assert_eq!(
+            graphemes("a\u{fdd0}\u{301}b"),
+            vec!["a", "\u{fdd0}\u{301}", "b"]
+        );
+        assert_eq!(
+            graphemes("a\u{1fffe}\u{301}b"),
+            vec!["a", "\u{1fffe}\u{301}", "b"]
+        );
+        // Contrast: variation-selector supplement is Extend.
+        assert!(is_combining_mark('\u{e01ef}'));
     }
 }
