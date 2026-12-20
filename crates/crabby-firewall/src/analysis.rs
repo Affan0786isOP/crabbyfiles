@@ -153,7 +153,8 @@ pub fn canonical_remote(s: &str) -> Option<String> {
 }
 
 pub fn is_canonical_remote(s: &str) -> bool {
-    canonical_remote(s).is_some_and(|c| c == s.trim())
+    // Strict: padded text is not the canonical spelling.
+    canonical_remote(s).is_some_and(|c| c == s)
 }
 
 /// Does network `outer` fully contain network `inner`?
@@ -255,7 +256,9 @@ fn scope_overlaps(a: &Rule, b: &Rule) -> bool {
 /// (assuming `a` comes first). Direction must be identical: an inbound
 /// rule never shadows an outbound one.
 pub fn rule_covers(a: &Rule, b: &Rule) -> bool {
-    a.direction == b.direction
+    // Different backends are different enforcement planes.
+    a.backend == b.backend
+        && a.direction == b.direction
         && profile_covers(a.profile, b.profile)
         && protocol_covers(a.protocol, b.protocol)
         && scope_covers(a, b)
@@ -364,7 +367,8 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
             if !earlier.enabled || earlier.action == Action::Log {
                 continue;
             }
-            if earlier.direction == later.direction
+            if earlier.backend == later.backend
+                && earlier.direction == later.direction
                 && profile_covers(earlier.profile, later.profile)
                 && protocol_covers(earlier.protocol, later.protocol)
                 && scope_covers(earlier, later)
@@ -406,6 +410,7 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
             }
             if conflict.is_none()
                 && earlier.action != later.action
+                && earlier.backend == later.backend
                 && earlier.direction == later.direction
                 && profile_overlaps(earlier.profile, later.profile)
                 && protocol_overlaps(earlier.protocol, later.protocol)
@@ -460,6 +465,11 @@ pub fn effective_rule<'a>(rules: &'a [Rule], packet: &Packet) -> Option<&'a Rule
         Protocol::Tcp | Protocol::Udp | Protocol::Icmp
     ) {
         return None; // a real packet has one concrete protocol
+    }
+    if packet.profile == Profile::All || packet.port == Some(0) {
+        // Profile::All is a rule scope, not a concrete packet
+        // profile, and port 0 is not a real packet port.
+        return None;
     }
     rules.iter().find(|r| {
         r.enabled
@@ -1081,5 +1091,67 @@ mod proof23_tests {
         assert!(rule_from_json(truncated).is_err());
         let no_enabled = r#"{"id":"i","name":"x","action":"Allow","direction":"Inbound","protocol":"TCP","ports":[80,80],"app":null,"remote":null,"profile":"Home","backend":"ufw"}"#;
         assert!(rule_from_json(no_enabled).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof58_tests {
+    use super::*;
+
+    fn rule(name: &str, action: Action, backend: Backend) -> Rule {
+        Rule::new_port(
+            name,
+            action,
+            Direction::Inbound,
+            Protocol::Tcp,
+            (80, 80),
+            Profile::All,
+            backend,
+        )
+    }
+
+    #[test]
+    fn proof58_canonical_remote_whitespace_not_canonical() {
+        // Padded text is not the canonical spelling, even though the
+        // lenient network parser trims before parsing.
+        assert!(!is_canonical_remote(" 192.168.1.0/24"));
+        assert!(!is_canonical_remote("192.168.1.0/24 "));
+        assert!(!is_canonical_remote("\t192.168.1.1\n"));
+        assert!(is_canonical_remote("192.168.1.0/24"));
+    }
+
+    #[test]
+    fn proof58_effective_rule_nonconcrete_packet() {
+        let mut home = rule("home-web", Action::Allow, Backend::Ufw);
+        home.profile = Profile::Home;
+        home.ports = Some((0, 80));
+        let rules = vec![home];
+        // Profile::All is a rule scope, not a concrete packet profile:
+        // a Home-only rule must not decide an "all profiles" packet.
+        let pkt = Packet {
+            direction: Direction::Inbound,
+            protocol: Protocol::Tcp,
+            port: Some(80),
+            remote: None,
+            profile: Profile::All,
+        };
+        assert!(effective_rule(&rules, &pkt).is_none());
+        // Port 0 is not a real packet port.
+        let pkt = Packet {
+            profile: Profile::Home,
+            port: Some(0),
+            ..pkt
+        };
+        assert!(effective_rule(&rules, &pkt).is_none());
+    }
+
+    #[test]
+    fn proof58_cross_backend_rules_do_not_shadow() {
+        // Different backends are different enforcement planes: a ufw
+        // allow does not make an nftables block unreachable.
+        let a = rule("ufw-allow", Action::Allow, Backend::Ufw);
+        let b = rule("nft-block", Action::Block, Backend::Nftables);
+        assert!(!rule_covers(&a, &b));
+        assert!(analyze_rules(&[a, b]).is_empty());
     }
 }

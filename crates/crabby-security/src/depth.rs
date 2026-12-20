@@ -129,6 +129,10 @@ pub fn check_from_sshd_config(text: Option<&str>, evidence: &str) -> Check {
             "ChallengeResponseAuthentication",
         ],
         &["PubkeyAuthentication"],
+        &["GSSAPIAuthentication"],
+        &["HostbasedAuthentication"],
+        &["KerberosAuthentication"],
+        &["AuthenticationMethods"],
     ];
     let mut malformed_relevant = false;
     for keys in relevant {
@@ -177,6 +181,18 @@ pub fn check_from_sshd_config(text: Option<&str>, evidence: &str) -> Check {
         ],
     );
     let pubkey = sshd_value(text, "PubkeyAuthentication");
+    // Alternate sign-in paths bypass the password/pubkey pair:
+    // GSSAPI/hostbased/Kerberos, or an AuthenticationMethods
+    // list naming anything but publickey alone.
+    let alt_auth_off = [
+        "GSSAPIAuthentication",
+        "HostbasedAuthentication",
+        "KerberosAuthentication",
+    ]
+    .iter()
+    .all(|k| sshd_value(text, k).is_none_or(|v| v.eq_ignore_ascii_case("no")))
+        && sshd_value(text, "AuthenticationMethods")
+            .is_none_or(|v| v.eq_ignore_ascii_case("publickey"));
     let root_bad = matches!(root, Some(v) if v.eq_ignore_ascii_case("yes"));
     let empty_bad = matches!(empty_pw, Some(v) if v.eq_ignore_ascii_case("yes"));
     if root_bad || empty_bad {
@@ -218,6 +234,7 @@ pub fn check_from_sshd_config(text: Option<&str>, evidence: &str) -> Check {
     // absent KbdInteractiveAuthentication defaults to yes on
     // common OpenSSH builds (PAM password by another name).
     let explicitly_key_only = !has_match
+        && alt_auth_off
         && !malformed_relevant
         && matches!(password, Some(v) if v.eq_ignore_ascii_case("no"))
         && matches!(kbd, Some(v) if v.eq_ignore_ascii_case("no"))
@@ -509,7 +526,12 @@ pub fn check_from_sudoers(text: &str, evidence: &str) -> Check {
             }
             continue;
         }
-        if line.contains("NOPASSWD:") || line.contains("NOPASSWD :") {
+        // Tag colon may be separated by any whitespace
+        // (space or tab), not only "NOPASSWD:" / "NOPASSWD :".
+        let nopasswd = line
+            .match_indices("NOPASSWD")
+            .any(|(i, _)| line[i + "NOPASSWD".len()..].trim_start().starts_with(':'));
+        if nopasswd {
             // A later PASSWD tag on the same spec re-requires a
             // password for what follows; NOPASSWD scoped to one
             // command is still a finding, just described as such.
@@ -1624,5 +1646,30 @@ mod hostile_tests {
             "pid other\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof58_sudoers_nopasswd_tab_colon_is_grant() {
+        assert_eq!(
+            check_from_sudoers("alice ALL=(ALL) NOPASSWD\t: ALL\n", "t").status,
+            Status::Attention
+        );
+    }
+    #[test]
+    fn proof58_sshd_alternate_auth_not_key_only_protected() {
+        let hard = "PermitRootLogin prohibit-password\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitEmptyPasswords no\nPubkeyAuthentication yes\n";
+        for extra in [
+            "GSSAPIAuthentication yes\n",
+            "HostbasedAuthentication yes\n",
+            "AuthenticationMethods password\n",
+            "AuthenticationMethods publickey,password\n",
+        ] {
+            assert_ne!(
+                check_from_sshd_config(Some(&format!("{hard}{extra}")), "t").status,
+                Status::Protected,
+                "{extra}"
+            );
+        }
+        assert_eq!(check_from_sshd_config(Some(&format!("{hard}GSSAPIAuthentication no\nHostbasedAuthentication no\nAuthenticationMethods publickey\n")), "t").status, Status::Protected);
     }
 }
