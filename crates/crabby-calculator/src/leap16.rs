@@ -105,6 +105,12 @@ pub const MAX_QMC_POINTS: usize = 1_000_000;
 pub const MAX_QMC_DIM: usize = 16;
 /// QMC replication cap for error estimates.
 pub const MAX_QMC_REPLICATES: usize = 256;
+/// Combined work budget for product-shaped calls
+/// (particles x observations, GP grid combos x n^3,
+/// QMC points x dim x replicates, discrepancy n^2 x dim).
+/// The per-dimension caps alone admit e.g. 200k particles
+/// over 100k observations = 2e10 particle-steps.
+pub const MAX_LEAP16_WORK: u128 = 64_000_000;
 
 fn finite(x: f64) -> bool {
     x.is_finite()
@@ -561,7 +567,10 @@ fn basis_inverse(a: &[Vec<f64>], basis: &[usize]) -> Option<Vec<Vec<f64>>> {
                 .partial_cmp(&aug[r2][col].abs())
                 .unwrap_or(std::cmp::Ordering::Equal)
         })?;
-        if aug[pivot][col].abs() < 1e-12 {
+        // Relative pivot threshold: an absolute 1e-12
+        // declared a basis of 1e-13-scale columns singular.
+        let col_scale = (col..m).map(|r| aug[r][col].abs()).fold(0.0, f64::max);
+        if aug[pivot][col].abs() <= 1e-12 * col_scale || col_scale == 0.0 {
             return None;
         }
         aug.swap(col, pivot);
@@ -612,7 +621,7 @@ fn revised_simplex(
     let n = c.len();
     if m == 0 {
         // No constraints: optimal iff no positive cost remains.
-        return if c.iter().zip(forbidden).any(|(cj, f)| !f && *cj > LP_EPS) {
+        return if c.iter().zip(forbidden).any(|(cj, f)| !f && *cj > 0.0) {
             Some(SimplexOutcome::Unbounded)
         } else {
             Some(SimplexOutcome::Optimal)
@@ -647,12 +656,16 @@ fn revised_simplex(
             if forbidden[j] || basis.contains(&j) {
                 continue;
             }
-            let rc = c[j]
-                - y.iter()
-                    .zip(a.iter())
-                    .map(|(yi, row)| yi * row[j])
-                    .sum::<f64>();
-            if rc > LP_EPS {
+            let mut rc = c[j];
+            let mut rc_scale = c[j].abs();
+            for (yi, row) in y.iter().zip(a.iter()) {
+                let term = yi * row[j];
+                rc -= term;
+                rc_scale += term.abs();
+            }
+            // Relative threshold: absolute LP_EPS made a
+            // 1e-12 objective look already-optimal at x=0.
+            if rc > LP_EPS * rc_scale {
                 entering = Some(j);
                 break;
             }
@@ -674,9 +687,13 @@ fn revised_simplex(
             return None;
         }
         // Ratio test; Bland leaving among ties.
+        // Relative direction threshold: absolute LP_EPS
+        // made a 1e-12 constraint row look like it never
+        // binds (false Unbounded).
+        let d_scale = d.iter().map(|v| v.abs()).fold(0.0, f64::max);
         let mut best_ratio = f64::INFINITY;
         for i in 0..m {
-            if d[i] > LP_EPS {
+            if d[i] > LP_EPS * d_scale {
                 best_ratio = best_ratio.min(xb[i].max(0.0) / d[i]);
             }
         }
@@ -685,7 +702,9 @@ fn revised_simplex(
         }
         let mut leaving: Option<usize> = None;
         for i in 0..m {
-            if d[i] > LP_EPS && (xb[i].max(0.0) / d[i] - best_ratio).abs() <= 1e-9 {
+            if d[i] > LP_EPS * d_scale
+                && (xb[i].max(0.0) / d[i] - best_ratio).abs() <= 1e-9 * best_ratio.max(1e-300)
+            {
                 match leaving {
                     None => leaving = Some(i),
                     Some(prev) if basis[i] < basis[prev] => leaving = Some(i),
@@ -824,7 +843,11 @@ pub fn solve_general_lp(lp: &GeneralLp) -> Option<TwoPhaseLpSolution> {
         if !finite(artificial_sum) {
             return None;
         }
-        if artificial_sum > 1e-7 {
+        // Relative to the rhs scale: absolute 1e-7 called
+        // x>=2e-8, x<=1e-8 feasible (artificial sum 1e-8)
+        // and certified an infeasible point Optimal.
+        let rhs_scale = rhs.iter().map(|v| v.abs()).fold(0.0, f64::max);
+        if artificial_sum > 1e-7 * rhs_scale.max(1e-300) {
             return Some(empty_solution(GeneralLpStatus::Infeasible, iterations));
         }
         // Drive basic artificials out; drop redundant rows.
@@ -835,17 +858,25 @@ pub fn solve_general_lp(lp: &GeneralLp) -> Option<TwoPhaseLpSolution> {
                 continue;
             }
             let binv = basis_inverse(&a, &basis)?;
+            // Relative pivot threshold: absolute 1e-9
+            // dropped a 1e-13-scale equality row as
+            // redundant instead of pivoting x into basis.
+            let entries: Vec<f64> = (0..n_std)
+                .map(|j| {
+                    binv[i]
+                        .iter()
+                        .zip(a.iter())
+                        .map(|(u, row)| u * row[j])
+                        .sum()
+                })
+                .collect();
+            let row_scale = entries.iter().map(|v| v.abs()).fold(0.0, f64::max);
             let mut pivot_col: Option<usize> = None;
             for j in 0..n_std {
                 if artificial[j] || basis.contains(&j) {
                     continue;
                 }
-                let entry: f64 = binv[i]
-                    .iter()
-                    .zip(a.iter())
-                    .map(|(u, row)| u * row[j])
-                    .sum();
-                if entry.abs() > 1e-9 {
+                if entries[j].abs() > 1e-9 * row_scale {
                     pivot_col = Some(j);
                     break;
                 }
@@ -1553,6 +1584,9 @@ fn validate_pf(observations_len: usize, particles: usize, ess_fraction: f64) -> 
     if !(10..=MAX_PARTICLES).contains(&particles) {
         return None;
     }
+    if particles as u128 * observations_len as u128 > MAX_LEAP16_WORK {
+        return None;
+    }
     if !finite(ess_fraction) || !(0.0..=1.0).contains(&ess_fraction) {
         return None;
     }
@@ -2129,6 +2163,12 @@ impl GaussianProcess {
         if xs.len() > MAX_GP_PREDICT {
             return None;
         }
+        // Each predict is O(n^2) (forward solve) plus a
+        // consistency scan: 10k predicts at n=512 is ~4e9.
+        let n = self.xs.len() as u128;
+        if xs.len() as u128 * n * n > MAX_LEAP16_WORK {
+            return None;
+        }
         xs.iter().map(|x| self.predict(x)).collect()
     }
 
@@ -2196,6 +2236,12 @@ pub fn gp_grid_search(
         .checked_mul(signal_sds.len())?
         .checked_mul(noise_sds.len())?;
     if combos == 0 || combos > MAX_GP_GRID {
+        return None;
+    }
+    // Each combination refits (O(n^3) Cholesky): combos
+    // alone admit 4096 x 512^3.
+    let n = xs.len() as u128;
+    if combos as u128 * n * n * n > MAX_LEAP16_WORK {
         return None;
     }
     let mut best: Option<(f64, GaussianProcess)> = None;
@@ -2327,6 +2373,9 @@ pub enum QmcMethod {
 }
 
 fn qmc_unit_points(method: QmcMethod, count: usize, dim: usize) -> Option<Vec<Vec<f64>>> {
+    if count as u128 * dim as u128 > MAX_LEAP16_WORK {
+        return None;
+    }
     match method {
         QmcMethod::Halton => halton_points(count, dim),
         QmcMethod::Hammersley => hammersley_points(count, dim),
@@ -2399,6 +2448,9 @@ pub fn qmc_integrate_replicated<F: Fn(&[f64]) -> f64>(
     latin_hypercube_method: bool,
 ) -> Option<(f64, f64)> {
     if !(2..=MAX_QMC_REPLICATES).contains(&replicates) {
+        return None;
+    }
+    if count as u128 * lo.len() as u128 * replicates as u128 > MAX_LEAP16_WORK {
         return None;
     }
     let mut estimates = Vec::with_capacity(replicates);
@@ -2488,6 +2540,9 @@ pub fn l2_discrepancy(points: &[Vec<f64>]) -> Option<f64> {
     }
     let dim = points[0].len();
     if dim == 0 || dim > MAX_QMC_DIM {
+        return None;
+    }
+    if (points.len() as u128).pow(2) * dim as u128 > MAX_LEAP16_WORK {
         return None;
     }
     if points

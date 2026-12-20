@@ -632,6 +632,110 @@ pub struct Rational {
     den: i128,
 }
 
+// Minimal unsigned 256-bit arithmetic for exact Rational
+// add/mediant/cmp: cross products of i128 values overflow
+// i128 long before the reduced result does (MAX/2 + 1/2 =
+// 2^126 was refused; MAX/(MAX-1) vs (MAX-1)/(MAX-2)
+// compared Equal via an f64 fallback).
+type U256 = (u128, u128); // (hi, lo)
+
+fn mul_u128(a: u128, b: u128) -> U256 {
+    let (a_lo, a_hi) = (a as u64 as u128, a >> 64);
+    let (b_lo, b_hi) = (b as u64 as u128, b >> 64);
+    let ll = a_lo * b_lo;
+    let lh = a_lo * b_hi;
+    let hl = a_hi * b_lo;
+    let hh = a_hi * b_hi;
+    let mid = (ll >> 64) + (lh as u64 as u128) + (hl as u64 as u128);
+    let lo = (mid << 64) | (ll as u64 as u128);
+    let hi = hh + (lh >> 64) + (hl >> 64) + (mid >> 64);
+    (hi, lo)
+}
+
+fn cmp_u256(a: U256, b: U256) -> std::cmp::Ordering {
+    a.0.cmp(&b.0).then(a.1.cmp(&b.1))
+}
+
+fn sub_u256(a: U256, b: U256) -> U256 {
+    // Requires a >= b.
+    let (lo, borrow) = a.1.overflowing_sub(b.1);
+    (a.0 - b.0 - borrow as u128, lo)
+}
+
+fn add_u256(a: U256, b: U256) -> U256 {
+    let (lo, carry) = a.1.overflowing_add(b.1);
+    (a.0 + b.0 + carry as u128, lo)
+}
+
+fn divmod_u256(a: U256, b: U256) -> (U256, U256) {
+    // Bit long division; b != 0. 256 iterations, only on
+    // the exact-rational path.
+    let mut quotient: U256 = (0, 0);
+    let mut remainder: U256 = (0, 0);
+    for i in (0..256).rev() {
+        let bit = if i >= 128 {
+            (a.0 >> (i - 128)) & 1
+        } else {
+            (a.1 >> i) & 1
+        };
+        remainder = (
+            (remainder.0 << 1) | (remainder.1 >> 127),
+            (remainder.1 << 1) | bit,
+        );
+        if cmp_u256(remainder, b) != std::cmp::Ordering::Less {
+            remainder = sub_u256(remainder, b);
+            if i >= 128 {
+                quotient.0 |= 1 << (i - 128);
+            } else {
+                quotient.1 |= 1 << i;
+            }
+        }
+    }
+    (quotient, remainder)
+}
+
+fn gcd_u256(mut a: U256, mut b: U256) -> U256 {
+    while b != (0, 0) {
+        let r = divmod_u256(a, b).1;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Build a Rational from a signed 256-bit numerator
+/// magnitude and positive 256-bit denominator, reducing
+/// first; `None` only if the reduced pair does not fit.
+fn rational_from_u256(negative: bool, num: U256, den: U256) -> Option<Rational> {
+    if num == (0, 0) {
+        return Some(Rational { num: 0, den: 1 });
+    }
+    let g = gcd_u256(num, den);
+    let num = divmod_u256(num, g).0;
+    let den = divmod_u256(den, g).0;
+    if den.0 != 0 || den.1 > i128::MAX as u128 || num.0 != 0 {
+        return None;
+    }
+    let mag = num.1;
+    let signed = if negative {
+        if mag == (i128::MAX as u128) + 1 {
+            i128::MIN
+        } else if mag <= i128::MAX as u128 {
+            -(mag as i128)
+        } else {
+            return None;
+        }
+    } else if mag <= i128::MAX as u128 {
+        mag as i128
+    } else {
+        return None;
+    };
+    Some(Rational {
+        num: signed,
+        den: den.1 as i128,
+    })
+}
+
 impl Rational {
     pub fn new(num: i128, den: i128) -> Option<Rational> {
         if den == 0 {
@@ -756,40 +860,38 @@ impl Rational {
     }
 
     pub fn add(self, other: Rational) -> Option<Rational> {
-        // Add over the lcm of the denominators.
-        let g = gcd_i128(self.den, other.den);
-        let (d1, d2) = (self.den / g, other.den / g);
-        // Factor the numerators' gcd out first and cross-cancel
-        // it (and the inner sum) against the denominator
-        // before multiplying back: MAX/2 + MAX/2 = MAX
-        // exactly, but the direct numerator sum MAX + MAX
-        // overflowed before reduction could happen.
-        let gn = gcd_i128(self.num, other.num);
-        if gn > 1 {
-            let inner = (self.num / gn)
-                .checked_mul(d2)?
-                .checked_add((other.num / gn).checked_mul(d1)?)?;
-            let mut den = d1.checked_mul(other.den)?;
-            let mut gn = gn;
-            let mut inner = inner;
-            let cancel = gcd_i128(gn, den);
-            gn /= cancel;
-            den /= cancel;
-            let cancel = gcd_i128(inner, den);
-            inner /= cancel;
-            den /= cancel;
-            return Rational::new(gn.checked_mul(inner)?, den);
-        }
-        let num = self
-            .num
-            .checked_mul(d2)?
-            .checked_add(other.num.checked_mul(d1)?)?;
-        let den = d1.checked_mul(other.den)?;
-        Rational::new(num, den)
+        self.add_signed(other, false)
     }
 
     pub fn sub(self, other: Rational) -> Option<Rational> {
-        self.add(other.neg()?)
+        // Flip the sign in the 256-bit path instead of
+        // negating first: -1 - i128::MIN = i128::MAX is
+        // representable but neg(MIN) is not.
+        self.add_signed(other, true)
+    }
+
+    fn add_signed(self, other: Rational, negate_other: bool) -> Option<Rational> {
+        // Exact sum over the lcm of the denominators, in
+        // 256-bit: MAX/2 + 1/2 = 2^126 and MAX/2 + MAX/2 =
+        // MAX are representable but every i128 intermediate
+        // overflowed before reduction.
+        let g = gcd_i128(self.den, other.den);
+        let (d1, d2) = (self.den / g, other.den / g);
+        let t1 = mul_u128(self.num.unsigned_abs(), d2 as u128);
+        let t2 = mul_u128(other.num.unsigned_abs(), d1 as u128);
+        let neg1 = self.num < 0;
+        let neg2 = (other.num < 0) != negate_other;
+        let (negative, num) = if neg1 == neg2 {
+            (neg1, add_u256(t1, t2))
+        } else {
+            match cmp_u256(t1, t2) {
+                std::cmp::Ordering::Greater => (neg1, sub_u256(t1, t2)),
+                std::cmp::Ordering::Less => (neg2, sub_u256(t2, t1)),
+                std::cmp::Ordering::Equal => (false, (0, 0)),
+            }
+        };
+        let den = mul_u128(d1 as u128, other.den as u128);
+        rational_from_u256(negative, num, den)
     }
 
     pub fn mul(self, other: Rational) -> Option<Rational> {
@@ -838,10 +940,21 @@ impl Rational {
     /// Mediant `(a+c)/(b+d)` — lies strictly between two
     /// distinct rationals; the Farey/Stern-Brocot step.
     pub fn mediant(self, other: Rational) -> Option<Rational> {
-        Rational::new(
-            self.num.checked_add(other.num)?,
-            self.den.checked_add(other.den)?,
-        )
+        // 256-bit sums: mediant(MAX, MAX) = MAX, but both
+        // i128 sums overflowed.
+        let t1: U256 = (0, self.num.unsigned_abs());
+        let t2: U256 = (0, other.num.unsigned_abs());
+        let (negative, num) = if (self.num < 0) == (other.num < 0) {
+            (self.num < 0, add_u256(t1, t2))
+        } else {
+            match cmp_u256(t1, t2) {
+                std::cmp::Ordering::Greater => (self.num < 0, sub_u256(t1, t2)),
+                std::cmp::Ordering::Less => (other.num < 0, sub_u256(t2, t1)),
+                std::cmp::Ordering::Equal => (false, (0, 0)),
+            }
+        };
+        let den = add_u256((0, self.den as u128), (0, other.den as u128));
+        rational_from_u256(negative, num, den)
     }
 
     /// Decimal expansion to `places` digits after the point,
@@ -894,22 +1007,17 @@ impl PartialOrd for Rational {
 
 impl Ord for Rational {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Compare a/b with c/d via a*d vs c*b, cancelling the
-        // shared denominator factor first to delay overflow.
-        // Denominators are positive. If the products still
-        // overflow i128, fall back to comparing via f64 with
-        // a tie-break on the exact cross difference sign of
-        // the reduced fractions (documented approximation in
-        // an unreachable-for-normalised-small-values corner).
-        let g = gcd_i128(self.den, other.den);
-        let lhs = self.num.checked_mul(other.den / g);
-        let rhs = other.num.checked_mul(self.den / g);
-        match (lhs, rhs) {
-            (Some(l), Some(r)) => l.cmp(&r),
-            _ => self
-                .to_f64()
-                .partial_cmp(&other.to_f64())
-                .unwrap_or(std::cmp::Ordering::Equal),
+        // Exact cross products in 256-bit. The previous
+        // i128 product with f64 fallback compared
+        // MAX/(MAX-1) and (MAX-1)/(MAX-2) Equal (both
+        // round to 1.0); they differ.
+        let lhs = mul_u128(self.num.unsigned_abs(), other.den as u128);
+        let rhs = mul_u128(other.num.unsigned_abs(), self.den as u128);
+        match (self.num < 0, other.num < 0) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => cmp_u256(lhs, rhs),
+            (true, true) => cmp_u256(rhs, lhs),
         }
     }
 }

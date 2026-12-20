@@ -268,16 +268,31 @@ pub fn serialize_full(
     // them. Sanitizing here (not just on load) means a
     // programmatically-built history entry containing a
     // newline cannot inject extra records into the store.
-    let mut entries: Vec<(f64, String)> = calc
-        .history
-        .iter()
-        .filter(|entry| entry.result.is_finite())
-        .map(|entry| (entry.result, crate::calc::sanitize(&entry.expression)))
-        .filter(|(_, expr)| !expr.is_empty() && expr.len() <= MAX_HISTORY_EXPRESSION)
-        .collect();
-    if entries.len() > HISTORY_CAP {
-        entries.drain(..entries.len() - HISTORY_CAP);
+    // Skip overlong expressions before sanitizing:
+    // sanitize truncates at the cap, so filtering after it
+    // never skipped anything — a 600-char expression was
+    // written truncated (ending mid-operator) paired with
+    // its result, contradicting the documented skip.
+    // Walk newest-first and stop at HISTORY_CAP valid
+    // entries so a forged huge history does not allocate
+    // a sanitized string per entry to write 200 lines.
+    let mut entries: Vec<(f64, String)> = Vec::new();
+    for entry in calc.history.iter().rev() {
+        if entries.len() >= HISTORY_CAP {
+            break;
+        }
+        if !entry.result.is_finite()
+            || sanitized_expanded_len(&entry.expression) > MAX_HISTORY_EXPRESSION
+        {
+            continue;
+        }
+        let expr = crate::calc::sanitize(&entry.expression);
+        if expr.is_empty() || expr.len() > MAX_HISTORY_EXPRESSION {
+            continue;
+        }
+        entries.push((entry.result, expr));
     }
+    entries.reverse();
     for (result, expression) in entries {
         out.push_str(&format!("history {result:?} {expression}\n"));
     }
