@@ -1720,13 +1720,28 @@ struct Renderer<'a> {
     by_id: &'a HashMap<String, Element>,
     gradients: &'a HashMap<String, Gradient>,
     use_depth: usize,
+    /// Total element renders, including <use> expansion: the
+    /// element cap does not bound fan-out (each group can
+    /// reference the previous twice), so expansion past this
+    /// budget refuses instead of rendering a partial document.
+    renders: usize,
+    /// Total shape points painted, across all expansions.
+    points: usize,
 }
 
+const MAX_RENDERS: usize = 16_384;
+const MAX_SHAPE_POINTS: usize = 16_384;
+const MAX_TOTAL_POINTS: usize = 262_144;
+
 impl<'a> Renderer<'a> {
-    fn render(&mut self, el: &Element, parent_style: &Style, transform: Transform) {
+    fn render(&mut self, el: &Element, parent_style: &Style, transform: Transform) -> Result<()> {
+        self.renders += 1;
+        if self.renders > MAX_RENDERS {
+            return Err(ImageError::Unsupported("SVG use-expansion render cap"));
+        }
         let style = styled(el, parent_style);
         if style.hidden {
-            return;
+            return Ok(());
         }
         let transform = match el.attr("transform") {
             Some(text) => transform.then(parse_transform(text)),
@@ -1734,10 +1749,10 @@ impl<'a> Renderer<'a> {
         };
         match el.tag.as_str() {
             "defs" | "linearGradient" | "radialGradient" | "title" | "desc" | "metadata"
-            | "style" | "script" => {}
+            | "style" | "script" => Ok(()),
             "use" => {
                 if self.use_depth >= 16 {
-                    return;
+                    return Err(ImageError::Unsupported("SVG use nesting cap"));
                 }
                 let href = el.attr("href").unwrap_or("");
                 // Local references only; external <use> is never
@@ -1750,30 +1765,49 @@ impl<'a> Renderer<'a> {
                             ..Transform::IDENTITY
                         };
                         self.use_depth += 1;
-                        self.render(&target, &style, transform.then(offset));
+                        let result = self.render(&target, &style, transform.then(offset));
                         self.use_depth -= 1;
+                        return result;
                     }
                 }
+                Ok(())
             }
             "g" | "svg" | "a" | "switch" => {
                 for child in &el.children {
-                    self.render(child, &style, transform);
+                    self.render(child, &style, transform)?;
                 }
+                Ok(())
             }
             _ => {
                 if let Some(subpaths) = shape_subpaths(el) {
-                    self.paint_shape(&subpaths, &style, transform);
+                    self.paint_shape(&subpaths, &style, transform)?;
                 }
                 // Unknown container-ish elements: still walk
                 // children so nested shapes are not lost.
                 for child in &el.children {
-                    self.render(child, &style, transform);
+                    self.render(child, &style, transform)?;
                 }
+                Ok(())
             }
         }
     }
 
-    fn paint_shape(&mut self, subpaths: &[Subpath], style: &Style, transform: Transform) {
+    fn paint_shape(
+        &mut self,
+        subpaths: &[Subpath],
+        style: &Style,
+        transform: Transform,
+    ) -> Result<()> {
+        // Scanline fill is O(rows * points); cap one shape and
+        // the document total (across <use> expansions).
+        let shape_points: usize = subpaths.iter().map(|sub| sub.points.len()).sum();
+        if shape_points > MAX_SHAPE_POINTS {
+            return Err(ImageError::Unsupported("SVG shape point cap"));
+        }
+        self.points += shape_points;
+        if self.points > MAX_TOTAL_POINTS {
+            return Err(ImageError::Unsupported("SVG total point cap"));
+        }
         let device: Vec<Subpath> = subpaths
             .iter()
             .map(|sub| Subpath {
@@ -1800,7 +1834,7 @@ impl<'a> Renderer<'a> {
             }
         }
         if !bbox.0.is_finite() {
-            return;
+            return Ok(());
         }
         let shape = ShapePaint {
             fill: &style.fill,
@@ -1818,6 +1852,7 @@ impl<'a> Renderer<'a> {
             &shape,
             stroke_width,
         );
+        Ok(())
     }
 }
 
@@ -1910,10 +1945,12 @@ fn rasterize(root: &Element) -> Result<Image> {
         by_id: &by_id,
         gradients: &gradients,
         use_depth: 0,
+        renders: 0,
+        points: 0,
     };
     let base = Style::default();
     for child in &root.children {
-        renderer.render(child, &base, root_transform);
+        renderer.render(child, &base, root_transform)?;
     }
 
     // Downsample supersamples, un-premultiplying.
@@ -2091,5 +2128,44 @@ mod tests {
         assert!(parse_color("rgb(1,2,3,4,5)").is_none());
         assert!(parse_color("rgb(NaN,0,0)").is_none());
         assert!(parse_color("rgba(1,2,3,inf)").is_none());
+    }
+
+    #[test]
+    fn proof77_svg_use_expansion_and_points_capped() {
+        // <use> fan-out: each group references the previous one
+        // twice, so a handful of elements expands to 2^14 rect
+        // renders. The element cap alone does not bound this;
+        // expansion past the render budget must refuse, not
+        // silently render a partial document.
+        let mut doc = String::from(
+            "<svg width=\"10\" height=\"10\" viewBox=\"0 0 10 10\"><defs>\
+             <g id=\"a0\"><rect width=\"10\" height=\"10\" fill=\"red\"/></g>",
+        );
+        for level in 1..=14 {
+            doc.push_str(&format!(
+                "<g id=\"a{level}\"><use href=\"#a{}\"/><use href=\"#a{}\"/></g>",
+                level - 1,
+                level - 1
+            ));
+        }
+        doc.push_str("</defs><use href=\"#a14\"/></svg>");
+        assert!(decode_svg(doc.as_bytes()).is_err(), "use fan-out");
+        // A modest fan-out still renders.
+        let small = "<svg width=\"10\" height=\"10\"><defs>\
+            <rect id=\"r\" width=\"10\" height=\"10\" fill=\"red\"/></defs>\
+            <use href=\"#r\"/><use href=\"#r\"/></svg>";
+        assert!(decode_svg(small.as_bytes()).is_ok(), "small use ok");
+
+        // A single shape with an unbounded point list makes the
+        // scanline fill O(rows * points); past the per-shape
+        // point cap the document refuses.
+        let mut points = String::new();
+        for i in 0..20_000 {
+            points.push_str(if i % 2 == 0 { "0,0 " } else { "10,10 " });
+        }
+        let doc = format!(
+            "<svg width=\"10\" height=\"10\"><polygon points=\"{points}\" fill=\"red\"/></svg>"
+        );
+        assert!(decode_svg(doc.as_bytes()).is_err(), "polygon point flood");
     }
 }
