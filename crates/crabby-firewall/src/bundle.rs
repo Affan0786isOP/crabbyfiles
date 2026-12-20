@@ -577,9 +577,14 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
         // A bracketed `[UFW X]` verdict is authoritative; a stray
         // action word elsewhere in the line must not outrank it.
         // Without a bracket, the first action word decides.
+        // Earliest bracket in the line wins: array order would
+        // let a later "[UFW BLOCK]" in a comment outrank the
+        // real "[UFW ALLOW]" verdict (and vice versa).
         let bracket = ["BLOCK", "ALLOW", "DENY", "LIMIT", "LOG"]
             .iter()
-            .find(|a| up.contains(&format!("[UFW {a}]")));
+            .filter_map(|a| up.find(&format!("[UFW {a}]")).map(|pos| (pos, a)))
+            .min_by_key(|(pos, _)| *pos)
+            .map(|(_, a)| a);
         let action = match bracket {
             Some(a) => Some(*a),
             None => up
@@ -595,7 +600,14 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
         let field = |k: &str| -> Option<String> {
             let mut found: Option<String> = None;
             for w in line.split_whitespace() {
-                if let Some(v) = w.strip_prefix(k) {
+                // Field keys match case-insensitively (values keep
+                // their original case); a lowercase src= must not
+                // count as an event with unknown source.
+                let v = w
+                    .get(..k.len())
+                    .filter(|head| head.eq_ignore_ascii_case(k))
+                    .map(|_| &w[k.len()..]);
+                if let Some(v) = v {
                     // Cap copied field length: one hostile token
                     // must not become a multi-megabyte "address".
                     let v: String = v.chars().take(128).collect();
@@ -613,11 +625,19 @@ pub fn parse_log(text: &str) -> Vec<LogEvent> {
         // conflicting evidence, reported unknown.
         let nonempty = |k: &str| field(k).map(|v| !v.is_empty()).unwrap_or(false);
         let (in_nonempty, out_nonempty) = (nonempty("IN="), nonempty("OUT="));
+        // Interface fields, when present at all, are authoritative:
+        // a stray " IN " in a comment must not flip an outbound
+        // (OUT=eth0) event to inbound.
+        let has_iface = field("IN=").is_some() || field("OUT=").is_some();
         let direction = if in_nonempty && out_nonempty {
             "unknown"
-        } else if in_nonempty || up.contains(" IN ") {
+        } else if in_nonempty {
             "inbound"
-        } else if out_nonempty || up.contains(" OUT ") {
+        } else if out_nonempty {
+            "outbound"
+        } else if !has_iface && up.contains(" IN ") {
+            "inbound"
+        } else if !has_iface && up.contains(" OUT ") {
             "outbound"
         } else {
             "unknown"
@@ -647,7 +667,8 @@ fn parse_log_port(v: &str) -> Option<u16> {
     {
         return None;
     }
-    v.parse().ok()
+    // Port 0 is not a real port (same rule as strict_port).
+    v.parse::<u16>().ok().filter(|p| *p > 0)
 }
 
 pub fn log_summary(events: &[LogEvent]) -> String {
@@ -819,6 +840,24 @@ mod tests {
         assert_eq!(ev[0].direction, "inbound");
         assert!(log_summary(&ev).contains("1 blocked"));
     }
+    #[test]
+    fn proof48_log_earliest_bracket_interface_and_port_zero() {
+        // Earliest bracket verdict wins, not BLOCK-first array order.
+        let ev =
+            parse_log("[UFW ALLOW] IN=eth0 OUT= SRC=1.1.1.1 DST=2.2.2.2 DPT=22 note [UFW BLOCK]\n");
+        assert_eq!(ev[0].action, "ALLOW");
+        // Interface fields are authoritative over a stray " IN " word.
+        let ev =
+            parse_log("[UFW BLOCK] IN= OUT=eth0 SRC=1.1.1.1 DST=2.2.2.2 DPT=0 seen IN comment\n");
+        assert_eq!(ev[0].direction, "outbound");
+        assert_eq!(ev[0].dpt, None, "port 0 is not a real port");
+        // Lowercase field keys still carry their values.
+        let ev = parse_log("[UFW BLOCK] in=eth0 out= src=1.1.1.1 dst=2.2.2.2 dpt=443\n");
+        assert_eq!(ev[0].src.as_deref(), Some("1.1.1.1"));
+        assert_eq!(ev[0].dpt, Some(443));
+        assert_eq!(ev[0].direction, "inbound");
+    }
+
     #[test]
     fn a11y_and_health_demo() {
         let snap = demo_snapshot();

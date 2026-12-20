@@ -217,9 +217,20 @@ fn profile_overlaps(a: Profile, b: Profile) -> bool {
 /// port rules, an app rule only covers the same app. Cross-scope
 /// coverage (app rule vs port rule) depends on which process owns a
 /// socket, which a static list cannot know, so it is never claimed.
+/// App identity: exact, except Windows Defender rules where
+/// paths are case-insensitive. Case-folding on Linux would
+/// claim `/Bin/App` shadows the distinct `/bin/app`.
+fn same_app(a: &Rule, b: &Rule, x: &str, y: &str) -> bool {
+    if a.backend == Backend::WindowsDefender && b.backend == Backend::WindowsDefender {
+        x.eq_ignore_ascii_case(y)
+    } else {
+        x == y
+    }
+}
+
 fn scope_covers(a: &Rule, b: &Rule) -> bool {
     match (&a.app, &b.app) {
-        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        (Some(x), Some(y)) => same_app(a, b, x, y),
         (None, None) => match (a.ports, b.ports) {
             (Some((a1, a2)), Some((b1, b2))) => a1 <= b1 && b2 <= a2,
             (None, _) => true,
@@ -231,7 +242,7 @@ fn scope_covers(a: &Rule, b: &Rule) -> bool {
 
 fn scope_overlaps(a: &Rule, b: &Rule) -> bool {
     match (&a.app, &b.app) {
-        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        (Some(x), Some(y)) => same_app(a, b, x, y),
         (None, None) => match (a.ports, b.ports) {
             (Some((a1, a2)), Some((b1, b2))) => a1 <= b2 && b1 <= a2,
             _ => true,
@@ -257,7 +268,7 @@ fn same_scope(a: &Rule, b: &Rule) -> bool {
         && a.protocol == b.protocol
         && a.ports == b.ports
         && match (&a.app, &b.app) {
-            (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+            (Some(x), Some(y)) => same_app(a, b, x, y),
             (None, None) => true,
             _ => false,
         }
@@ -891,6 +902,32 @@ mod tests {
         let mut public_block = port_rule("public-block", Action::Block, (22, 22));
         public_block.profile = Profile::Public;
         assert!(analyze_rules(&[home, public_block]).is_empty());
+    }
+
+    #[test]
+    fn proof48_app_scope_case_sensitive_off_windows() {
+        let mut a = Rule::new_app(
+            "a",
+            Action::Block,
+            Direction::Inbound,
+            "/Bin/App",
+            Profile::All,
+            Backend::Ufw,
+        );
+        let mut b = Rule::new_app(
+            "b",
+            Action::Allow,
+            Direction::Inbound,
+            "/bin/app",
+            Profile::All,
+            Backend::Ufw,
+        );
+        assert!(!rule_covers(&a, &b), "distinct Linux paths must not shadow");
+        a.backend = Backend::WindowsDefender;
+        b.backend = Backend::WindowsDefender;
+        a.app = Some("C:\\Bin\\App.exe".into());
+        b.app = Some("c:\\bin\\app.exe".into());
+        assert!(rule_covers(&a, &b), "Windows paths are case-insensitive");
     }
 
     #[test]
