@@ -1202,6 +1202,22 @@ impl Document {
         &self.text[s..e]
     }
 
+    /// Owned texts of lines `first..=last` in one pass.
+    /// `line_range` scans from byte 0, so mapping
+    /// `line_text` over a whole document (sort, reverse,
+    /// dedupe, indent-convert) was quadratic in line count.
+    pub(crate) fn line_span_texts(&self, first: usize, last: usize) -> Vec<String> {
+        if last < first {
+            return Vec::new();
+        }
+        let (s, _) = self.line_range(first);
+        let (_, e) = self.line_range(last);
+        if s > e {
+            return Vec::new();
+        }
+        self.text[s..e].split('\n').map(str::to_string).collect()
+    }
+
     /// 0-based (line, column-in-chars) for a byte offset.
     pub fn line_col(&self, offset: usize) -> (usize, usize) {
         // Clamp to a boundary: a stale/hostile offset must not
@@ -1686,20 +1702,13 @@ impl Document {
         if last <= first {
             return false;
         }
-        let mut lines: Vec<String> = (first..=last)
-            .map(|l| self.line_text(l).to_string())
-            .collect();
-        lines.sort_by(|a, b| {
-            let key = a
-                .to_lowercase()
-                .cmp(&b.to_lowercase())
-                .then_with(|| a.cmp(b));
-            if descending {
-                key.reverse()
-            } else {
-                key
-            }
-        });
+        let mut lines: Vec<String> = self.line_span_texts(first, last);
+        // Cache lowercase keys once: recomputing them inside
+        // the comparator allocated two Strings per comparison.
+        lines.sort_by_cached_key(|a| (a.to_lowercase(), a.clone()));
+        if descending {
+            lines.reverse();
+        }
         self.replace_lines(first, last, lines)
     }
 

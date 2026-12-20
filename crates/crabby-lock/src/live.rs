@@ -287,7 +287,10 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
     let login_range = (1000..=59999).contains(&uid);
     let mut found: Option<&str> = None;
     for line in content.lines() {
-        if line.len() > 4096 || line.chars().count() > 4096 {
+        // Same row eligibility as parse_passwd_users (char cap
+        // only): an extra byte cap here hid a multibyte-padded
+        // alias row, making UID ambiguity order-dependent.
+        if line.chars().count() > 4096 {
             continue;
         }
         let f: Vec<&str> = line.split(':').collect();
@@ -445,12 +448,17 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
         if kind != "Battery" {
             continue;
         }
-        if read_bounded(&dir.join("scope"), 4096)
+        let scope = read_bounded(&dir.join("scope"), 4096)
             .map(|v| v.trim().to_string())
-            .is_ok_and(|scope| scope == "Device")
-        {
+            .unwrap_or_default();
+        if scope == "Device" {
             continue;
         }
+        // Explicit system scope outranks missing/unreadable scope:
+        // treating absent scope as system let a lexicographically
+        // first full peripheral-looking battery shadow the real
+        // discharging system battery.
+        let explicit_system = scope == "System";
         if read_sys_i64(&dir, "present") == Some(0) {
             continue;
         }
@@ -475,8 +483,24 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
             state,
             minutes_remaining: minutes,
         };
-        let score = (capacity.is_some() as u8) * 2 + (state != BatteryState::Unknown) as u8;
-        if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
+        let score = (explicit_system as u8) * 4
+            + (capacity.is_some() as u8) * 2
+            + (state != BatteryState::Unknown) as u8;
+        // Equal-score conflict: keep the lower credible percent
+        // rather than whichever directory sorted first, so a
+        // full battery cannot hide a nearly-empty twin.
+        let replace = match &best {
+            None => true,
+            Some((b, prev, _)) => {
+                score > *b
+                    || (score == *b
+                        && matches!(
+                            (status.percent, prev.percent),
+                            (Some(new), Some(old)) if new < old
+                        ))
+            }
+        };
+        if replace {
             best = Some((score, status, format!("/sys/class/power_supply/{name}")));
         }
     }
@@ -824,9 +848,29 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
     // set/index, not Vec scans: rows are pub-input content,
     // so per-row linear search made parsing O(rows^2).
     let mut seen_ids: HashSet<u64> = HashSet::new();
-    let mut read_ids: HashSet<u64> = HashSet::new();
     let mut out_index: HashMap<u64, usize> = HashMap::new();
-    for line in lines.take(4096) {
+    // Pre-scan every line (content is byte-bounded) for read-row
+    // id claims: a read twin past the display cap, future-dated,
+    // or with malformed urgency must still suppress its unread
+    // twin. Conflicting read/unread evidence fails closed.
+    let all_lines: Vec<&str> = lines.collect();
+    let mut read_ids: HashSet<u64> = HashSet::new();
+    for line in &all_lines {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() == 11 && f[3] == "1" {
+            let v = f[0];
+            if !v.is_empty()
+                && v.len() <= 19
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && !(v.len() > 1 && v.starts_with('0'))
+            {
+                if let Ok(id) = v.parse::<u64>() {
+                    read_ids.insert(id);
+                }
+            }
+        }
+    }
+    for line in all_lines.into_iter().take(4096) {
         if line.is_empty() || line.len() > 16384 {
             continue;
         }
@@ -865,12 +909,14 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
         // A read row claims its id before field validation: an
         // unread twin must not resurrect it on the lock screen.
         // Unread duplicates are resolved below (newest wins).
-        if f[3] == "1" {
+        if f[3] == "1" || read_ids.contains(&id) {
             seen_ids.insert(id);
-            // Also suppress an unread twin already collected:
-            // rows are filtered against `read_ids` at the end,
-            // so indices in `out_index` stay valid meanwhile.
-            read_ids.insert(id);
+            // A read row after its unread twin removes it: order
+            // must not resurrect read content on the lock screen.
+            if let Some(slot) = out_index.remove(&id) {
+                out.remove(slot);
+                out_index = out.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+            }
             continue; // already read: not waiting on the lock screen
         }
         // Every field must unescape cleanly — including
@@ -2603,5 +2649,60 @@ mod proof5_tests {
         let notes = parse_notifications_at(&text, now);
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(notes[0].id, 8);
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_read_twin_after_unread_suppresses_it() {
+        let text = "crabby-shell-notifications 1\n1\t100\t1\t0\t0\tMail\tSecret\t123456\t\t\t\n1\t100\t1\t1\t0\tMail\tSecret\t123456\t\t\t\n2\t100\t1\t0\t0\tMail\tHi\tthere\t\t\t\n";
+        let out = parse_notifications_at(text, 1000);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].id, 2);
+    }
+
+    #[test]
+    fn proof29_passwd_padded_alias_ambiguity_order_independent() {
+        let gecos = "é".repeat(2100);
+        let alice = "alice:x:1000:1000:Alice:/home/alice:/bin/bash";
+        let bob = format!("bob:x:1000:1000:{gecos}:/home/bob:/bin/bash");
+        for text in [format!("{alice}\n{bob}\n"), format!("{bob}\n{alice}\n")] {
+            assert_eq!(
+                username_for_uid(&text, 1000),
+                None,
+                "two login names for one uid must fail closed in either order"
+            );
+        }
+        assert_eq!(
+            username_for_uid(&format!("{alice}\n"), 1000).as_deref(),
+            Some("alice")
+        );
+    }
+
+    #[test]
+    fn proof29_battery_explicit_system_scope_outranks_missing_scope() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-proof29-battery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (name, scope, capacity, status) in [
+            ("AAA_Battery", None, "100", "Full"),
+            ("BAT1", Some("System"), "5", "Discharging"),
+        ] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("type"), "Battery").unwrap();
+            if let Some(scope) = scope {
+                std::fs::write(dir.join("scope"), scope).unwrap();
+            }
+            std::fs::write(dir.join("capacity"), capacity).unwrap();
+            std::fs::write(dir.join("status"), status).unwrap();
+        }
+        let (status, _label) = read_battery_from(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(status.percent, Some(5), "{status:?}");
+        assert!(status.is_low(), "{status:?}");
     }
 }

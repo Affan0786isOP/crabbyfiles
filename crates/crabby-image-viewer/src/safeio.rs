@@ -146,6 +146,11 @@ pub fn home_config_path(file: &str) -> Option<PathBuf> {
 
 fn home_config_path_from(home: Option<std::ffi::OsString>, file: &str) -> Option<PathBuf> {
     let home = home.filter(|h| !h.is_empty())?;
+    // Relative HOME scatters config under the launch CWD,
+    // the same failure empty HOME was refused for.
+    if !Path::new(&home).is_absolute() {
+        return None;
+    }
     // `file` must be a bare file name: a separator or `..`
     // would escape the config directory entirely.
     if file.is_empty() || file.contains('/') || file.contains('\\') || file == "." || file == ".." {

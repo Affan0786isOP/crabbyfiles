@@ -54,7 +54,10 @@ pub(crate) fn is_format_spoof(c: char) -> bool {
                 | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
                 | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{fffc}'
                 | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'
-                | '\u{17b4}' | '\u{17b5}'
+                | '\u{17b4}' | '\u{17b5}' | '\u{2028}' | '\u{2029}'
+                | '\u{206a}'..='\u{206f}' | '\u{2800}'
+                | '\u{180b}'..='\u{180d}' | '\u{180f}'
+                | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
         )
 }
 
@@ -69,7 +72,7 @@ pub fn sanitize_media_text(text: &str, max_chars: usize) -> String {
         .chars()
         .take(max_chars.saturating_mul(4).saturating_add(64))
     {
-        if is_format_spoof(c) && !c.is_control() && !c.is_whitespace() {
+        if is_format_spoof(c) && !c.is_control() {
             // Invisible format payload is stripped, not turned
             // into a word break: "So\u{200b}ng" is "Song".
             continue;
@@ -2006,6 +2009,27 @@ mod proof2_tests {
         assert!(MediaCommand::SeekBy(30.0).allowed_on(&s));
         assert!(!MediaCommand::SeekBy(120.0).allowed_on(&s));
         assert!(!MediaCommand::SeekBy(-30.0).allowed_on(&s));
+    }
+
+    #[test]
+    fn proof75_media_format_spoof_extended_set() {
+        for c in [
+            '\u{2028}',
+            '\u{2029}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{2800}',
+            '\u{180b}',
+            '\u{180f}',
+            '\u{1bca0}',
+            '\u{1d173}',
+        ] {
+            assert_eq!(
+                sanitize_media_text(&format!("So{c}ng"), 200),
+                "Song",
+                "{c:?}"
+            );
+        }
     }
 
     #[test]

@@ -629,7 +629,11 @@ pub fn parse_cli_spec(spec: &str) -> Result<WaylandControlRequest, String> {
         if app.is_empty()
             || app.len() > 256
             || app.contains(':')
-            || app.chars().any(char::is_control)
+            || app.chars().any(|c| {
+                c.is_control()
+                    || c.is_whitespace()
+                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{061c}' | '\u{feff}')
+            })
         {
             return Err(err());
         }
@@ -683,15 +687,29 @@ pub enum WorkspaceSelector {
 
 impl WorkspaceSelector {
     pub fn parse(spec: &str) -> Result<WorkspaceSelector, String> {
-        let spec = spec.trim();
-        if spec.is_empty() || spec.len() > 256 || spec.chars().any(char::is_control) {
-            let shown: String = spec.chars().take(80).collect();
-            return Err(format!(
-                "bad workspace selector {shown:?} (index or name/id)"
-            ));
+        // No silent trim: " work" is not the workspace "work",
+        // and signed/leading-zero numbers are not indices (nor
+        // names that could shadow one).
+        let bad = |s: &str| {
+            let shown: String = s.chars().take(80).collect();
+            format!("bad workspace selector {shown:?} (index or name/id)")
+        };
+        if spec.is_empty()
+            || spec.len() > 256
+            || spec.trim() != spec
+            || spec.chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{061c}' | '\u{feff}')
+            })
+        {
+            return Err(bad(spec));
         }
-        if let Ok(index) = spec.parse::<usize>() {
+        if spec.bytes().all(|b| b.is_ascii_digit()) {
+            let index: usize = spec.parse().map_err(|_| bad(spec))?;
             return Ok(WorkspaceSelector::Index(index));
+        }
+        if spec.starts_with('+') || spec.starts_with('-') {
+            return Err(bad(spec));
         }
         Ok(WorkspaceSelector::Name(spec.to_string()))
     }
@@ -2351,8 +2369,9 @@ impl WaylandWm {
             if remaining.is_zero() {
                 return Ok(None);
             }
+            // >=1ms: zero timeval is EINVAL on macOS.
             self.stream
-                .set_read_timeout(Some(remaining))
+                .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
                 .map_err(|e| format!("cannot set Wayland socket timeouts: {e}"))?;
             let mut chunk = [0u8; 8192];
             match self.stream.read(&mut chunk) {
@@ -2921,8 +2940,7 @@ mod tests {
         use std::path::PathBuf;
 
         fn temp_socket(tag: &str) -> (PathBuf, UnixListener) {
-            let dir = std::env::temp_dir()
-                .join(format!("crabby-wm-wayland-{tag}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("cb-wmt-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let socket = dir.join("wayland-0");
@@ -3601,5 +3619,23 @@ mod proof2_tests {
             },
         );
         assert_eq!(wm.workspaces.len(), before);
+    }
+    #[test]
+    fn proof62_selectors_canonical_and_format_free() {
+        for bad in [
+            "activate:+1",
+            "activate:app:org\u{202e}.x",
+            "activate:app:org x",
+            "fullscreen:0:output:+1",
+        ] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad:?}");
+        }
+        assert!(WorkspaceSelector::parse("+1").is_err());
+        assert!(WorkspaceSelector::parse(" work").is_err());
+        assert!(WorkspaceSelector::parse("wo\u{202e}rk").is_err());
+        assert_eq!(
+            WorkspaceSelector::parse("0").unwrap(),
+            WorkspaceSelector::Index(0)
+        );
     }
 }

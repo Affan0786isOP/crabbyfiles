@@ -532,9 +532,8 @@ impl JobDepsBook {
                 name: unesc(parts[0])?,
                 depends_on,
                 group: unesc(parts[2])?,
-                est_minutes: parts[3]
-                    .parse()
-                    .map_err(|_| "job deps record has a bad minute estimate".to_string())?,
+                est_minutes: crate::parse_canonical(parts[3])
+                    .ok_or_else(|| "job deps record has a bad minute estimate".to_string())?,
                 enabled: match parts[4] {
                     "yes" => true,
                     "no" => false,
@@ -555,27 +554,30 @@ fn esc(text: &str) -> String {
 }
 
 fn unesc(text: &str) -> Result<String, String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err("bad escape at end of job deps file".into());
-            }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| "bad escape in job deps file".to_string())?;
-            out.push(
-                u8::from_str_radix(hex, 16)
-                    .map_err(|_| format!("bad escape %{hex} in job deps file"))?,
-            );
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%2C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of job_deps file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%2C" => ',',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => return Err(format!("non-canonical escape {code:?} in job_deps file")),
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(out).map_err(|_| "job deps file is not UTF-8".to_string())
+    out.push_str(rest);
+    Ok(out)
 }
 
 pub fn job_deps_path(dir: &Path) -> PathBuf {
@@ -595,7 +597,8 @@ pub fn load_job_deps(dir: &Path) -> Result<Option<JobDepsBook>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_JOB_DEPS_BYTES as u64 + 1)
         .read_to_end(&mut buf)

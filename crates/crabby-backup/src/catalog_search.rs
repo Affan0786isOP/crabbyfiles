@@ -43,15 +43,28 @@ fn valid_text(t: &str, w: &str, m: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(t: &str, w: &str) -> Result<u64, String> {
-    t.trim()
-        .parse()
-        .map_err(|_| format!("{w} wants a number, got {t:?}"))
+    crate::parse_canonical_u64(t.trim()).ok_or_else(|| format!("{w} wants a number, got {t:?}"))
 }
 #[allow(dead_code)]
 fn inum(t: &str, w: &str) -> Result<i64, String> {
-    t.trim()
-        .parse()
-        .map_err(|_| format!("{w} wants a whole number, got {t:?}"))
+    let t = t.trim();
+    let digits = t.strip_prefix('-').unwrap_or(t);
+    if digits == "0" && t.starts_with('-') {
+        return Err(format!("{w} wants a whole number, got {t:?}"));
+    }
+    crate::parse_canonical_u64(digits)
+        .and_then(|v| {
+            if t.starts_with('-') {
+                i64::try_from(v).ok().map(|v| -v).or(if v == 1 << 63 {
+                    Some(i64::MIN)
+                } else {
+                    None
+                })
+            } else {
+                i64::try_from(v).ok()
+            }
+        })
+        .ok_or_else(|| format!("{w} wants a whole number, got {t:?}"))
 }
 fn esc(t: &str) -> String {
     t.replace('%', "%25")
@@ -60,28 +73,33 @@ fn esc(t: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(t: &str) -> Result<String, String> {
-    let b = t.as_bytes();
-    let mut o = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            if i + 2 >= b.len() {
-                return Err("bad escape".into());
+    // Strict inverse of esc(): only the canonical codes it
+    // emits (%25/%7C/%0A/%0D) decode. Any other %XX (e.g. %2F for a
+    // path separator, %00, lowercase spellings) is a forged
+    // second spelling of a stored identity/path, refused
+    // rather than silently rewritten.
+    let mut out = String::with_capacity(t.len());
+    let mut rest = t;
+    while let Some(idx) = rest.find('%') {
+        out.push_str(&rest[..idx]);
+        let code = rest[idx..]
+            .get(..3)
+            .ok_or_else(|| "bad escape at end of catalog_search file".to_string())?;
+        out.push(match code {
+            "%25" => '%',
+            "%7C" => '|',
+            "%0A" => '\n',
+            "%0D" => '\r',
+            _ => {
+                return Err(format!(
+                    "non-canonical escape {code:?} in catalog_search file"
+                ))
             }
-            o.push(
-                u8::from_str_radix(
-                    std::str::from_utf8(&b[i + 1..i + 3]).map_err(|_| "bad escape".to_string())?,
-                    16,
-                )
-                .map_err(|_| "bad escape".to_string())?,
-            );
-            i += 3
-        } else {
-            o.push(b[i]);
-            i += 1
-        }
+        });
+        rest = &rest[idx + 3..];
     }
-    String::from_utf8(o).map_err(|_| "not UTF-8".into())
+    out.push_str(rest);
+    Ok(out)
 }
 fn one_of(v: &str, a: &[&str], w: &str) -> Result<(), String> {
     if a.contains(&v) {
@@ -393,7 +411,7 @@ pub fn load(dir: &Path) -> Result<Option<CatalogSearchBook>, String> {
             p.display()
         ));
     }
-    let f = fs::File::open(&p).map_err(|e| e.to_string())?;
+    let f = crate::open_regular_no_follow(&p).map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
     f.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut buf)

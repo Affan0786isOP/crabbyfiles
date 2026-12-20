@@ -111,6 +111,11 @@ fn is_valid_session_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        && id
+            .chars()
+            .last()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
 }
 
 /// Human uid range, matching the usual `UID_MIN`/`UID_MAX`
@@ -155,6 +160,15 @@ fn is_login_shell(shell: &str) -> bool {
         ) {
             return false;
         }
+        // Every component is program-path shaped: shell
+        // metacharacters/invisibles in a directory component
+        // (`/bin/evil;rm/bash`) are not a login shell path.
+        if !component
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        {
+            return false;
+        }
         base = component;
     }
     // The basename must look like a program name: "..." and
@@ -163,6 +177,11 @@ fn is_login_shell(shell: &str) -> bool {
         .next()
         .map(|c| c.is_ascii_alphanumeric())
         .unwrap_or(false)
+        && base
+            .chars()
+            .last()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
         && base
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
@@ -182,13 +201,20 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
     let mut users = Vec::new();
     let mut seen_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut seen_uids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
-    for line in content.lines() {
+    // split, not lines(): lines() strips a trailing \r, which
+    // would launder a CRLF row into passwd shape. No early cap
+    // break: the cap is applied after sorting so filler rows
+    // cannot push a legitimate user out; input bytes bound
+    // the work.
+    for line in content.split('\n') {
         // No trimming: passwd fields are exact, and a
         // whitespace-padded name/uid/gid/shell is a different
-        // (unresolvable) identity, not this user. The cap is
-        // applied after sorting so filler rows cannot push a
-        // legitimate user out; input bytes bound the work.
-        if line.is_empty() || line.starts_with('#') || line.chars().count() > MAX_LINE_CHARS {
+        // (unresolvable) identity, not this user.
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.contains('\r')
+            || line.chars().count() > MAX_LINE_CHARS
+        {
             continue;
         }
         let f: Vec<&str> = line.split(':').collect();
@@ -201,6 +227,18 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         // forms would let a second spelling of an identity
         // (or a duplicate uid) into the greeter list.
         let username = f[0];
+        // Locked (`!`/`!$6$...`) and passwordless (empty) rows
+        // are not sign-in targets a greeter may offer as ready;
+        // control/format/space in the field is not passwd shape.
+        if f[1].is_empty()
+            || f[1].starts_with('!')
+            || f[1].starts_with('*')
+            || f[1]
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crabby_auth::is_format_spoof(c))
+        {
+            continue;
+        }
         // Canonical uid AND gid decimal spellings, mirroring
         // lock: sign/leading-zero/whitespace forms are not
         // the identity other passwd readers resolve.
@@ -217,6 +255,28 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         let (Some(uid), Some(_gid)) = (canonical_id(f[2]), canonical_id(f[3])) else {
             continue;
         };
+        // Gid gets the same canonical treatment as uid, and
+        // home must be a clean absolute path even though it is
+        // not retained: a relative/empty home is not a login
+        // account shape a greeter should offer.
+        if f[3].is_empty()
+            || !f[3].bytes().all(|b| b.is_ascii_digit())
+            || (f[3].len() > 1 && f[3].starts_with('0'))
+            || f[3].parse::<u32>().is_err()
+            || !f[5].starts_with('/')
+            || f[5].len() > 256
+            || f[5]
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crabby_auth::is_format_spoof(c))
+            // Clean components only: `//`, trailing slash and
+            // `.`/`..` detours are not a home directory shape.
+            || f[5]
+                .split('/')
+                .skip(1)
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            continue;
+        }
         let shell = f[6];
         if !is_valid_username(username)
             || !(UID_MIN..UID_MAX).contains(&uid)
@@ -283,7 +343,9 @@ pub fn parse_desktop_session(
     if !is_valid_session_id(id)
         || content.len() as u64 > MAX_DESKTOP_BYTES
         || source.len() > 1024
-        || source.chars().any(|c| c.is_control())
+        || source
+            .chars()
+            .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
     {
         return None;
     }
@@ -814,6 +876,25 @@ leadzero:x:01003:1003:Lead:/home/lead:/bin/bash
 }
 
 #[cfg(test)]
+mod proof37_tests {
+    use super::*;
+    #[test]
+    fn proof37_passwd_gid_home_and_no_trim() {
+        let content = "\
+good:x:1000:1000:Good:/home/good:/bin/bash
+badgid:x:1001:banana:Bad:/home/bad:/bin/bash
+leadgid:x:1002:01002:Lead:/home/lead:/bin/bash
+relhome:x:1003:1003:Rel:relative/home:/bin/bash
+emptyhome:x:1004:1004:Empty::/bin/bash
+ leadspace:x:1005:1005:Lead:/home/lead:/bin/bash
+trailspace:x:1006:1006:Trail:/home/trail:/bin/bash \n";
+        let users = parse_passwd(content);
+        let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
+        assert_eq!(names, ["good"]);
+    }
+}
+
+#[cfg(test)]
 mod proof3_tests {
     use super::*;
     #[test]
@@ -970,5 +1051,69 @@ mod proof5_tests {
             discover_sessions_in(&[(hi, SessionKind::Wayland), (lo, SessionKind::Wayland)]);
         assert!(sessions.is_empty(), "padded Hidden must mask: {sessions:?}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_passwd_and_desktop_strict() {
+        let content = "\
+good:x:1000:1000:Good:/home/good:/bin/bash
+locked:!:1001:1001:Locked:/home/locked:/bin/bash
+lockedhash:!$6$abc:1002:1002:LH:/home/lh:/bin/bash
+nopass::1003:1003:NP:/home/np:/bin/bash
+dotdot:x:1004:1004:DD:/home/../etc:/bin/bash
+dblslash:x:1005:1005:DS://home/ds:/bin/bash
+trailhome:x:1006:1006:TH:/home/th/:/bin/bash
+metashell:x:1007:1007:MS:/home/ms:/bin/evil;rm/bash
+dotshell2:x:1008:1008:DS2:/home/ds2:/bin/bash.
+crlf:x:1009:1009:CR:/home/cr:/bin/bash\r
+";
+        let users = parse_passwd(content);
+        let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
+        assert_eq!(
+            names,
+            ["good"],
+            "locked/passwordless/traversing/metachar rows refused"
+        );
+        // Session id trailing punctuation and Exec invisible/NBSP tricks.
+        let ok = "[Desktop Entry]\nName=X\nExec=x-session\n";
+        assert!(parse_desktop_session("x.", ok, SessionKind::Wayland, "/x").is_none());
+        assert!(parse_desktop_session("x-", ok, SessionKind::Wayland, "/x").is_none());
+        for exec in ["x\u{2800}--flag", "x\u{a0}--flag", "x\u{2061}"] {
+            let text = format!("[Desktop Entry]\nName=X\nExec={exec}\n");
+            assert!(
+                parse_desktop_session("x", &text, SessionKind::Wayland, "/x").is_none(),
+                "Exec {exec:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_locked_star_and_source_spoof() {
+        let content = "\
+good:x:1000:1000:Good:/home/good:/bin/bash
+star:*:1001:1001:Star:/home/star:/bin/bash
+starlk:*LK*:1002:1002:SL:/home/sl:/bin/bash
+";
+        let users = parse_passwd(content);
+        assert_eq!(
+            users
+                .iter()
+                .map(|u| u.username.as_str())
+                .collect::<Vec<_>>(),
+            ["good"]
+        );
+        let ok = "[Desktop Entry]\nName=X\nExec=x-session\n";
+        assert!(
+            parse_desktop_session("x", ok, SessionKind::Wayland, "/x/\u{202e}evil.desktop")
+                .is_none()
+        );
     }
 }

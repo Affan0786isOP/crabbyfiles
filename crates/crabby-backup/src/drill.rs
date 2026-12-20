@@ -1111,7 +1111,7 @@ impl DrillRecord {
             if s == "-" {
                 Some(None)
             } else {
-                s.parse().ok().map(Some)
+                crate::parse_canonical_u64(s).map(Some)
             }
         }
         let p: Vec<&str> = line.split('\t').collect();
@@ -1125,16 +1125,16 @@ impl DrillRecord {
             _ => return None,
         };
         let record = Self {
-            finished_unix: p[1].parse().ok()?,
+            finished_unix: crate::parse_canonical_u64(p[1])?,
             point_id: p[2].to_string(),
             verdict,
-            expected_files: p[4].parse().ok()?,
+            expected_files: crate::parse_canonical_u64(p[4])?,
             restored_files: opt(p[5])?,
-            expected_bytes: p[6].parse().ok()?,
+            expected_bytes: crate::parse_canonical_u64(p[6])?,
             restored_bytes: opt(p[7])?,
             checksum_mismatches: opt(p[8])?,
-            sample_checked: p[9].parse().ok()?,
-            sample_failed: p[10].parse().ok()?,
+            sample_checked: crate::parse_canonical_u64(p[9])?,
+            sample_failed: crate::parse_canonical_u64(p[10])?,
             duration_secs: opt(p[11])?,
         };
         // A line claiming a pass its own measurements refute
@@ -1234,7 +1234,7 @@ pub fn load_drill_history(job_dir: &std::path::Path) -> Vec<DrillRecord> {
     {
         return Vec::new();
     }
-    let Ok(mut file) = std::fs::File::open(&path) else {
+    let Ok(mut file) = crate::open_regular_no_follow(&path) else {
         return Vec::new();
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -1339,6 +1339,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn proof79_drill_record_canonical_numbers() {
+        let good = "drill1\t10\tp1\tpassed\t2\t2\t3\t3\t0\t1\t0\t5";
+        assert!(DrillRecord::from_line(good).is_some());
+        for bad in [
+            good.replace("\t10\t", "\t010\t"),
+            good.replace("\t2\t2\t", "\t02\t2\t"),
+            good.replace("\t0\t1\t0\t5", "\t00\t1\t0\t5"),
+            good.replace("\t5", "\t+5"),
+        ] {
+            assert!(DrillRecord::from_line(&bad).is_none(), "{bad:?}");
+        }
+    }
     #[test]
     fn never_drilled_is_run_now_and_selects_never_drilled_oldest() {
         let mut recent = point("recent", 1);

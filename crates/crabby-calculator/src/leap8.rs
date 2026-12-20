@@ -148,14 +148,25 @@ pub fn black_scholes(
         } else {
             0.0
         };
-        return Some(OptionQuote {
+        // Same finite invariant as the vol > 0 branch:
+        // strike * disc can overflow (put price = inf,
+        // rho = -inf) although every input is finite.
+        let quote = OptionQuote {
             price: forward_intrinsic,
             delta,
             gamma: 0.0,
             vega: 0.0,
             theta: 0.0,
             rho,
-        });
+        };
+        if [quote.price, quote.delta, quote.rho]
+            .iter()
+            .all(|v| fin(*v))
+            && quote.price >= 0.0
+        {
+            return Some(quote);
+        }
+        return None;
     }
     let sqrt_t = years.sqrt();
     let d1 = ((spot / strike).ln() + (rate + 0.5 * vol * vol) * years) / (vol * sqrt_t);
@@ -755,7 +766,9 @@ impl Point {
         self.x * o.x + self.y * o.y
     }
     pub fn distance(self, o: Self) -> f64 {
-        self.sub(o).dot(self.sub(o)).sqrt()
+        // hypot: sqrt(dx*dx + dy*dy) overflowed for
+        // dx = dy = 1e308 although the distance is finite.
+        (self.x - o.x).hypot(self.y - o.y)
     }
 }
 
@@ -823,10 +836,14 @@ pub fn polygon_area_abs(polygon: &[Point]) -> Option<f64> {
     if !points_ok(polygon) || polygon.len() < 3 {
         return None;
     }
+    // Translate to the first vertex first: shoelace terms
+    // cancel catastrophically for a small polygon far from
+    // the origin (a 2x2 square at 1e16 reported area 0).
+    let origin = polygon[0];
     let mut sum = 0.0;
     for i in 0..polygon.len() {
-        let a = polygon[i];
-        let b = polygon[(i + 1) % polygon.len()];
+        let a = polygon[i].sub(origin);
+        let b = polygon[(i + 1) % polygon.len()].sub(origin);
         sum += a.x * b.y - b.x * a.y;
         if !fin(sum) {
             return None;
@@ -947,8 +964,11 @@ pub fn closest_pair(points: &[Point]) -> Option<(f64, usize, usize)> {
     for i in 0..points.len() {
         for j in (i + 1)..points.len() {
             let d = points[i].distance(points[j]);
+            // A pair farther apart than f64 range is simply
+            // not the closest pair; it must not refuse the
+            // whole query when a finite pair exists.
             if !fin(d) {
-                return None;
+                continue;
             }
             if best.map_or(true, |(bd, _, _)| d < bd) {
                 best = Some((d, i, j));
@@ -1189,18 +1209,21 @@ pub fn huffman_encode(data: &[u8]) -> Option<HuffmanEncoded> {
     }
     let mut bytes: Vec<u8> = Vec::new();
     let mut bit_len = 0usize;
-    let mut cur: u32 = 0;
+    // u64 accumulator: cur_bits reaches 7 + 32 (deepest code)
+    // before draining, which truncated a u32 accumulator and
+    // silently corrupted the bitstream for deep codes.
+    let mut cur: u64 = 0;
     let mut cur_bits = 0u32;
     for &b in data {
         let (c, len) = lookup[b as usize]?;
-        cur = (cur << len) | c;
+        cur = (cur << len) | u64::from(c);
         cur_bits += u32::from(len);
         bit_len += usize::from(len);
         while cur_bits >= 8 {
             cur_bits -= 8;
             bytes.push((cur >> cur_bits) as u8);
         }
-        cur &= (1u32 << cur_bits) - 1;
+        cur &= (1u64 << cur_bits) - 1;
     }
     if cur_bits > 0 {
         bytes.push((cur << (8 - cur_bits)) as u8);

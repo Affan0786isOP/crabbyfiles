@@ -1893,7 +1893,8 @@ impl DateTime {
     /// UTC+05:30). This is arithmetic on a fixed offset, not a
     /// time-zone database: no DST rules are invented.
     pub fn shifted_by_offset_minutes(self, offset_minutes: i64) -> Option<DateTime> {
-        if offset_minutes.abs() > 24 * 60 {
+        // unsigned_abs: i64::MIN.abs() panics/wraps.
+        if offset_minutes.unsigned_abs() > 24 * 60 {
             return None;
         }
         Some(self.add_seconds(offset_minutes * 60))
@@ -2087,14 +2088,15 @@ pub fn roll_business_day(
 /// weekends and supplied holidays. The start date itself is not
 /// counted, matching `Date::add_business_days` for n != 0.
 pub fn add_business_days_with_holidays(date: Date, n: i64, holidays: &[Date]) -> Option<Date> {
-    if n.abs() > 100_000 || holidays.len() > MAX_APPLIED_VALUES {
+    // unsigned_abs: i64::MIN.abs() panics/wraps.
+    if n.unsigned_abs() > 100_000 || holidays.len() > MAX_APPLIED_VALUES {
         return None;
     }
     if n == 0 {
         return Some(date);
     }
     let dir = n.signum();
-    let mut remaining = n.abs();
+    let mut remaining = n.unsigned_abs() as i64;
     let mut d = date;
     // Bounded: every 7 calendar days contain at least one business
     // day unless the holiday list blocks them all, in which case
@@ -2147,6 +2149,18 @@ pub fn vec3_normalize(a: (f64, f64, f64)) -> Option<(f64, f64, f64)> {
 /// which stays accurate near 0 and pi (unlike acos of the
 /// normalized dot).
 pub fn vec3_angle(a: (f64, f64, f64), b: (f64, f64, f64)) -> Option<f64> {
+    // Scale each vector by its largest component first: the
+    // angle is scale-invariant, but raw cross/dot products
+    // overflow (or underflow to a zero vector) at extreme
+    // magnitudes although the angle is representable.
+    let scale = |v: (f64, f64, f64)| -> Option<(f64, f64, f64)> {
+        let m = v.0.abs().max(v.1.abs()).max(v.2.abs());
+        if m == 0.0 || !m.is_finite() {
+            return None;
+        }
+        Some((v.0 / m, v.1 / m, v.2 / m))
+    };
+    let (a, b) = (scale(a)?, scale(b)?);
     let cross = vec3_cross(a, b)?;
     let cross_norm = vec3_norm(cross)?;
     let dot = vec3_dot(a, b)?;
@@ -2158,14 +2172,33 @@ pub fn vec3_angle(a: (f64, f64, f64), b: (f64, f64, f64)) -> Option<f64> {
 
 /// Scalar projection of `a` onto `b` and the vector projection.
 pub fn vec3_projection(a: (f64, f64, f64), b: (f64, f64, f64)) -> Option<((f64, f64, f64), f64)> {
+    // Work with each vector scaled by its largest component
+    // (a = ma*A, b = mb*B): proj = ma * ((A.B)/(B.B)) * B
+    // and the scalar projection is ma * ((A.B)/|B|). Raw
+    // dot products overflow/underflow at extreme magnitudes
+    // although the projection itself is representable.
+    let ma = a.0.abs().max(a.1.abs()).max(a.2.abs());
+    let mb = b.0.abs().max(b.1.abs()).max(b.2.abs());
+    if !ma.is_finite() || mb == 0.0 || !mb.is_finite() {
+        return None;
+    }
+    if ma == 0.0 {
+        return Some(((0.0, 0.0, 0.0), 0.0));
+    }
+    let a = (a.0 / ma, a.1 / ma, a.2 / ma);
+    let b = (b.0 / mb, b.1 / mb, b.2 / mb);
     let bb = vec3_dot(b, b)?;
     if bb == 0.0 {
         return None;
     }
-    let scale = vec3_dot(a, b)? / bb;
-    let scalar = scale * vec3_norm(b)?;
+    let coeff = vec3_dot(a, b)? / bb;
+    let scalar = ma * coeff * vec3_norm(b)?;
     Some((
-        (fin(scale * b.0)?, fin(scale * b.1)?, fin(scale * b.2)?),
+        (
+            fin(ma * coeff * b.0)?,
+            fin(ma * coeff * b.1)?,
+            fin(ma * coeff * b.2)?,
+        ),
         fin(scalar)?,
     ))
 }
@@ -2188,12 +2221,31 @@ pub fn triangle_area_sss(a: f64, b: f64, c: f64) -> Option<f64> {
 
 /// Triangle angles (radians, opposite sides a, b, c) from SSS.
 pub fn triangle_angles_sss(a: f64, b: f64, c: f64) -> Option<(f64, f64, f64)> {
-    triangle_area_sss(a, b, c)?;
+    if !(positive(a) && positive(b) && positive(c)) {
+        return None;
+    }
+    // Angles are scale-invariant: normalise by the longest
+    // side before squaring. Gating on the Heron area (the
+    // old code) refused equilateral 1e200 (area overflows)
+    // and returned NaN angles for 1e-200 (area underflows,
+    // cos = 0/0).
+    let m = a.max(b).max(c);
+    let (a, b, c) = (a / m, b / m, c / m);
+    let mut sides = [a, b, c];
+    sides.sort_by(|x, y| y.total_cmp(x)); // descending
+    if sides[1] + sides[2] <= sides[0] {
+        return None; // degenerate / impossible
+    }
     let angle = |opp: f64, x: f64, y: f64| {
         let cos = ((x * x + y * y - opp * opp) / (2.0 * x * y)).clamp(-1.0, 1.0);
         cos.acos()
     };
-    Some((angle(a, b, c), angle(b, a, c), angle(c, a, b)))
+    let angles = (angle(a, b, c), angle(b, a, c), angle(c, a, b));
+    if [angles.0, angles.1, angles.2].iter().all(|v| v.is_finite()) {
+        Some(angles)
+    } else {
+        None
+    }
 }
 
 /// Solve a triangle from two sides and the included angle
@@ -2207,12 +2259,15 @@ pub fn triangle_solve_sas(a: f64, b: f64, included_angle: f64) -> Option<(f64, f
     {
         return None;
     }
-    let c = (a * a + b * b - 2.0 * a * b * included_angle.cos()).sqrt();
-    let (_, ang_a, ang_b) = {
-        let angles = triangle_angles_sss(c, a, b)?;
-        angles
-    };
-    Some((fin(c)?, ang_a, ang_b))
+    // Scale by the longer side before squaring: a*a
+    // overflowed for a = b = 1e200 although the third side
+    // (sqrt(2) * 1e200) is representable.
+    let m = a.max(b);
+    let (sa, sb) = (a / m, b / m);
+    let c = m * (sa * sa + sb * sb - 2.0 * sa * sb * included_angle.cos()).sqrt();
+    let c = fin(c)?;
+    let (_, ang_a, ang_b) = triangle_angles_sss(c, a, b)?;
+    Some((c, ang_a, ang_b))
 }
 
 /// Polygon signed area (shoelace; positive = counter-clockwise),
@@ -2228,10 +2283,16 @@ pub fn polygon_area(points: &[(f64, f64)]) -> Option<f64> {
     {
         return None;
     }
+    // Translate to the first vertex before the shoelace sum:
+    // raw products cancel catastrophically for a small
+    // polygon far from the origin (a 2x2 square at
+    // (1e16, 1e16) reported area 0).
+    let (ox, oy) = points[0];
     let mut sum = 0.0;
     for i in 0..points.len() {
-        let (x1, y1) = points[i];
-        let (x2, y2) = points[(i + 1) % points.len()];
+        let (x1, y1) = (points[i].0 - ox, points[i].1 - oy);
+        let next = points[(i + 1) % points.len()];
+        let (x2, y2) = (next.0 - ox, next.1 - oy);
         sum += x1 * y2 - x2 * y1;
         if !sum.is_finite() {
             return None;
@@ -2261,15 +2322,22 @@ pub fn polygon_centroid(points: &[(f64, f64)]) -> Option<(f64, f64)> {
     if area == 0.0 {
         return None;
     }
+    // Same translation as polygon_area, added back at the
+    // end: raw moments cancel far from the origin.
+    let (ox, oy) = points[0];
     let (mut cx, mut cy) = (0.0, 0.0);
     for i in 0..points.len() {
-        let (x1, y1) = points[i];
-        let (x2, y2) = points[(i + 1) % points.len()];
+        let (x1, y1) = (points[i].0 - ox, points[i].1 - oy);
+        let next = points[(i + 1) % points.len()];
+        let (x2, y2) = (next.0 - ox, next.1 - oy);
         let cross = x1 * y2 - x2 * y1;
         cx += (x1 + x2) * cross;
         cy += (y1 + y2) * cross;
+        if !cx.is_finite() || !cy.is_finite() {
+            return None;
+        }
     }
-    Some((fin(cx / (6.0 * area))?, fin(cy / (6.0 * area))?))
+    Some((fin(ox + cx / (6.0 * area))?, fin(oy + cy / (6.0 * area))?))
 }
 
 /// Circle sector area and arc length for radius r, angle theta
@@ -2972,7 +3040,8 @@ pub fn from_roman(text: &str) -> Option<u32> {
 /// "one thousand two hundred thirty-four". No "and" (American
 /// style), hyphenated tens.
 pub fn number_to_words(n: i64) -> Option<String> {
-    if n.abs() >= 1_000_000_000_000_000 {
+    // unsigned_abs: i64::MIN.abs() panics/wraps.
+    if n.unsigned_abs() >= 1_000_000_000_000_000 {
         return None;
     }
     if n == 0 {

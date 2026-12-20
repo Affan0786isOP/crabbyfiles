@@ -4835,7 +4835,12 @@ impl App {
                 return;
             }
         };
-        let destination = job.destination.display().to_string();
+        // Canonical forward-slash form: a Windows destination
+        // recorded verbatim would never prefix-match its own
+        // recorded sources in the plan.
+        let destination =
+            restore_remap_normalise_path(&job.destination.display().to_string(), "destination")
+                .unwrap_or_else(|_| job.destination.display().to_string());
         let plan = RestoreRemapPlan {
             name: format!("{} alternate", job.name),
             snapshot: "latest recorded".into(),
@@ -4848,7 +4853,8 @@ impl App {
                 .sources
                 .iter()
                 .map(|s| RestoreFile {
-                    path: s.display().to_string(),
+                    path: restore_remap_normalise_path(&s.display().to_string(), "source")
+                        .unwrap_or_else(|_| s.display().to_string()),
                     bytes: 0,
                 })
                 .collect(),

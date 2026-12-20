@@ -244,7 +244,7 @@ fn caret_encode(value: &str) -> String {
             '^' => out.push_str("^^"),
             '\n' | '\r' => out.push_str("^n"),
             '"' => out.push_str("^'"),
-            c if c.is_control() => {}
+            c if c.is_control() || is_invisible_format(c) => {}
             c => out.push(c),
         }
     }
@@ -287,17 +287,31 @@ fn parse_prop(line: usize, text: &str) -> Result<Prop, IcsError> {
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(err(line, format!("bad parameter name {key:?}")));
         }
-        // First occurrence wins for a repeated parameter (the
-        // RFC gives parameters no repetition semantics here).
+        // A repeated parameter has no RFC semantics here;
+        // first-wins would silently let a second TZID/VALUE be
+        // ignored while another reader honours it. Refuse.
         if params.iter().any(|(existing, _)| existing == &key) {
-            continue;
+            return Err(err(line, format!("duplicate property parameter {key}")));
         }
         let v = v.trim();
-        let v = v
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-            .unwrap_or(v);
-        params.push((key, caret_decode(v)));
+        if v.is_empty() {
+            return Err(err(line, format!("empty property parameter {key}")));
+        }
+        let v = match v.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+            Some(inner) if !inner.contains('"') => inner,
+            _ if v.contains('"') => {
+                return Err(err(line, format!("bad quoted property parameter {key}")));
+            }
+            _ => v,
+        };
+        let decoded = caret_decode(v);
+        if decoded.chars().any(is_invisible_format) {
+            return Err(err(
+                line,
+                format!("property parameter {key} carries invisible format characters"),
+            ));
+        }
+        params.push((key, decoded));
     }
     Ok(Prop {
         line,
@@ -305,6 +319,31 @@ fn parse_prop(line: usize, text: &str) -> Result<Prop, IcsError> {
         params,
         value: value.to_string(),
     })
+}
+
+/// Invisible / bidi / tag format characters: no legitimate use in
+/// imported display text or identities, and the classic spoofing
+/// toolkit (U+202E reversing a filename, tag chars hiding text).
+/// Extended set parity with the other Crabby parsers.
+fn is_invisible_format(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// Strip invisible-format and control characters (except tab and
+/// newline) from an imported display field.
+fn sanitize_imported_text(value: &str) -> String {
+    value
+        .chars()
+        .filter(|&c| !is_invisible_format(c) && (!c.is_control() || matches!(c, '\t' | '\n')))
+        .collect()
 }
 
 /// RFC 5545 text unescaping.
@@ -366,7 +405,7 @@ pub fn escape_text(s: &str) -> String {
                 out.push_str("\\n");
             }
             '\t' => out.push('\t'),
-            c if c.is_control() => {}
+            c if c.is_control() || is_invisible_format(c) => {}
             c => out.push(c),
         }
     }
@@ -437,7 +476,7 @@ pub fn parse_ics_duration(value: &str) -> Option<i64> {
     let v = value.trim();
     let (sign, v) = match v.strip_prefix('-') {
         Some(rest) => (-1i64, rest),
-        None => (1i64, v.strip_prefix('+').unwrap_or(v)),
+        None => (1i64, v),
     };
     let v = v.strip_prefix('P')?;
     if v.is_empty() {
@@ -530,6 +569,18 @@ pub fn format_ics_duration(seconds: i64) -> String {
     out
 }
 
+/// Canonical RRULE integer: digits only, optional leading `-`
+/// for signed BY lists. A `+` sign is not RFC 5545 grammar and
+/// other readers may refuse what we would silently accept.
+fn parse_rrule_int<T: std::str::FromStr>(item: &str) -> Option<T> {
+    let item = item.trim();
+    let digits = item.strip_prefix('-').unwrap_or(item);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    item.parse().ok()
+}
+
 pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError> {
     let mut freq = None;
     let mut parts: Vec<(String, String)> = Vec::new();
@@ -568,16 +619,13 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
         match k.as_str() {
             "FREQ" => {}
             "INTERVAL" => {
-                r.interval = v
-                    .parse::<u32>()
-                    .ok()
+                r.interval = parse_rrule_int::<u32>(v)
                     .filter(|&i| (1..=10_000).contains(&i))
                     .ok_or_else(|| err(line, format!("bad RRULE INTERVAL {v:?}")))?;
             }
             "COUNT" => {
                 r.count = Some(
-                    v.parse::<u32>()
-                        .ok()
+                    parse_rrule_int::<u32>(v)
                         .filter(|&c| (1..=1_000_000).contains(&c))
                         .ok_or_else(|| err(line, format!("bad RRULE COUNT {v:?}")))?,
                 );
@@ -602,10 +650,7 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
             }
             "BYMONTHDAY" => {
                 for item in v.split(',') {
-                    let day = item
-                        .trim()
-                        .parse::<i8>()
-                        .ok()
+                    let day = parse_rrule_int::<i8>(item)
                         .filter(|&d| (-31..=-1).contains(&d) || (1..=31).contains(&d))
                         .ok_or_else(|| err(line, format!("bad BYMONTHDAY entry {item:?}")))?;
                     r.by_month_day.push(day);
@@ -613,10 +658,7 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
             }
             "BYMONTH" => {
                 for item in v.split(',') {
-                    let month = item
-                        .trim()
-                        .parse::<u8>()
-                        .ok()
+                    let month = parse_rrule_int::<u8>(item)
                         .filter(|&m| (1..=12).contains(&m))
                         .ok_or_else(|| err(line, format!("bad BYMONTH entry {item:?}")))?;
                     r.by_month.push(month);
@@ -624,10 +666,7 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
             }
             "BYWEEKNO" => {
                 for item in v.split(',') {
-                    let week = item
-                        .trim()
-                        .parse::<i8>()
-                        .ok()
+                    let week = parse_rrule_int::<i8>(item)
                         .filter(|&w| (-53..=-1).contains(&w) || (1..=53).contains(&w))
                         .ok_or_else(|| err(line, format!("bad BYWEEKNO entry {item:?}")))?;
                     r.by_week_no.push(week);
@@ -635,10 +674,7 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
             }
             "BYYEARDAY" => {
                 for item in v.split(',') {
-                    let day = item
-                        .trim()
-                        .parse::<i16>()
-                        .ok()
+                    let day = parse_rrule_int::<i16>(item)
                         .filter(|&d| (-366..=-1).contains(&d) || (1..=366).contains(&d))
                         .ok_or_else(|| err(line, format!("bad BYYEARDAY entry {item:?}")))?;
                     r.by_year_day.push(day);
@@ -646,10 +682,7 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
             }
             "BYSETPOS" => {
                 for item in v.split(',') {
-                    let pos = item
-                        .trim()
-                        .parse::<i16>()
-                        .ok()
+                    let pos = parse_rrule_int::<i16>(item)
                         .filter(|&p| (-366..=-1).contains(&p) || (1..=366).contains(&p))
                         .ok_or_else(|| err(line, format!("bad BYSETPOS entry {item:?}")))?;
                     r.by_set_pos.push(pos);
@@ -658,10 +691,7 @@ pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError>
             "BYHOUR" | "BYMINUTE" | "BYSECOND" => {
                 let max: u8 = if k == "BYHOUR" { 23 } else { 59 };
                 for item in v.split(',') {
-                    let n = item
-                        .trim()
-                        .parse::<u8>()
-                        .ok()
+                    let n = parse_rrule_int::<u8>(item)
                         .filter(|&n| n <= max)
                         .ok_or_else(|| err(line, format!("bad {k} entry {item:?}")))?;
                     match k.as_str() {
@@ -892,10 +922,42 @@ fn decode_time_prop(
             format!("bad date-time {:?} in {}", prop.value, prop.name),
         )
     })?;
-    let value_is_date = prop
-        .param("VALUE")
-        .map(|v| v.eq_ignore_ascii_case("DATE"))
-        .unwrap_or(false);
+    // VALUE must agree with the value's shape: VALUE=DATE on a
+    // date-time (or the reverse, or an unknown VALUE) is a
+    // contradictory property, not a hint to guess from.
+    let value_is_date = match prop.param("VALUE") {
+        None => date_only,
+        Some(v) if v.eq_ignore_ascii_case("DATE") => {
+            if !date_only {
+                return Err(err(
+                    prop.line,
+                    format!("{} VALUE=DATE with a date-time value", prop.name),
+                ));
+            }
+            true
+        }
+        Some(v) if v.eq_ignore_ascii_case("DATE-TIME") => {
+            if date_only {
+                return Err(err(
+                    prop.line,
+                    format!("{} VALUE=DATE-TIME with a date value", prop.name),
+                ));
+            }
+            false
+        }
+        Some(v) => {
+            return Err(err(
+                prop.line,
+                format!("{} with unsupported VALUE={v:?}", prop.name),
+            ));
+        }
+    };
+    if is_utc && prop.param("TZID").is_some() {
+        return Err(err(
+            prop.line,
+            format!("{} carries both TZID and a UTC Z value", prop.name),
+        ));
+    }
     let zone = if is_utc {
         TimeZone::utc()
     } else if let Some(tzid) = prop.param("TZID") {
@@ -906,7 +968,7 @@ fn decode_time_prop(
     Ok(DecodedTime {
         wall,
         zone,
-        date_only: date_only || value_is_date,
+        date_only: value_is_date,
     })
 }
 
@@ -1440,6 +1502,36 @@ pub fn parse_ics(
     })
 }
 
+/// A mailto address we are willing to store: exactly one `@`
+/// with non-empty sides and no whitespace, controls, invisible
+/// format, or structural characters. Anything else is not an
+/// address another reader would agree on.
+fn valid_mailto_address(addr: &str) -> bool {
+    let mut parts = addr.split('@');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(local), Some(domain), None) => {
+            !local.is_empty()
+                && !domain.is_empty()
+                && addr.chars().all(|c| {
+                    !c.is_whitespace()
+                        && !c.is_control()
+                        && !is_invisible_format(c)
+                        && !matches!(c, '<' | '>' | ':' | ';' | ',' | '"' | '(' | ')' | '[' | ']')
+                })
+        }
+        _ => false,
+    }
+}
+
+fn strip_mailto(value: &str) -> &str {
+    let value = value.trim();
+    if value.len() >= 7 && value[..7].eq_ignore_ascii_case("mailto:") {
+        value[7..].trim()
+    } else {
+        value
+    }
+}
+
 fn build_event(
     props: &[Prop],
     alarms: &[Vec<Prop>],
@@ -1490,13 +1582,33 @@ fn build_event(
     } else if let Some(dur_prop) = get("DURATION") {
         let secs = parse_ics_duration(&dur_prop.value)
             .ok_or_else(|| err(dur_prop.line, format!("bad DURATION {:?}", dur_prop.value)))?;
-        start.wall.add_seconds(secs)
+        if secs < 0 {
+            warnings.push(format!(
+                "line {}: negative DURATION {:?}; imported as zero duration",
+                dur_prop.line, dur_prop.value
+            ));
+            start.wall
+        } else {
+            start.wall.add_seconds(secs)
+        }
     } else if start.date_only {
         start.wall.add_days(1) // RFC: date DTSTART defaults to 1 day
     } else {
         start.wall // RFC: date-time DTSTART defaults to zero duration
     };
 
+    if let Some(p) = get("UID") {
+        let uid = unescape_text(&p.value);
+        if uid
+            .chars()
+            .any(|c| c.is_control() || is_invisible_format(c))
+        {
+            return Err(err(
+                p.line,
+                "VEVENT UID carries control or invisible format characters",
+            ));
+        }
+    }
     let mut event = Event::new(
         get("UID")
             .map(|p| unescape_text(&p.value))
@@ -1504,7 +1616,8 @@ fn build_event(
             .unwrap_or_else(|| format!("imported-{fallback_uid}@crabby-calendar")),
         calendar_id,
         get("SUMMARY")
-            .map(|p| unescape_text(&p.value))
+            .map(|p| sanitize_imported_text(&unescape_text(&p.value)))
+            .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| "(no title)".into()),
         start.wall,
         end,
@@ -1537,22 +1650,26 @@ fn build_event(
         event.id = format!("{}#{}", event.uid, decoded.wall.epoch_seconds_as_utc());
     }
     if let Some(p) = get("ORGANIZER") {
-        let value = p
-            .value
-            .trim()
-            .trim_start_matches("mailto:")
-            .trim_start_matches("MAILTO:");
-        event.organizer = if value.contains('@') {
+        let value = strip_mailto(&p.value);
+        event.organizer = if valid_mailto_address(value) {
             value.to_string()
+        } else if value.contains('@') {
+            warnings.push(format!(
+                "line {}: ORGANIZER address {:?} is not a valid mailto address; dropped",
+                p.line, value
+            ));
+            p.param("CN")
+                .map(|s| sanitize_imported_text(s))
+                .unwrap_or_default()
         } else {
             p.param("CN")
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| value.to_string())
+                .map(|s| sanitize_imported_text(s))
+                .unwrap_or_else(|| sanitize_imported_text(value))
         };
     }
     for p in props.iter().filter(|p| p.name == "CATEGORIES") {
         for item in split_unescaped_commas(&p.value) {
-            let item = unescape_text(item.trim());
+            let item = sanitize_imported_text(&unescape_text(item.trim()));
             if !item.is_empty() && event.categories.len() < 256 && !event.categories.contains(&item)
             {
                 event.categories.push(item);
@@ -1560,46 +1677,85 @@ fn build_event(
         }
     }
     if let Some(p) = get("URL") {
-        event.url = p.value.trim().to_string();
+        let url = p.value.trim();
+        let scheme_ok = ["https://", "http://", "webcal://", "mailto:"]
+            .iter()
+            .any(|prefix| {
+                url.len() >= prefix.len() && url[..prefix.len()].eq_ignore_ascii_case(prefix)
+            });
+        if scheme_ok
+            && !url
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || is_invisible_format(c))
+        {
+            event.url = url.to_string();
+        } else {
+            warnings.push(format!(
+                "line {}: URL {:?} is not an http/https/webcal/mailto URL without whitespace or format characters; dropped",
+                p.line, url
+            ));
+        }
     }
     if let Some(p) = get("TRANSP") {
-        event.busy = !p.value.trim().eq_ignore_ascii_case("TRANSPARENT");
+        match p.value.trim().to_ascii_uppercase().as_str() {
+            "TRANSPARENT" => event.busy = false,
+            "OPAQUE" => event.busy = true,
+            other => warnings.push(format!(
+                "line {}: unknown TRANSP {other:?}; treated as OPAQUE",
+                p.line
+            )),
+        }
     }
     if let Some(p) = get("SEQUENCE") {
-        match p.value.trim().parse::<u32>() {
-            Ok(n) => event.sequence = n,
-            Err(_) => warnings.push(format!(
+        match parse_rrule_int::<u32>(&p.value) {
+            Some(n) => event.sequence = n,
+            None => warnings.push(format!(
                 "line {}: bad SEQUENCE {:?}; treated as 0",
                 p.line, p.value
             )),
         }
     }
     if let Some(p) = get("DESCRIPTION") {
-        event.description = unescape_text(&p.value);
+        event.description = sanitize_imported_text(&unescape_text(&p.value));
     }
     if let Some(p) = get("LOCATION") {
-        event.location = unescape_text(&p.value);
+        event.location = sanitize_imported_text(&unescape_text(&p.value));
     }
     if let Some(p) = get("STATUS") {
         event.status = match p.value.trim().to_ascii_uppercase().as_str() {
             "TENTATIVE" => EventStatus::Tentative,
             "CANCELLED" => EventStatus::Cancelled,
-            _ => EventStatus::Confirmed,
+            "CONFIRMED" => EventStatus::Confirmed,
+            other => {
+                warnings.push(format!(
+                    "line {}: unknown STATUS {other:?}; treated as CONFIRMED",
+                    p.line
+                ));
+                EventStatus::Confirmed
+            }
         };
     }
     for p in props.iter().filter(|p| p.name == "ATTENDEE") {
-        let addr = p
-            .value
-            .trim()
-            .trim_start_matches("mailto:")
-            .trim_start_matches("MAILTO:")
-            .to_string();
-        // Keep the address when there is one (it is what an
-        // invitation needs); fall back to the display name.
-        let who = if addr.contains('@') {
+        let addr = strip_mailto(&p.value).to_string();
+        // Keep the address when there is a valid one (it is what
+        // an invitation needs); fall back to the display name.
+        // An invalid @-carrying value is dropped with a warning,
+        // never stored as an address another reader would parse
+        // differently.
+        let who = if valid_mailto_address(&addr) {
             addr
+        } else if addr.contains('@') {
+            warnings.push(format!(
+                "line {}: ATTENDEE address {:?} is not a valid mailto address; dropped",
+                p.line, addr
+            ));
+            p.param("CN")
+                .map(|s| sanitize_imported_text(s))
+                .unwrap_or_default()
         } else {
-            p.param("CN").map(|s| s.to_string()).unwrap_or(addr)
+            p.param("CN")
+                .map(|s| sanitize_imported_text(s))
+                .unwrap_or_else(|| sanitize_imported_text(&addr))
         };
         if !who.is_empty() && event.attendees.len() < 5_000 && !event.attendees.contains(&who) {
             event.attendees.push(who.clone());
@@ -1655,14 +1811,46 @@ fn build_event(
             for item in p.value.split(',') {
                 let item = item.trim();
                 if item.is_empty() {
+                    warnings.push(format!("line {}: empty {name} value; skipped", p.line));
                     continue;
                 }
-                // RDATE can carry PERIOD values (start/end); take start.
-                let item = item.split('/').next().unwrap_or(item);
+                // RDATE can carry PERIOD values (start/end or
+                // start/duration); validate the whole period
+                // instead of silently taking the start.
+                let item = match item.split_once('/') {
+                    Some((period_start, period_rest)) => {
+                        let start_ok = parse_ics_datetime(period_start).is_some();
+                        let rest_ok = if period_rest.starts_with(['P', '-', '+']) {
+                            parse_ics_duration(period_rest).is_some_and(|secs| secs > 0)
+                        } else {
+                            match (
+                                parse_ics_datetime(period_start),
+                                parse_ics_datetime(period_rest),
+                            ) {
+                                (Some((start_dt, _, _)), Some((end_dt, _, _))) => end_dt > start_dt,
+                                _ => false,
+                            }
+                        };
+                        if name != "RDATE" || !start_ok || !rest_ok {
+                            warnings.push(format!(
+                                "line {}: malformed {name} period {item:?}; skipped",
+                                p.line
+                            ));
+                            continue;
+                        }
+                        period_start
+                    }
+                    None => item,
+                };
                 let single = Prop {
                     line: p.line,
                     name: p.name.clone(),
-                    params: p.params.clone(),
+                    params: p
+                        .params
+                        .iter()
+                        .filter(|(k, v)| !(k == "VALUE" && v.eq_ignore_ascii_case("PERIOD")))
+                        .cloned()
+                        .collect(),
                     value: item.to_string(),
                 };
                 let decoded = decode_time_prop(&single, definitions, warnings)?;
@@ -1684,11 +1872,24 @@ fn build_event(
         }
     }
     for alarm in alarms {
-        let action = alarm
-            .iter()
-            .find(|p| p.name == "ACTION")
-            .map(|p| ReminderAction::from_ics_name(&p.value))
-            .unwrap_or(ReminderAction::Display);
+        let action = match alarm.iter().find(|p| p.name == "ACTION") {
+            Some(p)
+                if matches!(
+                    p.value.trim().to_ascii_uppercase().as_str(),
+                    "DISPLAY" | "EMAIL" | "AUDIO"
+                ) =>
+            {
+                ReminderAction::from_ics_name(&p.value)
+            }
+            Some(p) => {
+                warnings.push(format!(
+                    "line {}: unknown VALARM ACTION {:?}; reminder skipped",
+                    p.line, p.value
+                ));
+                continue;
+            }
+            None => ReminderAction::Display,
+        };
         if let Some(trigger) = alarm.iter().find(|p| p.name == "TRIGGER") {
             if let Some(trigger) = parse_trigger(trigger, &event, definitions, warnings) {
                 // REPEAT/DURATION only mean anything on an alarm
@@ -1836,10 +2037,18 @@ fn parse_trigger(
             // TRIGGER:-PT15M = 15 min before start. A trigger
             // relative to END is converted to start-relative
             // using this event's duration.
-            let related_end = trigger
-                .param("RELATED")
-                .map(|v| v.eq_ignore_ascii_case("END"))
-                .unwrap_or(false);
+            let related_end = match trigger.param("RELATED") {
+                None => false,
+                Some(v) if v.eq_ignore_ascii_case("START") => false,
+                Some(v) if v.eq_ignore_ascii_case("END") => true,
+                Some(v) => {
+                    warnings.push(format!(
+                        "line {}: unknown TRIGGER RELATED={v:?}; reminder skipped",
+                        trigger.line
+                    ));
+                    return None;
+                }
+            };
             let minutes_before = if related_end {
                 // Fire time = end + secs = start + duration + secs,
                 // so minutes_before = -(duration + secs) / 60.
@@ -3988,6 +4197,162 @@ END:VCALENDAR\r\n";
         assert_eq!(
             parse_rrule("FREQ=SECONDLY;BYSECOND=0,30", 0).unwrap().freq,
             crate::model::Frequency::Secondly
+        );
+    }
+
+    #[test]
+    fn proof83_hostile_params_status_uri_and_identity() {
+        let doc = |extra: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20261215T090000Z\r\n{extra}END:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        // Duplicate / empty / stray-quote parameters are ambiguous, not first-wins.
+        assert!(parse_ics(
+            &doc("DTEND;TZID=UTC;TZID=Europe/Paris:20261215T100000\r\n"),
+            "c",
+            "C",
+            "#000"
+        )
+        .is_err());
+        assert!(parse_ics(&doc("DTEND;TZID=:20261215T100000\r\n"), "c", "C", "#000").is_err());
+        assert!(parse_ics(
+            &doc("ATTENDEE;CN=a\"b:mailto:a@example.com\r\n"),
+            "c",
+            "C",
+            "#000"
+        )
+        .is_err());
+        // Unknown STATUS/TRANSP and non-canonical SEQUENCE warn, never silently coerce.
+        let imp = parse_ics(
+            &doc("STATUS:BOGUS\r\nTRANSP:BOGUS\r\nSEQUENCE:+3\r\n"),
+            "c",
+            "C",
+            "#000",
+        )
+        .unwrap();
+        assert_eq!(imp.events[0].sequence, 0);
+        for needle in ["STATUS", "TRANSP", "SEQUENCE"] {
+            assert!(
+                imp.warnings.iter().any(|w| w.contains(needle)),
+                "{needle}: {:?}",
+                imp.warnings
+            );
+        }
+        // Hostile URI / organizer / attendee values are not kept raw.
+        let imp = parse_ics(
+            &doc("URL:javascript:alert(1)\r\nORGANIZER:mailto:a b@example.com\r\nATTENDEE:mailto:x\u{202e}y@example.com\r\n"),
+            "c", "C", "#000",
+        ).unwrap();
+        assert!(imp.events[0].url.is_empty(), "{:?}", imp.events[0].url);
+        assert!(
+            !imp.events[0].organizer.contains([' ', '\u{202e}']),
+            "{:?}",
+            imp.events[0].organizer
+        );
+        assert!(
+            imp.events[0]
+                .attendees
+                .iter()
+                .all(|a| !a.contains('\u{202e}')),
+            "{:?}",
+            imp.events[0].attendees
+        );
+        assert!(
+            imp.warnings.iter().any(|w| w.contains("URL")),
+            "{:?}",
+            imp.warnings
+        );
+        // Display-spoof format chars never survive title/UID/export text.
+        let imp = parse_ics(
+            &doc("SUMMARY:Pay\u{202e}fdp.exe\u{2066}\r\n"),
+            "c",
+            "C",
+            "#000",
+        )
+        .unwrap();
+        assert_eq!(imp.events[0].title, "Payfdp.exe");
+        assert_eq!(escape_text("a\u{202e}b\u{fe0f}c\u{e0100}d"), "abcd");
+        let bad_uid = doc("").replace("UID:u1", "UID:u\u{202e}1");
+        assert!(parse_ics(&bad_uid, "c", "C", "#000").is_err());
+        // Negative event DURATION warns and never ends before it starts.
+        let imp = parse_ics(&doc("DURATION:-PT15M\r\n"), "c", "C", "#000").unwrap();
+        assert_eq!(imp.events[0].end, imp.events[0].start);
+        assert!(
+            imp.warnings.iter().any(|w| w.contains("DURATION")),
+            "{:?}",
+            imp.warnings
+        );
+        // Malformed RDATE period / empty EXDATE item warn instead of guessing.
+        let imp = parse_ics(
+            &doc("RDATE:20261216T090000Z/20261216T080000Z\r\nEXDATE:20261217T090000Z,\r\n"),
+            "c",
+            "C",
+            "#000",
+        )
+        .unwrap();
+        assert!(
+            imp.events[0].rdates.is_empty(),
+            "{:?}",
+            imp.events[0].rdates
+        );
+        assert!(
+            imp.warnings.iter().any(|w| w.contains("RDATE")),
+            "{:?}",
+            imp.warnings
+        );
+        assert!(
+            imp.warnings.iter().any(|w| w.contains("EXDATE")),
+            "{:?}",
+            imp.warnings
+        );
+        // Non-RFC duration sign / RRULE signed numerics refused.
+        assert_eq!(parse_ics_duration("+P1D"), None);
+        assert!(parse_rrule("FREQ=DAILY;INTERVAL=+2", 0).is_err());
+        assert!(parse_rrule("FREQ=DAILY;BYMONTH=+1", 0).is_err());
+        assert!(parse_rrule("FREQ=DAILY;COUNT=+3", 0).is_err());
+
+        // VALUE/TZID coherence: mismatched or contradictory params error, not guess.
+        assert!(parse_ics(
+            &doc("DTEND;VALUE=DATE:20261215T100000Z\r\n"),
+            "c",
+            "C",
+            "#000"
+        )
+        .is_err());
+        assert!(parse_ics(&doc("DTEND;VALUE=DATE-TIME:20261215\r\n"), "c", "C", "#000").is_err());
+        assert!(parse_ics(
+            &doc("DTEND;VALUE=BOGUS:20261215T100000Z\r\n"),
+            "c",
+            "C",
+            "#000"
+        )
+        .is_err());
+        assert!(parse_ics(
+            &doc("DTEND;TZID=UTC:20261215T100000Z\r\n"),
+            "c",
+            "C",
+            "#000"
+        )
+        .is_err());
+        let imp = parse_ics(
+            &doc("BEGIN:VALARM\r\nACTION:BOGUS\r\nTRIGGER;RELATED=BOGUS:-PT15M\r\nEND:VALARM\r\n"),
+            "c",
+            "C",
+            "#000",
+        )
+        .unwrap();
+        assert!(
+            imp.events[0].reminders.is_empty(),
+            "{:?}",
+            imp.events[0].reminders
+        );
+        assert!(
+            imp.warnings
+                .iter()
+                .any(|w| w.contains("RELATED") || w.contains("ACTION")),
+            "{:?}",
+            imp.warnings
         );
     }
 }

@@ -143,77 +143,13 @@ impl std::fmt::Debug for NotificationPreview {
 /// zero-width characters, so classification must see through
 /// them too — `pass\u{200b}word` displays as `password`.
 fn fold_for_sensitivity(text: &str) -> String {
-    // Head + tail budgets: padding at either end cannot
-    // push a keyword/code out of the scanned window.
-    let total = text.chars().count();
-    let head: String = text.chars().take(4096).collect();
-    let tail: String = if total > 8192 {
-        text.chars().skip(total - 4096).collect()
-    } else if total > 4096 {
-        text.chars().skip(4096).collect()
-    } else {
-        String::new()
-    };
+    // Single implementation (proof29): callers classify each
+    // field separately and treat any field over 4096 chars as
+    // sensitive outright, so this fold only ever needs the
+    // first 4096 chars — padding cannot push a keyword/code
+    // out of the scanned window without tripping that rule.
     let mut out = String::new();
-    for c in head.chars().chain(std::iter::once(' ')).chain(tail.chars()) {
-        // Non-ASCII decimal digits fold to ASCII: a code in
-        // Arabic-Indic (or any other decimal-digit block) is
-        // still a code on the lock screen. Fullwidth digits
-        // are covered by the fullwidth arm below. Values are
-        // block-relative, so leet folding sees the real digit.
-        let c = {
-            const DIGIT_ZEROS: &[u32] = &[
-                0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66,
-                0xde6, 0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80,
-                0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0,
-                0xaa50, 0xabf0,
-            ];
-            match DIGIT_ZEROS
-                .iter()
-                .find(|&&zero| (zero..zero + 10).contains(&(c as u32)))
-            {
-                Some(&zero) => char::from_digit(c as u32 - zero, 10).unwrap_or(c),
-                None => c,
-            }
-        };
-        let c = match c {
-            '\u{660}'..='\u{669}'
-            | '\u{6f0}'..='\u{6f9}'
-            | '\u{7c0}'..='\u{7c9}'
-            | '\u{966}'..='\u{96f}'
-            | '\u{9e6}'..='\u{9ef}'
-            | '\u{a66}'..='\u{a6f}'
-            | '\u{ae6}'..='\u{aef}'
-            | '\u{b66}'..='\u{b6f}'
-            | '\u{be6}'..='\u{bef}'
-            | '\u{c66}'..='\u{c6f}'
-            | '\u{ce6}'..='\u{cef}'
-            | '\u{d66}'..='\u{d6f}'
-            | '\u{de6}'..='\u{def}'
-            | '\u{e50}'..='\u{e59}'
-            | '\u{ed0}'..='\u{ed9}'
-            | '\u{f20}'..='\u{f29}'
-            | '\u{1040}'..='\u{1049}'
-            | '\u{1090}'..='\u{1099}'
-            | '\u{17e0}'..='\u{17e9}'
-            | '\u{1810}'..='\u{1819}'
-            | '\u{1946}'..='\u{194f}'
-            | '\u{19d0}'..='\u{19d9}'
-            | '\u{1a80}'..='\u{1a89}'
-            | '\u{1a90}'..='\u{1a99}'
-            | '\u{1b50}'..='\u{1b59}'
-            | '\u{1bb0}'..='\u{1bb9}'
-            | '\u{1c40}'..='\u{1c49}'
-            | '\u{1c50}'..='\u{1c59}'
-            | '\u{a620}'..='\u{a629}'
-            | '\u{a8d0}'..='\u{a8d9}'
-            | '\u{a900}'..='\u{a909}'
-            | '\u{a9d0}'..='\u{a9d9}'
-            | '\u{a9f0}'..='\u{a9f9}'
-            | '\u{aa50}'..='\u{aa59}'
-            | '\u{abf0}'..='\u{abf9}' => char::from_digit((c as u32) % 10, 10).unwrap_or(c),
-            _ => c,
-        };
+    for c in text.chars().take(4096) {
         let c = match c {
             // Fullwidth ASCII.
             '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
@@ -247,6 +183,49 @@ fn fold_for_sensitivity(text: &str) -> String {
             'χ' | 'Χ' => 'x',
             _ => c,
         };
+        // Non-ASCII decimal digits (Arabic-Indic, Devanagari,
+        // Thai, and the other decimal-digit blocks proof5
+        // enumerated) are digit codes too; fold them to ASCII
+        // in this single fold so the code heuristic and leet
+        // folding see them.
+        let c = match c {
+            '\u{660}'..='\u{669}' => char::from_u32('0' as u32 + c as u32 - 0x660).unwrap_or(c),
+            '\u{6f0}'..='\u{6f9}' => char::from_u32('0' as u32 + c as u32 - 0x6f0).unwrap_or(c),
+            '\u{966}'..='\u{96f}' => char::from_u32('0' as u32 + c as u32 - 0x966).unwrap_or(c),
+            '\u{9e6}'..='\u{9ef}' => char::from_u32('0' as u32 + c as u32 - 0x9e6).unwrap_or(c),
+            '\u{e50}'..='\u{e59}' => char::from_u32('0' as u32 + c as u32 - 0xe50).unwrap_or(c),
+            '\u{1040}'..='\u{1049}' => char::from_u32('0' as u32 + c as u32 - 0x1040).unwrap_or(c),
+            '\u{7c0}'..='\u{7c9}' => char::from_u32('0' as u32 + c as u32 - 0x7c0).unwrap_or(c),
+            '\u{a66}'..='\u{a6f}' => char::from_u32('0' as u32 + c as u32 - 0xa66).unwrap_or(c),
+            '\u{ae6}'..='\u{aef}' => char::from_u32('0' as u32 + c as u32 - 0xae6).unwrap_or(c),
+            '\u{b66}'..='\u{b6f}' => char::from_u32('0' as u32 + c as u32 - 0xb66).unwrap_or(c),
+            '\u{be6}'..='\u{bef}' => char::from_u32('0' as u32 + c as u32 - 0xbe6).unwrap_or(c),
+            '\u{c66}'..='\u{c6f}' => char::from_u32('0' as u32 + c as u32 - 0xc66).unwrap_or(c),
+            '\u{ce6}'..='\u{cef}' => char::from_u32('0' as u32 + c as u32 - 0xce6).unwrap_or(c),
+            '\u{d66}'..='\u{d6f}' => char::from_u32('0' as u32 + c as u32 - 0xd66).unwrap_or(c),
+            '\u{de6}'..='\u{def}' => char::from_u32('0' as u32 + c as u32 - 0xde6).unwrap_or(c),
+            '\u{ed0}'..='\u{ed9}' => char::from_u32('0' as u32 + c as u32 - 0xed0).unwrap_or(c),
+            '\u{f20}'..='\u{f29}' => char::from_u32('0' as u32 + c as u32 - 0xf20).unwrap_or(c),
+            '\u{1090}'..='\u{1099}' => char::from_u32('0' as u32 + c as u32 - 0x1090).unwrap_or(c),
+            '\u{17e0}'..='\u{17e9}' => char::from_u32('0' as u32 + c as u32 - 0x17e0).unwrap_or(c),
+            '\u{1810}'..='\u{1819}' => char::from_u32('0' as u32 + c as u32 - 0x1810).unwrap_or(c),
+            '\u{1946}'..='\u{194f}' => char::from_u32('0' as u32 + c as u32 - 0x1946).unwrap_or(c),
+            '\u{19d0}'..='\u{19d9}' => char::from_u32('0' as u32 + c as u32 - 0x19d0).unwrap_or(c),
+            '\u{1a80}'..='\u{1a89}' => char::from_u32('0' as u32 + c as u32 - 0x1a80).unwrap_or(c),
+            '\u{1a90}'..='\u{1a99}' => char::from_u32('0' as u32 + c as u32 - 0x1a90).unwrap_or(c),
+            '\u{1b50}'..='\u{1b59}' => char::from_u32('0' as u32 + c as u32 - 0x1b50).unwrap_or(c),
+            '\u{1bb0}'..='\u{1bb9}' => char::from_u32('0' as u32 + c as u32 - 0x1bb0).unwrap_or(c),
+            '\u{1c40}'..='\u{1c49}' => char::from_u32('0' as u32 + c as u32 - 0x1c40).unwrap_or(c),
+            '\u{1c50}'..='\u{1c59}' => char::from_u32('0' as u32 + c as u32 - 0x1c50).unwrap_or(c),
+            '\u{a620}'..='\u{a629}' => char::from_u32('0' as u32 + c as u32 - 0xa620).unwrap_or(c),
+            '\u{a8d0}'..='\u{a8d9}' => char::from_u32('0' as u32 + c as u32 - 0xa8d0).unwrap_or(c),
+            '\u{a900}'..='\u{a909}' => char::from_u32('0' as u32 + c as u32 - 0xa900).unwrap_or(c),
+            '\u{a9d0}'..='\u{a9d9}' => char::from_u32('0' as u32 + c as u32 - 0xa9d0).unwrap_or(c),
+            '\u{a9f0}'..='\u{a9f9}' => char::from_u32('0' as u32 + c as u32 - 0xa9f0).unwrap_or(c),
+            '\u{aa50}'..='\u{aa59}' => char::from_u32('0' as u32 + c as u32 - 0xaa50).unwrap_or(c),
+            '\u{abf0}'..='\u{abf9}' => char::from_u32('0' as u32 + c as u32 - 0xabf0).unwrap_or(c),
+            _ => c,
+        };
         if c.is_control()
             || matches!(
                 c,
@@ -270,16 +249,19 @@ fn fold_for_sensitivity(text: &str) -> String {
 /// leet/homoglyph-obfuscated keyword, and digit-code forms
 /// all count. Bare `verification`/`security` stay sensitive.
 pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &str) -> bool {
-    // Fold each field with its own budget: concatenating
-    // first let a padded category/app push the actual
-    // code/keyword in title/body past the fold window.
-    let folded = [
-        fold_for_sensitivity(category),
-        fold_for_sensitivity(app),
-        fold_for_sensitivity(title),
-        fold_for_sensitivity(body),
-    ]
-    .join(" ");
+    // Classify every field separately with its own budget:
+    // joining/concatenating first let a padded category/app/title
+    // push the actual code/keyword in another field past the fold
+    // window, so it was never scanned. A field too long to scan
+    // whole is sensitive, not clean (proof29 rule).
+    let mut folded = String::new();
+    for field in [category, app, title, body] {
+        if field.chars().count() > 4096 {
+            return true;
+        }
+        folded.push_str(&fold_for_sensitivity(field));
+        folded.push(' ');
+    }
     // Word form: leet-folded, punctuation as separators.
     let words: Vec<String> = folded
         .split(|c: char| !c.is_alphanumeric())
@@ -316,6 +298,7 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         "credentials",
         "login",
         "signin",
+        "authentication",
         "approve",
         "approval",
         "reset",
@@ -350,6 +333,8 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         "verificationcode",
         "logincode",
         "authcode",
+        // "log in" is the same phrase as the `login` word term.
+        "login",
     ];
     if SQUASHED_TERMS.iter().any(|t| squashed.contains(t)) {
         return true;
@@ -2643,6 +2628,39 @@ mod proof5_tests {
             "Chat",
             "Hi",
             "version 1.2.3",
+            ""
+        ));
+    }
+}
+
+#[cfg(test)]
+mod proof29_tests {
+    use super::*;
+
+    #[test]
+    fn proof29_sensitivity_not_padded_or_phrased_past() {
+        // Title padding must not push the code body out of the scan.
+        let padded = "a".repeat(4096);
+        assert!(notification_is_sensitive("Mail", &padded, "123456", ""));
+        assert!(notification_is_sensitive(
+            "Mail",
+            "Hello",
+            "Log in: 1234",
+            ""
+        ));
+        assert!(notification_is_sensitive(
+            "Mail",
+            "Hello",
+            "Authentication: 1234",
+            ""
+        ));
+        // Arabic-Indic digits are a digit code too.
+        assert!(notification_is_sensitive("Mail", "Hello", "١٢٣٤٥٦", ""));
+        // Ordinary content stays non-sensitive.
+        assert!(!notification_is_sensitive(
+            "Mail",
+            "Lunch?",
+            "See you at 1230 by the door",
             ""
         ));
     }

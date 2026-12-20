@@ -7,6 +7,127 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Community contributor: ezherulutas, second round (2026-12-20)
+- **Six more PRs merged from [ezherulutas](https://github.com/ezherulutas)**
+  (with Claude / Claude Code, human-reviewed), each claimed from the
+  agent-ready issues and detailed below: Paint codec sweeps
+  (PR #787, closes #767), Browser public-suffix vectors + exception
+  fix (PR #790, closes #761), Store version-range corpus + non-ASCII
+  refusal (PR #791, closes #772), PDF CMap sweep + bfrange fix
+  (PR #799, closes #756), Mail TNEF/RTF sweep + panic fix
+  (PR #800, closes #760), Media subtitle/lyrics sweep + dropped-line
+  counting (PR #801, closes #758). Twelve merged PRs in one day;
+  credited in `CONTRIBUTORS.md` and `README.md`.
+
+### Browser public-suffix test vectors (#761)
+- `public_suffix` tests now embed 53 canonical Public Suffix List
+  vectors (publicsuffix/list `tests/test_psl.txt`) plus 16
+  trailing-dot / IP-literal / private-suffix vectors, assert
+  `same_site` symmetry, and list the 25 canonical vectors that
+  depend on unshipped rules as known gaps with reasons.
+- Fix: PSL exception rules now also apply to hosts under the
+  exception (`www.city.kobe.jp` -> `city.kobe.jp`,
+  `www.www.ck` -> `www.ck`); before, only the exact exception
+  host matched.
+
+### Store version-range edge corpus (#772)
+- `version_range` tests pin 52 match and 66 error cases (prerelease
+  ordering, `^`/`~`/wildcards, overflow, whitespace, non-ASCII), assert
+  that a match-everything range needs an explicit spelling, and sample
+  `Version` ordering for total-order laws.
+- Fix: `VersionRange::parse` refuses non-ASCII input; Unicode whitespace
+  was trimmed or split on, so `"\u{3000}*"` silently became `*`.
+
+### PDF ToUnicode CMap mutation sweep (#756)
+- `parse_cmap` tests: every prefix truncation of three valid CMaps,
+  600 seeded byte-flips with bounded entries/codespaces/decode
+  output, declared-count and 2^32 range bombs, unterminated
+  sections and strings.
+- Fix: an array `bfrange` ending at `<FFFFFFFF>` no longer lets
+  extra array elements overwrite the range's last code.
+
+### Mail TNEF (winmail.dat) mutation sweep (#760)
+- `decode_tnef` / `decompress_rtf` gain seeded (in-test xorshift)
+  sweeps: raw byte-flips, checksum-valid mutations and prefix
+  truncations inside every attribute value (so they reach the MAPI
+  property parser and the RTF decoder), compressed-RTF prefix and
+  flip sweeps, an LZFu back-reference expansion bomb capped at the
+  declared size / `MAX_RTF_BYTES`, and attachment length fields
+  that lie (attribute length, MAPI `PR_ATTACH_DATA` length,
+  `PR_ATTACH_SIZE`) refused.
+- Fix: `rtf_to_text` no longer panics when a control symbol or
+  `\'x` escape is followed by a multi-byte UTF-8 character (it
+  sliced mid-char); reachable from a hostile TNEF RTF body.
+
+### Media subtitle/lyrics parser mutation sweep (#758)
+- SRT/WebVTT/ASS and LRC parsers gain every-byte truncation
+  sweeps (cuts inside multibyte chars) and seeded byte-flip
+  sweeps with invariant checks (finite, in-range, sorted,
+  capped cues/lines; lookup never panics).
+- Defined outcomes asserted for end<start and zero-span cues,
+  the one-week stamp bound, out-of-range/negative LRC stamps,
+  clamped offsets, overlapping cues/duplicate stamps, and
+  10k-cue/10k-line files (bounded by the existing caps).
+- Fix: `parse_lrc` stopped scanning at 4000 raw lines, so the
+  truncation notice under-reported dropped lines (10k-line
+  sheet said "2000 dropped", 8000 were). It now scans every
+  line and the count is exact.
+
+### Explorer file-operations safety (2026-12-20, chief lane1)
+- Parallel copy/move now routes files through the partial-file +
+  rename-over path (never writes through a destination symlink,
+  no torn file under the final name on cancel, fifo refusal,
+  broken-link recreation), refuses copy/move into its own
+  subfolder, bounds expansion depth and directory-link cycles,
+  and stages a replaced destination aside during parallel move
+  so a failed cross-device leg restores the old item.
+- Self-copy and trash-into-itself refusals create nothing;
+  unique/rename-suffix names fit the 255-byte component limit;
+  progress fraction is clamped.
+- Batch rename: bounded `{n:width}`, saturating sequence,
+  Unicode-expansion-safe case-insensitive replace, reserved
+  `CONIN$`/`CONOUT$`/`CLOCK$` and bidi/format name refusal,
+  squatter-proof temp names, phase-2 rollback.
+- Trash: saturating ages/prune sums, prune fingerprint binds
+  original path and apply revalidates the live set,
+  `directorysizes` stamp/traversal validation and create-new
+  temp, entry bound counted while queueing.
+- Transfer planner: confirmation token binds bandwidth, lanes,
+  schedule, checkpoints, verify plan and full summary;
+  source-equals-destination blocks; directory-over-file is
+  never scheduled for creation.
+
+### Community contributor: ezherulutas (2026-12-20)
+- **Three fix PRs merged from [ezherulutas](https://github.com/ezherulutas)**
+  (with Claude / Claude Code, AI:R + AI:W + AI:X, human-reviewed),
+  closing the follow-ups their earlier test PRs surfaced: Task
+  Manager history span now measures latest minus earliest sample
+  timestamp instead of last minus first arrival, so a backwards
+  wall-clock step no longer under-reports or clamps to zero
+  (PR #784, closes #783), and Clipboard punycode now ends
+  all-ASCII labels with the RFC 3492 delimiter so they round-trip
+  instead of decoding as digits (PR #785, closes #781; IDNA
+  behaviour unchanged), and Clipboard quoted-printable encode now
+  refuses only when the real encoded length exceeds the output
+  cap instead of a worst-case estimate, with byte-identical
+  output for previously accepted inputs (PR #786, closes #782). Chief integrator verified on the merged
+  tree: all touched crates compile offline, proof3/external
+  targeted tests pass (history, codec/punycode). Credited in
+  `CONTRIBUTORS.md`.
+- **Three test-only PRs merged from [ezherulutas](https://github.com/ezherulutas)**
+  (with Claude / Claude Code, AI:R + AI:W + AI:X, human-reviewed) —
+  the first merges through the agent-ready issue funnel, claimed and
+  landed the day the issues opened: Task Manager history
+  boundary/retention/non-finite tests (PR #778, closes #773),
+  Clipboard codec and history-store round-trip/truncation/cap sweeps
+  (PR #779, closes #770; surfaced ASCII-only punycode round-trip and
+  quoted-printable cap findings, filed as follow-ups), and Image
+  Viewer hostile EXIF cases in both byte orders (PR #780, closes
+  #757). Verified locally on main before merge: fmt clean;
+  crabby-clipboard 939+16, crabby-image-viewer 263+22,
+  crabby-task-manager 148+12 tests passing. Credited in
+  `CONTRIBUTORS.md`.
+
 ### Chief 09:11 EST integrator landing: five resumed lanes (2026-12-19)
 - **All five chief lanes landed on main** (merge commits, one
   push): Task Manager refuses reused-pid inspection and

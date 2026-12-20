@@ -106,6 +106,17 @@ fn mount_evidence_overflow() -> Mount {
 /// Decoded control characters other than the space/tab/
 /// newline the kernel legitimately escapes in paths (NUL
 /// above all) are never a real source/target.
+/// Canonical kernel decimal: digits only, no sign, no
+/// leading zeros (`+8`/`08` are spellings the kernel never
+/// emits; accepting them launders ambiguous evidence).
+fn canonical_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
 fn has_forbidden_control(s: &str) -> bool {
     s.chars()
         .any(|c| (c.is_control() && !matches!(c, ' ' | '\t' | '\n')) || c == '\u{7f}')
@@ -127,8 +138,23 @@ pub fn parse_mounts(text: &str) -> Vec<Mount> {
     let mut seen = std::collections::HashSet::new();
     let mut overflow = false;
     let mut lines = 0usize;
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
+    for line in text.split('\n') {
+        // Kernel fields are ASCII-space separated and paths
+        // escape real spaces as \040: a NBSP/Unicode-space or
+        // format char inside a field is part of that field,
+        // never a separator. split_whitespace shifted fields
+        // on it and could hide the running-root mount.
+        if line.chars().any(|c| {
+            (c.is_whitespace() && !matches!(c, ' ' | '\t'))
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        }) {
+            overflow = true;
+        }
+        let field_count = line.split_ascii_whitespace().count();
+        if field_count > 6 {
+            overflow = true;
+        }
+        let mut fields = line.split_ascii_whitespace();
         let Some(source) = fields.next() else {
             continue;
         };
@@ -223,14 +249,14 @@ pub fn parse_partitions(text: &str) -> Vec<PartitionRow> {
     let mut sizes: std::collections::HashMap<String, Option<u64>> =
         std::collections::HashMap::new();
     for line in text.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
         if fields.len() != 4 || !valid_block_name(fields[3]) {
             continue;
         }
-        let (Ok(_major), Ok(_minor), Ok(blocks)) = (
-            fields[0].parse::<u32>(),
-            fields[1].parse::<u32>(),
-            fields[2].parse::<u64>(),
+        let (Some(_major), Some(_minor), Some(blocks)) = (
+            canonical_u64(fields[0]),
+            canonical_u64(fields[1]),
+            canonical_u64(fields[2]),
         ) else {
             continue;
         };
@@ -761,16 +787,59 @@ pub struct ProbeResult {
 /// Parse `/proc/swaps` into (filename, type) rows. Header
 /// and malformed rows are skipped; never panics.
 pub fn parse_swaps(text: &str) -> Vec<(String, String)> {
-    let mut rows = Vec::new();
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(name), Some(kind)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        if name == "Filename" {
+    // Fail closed on malformed evidence: a truncated or
+    // garbled row dropped here launders a disk hosting live
+    // swap into an offerable target, so it becomes an
+    // unresolved row the classifier refuses every disk for.
+    let unresolved = || {
+        (
+            "/dev/[unresolved-swapfile]".to_string(),
+            "unknown".to_string(),
+        )
+    };
+    let mut rows: Vec<(String, String)> = Vec::new();
+    for line in text.split('\n') {
+        if line.trim_matches([' ', '\t']).is_empty() {
             continue;
         }
-        rows.push((unescape_mount_field(name), kind.to_string()));
+        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+        if fields.first() == Some(&"Filename") {
+            if fields != ["Filename", "Type", "Size", "Used", "Priority"]
+                && !rows.contains(&unresolved())
+            {
+                rows.push(unresolved());
+            }
+            continue;
+        }
+        let priority_ok = fields.get(4).is_some_and(|p| {
+            let digits = p.strip_prefix('-').unwrap_or(p);
+            canonical_u64(digits).is_some() && *p != "-0"
+        });
+        let well_formed = fields.len() == 5
+            && matches!(fields[1], "partition" | "file")
+            && canonical_u64(fields[2]).is_some()
+            && canonical_u64(fields[3]).is_some()
+            && priority_ok
+            && !fields[0].chars().any(|c| {
+                c.is_control()
+                    || (c.is_whitespace() && !c.is_ascii_whitespace())
+                    || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            });
+        if !well_formed {
+            if !rows.contains(&unresolved()) {
+                rows.push(unresolved());
+            }
+            continue;
+        }
+        let row = (unescape_mount_field(fields[0]), fields[1].to_string());
+        // Duplicate name with a conflicting kind is ambiguous.
+        if rows.iter().any(|(n, k)| *n == row.0 && *k != row.1) {
+            if !rows.contains(&unresolved()) {
+                rows.push(unresolved());
+            }
+        } else if !rows.contains(&row) {
+            rows.push(row);
+        }
     }
     rows
 }
@@ -802,8 +871,10 @@ pub fn swap_mounts(swaps: &[(String, String)], mounts: &[Mount]) -> Vec<Mount> {
                     .max_by_key(|m| m.target.len())
                     .map(|m| m.source.clone())
                     .unwrap_or_else(|| "/dev/[unresolved-swapfile]".into())
-            } else {
+            } else if kind == "partition" {
                 name.clone()
+            } else {
+                "/dev/[unresolved-swapfile]".into()
             };
             Mount {
                 source,
@@ -2039,6 +2110,41 @@ mod tests {
         assert_eq!(disks[1].disk.serial, None, "unnormalisable is dropped");
         assert_eq!(disks[2].disk.serial, None, "absent stays absent");
     }
+
+    #[test]
+    fn proof45_probe_ascii_whitespace_and_canonical_numbers() {
+        // NBSP in a mounts source shifts fields under
+        // split_whitespace and hides the running root.
+        let mounts = parse_mounts("/dev/sda1\u{a0}x / ext4 rw 0 0\n");
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m.source == MOUNT_EVIDENCE_OVERFLOW_SOURCE),
+            "{mounts:?}"
+        );
+        // Truncated / malformed swap evidence must fail
+        // closed, never be dropped.
+        for text in [
+            "/dev/sda2\n",
+            "/dev/sda2 bogus 1 0 -2\n",
+            "/dev/sda2 partition extra\n",
+        ] {
+            let rows = parse_swaps(text);
+            let synth = swap_mounts(&rows, &[]);
+            assert!(
+                synth
+                    .iter()
+                    .any(|m| m.source == "/dev/[unresolved-swapfile]"),
+                "{text} {rows:?}"
+            );
+        }
+        assert!(parse_partitions("+8 0 100 sda\n").is_empty());
+        assert!(parse_partitions("08 0 100 sda\n").is_empty());
+        assert_eq!(parse_memtotal_gib("MemTotal: +16777216 kB\n"), None);
+        assert_eq!(parse_memtotal_gib("MemTotal: 016777216 kB\n"), None);
+        assert_eq!(parse_memtotal_gib("MemTotal: 16777216\u{a0}kB\n"), None);
+        assert_eq!(parse_memtotal_gib("MemTotal:16777216 kB\n"), None);
+    }
 }
 
 /// Parse `MemTotal` from `/proc/meminfo` text into whole GiB
@@ -2053,8 +2159,11 @@ pub fn parse_memtotal_gib(meminfo: &str) -> Option<u32> {
             // number) must not be read as KiB and pass the
             // RAM gate on a unit error, and duplicate lines
             // that disagree are ambiguous, not first-wins.
-            let mut fields = rest.split_whitespace();
-            let kib: u64 = fields.next()?.parse().ok()?;
+            if !rest.starts_with([' ', '\t']) {
+                return None;
+            }
+            let mut fields = rest.split_ascii_whitespace();
+            let kib: u64 = canonical_u64(fields.next()?)?;
             if fields.next() != Some("kB") || fields.next().is_some() {
                 return None;
             }

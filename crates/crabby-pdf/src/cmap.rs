@@ -186,18 +186,19 @@ impl ToUnicode {
     }
 
     fn insert(&mut self, src: &[u8], dst_units: &[u16]) {
-        if src.is_empty() || src.len() > 4 || dst_units.is_empty() {
+        if src.is_empty() || src.len() > 4 {
             return;
         }
         let len = src.len() as u8;
         // Register the code length even when the destination
-        // is rejected: decode must step over the whole code
-        // (one U+FFFD), not emit one per byte.
+        // is rejected (empty/odd/oversize): decode must step
+        // over the whole code (one U+FFFD), not emit one per
+        // byte.
         if !self.code_lengths.contains(&len) {
             self.code_lengths.push(len);
             self.code_lengths.sort_unstable_by(|a, b| b.cmp(a));
         }
-        if dst_units.len() > MAX_DST_UNITS {
+        if dst_units.is_empty() || dst_units.len() > MAX_DST_UNITS {
             return;
         }
         // The entry cap bounds new codes; updating an
@@ -220,7 +221,8 @@ impl ToUnicode {
                 let spoofing_format = matches!(c,
                     '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
                     | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}'
-                    | '\u{feff}');
+                    | '\u{206a}'..='\u{206f}' | '\u{feff}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}');
                 if spoofing_format || (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) {
                     '\u{fffd}'
                 } else {
@@ -243,8 +245,14 @@ fn code_bytes(len: usize, value: u32) -> Vec<u8> {
         .collect()
 }
 
-/// UTF-16BE bytes -> code units (odd trailing byte dropped).
+/// UTF-16BE bytes -> code units. An odd byte count is not
+/// UTF-16BE: return empty (destination rejected, code
+/// decodes as U+FFFD) instead of silently dropping the
+/// trailing byte and decoding a different character.
 fn utf16_units(bytes: &[u8]) -> Vec<u16> {
+    if bytes.len() % 2 != 0 {
+        return Vec::new();
+    }
     bytes
         .chunks_exact(2)
         .map(|c| u16::from_be_bytes([c[0], c[1]]))
@@ -551,15 +559,18 @@ pub fn parse_cmap(data: &[u8]) -> ToUnicode {
                         }
                         Some(Tok::OpenArray) => {
                             i += 1;
-                            let mut code = lo_v;
+                            // u64 so the code past `hi` = u32::MAX
+                            // stays out of range instead of
+                            // saturating back onto the last code.
+                            let mut code = lo_v as u64;
                             while i < toks.len() {
                                 match &toks[i] {
                                     Tok::Hex(dst) => {
-                                        if code <= hi_v {
-                                            let src = code_bytes(lo.len(), code);
+                                        if code <= hi_v as u64 {
+                                            let src = code_bytes(lo.len(), code as u32);
                                             cmap.insert(&src, &utf16_units(dst));
                                         }
-                                        code = code.saturating_add(1);
+                                        code += 1;
                                         i += 1;
                                     }
                                     Tok::CloseArray => {
@@ -612,7 +623,7 @@ fn skip_destination(toks: &[Tok], mut i: usize) -> usize {
 mod tests {
     use super::*;
 
-    const SAMPLE: &[u8] = b"/CIDInit /ProcSet findresource begin\n\
+    pub(super) const SAMPLE: &[u8] = b"/CIDInit /ProcSet findresource begin\n\
         12 dict begin\nbegincmap\n\
         1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
         3 beginbfchar\n<0001> <0043>\n<0002> <0072>\n<0003> <00660069>\nendbfchar\n\
@@ -814,5 +825,236 @@ mod proof19_tests {
         assert_eq!(cmap.decode(&hit[2..]), "O"); // 0x41 + (300 % 26)
         let gap = (300u32 * 16 + 8).to_be_bytes();
         assert_eq!(cmap.decode(&gap[2..]), "\u{fffd}");
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_tag_chars_sanitized_and_odd_dst_rejected() {
+        // <0001> -> U+E0061 (tag a, surrogate pair DB40 DC61),
+        // <0002> -> odd-length destination <004100> (dangling byte).
+        let cmap = parse_cmap(
+            b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+              2 beginbfchar <0001> <DB40DC61> <0002> <004100> endbfchar",
+        );
+        let out = cmap.decode(&[0, 1, 0, 2]);
+        assert!(!out.contains('\u{e0061}'), "tag char leaked: {out:?}");
+        assert_eq!(out, "\u{fffd}\u{fffd}", "odd dst must not decode as NUL");
+    }
+}
+
+/// Mutation/truncation sweep (#756): `parse_cmap` must never
+/// panic, loop, or grow past its caps on truncated or mutated
+/// CMaps. Fixtures are derived from the valid CMaps above;
+/// randomness is an in-test seeded xorshift (deterministic,
+/// no clock).
+#[cfg(test)]
+mod mutation_tests {
+    use super::*;
+
+    /// Valid CMaps from the tests above: 2-byte codespace with
+    /// bfchar/sequential/array bfrange, mixed 1-/2-byte
+    /// codespace, and a surrogate-pair destination.
+    const FIXTURES: &[&[u8]] = &[
+        super::tests::SAMPLE,
+        b"2 begincodespacerange <00> <80> <8100> <FFFF> endcodespacerange \
+          3 beginbfchar <41> <0061> <8141> <3042> <8142> <3044> endbfchar",
+        b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+          1 beginbfchar <0001> <D83DDE00> endbfchar \
+          1 beginbfrange <0001> <0003> <00FE> endbfrange",
+    ];
+
+    struct XorShift(u64);
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Structural invariants every parsed map must hold,
+    /// whatever the input: caps respected, code lengths legal,
+    /// codespaces sorted and merged (decode binary-searches
+    /// them), and decode output bounded by input size.
+    fn assert_bounded(cmap: &ToUnicode, probe: &[u8], ctx: &str) {
+        assert!(cmap.len() <= MAX_ENTRIES, "{ctx}: {} entries", cmap.len());
+        assert!(cmap.codespaces.len() <= MAX_CODESPACES, "{ctx}");
+        assert!(
+            cmap.code_lengths.iter().all(|&l| (1..=4).contains(&l)),
+            "{ctx}: code lengths {:?}",
+            cmap.code_lengths
+        );
+        for w in cmap.codespaces.windows(2) {
+            let ((l1, _, h1), (l2, lo2, _)) = (w[0], w[1]);
+            assert!(
+                l1 < l2 || (l1 == l2 && (h1 as u64) + 1 < lo2 as u64),
+                "{ctx}: codespaces not merged/sorted {:?}",
+                cmap.codespaces
+            );
+        }
+        for &(l, lo, hi) in &cmap.codespaces {
+            assert!((1..=4).contains(&l) && lo <= hi, "{ctx}: bad range");
+        }
+        for text in cmap.map.values() {
+            assert!(
+                !text.is_empty() && text.encode_utf16().count() <= MAX_DST_UNITS,
+                "{ctx}: destination {text:?}"
+            );
+        }
+        let (text, truncated) = cmap.decode_capped(probe);
+        assert!(!truncated, "{ctx}");
+        assert!(
+            text.chars().count() <= probe.len() * MAX_DST_UNITS,
+            "{ctx}: decode output {} chars for {} bytes",
+            text.chars().count(),
+            probe.len()
+        );
+    }
+
+    const PROBE: &[u8] = &[
+        0, 1, 0, 2, 0, 3, 0, 0x10, 0, 0x12, 0, 0x20, 0, 0x22, 0x41, 0x81, 0x41, 0xff, 0xff, 0x7f, 0,
+    ];
+
+    #[test]
+    fn every_prefix_truncation_parses_without_panic() {
+        for (f, fixture) in FIXTURES.iter().enumerate() {
+            let full = parse_cmap(fixture);
+            assert!(!full.is_empty(), "fixture {f} must be a valid CMap");
+            for cut in 0..=fixture.len() {
+                let cmap = parse_cmap(&fixture[..cut]);
+                let ctx = format!("fixture {f} cut {cut}");
+                assert_bounded(&cmap, PROBE, &ctx);
+                // A prefix never describes more than the whole.
+                assert!(cmap.len() <= full.len(), "{ctx}: {}", cmap.len());
+            }
+            // The untruncated prefix is the fixture itself.
+            assert_eq!(
+                parse_cmap(&fixture[..fixture.len()]).decode(PROBE),
+                full.decode(PROBE)
+            );
+        }
+    }
+
+    #[test]
+    fn seeded_byte_flips_never_panic_and_stay_bounded() {
+        // Bytes a mutation should favour: delimiters and hex
+        // digits that change the token stream, not just text.
+        const INTERESTING: &[u8] = b"<>[]()%\\ \n0F9fA";
+        let mut rng = XorShift(0x756_c3a9_d00d_beef);
+        let mut runs = 0;
+        for round in 0..200 {
+            for (f, fixture) in FIXTURES.iter().enumerate() {
+                let mut data = fixture.to_vec();
+                let flips = 1 + rng.below(4);
+                for _ in 0..flips {
+                    let at = rng.below(data.len());
+                    data[at] = match rng.below(3) {
+                        0 => INTERESTING[rng.below(INTERESTING.len())],
+                        1 => data[at] ^ (1 << rng.below(8)),
+                        _ => rng.next() as u8,
+                    };
+                }
+                let cmap = parse_cmap(&data);
+                assert_bounded(&cmap, PROBE, &format!("round {round} fixture {f}"));
+                runs += 1;
+            }
+        }
+        assert!(runs >= 500, "only {runs} mutations");
+    }
+
+    #[test]
+    fn declared_count_bombs_are_ignored() {
+        // The count before begin* is advisory: a declared 10^9
+        // (or overflowing / negative / non-numeric) count must
+        // neither allocate nor iterate it.
+        for count in [
+            "1000000000",
+            "4294967296",
+            "99999999999999999999999",
+            "-1",
+            "NaN",
+        ] {
+            let data = format!(
+                "{count} begincodespacerange <0000> <FFFF> endcodespacerange \
+                 {count} beginbfchar <0001> <0041> endbfchar \
+                 {count} beginbfrange <0010> <0011> <0061> endbfrange"
+            );
+            let cmap = parse_cmap(data.as_bytes());
+            assert_eq!(cmap.len(), 3, "count {count}");
+            assert_eq!(cmap.decode(&[0, 1, 0, 0x10, 0, 0x11]), "Aab");
+        }
+    }
+
+    #[test]
+    fn huge_range_bombs_return_promptly_and_capped() {
+        // 64 full 4-byte ranges with valid, distinct
+        // destinations: the stream-wide expansion budget must
+        // stop after MAX_ENTRIES * 4 inserts in total, not
+        // 64 * 2^32.
+        let mut data = String::from(
+            "1 begincodespacerange <00000000> <FFFFFFFF> endcodespacerange \
+             1000000000 beginbfrange ",
+        );
+        for i in 0..64u32 {
+            data.push_str(&format!("<00000000> <FFFFFFFF> <{:04X}> ", 0x41 + i));
+        }
+        data.push_str("endbfrange");
+        let cmap = parse_cmap(data.as_bytes());
+        assert!(cmap.len() <= MAX_ENTRIES, "{}", cmap.len());
+        assert_bounded(&cmap, &[0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff], "range bomb");
+
+        // Array-destination bomb: a 2^32 range whose array
+        // never closes; only the supplied elements map.
+        let mut data = String::from("1 beginbfrange <00000000> <FFFFFFFF> [");
+        for _ in 0..1000 {
+            data.push_str("<0041> ");
+        }
+        let cmap = parse_cmap(data.as_bytes());
+        assert_eq!(cmap.len(), 1000);
+        assert_bounded(&cmap, &[0, 0, 0, 0], "array bomb");
+
+        // Array at the top of the code space: `code` saturates
+        // instead of wrapping to 0 and remapping low codes.
+        // An extra array element past `hi` is ignored, never
+        // written over the last code of the range.
+        let cmap = parse_cmap(b"1 beginbfrange <FFFFFFFE> <FFFFFFFF> [<0041> <0042> <0043>]");
+        assert_eq!(cmap.len(), 2);
+        assert_eq!(cmap.decode(&[0xff, 0xff, 0xff, 0xfe]), "A");
+        assert_eq!(cmap.decode(&[0xff, 0xff, 0xff, 0xff]), "B");
+        assert_eq!(cmap.decode(&[0, 0, 0, 0]), "\u{fffd}");
+    }
+
+    #[test]
+    fn unterminated_sections_and_strings_do_not_hang() {
+        for data in [
+            &b"1 beginbfchar <0001> <0041>"[..],
+            b"1 beginbfrange <0001> <0003> [<0041> <0042>",
+            b"1 beginbfchar <0001> <00",
+            b"1 beginbfchar <0001> (\\",
+            b"1 beginbfchar <0001> ((((((((",
+            b"1 begincodespacerange <0000>",
+            b"1 beginbfrange <0001>",
+            b"<",
+            b"(",
+            b"[",
+            b"beginbfrange",
+        ] {
+            let cmap = parse_cmap(data);
+            assert_bounded(&cmap, PROBE, &String::from_utf8_lossy(data));
+        }
+        // Unterminated bfchar still yields its complete pair.
+        assert_eq!(
+            parse_cmap(b"1 beginbfchar <0001> <0041>").decode(&[0, 1]),
+            "A"
+        );
     }
 }

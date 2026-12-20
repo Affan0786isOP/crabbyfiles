@@ -320,21 +320,26 @@ impl PowerMenu {
             self.cancel();
             return None;
         }
-        // Deadline checked against the clock: clear it so the
-        // clock-less path below does not refuse a live dialog.
-        self.confirm_deadline_unix = None;
-        self.confirm()
+        match self.phase {
+            PowerPhase::Confirming(action) => {
+                self.phase = PowerPhase::PlannedNotExecuted(action);
+                self.confirm_deadline_unix = None;
+                Some(action.plan())
+            }
+            _ => None,
+        }
     }
     /// Confirm the pending action. Returns the plan text. This is
     /// the terminal state — nothing is executed, ever. A
     /// deadline-bearing request (`request_at`) cannot be
     /// confirmed here: this path has no clock, so it cannot
-    /// prove the confirmation is still fresh. It refuses and
-    /// resets to idle instead of bypassing the deadline;
-    /// callers with a clock use `confirm_at`.
+    /// prove the confirmation is still fresh. It refuses
+    /// (leaving the dialog pending) instead of bypassing the
+    /// deadline; callers with a clock use `confirm_at`.
     pub fn confirm(&mut self) -> Option<&'static str> {
+        // A recorded deadline can only be honoured by
+        // confirm_at(now); the timeless path must not bypass it.
         if self.confirm_deadline_unix.is_some() {
-            self.cancel();
             return None;
         }
         match self.phase {
@@ -618,13 +623,10 @@ impl SecureEntry {
     pub fn push(&mut self, kind: CredentialKind, c: char) -> bool {
         let ok = match kind {
             CredentialKind::Pin => c.is_ascii_digit(),
-            CredentialKind::Password => {
-                !c.is_control()
-                    && !matches!(c,
-                        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}')
-            }
+            // Parity with CredentialEntry/SecretAnswer: the
+            // length mirror and the real buffer must accept
+            // exactly the same characters.
+            CredentialKind::Password => !c.is_control() && !crabby_auth::is_format_spoof(c),
         };
         if !ok || self.chars >= kind.max_len() {
             return false;
@@ -1114,6 +1116,7 @@ impl GreeterController {
             attempts_before_lockout: self
                 .policy
                 .free_attempts
+                .min(100)
                 .saturating_add(1)
                 .saturating_sub(state.consecutive_failures),
         }
@@ -1157,10 +1160,13 @@ impl GreeterController {
             self.announcement = format!("{reason} Preview only: does not log you in.");
             return SubmitResult::FamilyBlocked { reason };
         }
-        let session_id = self
-            .current_session()
-            .map(|s| s.id.clone())
-            .unwrap_or_default();
+        let Some(session_id) = self.current_session().map(|s| s.id.clone()) else {
+            // No session selected is not a sign-in target; an
+            // empty session id must not reach the authenticator.
+            self.entry_clear();
+            self.announcement = "No session is available to sign in to.".into();
+            return SubmitResult::BackendUnavailable;
+        };
         let remaining = self.lockout_state(&username).remaining_secs(now_unix);
         if remaining > 0 {
             // A credential typed during lockout must not sit
@@ -1963,6 +1969,57 @@ mod proof5_tests {
         p.request_at(PowerAction::ShutDown, 1_000);
         // confirm() has no clock: it must not bypass the deadline.
         assert_eq!(p.confirm(), None);
-        assert_eq!(p.phase, PowerPhase::Idle);
+        // Main (proof70) semantics: the refused clock-less
+        // confirm leaves the dialog pending for confirm_at.
+        assert_eq!(p.phase, PowerPhase::Confirming(PowerAction::ShutDown));
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_secure_entry_power_deadline_feedback_and_no_session() {
+        let mut e = SecureEntry::new();
+        for c in [
+            '\u{a0}', '\u{ad}', '\u{61c}', '\u{180e}', '\u{2065}', '\u{206a}', '\u{2800}',
+            '\u{17b4}', '\u{ffa0}', '\u{fe0f}',
+        ] {
+            assert!(
+                !e.push(CredentialKind::Password, c),
+                "{c:?} must match CredentialEntry refusal"
+            );
+        }
+        assert!(e.is_empty());
+        let mut p = PowerMenu::default();
+        p.request_at(PowerAction::ShutDown, 1_000);
+        assert_eq!(
+            p.confirm(),
+            None,
+            "confirm() must not bypass a recorded deadline"
+        );
+        assert!(p.confirm_at(1_010).is_some());
+        let mut c =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        c.policy.free_attempts = u32::MAX;
+        c.note_auth_failure("roshan", 1_000);
+        match c.feedback(1_000) {
+            EntryFeedback::WrongEntry {
+                attempts_before_lockout,
+                ..
+            } => assert!(attempts_before_lockout <= 101, "{attempts_before_lockout}"),
+            other => panic!("{other:?}"),
+        }
+        let mut c = GreeterController::new(sample_users(), Vec::new(), "s".into(), "s".into());
+        for ch in "hunter2!".chars() {
+            assert!(c.entry_push(ch));
+        }
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        assert_eq!(
+            c.submit(&mut demo, 1_000),
+            SubmitResult::BackendUnavailable,
+            "no session selected is not a sign-in"
+        );
+        assert!(c.entry.is_empty());
     }
 }

@@ -12,7 +12,11 @@ pub enum Locale {
 
 impl Locale {
     pub fn parse(s: &str) -> Option<Locale> {
-        match s
+        // Strip a codeset (".UTF-8") or modifier ("@euro")
+        // suffix first: "de.UTF-8" and "fr@euro" name a
+        // language just as "de_DE.UTF-8" does.
+        let base = s.split(['.', '@']).next().unwrap_or("");
+        match base
             .to_ascii_lowercase()
             .split(['-', '_'])
             .next()
@@ -244,5 +248,19 @@ mod tests {
             Locale::from_vars(None, Some("C"), Some("fr_FR.UTF-8"), None),
             Locale::En
         );
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_locale_encoding_and_modifier_suffixes() {
+        assert_eq!(Locale::parse("fr@euro"), Some(Locale::Fr));
+        assert_eq!(Locale::parse("de.UTF-8"), Some(Locale::De));
+        assert_eq!(Locale::parse("es_ES.UTF-8@valencia"), Some(Locale::Es));
+        assert_eq!(Locale::parse("C.UTF-8"), None);
+        assert_eq!(Locale::parse("fr\tevil"), None);
     }
 }

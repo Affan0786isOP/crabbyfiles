@@ -344,7 +344,13 @@ impl EditStack {
 
     /// Materialize the edited image. The source is never mutated.
     pub fn render(&self, src: &Image) -> Image {
-        if src.width == 0 || src.height == 0 {
+        // Mismatched dims/pixels overflowed crop/orient
+        // capacity and index math (100000x100000 with ten
+        // pixels panicked); refuse as empty instead.
+        if src.width == 0
+            || src.height == 0
+            || src.pixels.len() as u64 != src.width as u64 * src.height as u64
+        {
             return Image::new(0, 0, Vec::new());
         }
         let stack = self.clamped();
@@ -482,6 +488,43 @@ impl EditStack {
                 "sepia" => stack.adj.sepia = nums(1)?[0],
                 _ => return None,
             }
+        }
+        // In-domain, as documented: a finite but absurd
+        // value (brightness 999, crop escaping the frame)
+        // is a corrupt/foreign sidecar, not an edit to
+        // silently clamp into a different one. Bounds are
+        // the clamped() domains, with a hair of tolerance
+        // for the writer's decimal rounding.
+        let adj = &stack.adj;
+        let in_range = |v: f32, lo: f32, hi: f32| v >= lo - 0.001 && v <= hi + 0.001;
+        let crop = &stack.crop;
+        let valid = in_range(crop.x, 0.0, 1.0)
+            && in_range(crop.y, 0.0, 1.0)
+            && in_range(crop.w, 0.0, 1.0)
+            && in_range(crop.h, 0.0, 1.0)
+            && crop.x + crop.w <= 1.001
+            && crop.y + crop.h <= 1.001
+            && in_range(stack.straighten_deg, -15.0, 15.0)
+            && in_range(adj.exposure_ev, -3.0, 3.0)
+            && in_range(adj.hue_degrees, -180.0, 180.0)
+            && [
+                adj.brightness,
+                adj.contrast,
+                adj.highlights,
+                adj.shadows,
+                adj.saturation,
+                adj.temperature,
+                adj.tint,
+                adj.blacks,
+                adj.whites,
+            ]
+            .iter()
+            .all(|&v| in_range(v, -1.0, 1.0))
+            && [adj.vignette, adj.grayscale, adj.sepia]
+                .iter()
+                .all(|&v| in_range(v, 0.0, 1.0));
+        if !valid {
+            return None;
         }
         Some(stack.clamped())
     }
@@ -627,7 +670,7 @@ impl EditHistory {
 fn crop_image(src: &Image, crop: CropRect) -> Image {
     let (x0, y0, x1, y1) = crop.pixel_bounds(src.width, src.height);
     let (w, h) = (x1 - x0, y1 - y0);
-    let mut pixels = Vec::with_capacity((w * h) as usize);
+    let mut pixels = Vec::with_capacity((w as u64 * h as u64) as usize);
     for y in y0..y1 {
         for x in x0..x1 {
             pixels.push(src.pixel(x, y));
@@ -639,7 +682,7 @@ fn crop_image(src: &Image, crop: CropRect) -> Image {
 fn orient_image(src: &Image, turns: u8, flip_h: bool, flip_v: bool) -> Image {
     let (w, h) = (src.width, src.height);
     let (ow, oh) = if turns % 2 == 1 { (h, w) } else { (w, h) };
-    let mut pixels = vec![0u32; (ow * oh) as usize];
+    let mut pixels = vec![0u32; (ow as u64 * oh as u64) as usize];
     for y in 0..h {
         for x in 0..w {
             // Quarter turns clockwise, then flips in output space.
@@ -655,7 +698,7 @@ fn orient_image(src: &Image, turns: u8, flip_h: bool, flip_v: bool) -> Image {
             if flip_v {
                 oy = oh - 1 - oy;
             }
-            pixels[(oy * ow + ox) as usize] = src.pixel(x, y);
+            pixels[(oy as u64 * ow as u64 + ox as u64) as usize] = src.pixel(x, y);
         }
     }
     Image::new(ow, oh, pixels)
@@ -668,7 +711,7 @@ fn rotate_bilinear(src: &Image, deg: f32) -> Image {
     let rad = deg.to_radians();
     let (sin, cos) = rad.sin_cos();
     let (cx, cy) = ((w as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0);
-    let mut pixels = Vec::with_capacity((w * h) as usize);
+    let mut pixels = Vec::with_capacity((w as u64 * h as u64) as usize);
     for y in 0..h {
         for x in 0..w {
             let (dx, dy) = (x as f32 - cx, y as f32 - cy);
@@ -883,6 +926,9 @@ impl Histogram {
     /// drew luma only even though the per-channel bins were
     /// already computed.
     pub fn channel_bars(&self, bars: usize) -> [Vec<f32>; 3] {
+        // Cap: bars is a drawing width; an absurd count was
+        // an allocation attempt and `i * bars` overflow.
+        let bars = bars.min(4096);
         if bars == 0 {
             return [Vec::new(), Vec::new(), Vec::new()];
         }
@@ -907,6 +953,7 @@ impl Histogram {
     }
 
     fn downsample(bins: &[u32; 256], bars: usize) -> Vec<f32> {
+        let bars = bars.min(4096);
         if bars == 0 {
             return Vec::new();
         }
@@ -1134,6 +1181,14 @@ pub fn encode_bmp(img: &Image) -> Vec<u8> {
 /// re-exporting after more edits used to silently clobber the
 /// previous export, which may be the only copy of that edit.
 pub fn write_export_new(desired: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    // An empty encode (mismatched image) written as a
+    // 0-byte file reported export success for no image.
+    if bytes.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "refusing to write an empty export",
+        ));
+    }
     for n in 1..=999u32 {
         let candidate = if n == 1 {
             desired.to_path_buf()

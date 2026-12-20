@@ -41,8 +41,9 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 /// "2026-12-15 21:33:33.123456-0800") to epoch seconds (UTC offset
 /// applied when present; naive values treated as UTC for sorting).
 pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
-    let s = s.trim();
-    if s.len() < 19 || s.len() > 64 {
+    // ASCII trim only: NBSP/format padding is not a timestamp.
+    let s = s.trim_matches(|c| c == ' ' || c == '\t');
+    if s.len() < 19 || s.len() > 64 || !s.is_ascii() {
         return None;
     }
     let b = s.as_bytes();
@@ -54,13 +55,20 @@ pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
     {
         return None;
     }
-    let y: i64 = s.get(0..4)?.parse().ok()?;
-    let mo: u32 = s.get(5..7)?.parse().ok()?;
-    let d: u32 = s.get(8..10)?.parse().ok()?;
-    let h: i64 = s.get(11..13)?.parse().ok()?;
-    let mi: i64 = s.get(14..16)?.parse().ok()?;
-    let sec: i64 = s.get(17..19)?.parse().ok()?;
-    if !(1970..=9999).contains(&y) || !(1..=12).contains(&mo) || h > 23 || mi > 59 || sec > 60 {
+    let num = |a: usize, z: usize| -> Option<i64> {
+        let f = s.get(a..z)?;
+        if !f.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        f.parse().ok()
+    };
+    let y = num(0, 4)?;
+    let mo = num(5, 7)? as u32;
+    let d = num(8, 10)? as u32;
+    let h = num(11, 13)?;
+    let mi = num(14, 16)?;
+    let sec = num(17, 19)?;
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&mo) || h > 23 || mi > 59 || sec > 59 {
         return None;
     }
     let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
@@ -81,39 +89,78 @@ pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
     let mut epoch = days_from_civil(y, mo, d)
         .checked_mul(86_400)?
         .checked_add(h * 3600 + mi * 60 + sec)?;
-    // UTC offset: trailing Z, or ±HH:MM / ±HHMM after the time part.
-    let tail = &s[19..];
-    if let Some(pos) = tail.rfind(['+', '-']) {
-        let off = &tail[pos..];
-        let digits: String = off.chars().filter(|c| c.is_ascii_digit()).collect();
-        if !(3..=4).contains(&digits.len()) || off.len() > 6 {
+    // Tail grammar, exactly: ["." digits] ("Z" | ("+"|"-") HH [":"] MM | "")
+    let mut tail = &s[19..];
+    if let Some(frac) = tail.strip_prefix('.') {
+        let digits = frac.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 || digits > 9 {
             return None;
         }
-        let oh: i64 = digits[..digits.len() - 2].parse().ok()?;
-        let om: i64 = digits[digits.len() - 2..].parse().ok()?;
-        if oh > 14 || om > 59 {
-            return None;
-        }
-        let delta = oh * 3600 + om * 60;
-        epoch = if off.starts_with('+') {
-            epoch.checked_sub(delta)?
-        } else {
-            epoch.checked_add(delta)?
-        };
+        tail = &frac[digits..];
     }
+    if tail.is_empty() || tail == "Z" {
+        return Some(epoch);
+    }
+    let (sign, off) = tail.split_at(1);
+    if sign != "+" && sign != "-" {
+        return None;
+    }
+    let (oh, om) = if off.len() == 5 && off.as_bytes()[2] == b':' {
+        (off.get(0..2)?, off.get(3..5)?)
+    } else if off.len() == 4 {
+        (off.get(0..2)?, off.get(2..4)?)
+    } else {
+        return None;
+    };
+    if !oh.bytes().chain(om.bytes()).all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let oh: i64 = oh.parse().ok()?;
+    let om: i64 = om.parse().ok()?;
+    // Real UTC offsets run -12:00..=+14:00.
+    if om > 59
+        || (sign == "+" && (oh > 14 || (oh == 14 && om > 0)))
+        || (sign == "-" && (oh > 12 || (oh == 12 && om > 0)))
+    {
+        return None;
+    }
+    let delta = oh * 3600 + om * 60;
+    epoch = if sign == "+" {
+        epoch.checked_sub(delta)?
+    } else {
+        epoch.checked_add(delta)?
+    };
     Some(epoch)
 }
 
 // ---------- Windows event XML parser ----------
 
 pub fn xml_unescape(s: &str) -> String {
+    fn bad_char(c: char) -> bool {
+        c.is_control() && !matches!(c, '\t' | '\n' | '\r')
+            || matches!(
+                c,
+                '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}'
+            )
+    }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
-        let Some(end) = rest[at..].find(';') else {
-            out.push_str(&rest[at..]);
-            return out;
+        // An entity is short and contains no whitespace/markup;
+        // anything else is literal text, not a far-away ';' match.
+        let semi = rest[at..].find(';').filter(|&e| {
+            e <= 12
+                && rest[at + 1..at + e]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '#')
+        });
+        let Some(end) = semi else {
+            out.push('&');
+            rest = &rest[at + 1..];
+            continue;
         };
         let entity = &rest[at + 1..at + end];
         match entity {
@@ -123,16 +170,24 @@ pub fn xml_unescape(s: &str) -> String {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                if let Some(c) = u32::from_str_radix(&entity[2..], 16)
+                match u32::from_str_radix(&entity[2..], 16)
                     .ok()
                     .and_then(char::from_u32)
+                    .filter(|c| !bad_char(*c))
                 {
-                    out.push(c);
+                    Some(c) => out.push(c),
+                    None => out.push('\u{fffd}'),
                 }
             }
             _ if entity.starts_with('#') => {
-                if let Some(c) = entity[1..].parse::<u32>().ok().and_then(char::from_u32) {
-                    out.push(c);
+                match entity[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .filter(|c| !bad_char(*c))
+                {
+                    Some(c) => out.push(c),
+                    None => out.push('\u{fffd}'),
                 }
             }
             _ => {
@@ -169,32 +224,54 @@ fn xml_tag_text(xml: &str, tag: &str) -> Option<String> {
 
 /// Attribute value inside the first `<tag ... attr='...'>`.
 fn xml_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
+    // Find a real <tag ...> (tag name must end at space/tab/'/'/'>',
+    // so <ProviderEvil> never supplies Provider's attributes), then
+    // a real attr= inside it (preceded by whitespace, so XName=
+    // never supplies Name=).
     let open = format!("<{tag}");
-    let at = xml.find(&open)?;
-    let after = &xml[at..];
-    let gt = after.find('>')?;
-    let head = &after[..gt];
-    for quote in ['\'', '"'] {
-        let needle = format!("{attr}={quote}");
-        if let Some(pos) = head.find(&needle) {
-            let rest = &head[pos + needle.len()..];
-            if let Some(end) = rest.find(quote) {
-                return Some(xml_unescape(&rest[..end]));
+    let mut search = xml;
+    loop {
+        let at = search.find(&open)?;
+        let after = &search[at + open.len()..];
+        if !matches!(
+            after.chars().next(),
+            Some('>') | Some(' ') | Some('\t') | Some('/')
+        ) {
+            search = after;
+            continue;
+        }
+        let gt = after.find('>')?;
+        let head = &after[..gt];
+        for quote in ['\'', '"'] {
+            let needle = format!("{attr}={quote}");
+            let mut hsearch = head;
+            while let Some(pos) = hsearch.find(&needle) {
+                let before_ok =
+                    pos > 0 && matches!(hsearch.as_bytes()[pos - 1], b' ' | b'\t' | b'\n' | b'\r');
+                if before_ok {
+                    let rest = &hsearch[pos + needle.len()..];
+                    if let Some(end) = rest.find(quote) {
+                        return Some(xml_unescape(&rest[..end]));
+                    }
+                }
+                hsearch = &hsearch[pos + needle.len()..];
             }
         }
+        return None;
     }
-    None
 }
 
 /// Windows event Level: 0 LogAlways, 1 Critical, 2 Error, 3 Warning,
 /// 4 Information, 5 Verbose.
 pub fn windows_level(code: u32) -> Level {
     match code {
+        0 | 4 => Level::Info,
         1 => Level::Critical,
         2 => Level::Error,
         3 => Level::Warn,
         5 => Level::Debug,
-        _ => Level::Info,
+        // Unknown codes are not evidence of "information".
+        _ => Level::Warn,
     }
 }
 
@@ -206,9 +283,14 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
     let provider = xml_attr(xml, "Provider", "Name").unwrap_or_else(|| "Windows".into());
     let event_id = xml_tag_text(xml, "EventID").unwrap_or_default();
     let level = xml_tag_text(xml, "Level")
+        .filter(|v| {
+            !v.is_empty()
+                && v.bytes().all(|c| c.is_ascii_digit())
+                && !(v.len() > 1 && v.starts_with('0'))
+        })
         .and_then(|v| v.parse::<u32>().ok())
         .map(windows_level)
-        .unwrap_or(Level::Info);
+        .unwrap_or(Level::Warn);
     let time_raw = xml_attr(xml, "TimeCreated", "SystemTime").unwrap_or_default();
     let epoch = parse_iso8601_epoch(&time_raw);
     let pid = xml_attr(xml, "Execution", "ProcessID").and_then(|v| v.parse().ok());
@@ -283,7 +365,9 @@ pub fn mac_log_level(message_type: &str) -> Level {
         "Fault" => Level::Critical,
         "Error" => Level::Error,
         "Debug" => Level::Debug,
-        _ => Level::Info,
+        "Default" | "Info" => Level::Info,
+        // Unknown/case-variant types are not evidence of "info".
+        _ => Level::Warn,
     }
 }
 
@@ -630,5 +714,53 @@ mod chunk3_iso_tests {
         ] {
             assert!(parse_iso8601_epoch(bad).is_none(), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof55_tests {
+    use super::*;
+    #[test]
+    fn proof55_iso8601_tail_strict() {
+        for bad in [
+            "2026-12-15T21:33:33junk",
+            "2026-12-15T21:33:33.123junkZ",
+            "2026-12-15T21:33:33ZZZ",
+            "2026-12-15T21:33:33+0a5:00",
+            "2026-12-15T21:33:33+05:0",
+            "2026-12-15T21:33:33+14:01",
+            "2026-12-15T21:33:60Z",
+            "2026-12-15T21:33:33+05:00junk",
+            "\u{a0}2026-12-15T21:33:33Z",
+        ] {
+            assert_eq!(parse_iso8601_epoch(bad), None, "{bad}");
+        }
+        assert!(parse_iso8601_epoch("2026-12-15T21:33:33.123+05:30").is_some());
+        assert!(parse_iso8601_epoch("2026-12-15 21:33:33-0800").is_some());
+    }
+    #[test]
+    fn proof55_xml_spoof_and_entities() {
+        // Suffix-attr / tag-name spoofs must not supply provider/level.
+        let xml = "<Event><System><ProviderEvil Name='Spoof'/><Provider XName='Spoof2' Name='Real'/><EventID>1</EventID><Level>2</Level></System></Event>";
+        let ev = parse_windows_event_xml(xml, "win:System", 0).unwrap();
+        assert_eq!(ev.provider, "Real");
+        assert_eq!(ev.level, Level::Error);
+        // Unknown level code must not downgrade to Info.
+        let xml = "<Event><System><Provider Name='A'/><EventID>1</EventID><Level>99</Level></System></Event>";
+        assert_eq!(
+            parse_windows_event_xml(xml, "s", 0).unwrap().level,
+            Level::Warn
+        );
+        // Numeric entities: control/format dropped to replacement, never raw.
+        let out = xml_unescape("a&#0;b&#x202e;c&#xZZ;d");
+        assert!(!out.contains('\0') && !out.contains('\u{202e}'), "{out:?}");
+        assert!(out.contains('\u{fffd}'), "{out:?}");
+    }
+    #[test]
+    fn proof55_mac_level_unknown_not_info() {
+        assert_eq!(mac_log_level("fault"), Level::Warn);
+        assert_eq!(mac_log_level("Fault "), Level::Warn);
+        assert_eq!(mac_log_level("Info"), Level::Info);
+        assert_eq!(mac_log_level("Default"), Level::Info);
     }
 }
