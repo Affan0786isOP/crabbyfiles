@@ -146,6 +146,7 @@ fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
     let mut chars = text.chars().peekable();
     let mut in_quotes = false;
     let mut field_started = false;
+    let mut after_quote = false;
     while let Some(c) = chars.next() {
         if in_quotes {
             if c == '"' {
@@ -154,27 +155,37 @@ fn parse_csv_rows(text: &str) -> Result<Vec<Vec<String>>, String> {
                     field.push('"');
                 } else {
                     in_quotes = false;
+                    after_quote = true;
                 }
             } else {
                 field.push(c);
             }
         } else {
             match c {
-                '"' if !field_started => {
+                '"' if !field_started && !after_quote => {
                     in_quotes = true;
                     field_started = true;
                 }
                 ',' => {
                     row.push(std::mem::take(&mut field));
                     field_started = false;
+                    after_quote = false;
                 }
                 '\n' => {
                     row.push(std::mem::take(&mut field));
                     field_started = false;
+                    after_quote = false;
                     rows.push(std::mem::take(&mut row));
                 }
-                '\r' => {}
+                // CR is only legal as half of CRLF; a bare CR
+                // inside a field is not silently deleted data.
+                '\r' if chars.peek() == Some(&'\n') => {}
                 _ => {
+                    if after_quote || c == '\r' {
+                        return Err(
+                            "CSV field has data after its closing quote or a bare CR".into()
+                        );
+                    }
                     field.push(c);
                     field_started = true;
                 }
@@ -223,9 +234,8 @@ pub fn import_events_csv(text: &str) -> Result<Vec<Event>, String> {
             None
         } else {
             Some(
-                row[4]
-                    .parse::<u32>()
-                    .map_err(|_| format!("CSV row {}: bad pid '{}'", i + 2, row[4]))?,
+                crate::canonical_pid(&row[4])
+                    .ok_or_else(|| format!("CSV row {}: bad pid '{}'", i + 2, row[4]))?,
             )
         };
         out.push(Event {
@@ -283,11 +293,14 @@ fn json_pid_field(obj: &str) -> Option<Option<u32>> {
     let needle = "\"pid\": ";
     let start = obj.find(needle)? + needle.len();
     let rest = &obj[start..];
-    if rest.starts_with("null") {
+    // Value must end at a field/object boundary: 5abc, 5.5 and
+    // nullx are not a pid.
+    let end = rest.find([',', '}'])?;
+    let value = rest[..end].trim();
+    if value == "null" {
         return Some(None);
     }
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u32>().ok().map(Some)
+    crate::canonical_pid(value).map(Some)
 }
 
 /// Import events exported with [`crate::ExportFormat::Json`]
@@ -295,12 +308,21 @@ fn json_pid_field(obj: &str) -> Option<Option<u32>> {
 pub fn import_events_json(text: &str) -> Result<Vec<Event>, String> {
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
-        let line = line.trim().trim_end_matches(',');
+        let line = line.trim();
+        let line = line.strip_suffix(',').unwrap_or(line);
         if line.is_empty() || line == "[" || line == "]" {
             continue;
         }
-        if !line.starts_with('{') {
+        if !line.starts_with('{') || !line.ends_with('}') {
             return Err(format!("JSON line {} is not an event object", i + 1));
+        }
+        // Duplicate keys: the first occurrence must not shadow
+        // the real field (exporter never emits duplicates).
+        for key in ["time", "level", "source", "provider", "pid", "message"] {
+            let needle = format!("\"{key}\":");
+            if line.matches(&needle).count() > 1 {
+                return Err(format!("JSON line {}: duplicate '{key}' field", i + 1));
+            }
         }
         let field = |key: &str| {
             json_string_field(line, key)
@@ -470,5 +492,33 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(query_events(&events, &f).len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod proof55_tests {
+    use super::*;
+    #[test]
+    fn proof55_csv_import_strict() {
+        let hdr = "time,level,source,provider,pid,message\n";
+        assert!(import_events_csv(&format!("{hdr}t,Info,s,p,+5,m\n")).is_err());
+        assert!(import_events_csv(&format!("{hdr}t,Info,s,p,005,m\n")).is_err());
+        assert!(import_events_csv(&format!("{hdr}t,Info,s,p,5,\"abc\"x\n")).is_err());
+        assert!(import_events_csv(&format!("{hdr}t,Info,s,p,5,ab\rc\n")).is_err());
+    }
+    #[test]
+    fn proof55_json_import_strict() {
+        let wrap = |obj: &str| format!("[\n  {obj}\n]\n");
+        let good = wrap("{\"time\": \"t\", \"level\": \"Info\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 5, \"message\": \"m\"}");
+        assert!(import_events_json(&good).is_ok());
+        for bad in [
+            "{\"time\": \"t\", \"level\": \"Info\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 5abc, \"message\": \"m\"}",
+            "{\"time\": \"t\", \"level\": \"Info\", \"source\": \"s\", \"provider\": \"p\", \"pid\": nullx, \"message\": \"m\"}",
+            "{\"time\": \"t\", \"level\": \"Info\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 005, \"message\": \"m\"}",
+            "{\"time\": \"t\", \"level\": \"Critical\", \"level\": \"Info\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 5, \"message\": \"m\"}",
+            "{\"time\": \"t\", \"level\": \"Info\", \"source\": \"s\", \"provider\": \"p\", \"pid\": 5, \"message\": \"m\"}junk",
+        ] {
+            assert!(import_events_json(&wrap(bad)).is_err(), "{bad}");
+        }
     }
 }

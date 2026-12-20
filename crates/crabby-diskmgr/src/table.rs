@@ -130,6 +130,7 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
     let mut mbr_parts = Vec::new();
     let mut mbr_warnings: Vec<String> = Vec::new();
     let mut protective = false;
+    let mut bootable_count = 0usize;
     for i in 0..4 {
         let e = &data[446 + i * 16..446 + (i + 1) * 16];
         let ty = e[4];
@@ -141,6 +142,15 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
         }
         let first = u32::from_le_bytes(e[8..12].try_into().unwrap()) as u64;
         let count = u32::from_le_bytes(e[12..16].try_into().unwrap()) as u64;
+        if e[0] == 0x80 {
+            bootable_count += 1;
+        }
+        if ty == 0xee && first != 1 {
+            mbr_warnings.push(format!(
+                "GPT protective MBR entry {} starts at LBA {first}, not 1",
+                i + 1
+            ));
+        }
         if e[0] != 0 && e[0] != 0x80 {
             mbr_warnings.push(format!(
                 "MBR entry {} has invalid boot flag {:#04x}",
@@ -166,12 +176,34 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
             bootable: e[0] == 0x80,
         });
     }
+    if bootable_count > 1 {
+        mbr_warnings.push(format!("{bootable_count} MBR entries marked bootable"));
+    }
     let hdr_off = sector_size;
     if data.len() >= hdr_off + 92 && &data[hdr_off..hdr_off + 8] == b"EFI PART" {
         let h = &data[hdr_off..];
         let header_size = u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize;
         let stored_crc = u32::from_le_bytes(h[16..20].try_into().unwrap());
         let mut warnings = mbr_warnings.clone();
+        let revision = u32::from_le_bytes(h[8..12].try_into().unwrap());
+        if revision != 0x0001_0000 {
+            warnings.push(format!(
+                "GPT header revision {revision:#010x} is not 1.0 (0x00010000)"
+            ));
+        }
+        let my_lba = u64::from_le_bytes(h[24..32].try_into().unwrap());
+        let alternate_lba = u64::from_le_bytes(h[32..40].try_into().unwrap());
+        if my_lba != 1 {
+            warnings.push(format!("GPT primary header my-LBA is {my_lba}, not 1"));
+        }
+        if alternate_lba == 0 || alternate_lba == my_lba {
+            warnings.push(format!(
+                "GPT alternate LBA {alternate_lba} does not name a distinct backup header"
+            ));
+        }
+        if h[56..72].iter().all(|&b| b == 0) {
+            warnings.push("GPT disk GUID is all zero".into());
+        }
         let header_crc_ok =
             if (92..=sector_size).contains(&header_size) && data.len() >= hdr_off + header_size {
                 let mut hdr = h[..header_size].to_vec();
@@ -189,6 +221,11 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
             };
         let first_usable = u64::from_le_bytes(h[40..48].try_into().unwrap());
         let last_usable = u64::from_le_bytes(h[48..56].try_into().unwrap());
+        if first_usable > last_usable {
+            warnings.push(format!(
+                "GPT usable range {first_usable}..{last_usable} is inverted"
+            ));
+        }
         let entries_lba = u64::from_le_bytes(h[72..80].try_into().unwrap());
         let num = u32::from_le_bytes(h[80..84].try_into().unwrap()) as usize;
         let entry_size = u32::from_le_bytes(h[84..88].try_into().unwrap()) as usize;
@@ -212,6 +249,15 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
         if let Some(s) = start {
             if s < hdr_off + sector_size {
                 warnings.push("GPT entry array overlaps MBR/header sectors".into());
+            }
+        }
+        if shape_ok && entries_lba <= last_usable {
+            let entry_sectors = (num as u64)
+                .saturating_mul(entry_size as u64)
+                .div_ceil(sector_size as u64);
+            let entries_end = entries_lba.saturating_add(entry_sectors).saturating_sub(1);
+            if entries_end >= first_usable {
+                warnings.push("GPT entry array overlaps the usable partition range".into());
             }
         }
         let entries_crc_ok = match (shape_ok, start, end) {
@@ -242,6 +288,39 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                     let e = &data[off..off + 128];
                     if e[0..16].iter().all(|&b| b == 0) {
                         continue;
+                    }
+                    if e[16..32].iter().all(|&b| b == 0) {
+                        warnings.push(format!("GPT entry {} unique GUID is all zero", i + 1));
+                    }
+                    let attrs = u64::from_le_bytes(e[48..56].try_into().unwrap());
+                    if attrs & !0xf000_0000_0000_0007 != 0 {
+                        warnings.push(format!(
+                            "GPT entry {} has reserved attribute bits set ({attrs:#018x})",
+                            i + 1
+                        ));
+                    }
+                    {
+                        let units: Vec<u16> = e[56..128]
+                            .chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .collect();
+                        if let Some(nul) = units.iter().position(|&u| u == 0) {
+                            if units[nul + 1..].iter().any(|&u| u != 0) {
+                                warnings.push(format!(
+                                    "GPT entry {} name has data after its NUL terminator",
+                                    i + 1
+                                ));
+                            }
+                        }
+                        let name_units_check: Vec<u16> =
+                            units.iter().copied().take_while(|&u| u != 0).collect();
+                        if char::decode_utf16(name_units_check.iter().copied()).any(|r| r.is_err())
+                        {
+                            warnings.push(format!(
+                                "GPT entry {} name has unpaired UTF-16 surrogates",
+                                i + 1
+                            ));
+                        }
                     }
                     let tg = guid_str(&e[0..16]);
                     let name_units: Vec<u16> = e[56..128]
@@ -388,49 +467,103 @@ impl FstabEntry {
     }
 }
 pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
-    text.lines()
-        .take(4096)
-        .filter_map(|line| {
-            let line = line.split('#').next().unwrap_or("").trim();
-            if line.is_empty() {
-                return None;
+    let mut out: Vec<FstabEntry> = Vec::new();
+    for line in text.lines().take(4096) {
+        // '#' starts a comment only at a field boundary (start of
+        // line or after ASCII whitespace); inside a spec it is data.
+        let mut cut = line.len();
+        for (i, c) in line.char_indices() {
+            if c == '#' && (i == 0 || matches!(line.as_bytes()[i - 1], b' ' | b'\t')) {
+                cut = i;
+                break;
             }
-            let f: Vec<&str> = line.split_whitespace().collect();
-            if !(3..=6).contains(&f.len()) {
-                return None;
-            }
-            // Present dump/pass must be canonical small numbers;
-            // junk must not silently become 0 (fsck order matters).
-            let dump = match f.get(4) {
-                None => 0,
-                Some(s) => crate::canonical_u64(s).filter(|v| *v <= 1)? as u32,
-            };
-            let pass = match f.get(5) {
-                None => 0,
-                Some(s) => crate::canonical_u64(s).filter(|v| *v <= 2)? as u32,
-            };
-            let mount_point = unescape_octal(f[1]);
-            if f[2] != "swap" && !mount_point.starts_with('/') {
-                return None;
-            }
-            if f.get(3)
-                .is_some_and(|s| s.split(',').any(|o| o.is_empty() || o.len() > 256))
-            {
-                return None;
-            }
-            Some(FstabEntry {
-                spec: unescape_octal(f[0]),
-                mount_point,
-                fs_type: f[2].into(),
-                options: f
-                    .get(3)
-                    .map(|s| s.split(',').take(64).map(str::to_string).collect())
-                    .unwrap_or_default(),
-                dump,
-                pass,
+        }
+        let line = line[..cut].trim_matches(|c| c == ' ' || c == '\t');
+        if line.is_empty() {
+            continue;
+        }
+        // fstab fields are separated by ASCII space/tab only; NBSP
+        // and other Unicode spaces stay inside a field and then
+        // fail the cleanliness check below.
+        let f: Vec<&str> = line
+            .split(|c| c == ' ' || c == '\t')
+            .filter(|x| !x.is_empty())
+            .collect();
+        if !(3..=6).contains(&f.len()) {
+            continue;
+        }
+        if f.iter().any(|field| {
+            field.chars().any(|c| {
+                c.is_control()
+                    || (c.is_whitespace() && c != ' ')
+                    || crate::sanitize_untrusted(&c.to_string(), 1).is_empty()
             })
-        })
-        .collect()
+        }) {
+            continue;
+        }
+        // Present dump/pass must be canonical small numbers;
+        // junk must not silently become 0 (fsck order matters).
+        let dump = match f.get(4) {
+            None => 0,
+            Some(s) => match crate::canonical_u64(s).filter(|v| *v <= 1) {
+                Some(v) => v as u32,
+                None => continue,
+            },
+        };
+        let pass = match f.get(5) {
+            None => 0,
+            Some(s) => match crate::canonical_u64(s).filter(|v| *v <= 2) {
+                Some(v) => v as u32,
+                None => continue,
+            },
+        };
+        let spec = unescape_octal(f[0]);
+        let mount_point = unescape_octal(f[1]);
+        // Decoded escapes must not mint control/format characters
+        // (a decoded newline in a mount point is never legitimate).
+        if [&spec, &mount_point].iter().any(|v| {
+            v.chars().any(|c| {
+                (c.is_control() && c != ' ')
+                    || crate::sanitize_untrusted(&c.to_string(), 1).is_empty()
+            })
+        }) {
+            continue;
+        }
+        if f[2] != "swap" && !mount_point.starts_with('/') {
+            continue;
+        }
+        let options: Vec<String> = match f.get(3) {
+            None => Vec::new(),
+            Some(s) => {
+                let opts: Vec<&str> = s.split(',').collect();
+                // Never silently truncate: a dropped trailing
+                // ro/nofail changes mount semantics.
+                if opts.len() > 64 || opts.iter().any(|o| o.is_empty() || o.len() > 256) {
+                    continue;
+                }
+                opts.iter().map(|o| o.to_string()).collect()
+            }
+        };
+        // First entry for a mount point wins; a later duplicate
+        // must not shadow it (swap/none may repeat).
+        if mount_point != "none"
+            && f[2] != "swap"
+            && out
+                .iter()
+                .any(|e: &FstabEntry| e.mount_point == mount_point)
+        {
+            continue;
+        }
+        out.push(FstabEntry {
+            spec,
+            mount_point,
+            fs_type: f[2].into(),
+            options,
+            dump,
+            pass,
+        });
+    }
+    out
 }
 fn unescape_octal(s: &str) -> String {
     let b = s.as_bytes();
@@ -639,7 +772,7 @@ pub fn label(locale: &str, key: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn gpt_image() -> Vec<u8> {
+    pub(crate) fn gpt_image() -> Vec<u8> {
         let mut img = vec![0u8; 64 * 1024];
         img[446 + 4] = 0xee;
         img[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
@@ -829,5 +962,43 @@ mod proof39_tests {
         assert!(DiskPrefs::parse("selected_disk=a\u{200b}b\n")
             .selected_disk
             .is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof55_tests {
+    use super::*;
+    #[test]
+    fn proof55_fstab_strict() {
+        // >64 options: trailing ro must not be silently truncated away.
+        let opts = std::iter::repeat_n("defaults", 64)
+            .chain(["ro"])
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse_fstab(&format!("UUID=x / ext4 {opts} 0 1\n")).is_empty());
+        // NBSP is not an fstab field separator.
+        assert!(parse_fstab("UUID=x\u{a0}/ ext4 defaults 0 1\n").is_empty());
+        // Format/control chars in fields, decoded newline in mount point.
+        assert!(parse_fstab("UUID=x /mnt/\u{202e}evil ext4 defaults 0 1\n").is_empty());
+        assert!(parse_fstab(r"UUID=x /mnt/a\012b ext4 defaults 0 1").is_empty());
+        // Duplicate mount point: second must not shadow first.
+        let e = parse_fstab("UUID=a /data ext4 defaults 0 2\nUUID=b /data xfs defaults 0 2\n");
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].spec, "UUID=a");
+    }
+    #[test]
+    fn proof55_gpt_header_identity_warnings() {
+        // Fixture header has revision/my/alt/guids zeroed: must warn.
+        let t = parse_partition_table(&super::tests::gpt_image(), 512).unwrap();
+        assert!(
+            t.warnings.iter().any(|w| w.contains("revision")),
+            "{:?}",
+            t.warnings
+        );
+        assert!(
+            t.warnings.iter().any(|w| w.contains("disk GUID")),
+            "{:?}",
+            t.warnings
+        );
     }
 }
