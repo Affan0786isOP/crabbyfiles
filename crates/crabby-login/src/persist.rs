@@ -251,16 +251,20 @@ fn clean_value(raw: &str) -> Option<String> {
             || matches!(
                 c,
                 '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
+                    | '\u{2060}'..='\u{206F}'
                     | '\u{200B}'..='\u{200F}'
                     | '\u{061C}'
-                    | '\u{2060}'
+                    | '\u{034F}'
                     | '\u{180E}'
                     | '\u{00AD}'
                     | '\u{FEFF}'
             )
     };
-    if value.is_empty() || value.chars().count() > MAX_VALUE_CHARS || value.chars().any(hostile) {
+    if value.is_empty()
+        || value.trim() != value
+        || value.chars().count() > MAX_VALUE_CHARS
+        || value.chars().any(hostile)
+    {
         None
     } else {
         Some(value)
@@ -707,5 +711,23 @@ mod hostile_tests {
         // Canonical %25 still decodes.
         let prefs = GreeterPrefs::deserialize("crabby-greeter\t1\nuser\t100%25sure\n");
         assert_eq!(prefs.last_user.as_deref(), Some("100%sure"));
+    }
+}
+
+#[cfg(test)]
+mod proof37_tests {
+    use super::*;
+    #[test]
+    fn proof37_format_chars_and_edge_space_refused() {
+        for bad in [
+            "ro\u{206a}shan",
+            "ro\u{034f}shan",
+            "ro\u{061c}shan",
+            " roshan",
+            "roshan ",
+        ] {
+            let prefs = GreeterPrefs::deserialize(&format!("crabby-greeter\t1\nuser\t{bad}\n"));
+            assert_eq!(prefs.last_user, None, "{bad:?}");
+        }
     }
 }
