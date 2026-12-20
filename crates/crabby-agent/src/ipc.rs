@@ -42,7 +42,7 @@
 //! back to TCP.
 
 use crate::host::{Host, SessionId};
-use crate::json::Json;
+use crate::json::{is_canonical_confirmation_token, Json};
 
 /// One IPC request envelope. Deliberately has no actor,
 /// confirmation, or permission fields: those are host-owned
@@ -182,7 +182,7 @@ pub fn handle_request(
     let confirmation_token = match request.get("confirmation_token") {
         None => None,
         Some(value) => match value.as_str() {
-            Some(token) if !token.is_empty() && token.len() <= 128 => Some(token.to_string()),
+            Some(token) if is_canonical_confirmation_token(token) => Some(token.to_string()),
             _ => {
                 return invalid(
                     host,
@@ -306,14 +306,23 @@ pub fn read_token(dir: &std::path::Path) -> std::io::Result<String> {
     // the metadata check; a truncated prefix is not a token),
     // and refuse empty/whitespace-bearing content instead of
     // handing the caller a false-ready empty credential.
-    let token = text.trim();
+    // Canonical shape only: the server writes exactly 64
+    // lowercase hex chars (256-bit token), optionally followed
+    // by one newline. A short/upper/padded token file is a
+    // planted or torn credential, not a false-ready secret.
+    let token = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(&text);
     if text.len() > 4096
-        || token.is_empty()
-        || token.chars().any(|c| c.is_whitespace() || c.is_control())
+        || token.len() != 64
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "token file does not contain a single token; refusing",
+            "token file does not contain a canonical 256-bit token; refusing",
         ));
     }
     Ok(token.to_string())
@@ -851,7 +860,11 @@ mod tests {
             std::env::temp_dir().join(format!("crabby-ipc-token-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("crabby-agent.token"), "abc123\n").unwrap();
+        std::fs::write(
+            dir.join("crabby-agent.token"),
+            format!("{}\n", "a".repeat(64)),
+        )
+        .unwrap();
         // A group/world-readable credential is refused; the
         // server writes 0600, and so must this fixture.
         assert!(read_token(&dir).is_err(), "0644 token must refuse");
@@ -860,7 +873,7 @@ mod tests {
             std::fs::Permissions::from_mode(0o600),
         )
         .unwrap();
-        assert_eq!(read_token(&dir).unwrap(), "abc123");
+        assert_eq!(read_token(&dir).unwrap(), "a".repeat(64));
         std::fs::remove_file(dir.join("crabby-agent.token")).unwrap();
         std::os::unix::fs::symlink("/etc/hostname", dir.join("crabby-agent.token")).unwrap();
         assert!(read_token(&dir).is_err());
@@ -882,6 +895,55 @@ mod tests {
                 read_token(&dir).is_err(),
                 "{bad:?} must not read as a token"
             );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof69_noncanonical_confirmation_token_is_invalid_envelope() {
+        let (mut host, session) = host_and_session();
+        for tok in [
+            "ct_x",
+            "ct_ABC",
+            "hello",
+            "ct_00000000000000000000000000000000000000000000000000000000000000000",
+        ] {
+            let request = request_json(
+                "right",
+                "clock.add_alarm",
+                Json::obj(vec![]),
+                false,
+                Some(tok),
+            );
+            let reply = handle_request(&mut host, &session, "right", &request, 100);
+            assert_eq!(error_code(&reply), "invalid_input", "{tok}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof69_read_token_requires_canonical_256_bit_hex() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("crabby-ipc-token69-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = "a".repeat(64);
+        for (body, ok) in [
+            (good.clone(), true),
+            (format!("{good}\n"), true),
+            ("abc123\n".into(), false),
+            ("A".repeat(64), false),
+            (format!(" {good}"), false),
+            (format!("{good}\n\n"), false),
+            ("g".repeat(64), false),
+        ] {
+            std::fs::write(dir.join("crabby-agent.token"), &body).unwrap();
+            std::fs::set_permissions(
+                dir.join("crabby-agent.token"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            assert_eq!(read_token(&dir).is_ok(), ok, "{body:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

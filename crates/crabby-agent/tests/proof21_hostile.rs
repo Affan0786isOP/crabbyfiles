@@ -342,7 +342,11 @@ fn ipc_token_file_permissions_and_serve_zero() {
     let dir = std::env::temp_dir().join(format!("crabby-proof21-ipc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("crabby-agent.token"), "abc123\n").unwrap();
+    std::fs::write(
+        dir.join("crabby-agent.token"),
+        format!("{}\n", "a".repeat(64)),
+    )
+    .unwrap();
     std::fs::set_permissions(
         dir.join("crabby-agent.token"),
         std::fs::Permissions::from_mode(0o644),
@@ -357,7 +361,7 @@ fn ipc_token_file_permissions_and_serve_zero() {
         std::fs::Permissions::from_mode(0o600),
     )
     .unwrap();
-    assert_eq!(crabby_agent::ipc::read_token(&dir).unwrap(), "abc123");
+    assert_eq!(crabby_agent::ipc::read_token(&dir).unwrap(), "a".repeat(64));
     // serve(Some(0)) must handle zero requests and return immediately.
     let server = crabby_agent::ipc::IpcServer::bind(&dir).unwrap();
     let mut host = Host::new(Registry::new());

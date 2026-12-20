@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 
 use crate::bus::{grant_pattern_matches, is_valid_grant_pattern, ActionDescriptor, Registry};
 use crate::host::RESERVED_ARGUMENT_KEYS;
-use crate::json::Json;
+use crate::json::{sanitized_reflection, Json};
 
 /// The predicted gate outcome for one action in one context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -332,7 +332,7 @@ fn grant_miss_reason(grants: &[String], desc: &ActionDescriptor) -> String {
     let shown: Vec<String> = grants
         .iter()
         .take(8)
-        .map(|g| g.chars().take(64).collect())
+        .map(|g| sanitized_reflection(g, 48))
         .collect();
     let more = if grants.len() > 8 {
         format!(", ...[{} more]", grants.len() - 8)
@@ -359,6 +359,11 @@ pub fn simulate_descriptor(
     registry_grants: &[String],
     ctx: &SimulationContext,
 ) -> Simulation {
+    // Reflected only: bound/sanitize the id once so every
+    // reason/trace below is forgery-free and bounded. Lookup
+    // already happened in the caller with the exact id.
+    let action_id_owned = sanitized_reflection(action_id, 160);
+    let action_id = action_id_owned.as_str();
     let mut checks: Vec<PolicyCheck> = Vec::new();
     let finish = |decision: PolicyDecision, reason: String, checks: Vec<PolicyCheck>| {
         let (mutates, requires_confirmation, sensitive, host_only, available) = match desc {
@@ -372,7 +377,7 @@ pub fn simulate_descriptor(
             None => (None, None, None, None, None),
         };
         Simulation {
-            action_id: action_id.to_string(),
+            action_id: sanitized_reflection(action_id, 160),
             decision,
             reason,
             checks,
@@ -1166,6 +1171,29 @@ mod tests {
         fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, crate::bus::BusError> {
             Ok(Json::obj(vec![]))
         }
+    }
+
+    #[test]
+    fn proof69_reflected_grants_and_action_id_are_sanitized_bounded() {
+        let d = desc("files.list", "files", "list");
+        let grants = vec!["files.\u{202e}list".to_string(), "x".repeat(500)];
+        let reason = grant_miss_reason(&grants, &d);
+        assert!(!reason.contains('\u{202e}'), "{reason}");
+        assert!(reason.chars().count() < 220, "{reason}");
+        let sim = simulate_descriptor(
+            &"a".repeat(500),
+            None,
+            None,
+            &Json::obj(vec![]),
+            &[],
+            &SimulationContext::default(),
+        );
+        assert!(
+            sim.action_id.chars().count() <= 160,
+            "{}",
+            sim.action_id.len()
+        );
+        assert!(!sim.reason.contains(&"a".repeat(200)));
     }
 
     #[test]

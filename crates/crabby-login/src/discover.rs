@@ -222,6 +222,7 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         // control/format/space in the field is not passwd shape.
         if f[1].is_empty()
             || f[1].starts_with('!')
+            || f[1].starts_with('*')
             || f[1]
                 .chars()
                 .any(|c| c.is_control() || c.is_whitespace() || crabby_auth::is_format_spoof(c))
@@ -325,7 +326,9 @@ pub fn parse_desktop_session(
     if !is_valid_session_id(id)
         || content.len() as u64 > MAX_DESKTOP_BYTES
         || source.len() > 1024
-        || source.chars().any(|c| c.is_control())
+        || source
+            .chars()
+            .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
     {
         return None;
     }
@@ -931,5 +934,31 @@ crlf:x:1009:1009:CR:/home/cr:/bin/bash\r
                 "Exec {exec:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_locked_star_and_source_spoof() {
+        let content = "\
+good:x:1000:1000:Good:/home/good:/bin/bash
+star:*:1001:1001:Star:/home/star:/bin/bash
+starlk:*LK*:1002:1002:SL:/home/sl:/bin/bash
+";
+        let users = parse_passwd(content);
+        assert_eq!(
+            users
+                .iter()
+                .map(|u| u.username.as_str())
+                .collect::<Vec<_>>(),
+            ["good"]
+        );
+        let ok = "[Desktop Entry]\nName=X\nExec=x-session\n";
+        assert!(
+            parse_desktop_session("x", ok, SessionKind::Wayland, "/x/\u{202e}evil.desktop")
+                .is_none()
+        );
     }
 }
