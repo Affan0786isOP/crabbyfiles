@@ -9,8 +9,13 @@
 //! modal chrome editor (reading item title/tags/note and
 //! tab-group name/color, [`editor`]), Leap-16 tab-strip drag-to-group /
 //! narrow-window chip+tab shrinking / RTL chrome mirroring
-//! ([`strip`]) and save-for-later metadata (site/length tags
-//! + excerpt note) -- and now fetching plus
+//! and Leap-17 multi-select / whole-group drag / tear-off
+//! to a new window ([`strip`]), save-for-later metadata (site/length tags
+//! + excerpt note), Leap-18/19 RTL internal-page / find-bar /
+//! dialog / start / about / print / autofill mirroring
+//! ([`mirror`]), offline reading snapshots
+//! with thumbnail tiles, and the streaming resumable
+//! download writer -- and now fetching plus
 //! rendering simple pages: `file://`, `data:text/html|plain`,
 //! `http://`, and `https://` over the foundation TLS 1.3 client,
 //! with an own HTML tokenizer/DOM, basic CSS cascade and box /
@@ -112,6 +117,7 @@ pub mod download_queue;
 pub mod downloads;
 pub mod editor;
 pub mod engine;
+pub mod favicon;
 pub mod forms;
 pub mod gzip;
 pub mod i18n;
@@ -120,6 +126,7 @@ pub mod js;
 pub mod library;
 pub mod memory_saver;
 pub mod message_clone;
+pub mod mirror;
 pub mod netstate;
 pub mod omnibox;
 pub mod permission_planner;
@@ -149,9 +156,9 @@ pub mod webfonts;
 pub use agent::{
     redact_url_for_audit, ActionInfo as AgentActionInfo, AgentApi, AgentPermissions,
     AuditEntry as AgentAuditEntry, BrowserHealth, DiscardExceptionView, DiscardPlanView,
-    ExportPlanView, ImportPlanView, MemorySaverStatusView, PermissionPlanView, RestoreSummaryView,
-    ServiceWorkerView, SiteDataCleanupView, SiteDataUsageView, SiteDataWriteView,
-    SitePermissionView, SnapshotView, TabGroupView, TabView, MAX_AUDIT_ENTRIES,
+    ExportPlanView, ImportPlanView, MemorySaverStatusView, PermissionPlanView, ReadingSnapshotView,
+    RestoreSummaryView, ServiceWorkerView, SiteDataCleanupView, SiteDataUsageView,
+    SiteDataWriteView, SitePermissionView, SnapshotView, TabGroupView, TabView, MAX_AUDIT_ENTRIES,
 };
 pub use anim_clock::{
     AnimEvent, AnimEventKind, AnimationRuntime, FRAME_MS as ANIM_FRAME_MS, MAX_ACTIVE_ANIMATIONS,
@@ -180,9 +187,9 @@ pub use download_queue::{
 };
 pub use downloads::{
     decide as decide_download, downloads_dir, is_executable_name, parse_content_disposition,
-    parse_content_range, range_verdict, save_download, sha256_hex, unique_path,
-    validators_from_headers, ContentRange, DownloadReason, NavigationDisposition, RangeVerdict,
-    MAX_SAVE_BYTES,
+    parse_content_range, part_path_for, range_verdict, save_download, sha256_hex, unique_path,
+    validators_from_headers, ContentRange, DownloadReason, NavigationDisposition, PartDownload,
+    RangeVerdict, ResumeState, MAX_SAVE_BYTES,
 };
 pub use editor::{parse_tags, ChromeEditor, EditorField, EditorTarget};
 pub use engine::{
@@ -190,7 +197,7 @@ pub use engine::{
     computed_style_detached, cookie_count, css_escape, css_supports, decode_entities,
     document_cookie, effective_overflow, element_at_path, fetch, fetch_api, fetch_binary,
     fetch_binary_from, fetch_binary_with_referrer, fetch_download, fetch_from,
-    fetch_from_with_policy, fetch_request, fetch_subresource,
+    fetch_from_with_policy, fetch_range, fetch_request, fetch_subresource,
     fetch_subresource_from, fetch_subresource_with_referrer, fetch_worker_script,
     hsts_pinned_count, hsts_upgraded_url, host_address_space, image_url_for,
     is_blocked_link, layout_document, layout_document_animated, layout_document_viewport,
@@ -208,6 +215,11 @@ pub use engine::{
     RedirectMode, RootOverflow, RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit,
     Selector, SimpleSelector, StyleRule, StyleSheet, TrackSize, ViewportOverflowSource,
     MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
+};
+pub use favicon::{
+    capture as capture_favicon, decode_ico, discover_candidates as discover_favicon_candidates,
+    fallback_url as favicon_fallback_url, fetch_for_document as fetch_favicon_for_document,
+    Favicon, MAX_FAVICON_B64_CHARS, MAX_FAVICON_BYTES, MAX_FAVICON_CANDIDATES, MAX_FAVICON_DIM,
 };
 pub use forms::{
     encode_multipart, encode_text_plain, encode_urlencoded, submit_form,
@@ -248,6 +260,14 @@ pub use memory_saver::{
     MAX_SITE_EXCEPTIONS, MAX_TAB_EST_BYTES, MAX_TRACKED_TABS, MIN_IDLE_THRESHOLD_SECS,
     MIN_MEMORY_BUDGET_BYTES, RESTORE_STAGGER_MS,
 };
+pub use mirror::{
+    about_layout, autofill_layout, autofill_row_layout, dialog_buttons, find_bar_layout,
+    flow as mirror_flow, leading as mirror_leading, leading_icon_cx, print_layout,
+    print_scale_buttons, row_layout as mirror_row_layout, segment_rect, start_layout, start_tile,
+    status_card_layout, text_end, text_start, toggle_knob_cx, trailing as mirror_trailing,
+    AboutLayout, AutofillLayout, AutofillRowLayout, DialogButtons, FindBarLayout, MRect,
+    PrintLayout, RowLayout, StartLayout, StatusCardLayout, TextAnchor,
+};
 pub use netstate::{CacheLookup, Cookie, CookieContext, CookieJar, HttpCache, NetState, SameSite};
 pub use omnibox::{Omnibox, OmniboxRow, MAX_OMNIBOX_QUERY_CHARS, MAX_OMNIBOX_ROWS};
 pub use permission_planner::{
@@ -273,7 +293,11 @@ pub use print::{
     PrintLine, PrintPage, PrintSettings,
 };
 pub use profile::{profile_dir, Profile, PROFILE_ENV, PROFILE_FILE};
-pub use reading_list::{derive_save_metadata, ReadingItem, ReadingList, ReadingSort, SaveMetadata};
+pub use reading_list::{
+    derive_save_metadata, snapshot_export_filename, thumbnail_for, ReadingItem, ReadingList,
+    ReadingSnapshot, ReadingSort, SaveMetadata, Thumbnail, MAX_SNAPSHOT_CHARS,
+    MAX_SNAPSHOT_PARAGRAPHS,
+};
 pub use restore::{
     apply_restore_plan, capture_snapshot, plan_restore, sanitize_form_fields, validate_restore_url,
     DedupeMode, FormFieldInput, LoadReport as RestoreLoadReport, LoadedStore, PlannedTab,
@@ -307,10 +331,12 @@ pub use storage::{
     MAX_STORAGE_BYTES_PER_ORIGIN,
 };
 pub use strip::{
-    apply_drop, mirror_x, move_tab_keyboard, plan_strip, reorder_destination, resolve_drop,
-    ChipMode, DragEffect, DropCell, DropTarget, StripCellInput, StripPlan, StripRect, TabDrag,
-    TabMode, CAPTION_W, CELL_GAP, CHIP_COUNT_W, CHIP_MAX_W, DRAG_THRESHOLD_PX, LEADING_W,
-    NEW_TAB_W, PINNED_W, TAB_MAX_W, TAB_MIN_W,
+    apply_drop, import_tear_off, mirror_x, move_block_keyboard, move_tab_keyboard, plan_strip,
+    plan_tear_off, remove_torn_tabs, reorder_destination, resolve_drop, ChipMode, DragEffect,
+    DropCell, DropTarget, StripCellInput, StripPlan, StripRect, TabDrag, TabMode, TabSelection,
+    TearOffPlan, TornGroup, TornTab, CAPTION_W, CELL_GAP, CHIP_COUNT_W, CHIP_MAX_W,
+    DRAG_THRESHOLD_PX, LEADING_W, MAX_TEAROFF_BYTES, MAX_TEAROFF_TABS, NEW_TAB_W, PINNED_W,
+    TAB_MAX_W, TAB_MIN_W, TEAR_OFF_DY,
 };
 pub use tools::{
     apply_clear, extract_reader, suggestions, suggestions_with_reading, ClearReport,
