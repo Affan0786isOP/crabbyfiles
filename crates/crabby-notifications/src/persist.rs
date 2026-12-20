@@ -58,10 +58,21 @@ fn esc(s: &str) -> String {
         .replace('=', "\\=")
 }
 
-/// Unescape at most `max_chars` output characters, so a hostile
-/// multi-megabyte field is never fully materialized just to be
-/// truncated by `sanitize_text` afterwards.
-fn unesc_bounded(s: &str, max_chars: usize) -> String {
+/// Strictly unescape at most `max_chars` output characters, so
+/// a hostile multi-megabyte field is never fully materialized
+/// just to be truncated by `sanitize_text` afterwards. Only
+/// the escapes `esc` emits (`\\ \t \n \r \, \=`) decode: a
+/// foreign escape (`ma\qil`) or trailing backslash is a forged
+/// or corrupt field, never silently rewritten into another
+/// app's identity. The whole field is validated even past the
+/// output bound (lines are capped, so this stays cheap).
+fn unesc_bounded(s: &str, max_chars: usize) -> Option<String> {
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && !matches!(chars.next(), Some('\\' | 't' | 'n' | 'r' | ',' | '=')) {
+            return None;
+        }
+    }
     let mut out = String::with_capacity(s.len().min(max_chars.saturating_mul(4)));
     let mut produced = 0usize;
     let mut chars = s.chars();
@@ -74,13 +85,23 @@ fn unesc_bounded(s: &str, max_chars: usize) -> String {
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
                 Some(other) => out.push(other),
-                None => out.push('\\'),
+                None => return None,
             }
         } else {
             out.push(c);
         }
     }
-    out
+    Some(out)
+}
+
+/// Strict-unescape then sanitize a stored text field; `None`
+/// (foreign escape) skips the whole row at the caller.
+fn clean(s: &str, bound: usize, max: usize, allow_newlines: bool) -> Option<String> {
+    Some(sanitize_text(
+        &unesc_bounded(s, bound)?,
+        max,
+        allow_newlines,
+    ))
 }
 
 fn opt(v: &Option<String>) -> String {
@@ -89,17 +110,43 @@ fn opt(v: &Option<String>) -> String {
         .unwrap_or_default()
 }
 
-fn parse_opt(s: &str) -> Option<String> {
+/// Outer `None` = foreign escape (skip row); inner `None` =
+/// legitimately absent optional field.
+fn parse_opt(s: &str) -> Option<Option<String>> {
     if s.is_empty() {
-        None
+        Some(None)
     } else {
-        Some(unesc_bounded(s, 512))
+        clean(s, 512, 128, false).map(|v| (!v.is_empty()).then_some(v))
     }
 }
 
+/// Canonical decimal as the writer emits it: optional `-`
+/// (signed only, never `-0`), digits, no `+`, no leading zeros.
+fn canonical_digits(s: &str, signed: bool) -> bool {
+    let digits = if signed {
+        match s.strip_prefix('-') {
+            Some(rest) if rest != "0" => rest,
+            Some(_) => return false,
+            None => s,
+        }
+    } else {
+        s
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits.len() == 1 || !digits.starts_with('0'))
+}
+
+fn parse_canon<T: std::str::FromStr>(s: &str) -> Option<T> {
+    canonical_digits(s, false).then(|| s.parse().ok()).flatten()
+}
+
 /// Parse a persisted timestamp, clamped into the sane range;
-/// `None`/garbage stays `None` for optional fields.
+/// `None`/garbage/non-canonical stays `None` for optional fields.
 fn parse_ts(s: &str) -> Option<i64> {
+    if !canonical_digits(s, true) {
+        return None;
+    }
     s.parse::<i64>().ok().map(clamp_timestamp)
 }
 
@@ -161,18 +208,24 @@ fn parse_bool(s: &str) -> Option<bool> {
     }
 }
 
-fn parse_reason(s: &str) -> CloseReason {
+fn parse_reason(s: &str) -> Option<CloseReason> {
+    // Unknown/empty reasons are forged or corrupt history, not
+    // a dismissal: defaulting them fabricates how an item
+    // closed. The row is skipped by the caller.
     if let Some(rest) = s.strip_prefix("action:") {
-        CloseReason::ActionInvoked(sanitize_text(&unesc_bounded(rest, 256), 64, false))
+        let id = clean(rest, 256, 64, false)?;
+        (!id.is_empty()).then_some(CloseReason::ActionInvoked(id))
     } else if let Some(rest) = s.strip_prefix("suppressed:") {
-        CloseReason::Suppressed(sanitize_text(&unesc_bounded(rest, 512), 128, false))
+        let why = clean(rest, 512, 128, false)?;
+        (!why.is_empty()).then_some(CloseReason::Suppressed(why))
     } else {
         match s {
-            "expired" => CloseReason::Expired,
-            "cleared" => CloseReason::Cleared,
-            "closed-by-call" => CloseReason::ClosedByCall,
-            "replaced" => CloseReason::Replaced,
-            _ => CloseReason::Dismissed,
+            "dismissed" => Some(CloseReason::Dismissed),
+            "expired" => Some(CloseReason::Expired),
+            "cleared" => Some(CloseReason::Cleared),
+            "closed-by-call" => Some(CloseReason::ClosedByCall),
+            "replaced" => Some(CloseReason::Replaced),
+            _ => None,
         }
     }
 }
@@ -216,7 +269,15 @@ pub fn serialize(center: &Center) -> String {
     // The store format itself is capped (deserialize enforces
     // the same counts): serializing a hand-grown center must
     // not produce a file `load` would then refuse.
-    for n in center.items().iter().take(DEFAULT_MAX_ITEMS) {
+    // Transient items are live-only: never written to the
+    // shared store, so a merge/save cannot resurrect content
+    // the sender asked not to persist.
+    for n in center
+        .items()
+        .iter()
+        .filter(|n| !n.transient)
+        .take(DEFAULT_MAX_ITEMS)
+    {
         let actions = n
             .actions
             .iter()
@@ -276,7 +337,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     }
     let mut lines = text.lines();
     match lines.next() {
-        Some(h) if h.trim() == HEADER => {}
+        Some(h) if h == HEADER => {}
         _ => return Err("not a crabby-notifications store (bad header)".into()),
     }
     let mut items = Vec::new();
@@ -295,11 +356,20 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
         match f.first().copied() {
             Some("focus") if f.len() == 5 && !seen_focus => {
                 // First focus line wins; a later duplicate must
-                // not turn DND off. Malformed rows are skipped.
-                if let (Some(mode), Ok(start), Ok(end), Some(enabled)) = (
-                    FocusMode::parse(f[1]),
-                    f[2].parse::<u16>(),
-                    f[3].parse::<u16>(),
+                // not turn DND off. Malformed/non-canonical rows
+                // (alias mode tags, +/leading-zero minutes) are
+                // skipped, so a forged first row cannot shadow
+                // the genuine one either.
+                let mode = match f[1] {
+                    "off" => Some(FocusMode::Off),
+                    "dnd" => Some(FocusMode::DoNotDisturb),
+                    "focus" => Some(FocusMode::Focus),
+                    _ => None,
+                };
+                if let (Some(mode), Some(start), Some(end), Some(enabled)) = (
+                    mode,
+                    parse_canon::<u16>(f[2]),
+                    parse_canon::<u16>(f[3]),
                     parse_bool(f[4]),
                 ) {
                     if start < 1440 && end < 1440 {
@@ -318,12 +388,16 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 // name, over cap) are skipped, never fatal,
                 // like every other malformed line.
                 let parsed = (|| {
-                    let mode = FocusMode::parse(f[2])?;
+                    let mode = match f[2] {
+                        "dnd" => FocusMode::DoNotDisturb,
+                        "focus" => FocusMode::Focus,
+                        _ => return None,
+                    };
                     let days = parse_days(f[3])?;
-                    let start: u16 = f[4].parse().ok()?;
-                    let end: u16 = f[5].parse().ok()?;
+                    let start: u16 = parse_canon(f[4])?;
+                    let end: u16 = parse_canon(f[5])?;
                     let mut schedule =
-                        FocusSchedule::new(unesc_bounded(f[1], 256), mode, days, start, end)
+                        FocusSchedule::new(unesc_bounded(f[1], 256)?, mode, days, start, end)
                             .ok()?;
                     schedule.enabled = parse_bool(f[6])?;
                     Some(schedule)
@@ -333,11 +407,16 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 }
             }
             Some("app") if f.len() == 7 && permissions.len() < MAX_PERMISSIONS => {
-                let app_id = sanitize_text(&unesc_bounded(f[1], 512), 128, false);
+                let (Some(app_id), Some(app_name)) =
+                    (clean(f[1], 512, 128, false), clean(f[2], 256, 60, false))
+                else {
+                    continue;
+                };
                 // Empty/duplicate permission rows are dropped: a
                 // later duplicate must not shadow the stored
                 // (possibly blocked) row for the same app.
                 if app_id.is_empty()
+                    || app_name.is_empty()
                     || permissions
                         .iter()
                         .any(|p: &AppPermission| p.app_id == app_id)
@@ -354,7 +433,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 };
                 permissions.push(AppPermission {
                     app_id,
-                    app_name: sanitize_text(&unesc_bounded(f[2], 256), 60, false),
+                    app_name,
                     allowed,
                     banners,
                     allow_in_focus,
@@ -362,7 +441,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 })
             }
             Some("item") if f.len() == 15 && items.len() < DEFAULT_MAX_ITEMS => {
-                let actions = if f[9].is_empty() {
+                let mut actions = if f[9].is_empty() {
                     Vec::new()
                 } else {
                     split_escaped(f[9], ',')
@@ -370,93 +449,140 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                         .take(32)
                         .filter_map(|pair| {
                             let (id, label) = split_once_escaped(pair, '=')?;
+                            // A foreign-escape action is dropped,
+                            // never rewritten into a real action id.
                             Some(NotificationAction::new(
-                                sanitize_text(&unesc_bounded(id, 256), 64, false),
-                                sanitize_text(&unesc_bounded(label, 256), 40, false),
+                                clean(id, 256, 64, false)?,
+                                clean(label, 256, 40, false)?,
                             ))
                         })
                         .take(MAX_ACTIONS)
                         .collect()
                 };
-                if let Ok(id) = f[1].parse::<u64>() {
+                // Duplicate action ids: first wins, a later
+                // same-id action must not shadow its label.
+                let mut seen_action_ids: Vec<String> = Vec::new();
+                actions.retain(|a: &NotificationAction| {
+                    if a.id.is_empty() || seen_action_ids.contains(&a.id) {
+                        false
+                    } else {
+                        seen_action_ids.push(a.id.clone());
+                        true
+                    }
+                });
+                if let Some(id) = parse_canon::<u64>(f[1]) {
                     if id == 0
                         || id > MAX_NOTIFICATION_ID
                         || items.iter().any(|n: &Notification| n.id == id)
                     {
                         continue;
                     }
-                    let (Ok(urgency_byte), Some(source), Some(read), Some(created)) = (
-                        f[6].parse::<u8>(),
+                    let (
+                        Some(urgency_byte),
+                        Some(source),
+                        Some(read),
+                        Some(created),
+                        Some(app_id),
+                        Some(app_name),
+                        Some(title),
+                        Some(body),
+                        Some(category),
+                        Some(group_key),
+                    ) = (
+                        parse_canon::<u8>(f[6]),
                         parse_source(f[14]),
                         parse_bool(f[12]),
                         parse_ts(f[10]),
-                    ) else {
+                        clean(f[2], 512, 128, false),
+                        clean(f[3], 256, 60, false),
+                        clean(f[4], 1024, MAX_TITLE_CHARS, false),
+                        clean(f[5], 8192, MAX_BODY_CHARS, true),
+                        parse_opt(f[7]),
+                        parse_opt(f[8]),
+                    )
+                    else {
                         continue;
                     };
                     if urgency_byte > 2
-                        || sanitize_text(&unesc_bounded(f[2], 512), 128, false).is_empty()
-                        || sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false)
-                            .is_empty()
+                        || app_id.is_empty()
+                        || app_name.is_empty()
+                        || title.is_empty()
                         || (!f[11].is_empty() && parse_ts(f[11]).is_none())
+                        || parse_ts(f[11]).is_some_and(|exp| exp < created)
                         || (!f[13].is_empty() && parse_ts(f[13]).is_none())
                     {
                         continue;
                     }
                     items.push(Notification {
                         id,
-                        app_id: sanitize_text(&unesc_bounded(f[2], 512), 128, false),
-                        app_name: sanitize_text(&unesc_bounded(f[3], 256), 60, false),
-                        title: sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false),
-                        body: sanitize_text(&unesc_bounded(f[5], 8192), MAX_BODY_CHARS, true),
+                        app_id,
+                        app_name,
+                        title,
+                        body,
                         urgency: Urgency::from_dbus_byte(urgency_byte),
-                        category: parse_opt(f[7])
-                            .map(|v| sanitize_text(&v, 128, false))
-                            .filter(|v| !v.is_empty()),
-                        group_key: parse_opt(f[8])
-                            .map(|v| sanitize_text(&v, 128, false))
-                            .filter(|v| !v.is_empty()),
+                        category,
+                        group_key,
                         actions,
                         created_unix: created,
                         expires_unix: parse_ts(f[11]),
                         read,
                         snoozed_until_unix: parse_ts(f[13]),
                         source,
+                        // Stored items are by definition not transient.
+                        transient: false,
                     });
                 }
             }
             Some("hist") if f.len() == 11 && history.len() < DEFAULT_MAX_HISTORY => {
-                if let Ok(id) = f[1].parse::<u64>() {
+                if let Some(id) = parse_canon::<u64>(f[1]) {
                     if id == 0
                         || id > MAX_NOTIFICATION_ID
                         || history.iter().any(|h: &HistoryEntry| h.id == id)
                     {
                         continue;
                     }
-                    let (Ok(urgency_byte), Some(source), Some(created), Some(closed)) = (
-                        f[6].parse::<u8>(),
+                    let (
+                        Some(urgency_byte),
+                        Some(source),
+                        Some(created),
+                        Some(closed),
+                        Some(app_id),
+                        Some(app_name),
+                        Some(title),
+                        Some(body),
+                        Some(reason),
+                    ) = (
+                        parse_canon::<u8>(f[6]),
                         parse_source(f[10]),
                         parse_ts(f[7]),
                         parse_ts(f[8]),
-                    ) else {
+                        clean(f[2], 512, 128, false),
+                        clean(f[3], 256, 60, false),
+                        clean(f[4], 1024, MAX_TITLE_CHARS, false),
+                        clean(f[5], 8192, MAX_BODY_CHARS, true),
+                        parse_reason(f[9]),
+                    )
+                    else {
                         continue;
                     };
                     if urgency_byte > 2
-                        || sanitize_text(&unesc_bounded(f[2], 512), 128, false).is_empty()
-                        || sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false)
-                            .is_empty()
+                        || app_id.is_empty()
+                        || app_name.is_empty()
+                        || title.is_empty()
+                        || closed < created
                     {
                         continue;
                     }
                     history.push(HistoryEntry {
                         id,
-                        app_id: sanitize_text(&unesc_bounded(f[2], 512), 128, false),
-                        app_name: sanitize_text(&unesc_bounded(f[3], 256), 60, false),
-                        title: sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false),
-                        body: sanitize_text(&unesc_bounded(f[5], 8192), MAX_BODY_CHARS, true),
+                        app_id,
+                        app_name,
+                        title,
+                        body,
                         urgency: Urgency::from_dbus_byte(urgency_byte),
                         created_unix: created,
                         closed_unix: closed,
-                        reason: parse_reason(f[9]),
+                        reason,
                         source,
                     });
                 }
@@ -988,10 +1114,12 @@ pub fn merge_centers(base: &Center, local: &Center, disk: &Center) -> Center {
                 } else {
                     d.clone()
                 };
-                if l.created_unix == d.created_unix {
-                    chosen.read = l.read || d.read;
-                    chosen.snoozed_until_unix = l.snoozed_until_unix.max(d.snoozed_until_unix);
-                }
+                // Read/snooze merge regardless of which content
+                // won: a newer edit on one side must not
+                // un-read or un-snooze what the user already
+                // handled on the other (module contract above).
+                chosen.read = l.read || d.read;
+                chosen.snoozed_until_unix = l.snoozed_until_unix.max(d.snoozed_until_unix);
                 items.push(chosen);
             }
             _ => {}
@@ -1727,5 +1855,129 @@ mod tests {
         assert!(center.items().iter().any(|n| n.title == "Late post"));
         assert_eq!(center.focus, FocusMode::Focus);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof25_deserialize_rejects_forged_history_and_cross_id() {
+        // item: id app name title body urg cat group actions created expires read snoozed source
+        // hist: id app name title body urg created closed reason source
+        let text = format!(
+            "{HEADER}\n\
+             item\t1\tmail\tMail\tLive\tbody\t1\t\t\t\t1000\t\t0\t\tlocal\n\
+             item\t9\tmail\t\tNo App Name\tbody\t1\t\t\t\t1000\t\t0\t\tlocal\n\
+             hist\t1\tmail\tMail\tLive Copy\tbody\t1\t900\t1000\tdismissed\tlocal\n\
+             hist\t2\tmail\tMail\tForged\tbody\t1\t900\t1000\twhatever\tlocal\n\
+             hist\t3\tmail\tMail\tEmpty Action\tbody\t1\t900\t1000\taction:\tlocal\n\
+             hist\t4\tmail\tMail\tBackwards\tbody\t1\t1000\t900\tdismissed\tlocal\n\
+             hist\t5\tmail\t\tNo App Name\tbody\t1\t900\t1000\tdismissed\tlocal\n\
+             hist\t6\tmail\tMail\tReal\tbody\t1\t900\t1000\texpired\tlocal\n"
+        );
+        let c = deserialize(&text).unwrap();
+        assert_eq!(c.items().len(), 1, "items: {:?}", c.items());
+        assert_eq!(c.history().len(), 1, "history: {:?}", c.history());
+        assert_eq!(c.history()[0].id, 6);
+    }
+
+    #[test]
+    fn proof25_merge_both_modified_keeps_read_and_snooze() {
+        let item = |title: &str, created: i64, read: bool, snoozed: Option<i64>| Notification {
+            id: 1,
+            app_id: "mail".into(),
+            app_name: "Mail".into(),
+            title: title.into(),
+            body: "b".into(),
+            urgency: Urgency::Normal,
+            category: None,
+            group_key: None,
+            actions: Vec::new(),
+            created_unix: created,
+            expires_unix: None,
+            read,
+            snoozed_until_unix: snoozed,
+            source: Source::Local,
+            transient: false,
+        };
+        let center = |n: Notification| {
+            let mut c = Center::default();
+            c.restore(
+                vec![n],
+                Vec::new(),
+                Vec::new(),
+                FocusMode::Off,
+                QuietHours::default(),
+            );
+            c
+        };
+        let base = center(item("Base", 100, false, None));
+        let local = center(item("Local", 200, true, Some(9_999)));
+        let disk = center(item("Disk", 300, false, None));
+        let merged = merge_centers(&base, &local, &disk);
+        assert_eq!(merged.items()[0].title, "Disk");
+        assert!(merged.items()[0].read, "read state must merge");
+        assert_eq!(merged.items()[0].snoozed_until_unix, Some(9_999));
+    }
+
+    #[test]
+    fn proof35_strict_escapes_and_canonical_numerics() {
+        // Only escapes esc() emits (\\ \t \n \r \, \=) decode; a
+        // foreign escape must not rewrite an identity (ma\qil
+        // becoming the blocked/allowed "mail" row), and numeric
+        // fields are canonical decimal (no +/leading zeros).
+        let text = format!(
+            "{HEADER}\n\
+             focus\tDND\t01320\t420\t1\n\
+             focus\tfocus\t1320\t420\t1\n\
+             schedule\tNi\\qght\tdnd\tmon\t1320\t420\t1\n\
+             schedule\tNight\tdnd\tmon\t1320\t420\t1\n\
+             app\tma\\qil\tMail\t0\t0\t0\t0\n\
+             app\tmail\tMail\t1\t1\t0\t1\n\
+             item\t1\tma\\qil\tMail\tHi\tb\t1\t\t\t\t1000\t\t0\t\tlocal\n\
+             item\t2\tmail\tMail\tA\\,B\\=C\\\\D\tb\t1\t\t\topen=Open\t1000\t\t0\t\tlocal\n\
+             item\t+3\tmail\tMail\tPlus\tb\t1\t\t\t\t1000\t\t0\t\tlocal\n\
+             item\t004\tmail\tMail\tZeros\tb\t1\t\t\t\t1000\t\t0\t\tlocal\n\
+             item\t5\tmail\tMail\tUrg\tb\t02\t\t\t\t1000\t\t0\t\tlocal\n\
+             item\t6\tmail\tMail\tTs\tb\t1\t\t\t\t+1000\t\t0\t\tlocal\n\
+             item\t7\tmail\tMail\tTrail\\\tb\t1\t\t\t\t1000\t\t0\t\tlocal\n\
+             item\t8\tmail\tMail\tCat\tb\t1\tca\\qtegory\t\t\t1000\t\t0\t\tlocal\n\
+             hist\t9\tmail\tMail\tH\tb\t1\t900\t1000\taction:op\\qen\tlocal\n\
+             hist\t10\tmail\tMail\tH2\tb\t1\t900\t1000\texpired\tlocal\n"
+        );
+        let c = deserialize(&text).unwrap();
+        assert_eq!(c.focus, FocusMode::Focus, "non-canonical focus row skipped");
+        assert_eq!(c.schedules.len(), 1);
+        assert_eq!(c.permissions.len(), 1);
+        assert!(c.permission("mail").unwrap().allowed);
+        assert_eq!(c.items().len(), 1, "items: {:?}", c.items());
+        assert_eq!(c.items()[0].id, 2);
+        assert_eq!(c.items()[0].title, "A,B=C\\D");
+        assert_eq!(c.history().len(), 1);
+        assert_eq!(c.history()[0].id, 10);
+    }
+
+    #[test]
+    fn proof53_persist_coherence() {
+        // expires before created, duplicate action ids, empty
+        // app_name permission, duplicate schedule days.
+        let text = concat!(
+            "crabby-notifications 1\n",
+            "schedule\tWork\tfocus\tmon,mon\t540\t1020\t1\n",
+            "schedule\tNight\tdnd\tmon,tue\t1320\t420\t1\n",
+            "app\tmail\t\t1\t1\t0\t1\n",
+            "app\tchat\tChat\t1\t1\t0\t1\n",
+            "item\t1\tmail\tMail\tOld\tb\t1\t\t\topen=Open,open=Again\t1000\t900\t0\t\tlocal\n",
+            "item\t2\tmail\tMail\tLive\tb\t1\t\t\topen=Open,open=Again,close=Close\t1000\t2000\t0\t\tlocal\n",
+        );
+        let c = deserialize(text).unwrap();
+        assert_eq!(c.schedules.len(), 1, "duplicate-days row must be skipped");
+        assert_eq!(c.permissions.len(), 1, "empty app_name row skipped");
+        assert_eq!(
+            c.items().len(),
+            1,
+            "expires<created dropped: {:?}",
+            c.items()
+        );
+        assert_eq!(c.items()[0].id, 2);
+        assert_eq!(c.items()[0].actions.len(), 2, "duplicate action id dropped");
+        assert_eq!(c.items()[0].actions[0].label, "Open");
     }
 }

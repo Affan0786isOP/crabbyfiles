@@ -493,11 +493,25 @@ pub fn system_font_dirs() -> Vec<PathBuf> {
 /// value (colon-separated; empty/relative entries are ignored, per
 /// the XDG base-directory spec).
 pub fn xdg_font_dirs(value: &str) -> Vec<PathBuf> {
-    value
-        .split(':')
-        .filter(|entry| entry.starts_with('/'))
-        .map(|entry| PathBuf::from(entry).join("fonts"))
-        .collect()
+    let mut out: Vec<PathBuf> = Vec::new();
+    for entry in value.split(':') {
+        // Absolute only, no control/format chars and no `..`
+        // component (a crafted XDG value must not redirect the
+        // font search), de-duplicated.
+        if !entry.starts_with('/')
+            || entry.chars().any(|c| c.is_control() || is_format_char(c))
+            || Path::new(entry)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            continue;
+        }
+        let dir = PathBuf::from(entry).join("fonts");
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    out
 }
 
 /// Extract `<dir>` entries from fontconfig XML. Handles the common
@@ -551,16 +565,26 @@ pub fn fontconfig_dirs_from_conf(
         if raw.is_empty() {
             continue;
         }
-        let path = if attrs.contains("prefix=\"xdg\"") || attrs.contains("prefix='xdg'") {
+        // Exact attribute token only: `xprefix="xdg"` or a
+        // prefix-looking substring in another value must not
+        // select the xdg base.
+        let is_xdg = attrs
+            .split_whitespace()
+            .any(|a| a == "prefix=\"xdg\"" || a == "prefix='xdg'");
+        let path = if is_xdg {
             let base = xdg_data_home
                 .map(PathBuf::from)
                 .or_else(|| home.map(|h| PathBuf::from(h).join(".local/share")));
-            base.map(|b| b.join(raw))
+            base.and_then(|b| safe_join(b, raw))
         } else if let Some(stripped) = raw.strip_prefix("~/") {
-            home.map(|h| PathBuf::from(h).join(stripped))
+            home.and_then(|h| safe_join(PathBuf::from(h), stripped))
         } else if let Some(stripped) = raw.strip_prefix("$HOME/") {
-            home.map(|h| PathBuf::from(h).join(stripped))
-        } else if raw.starts_with('/') {
+            home.and_then(|h| safe_join(PathBuf::from(h), stripped))
+        } else if raw.starts_with('/')
+            && !raw
+                .chars()
+                .any(|c| c.is_control() || is_format_char(c) || c == '<')
+        {
             Some(PathBuf::from(raw))
         } else {
             None
@@ -572,6 +596,30 @@ pub fn fontconfig_dirs_from_conf(
         }
     }
     out
+}
+
+fn is_format_char(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{17b4}'..='\u{17b5}' | '\u{180e}'
+        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{ffa0}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+
+/// Join a config-supplied relative path under `base`, refusing
+/// absolute paths and `..` escapes (a crafted fonts.conf must not
+/// redirect the font search outside the home/xdg tree).
+fn safe_join(base: PathBuf, rel: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    if rel.is_empty()
+        || rel.chars().any(|c| c.is_control() || is_format_char(c))
+        || Path::new(rel)
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    Some(base.join(rel))
 }
 
 fn xml_unescape(s: &str) -> String {
@@ -593,11 +641,25 @@ fn xml_unescape(s: &str) -> String {
             "quot" => Some('"'),
             "apos" => Some('\''),
             "amp" => Some('&'),
-            _ => entity
-                .strip_prefix("#x")
-                .and_then(|h| u32::from_str_radix(h, 16).ok())
-                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
-                .and_then(char::from_u32),
+            _ => {
+                // Canonical digits only (`&#+47;` must not decode),
+                // and never a control/format character smuggled
+                // into a font directory path.
+                let value = if let Some(h) = entity.strip_prefix("#x") {
+                    (!h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| u32::from_str_radix(h, 16).ok())
+                        .flatten()
+                } else if let Some(d) = entity.strip_prefix('#') {
+                    (!d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| d.parse::<u32>().ok())
+                        .flatten()
+                } else {
+                    None
+                };
+                value
+                    .and_then(char::from_u32)
+                    .filter(|c| !c.is_control() && !is_format_char(*c))
+            }
         };
         match decoded {
             Some(c) => {
@@ -1192,5 +1254,49 @@ mod tests {
             dirs,
             vec![PathBuf::from("/a&b"), PathBuf::from("/cdata/fonts")]
         );
+    }
+}
+
+#[cfg(test)]
+mod proof40_tests {
+    use super::*;
+    #[test]
+    fn proof40_entity_and_dir_traversal_refused() {
+        // Non-canonical / control entities stay literal, never decode.
+        assert_eq!(xml_unescape("/a&#+47;b"), "/a&#+47;b");
+        assert_eq!(xml_unescape("/a&#x+2f;b"), "/a&#x+2f;b");
+        assert_eq!(xml_unescape("/a&#0;b"), "/a&#0;b");
+        assert_eq!(xml_unescape("/a&#x202e;b"), "/a&#x202e;b");
+        assert_eq!(xml_unescape("/a&#47;b"), "/a/b");
+        // Home/xdg joins must not escape via .. or absolute raw.
+        let xml = "<dir prefix=\"xdg\">../../etc</dir><dir>~/../../etc</dir><dir prefix=\"xdg\">/etc</dir><dir prefix=\"xdg\">fonts</dir>";
+        let dirs = fontconfig_dirs_from_conf(xml, Some("/home/u"), Some("/home/u/.local/share"));
+        assert_eq!(dirs, vec![PathBuf::from("/home/u/.local/share/fonts")]);
+    }
+}
+
+#[cfg(test)]
+mod proof64_tests {
+    use super::*;
+    #[test]
+    fn proof64_xdg_and_fontconfig_hostile_dirs_refused() {
+        // XDG entries: control/format, `..` components and
+        // duplicates never become font search dirs.
+        let dirs =
+            xdg_font_dirs("/usr/share:/usr/share:/opt/../etc:/tmp/\u{2061}evil:relative:/var/lib");
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/usr/share/fonts"),
+                PathBuf::from("/var/lib/fonts")
+            ]
+        );
+        // Fontconfig: absolute paths get the same control/format/
+        // markup refusal as safe_join; a spoofed prefix attribute
+        // name does not select the xdg base.
+        let xml = "<dir>/tmp/\u{061c}evil</dir><dir>/tmp/<b>evil</dir><dir xprefix=\"xdg\">fonts</dir><dir>/usr/share/fonts</dir>";
+        let dirs = fontconfig_dirs_from_conf(xml, Some("/home/u"), Some("/home/u/.local/share"));
+        assert_eq!(dirs, vec![PathBuf::from("/usr/share/fonts")]);
+        assert_eq!(xml_unescape("/a&#x2061;b"), "/a&#x2061;b");
     }
 }

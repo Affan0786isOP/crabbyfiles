@@ -64,7 +64,7 @@ fn clean_name(name: &str) -> String {
         .take(128)
         .map(|c| {
             if c.is_control()
-                || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}' | '\u{fff9}'..='\u{fffc}' | '\u{feff}')
             {
                 ' '
             } else {
@@ -76,38 +76,88 @@ fn clean_name(name: &str) -> String {
         .to_string()
 }
 fn list(dir: &Path) -> Vec<String> {
+    // Only plain sysfs entry names, exactly as on disk: a name
+    // that cleaning would change (format payload, spaces) must
+    // not be joined back into a path naming a different entry.
+    let plain = |n: &str| {
+        !n.is_empty()
+            && n.len() <= 64
+            && !n.starts_with(['.', '-'])
+            && !n.contains("..")
+            && n.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
     let mut out: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.take(512)
                 .filter_map(|e| e.ok())
-                .map(|e| clean_name(&e.file_name().to_string_lossy()))
-                .filter(|n| !n.is_empty())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| plain(n) && clean_name(n) == *n)
                 .collect()
         })
         .unwrap_or_default();
     out.sort();
+    out.dedup();
     out
+}
+
+/// Canonical unsigned decimal as sysfs/proc write it: no sign,
+/// no leading zeros, no fraction/exponent.
+fn canon_u64(s: &str) -> Option<u64> {
+    // One trailing newline is the sysfs file shape; padding is not.
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Canonical non-negative decimal (loadavg shape): `0`, `12`,
+/// `0.52`; no sign, exponent, leading zeros, or bare dot.
+fn canon_decimal(s: &str) -> Option<f32> {
+    let (int, frac) = match s.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (s, None),
+    };
+    if int.is_empty()
+        || int.len() > 6
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || (int.len() > 1 && int.starts_with('0'))
+        || frac.is_some_and(|f| f.len() != 2 || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let v: f32 = s.parse().ok()?;
+    (v.is_finite() && v >= 0.0).then_some(v)
 }
 
 /// /sys/class/power_supply/BAT*/capacity + status (+ time hints).
 pub fn parse_battery(capacity: &str, status: &str, name: &str) -> Option<Battery> {
+    // The name becomes a displayed source path: a plain sysfs
+    // entry name only, never a path escape.
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
     // Parse wide and clamp: some drivers report >100 while
     // calibrating, and a negative or non-numeric value is no
     // readout at all rather than a wrapped percentage.
-    let raw: i64 = capacity.trim().parse().ok()?;
-    if raw < 0 {
-        return None;
-    }
+    let raw = canon_u64(capacity)?;
     let percent = raw.min(100) as u8;
-    let status = status.trim();
+    let status = status.strip_suffix('\n').unwrap_or(status);
     Some(Battery {
         percent,
-        charging: status.eq_ignore_ascii_case("Charging"),
+        // sysfs status strings are exact-case; a padded or
+        // lowercased variant is unknown, not charging evidence.
+        charging: status == "Charging",
         // Only known AC states prove plugged; Unknown/garbage
         // must not suppress low-battery logic.
-        plugged: ["Charging", "Full", "Not charging"]
-            .iter()
-            .any(|s| status.eq_ignore_ascii_case(s)),
+        plugged: matches!(status, "Charging" | "Full" | "Not charging"),
         minutes_left: None,
         source: format!("/sys/class/power_supply/{name}"),
     })
@@ -130,9 +180,9 @@ pub fn estimate_minutes(remaining: f64, rate: f64) -> Option<u32> {
 
 /// /sys/class/backlight/*/actual_brightness over max_brightness.
 pub fn parse_brightness(actual: &str, max: &str) -> Option<u8> {
-    let a: f64 = actual.trim().parse().ok()?;
-    let m: f64 = max.trim().parse().ok()?;
-    if !a.is_finite() || !m.is_finite() || m <= 0.0 || a < 0.0 {
+    let a = canon_u64(actual)? as f64;
+    let m = canon_u64(max)? as f64;
+    if m <= 0.0 {
         return None;
     }
     Some(((a / m) * 100.0).round().clamp(0.0, 100.0) as u8)
@@ -140,11 +190,37 @@ pub fn parse_brightness(actual: &str, max: &str) -> Option<u8> {
 
 /// /proc/loadavg: "0.52 0.58 0.59 2/123 4567".
 pub fn parse_loadavg(s: &str) -> Option<(f32, f32, f32)> {
-    let mut it = s.split_whitespace();
+    // Exact /proc shape: three loads, running/total, last pid.
+    // Missing/extra/garbage tail fields are not a readout.
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    if s.trim() != s || s.contains('\t') || s.contains("  ") {
+        return None;
+    }
+    let fields: Vec<&str> = s.split(' ').collect();
+    if fields.iter().take(3).any(|f| !f.contains('.')) {
+        return None;
+    }
+    if fields.len() != 5 {
+        return None;
+    }
+    let canon_u32 = |v: &str| -> Option<u32> {
+        if v.is_empty()
+            || v.len() > 10
+            || !v.bytes().all(|b| b.is_ascii_digit())
+            || (v.len() > 1 && v.starts_with('0'))
+        {
+            return None;
+        }
+        v.parse().ok()
+    };
+    let (running, total) = fields[3].split_once('/')?;
+    canon_u32(running)?;
+    canon_u32(total)?;
+    canon_u32(fields[4])?;
     let values: (f32, f32, f32) = (
-        it.next()?.parse().ok()?,
-        it.next()?.parse().ok()?,
-        it.next()?.parse().ok()?,
+        canon_decimal(fields[0])?,
+        canon_decimal(fields[1])?,
+        canon_decimal(fields[2])?,
     );
     // "nan"/"inf"/negative load averages parse as floats but are
     // not readouts; refuse them instead of displaying nonsense.
@@ -161,7 +237,7 @@ pub fn parse_loadavg(s: &str) -> Option<(f32, f32, f32)> {
 /// rfkill state file: 0 = unblocked, 1 = soft-blocked,
 /// 2 = hard-blocked.
 pub fn parse_rfkill_state(s: &str) -> Option<bool> {
-    match s.trim() {
+    match s.strip_suffix('\n').unwrap_or(s) {
         "0" => Some(false),
         "1" | "2" => Some(true),
         _ => None,
@@ -194,7 +270,11 @@ pub fn probe_linux() -> Probe {
                     // ratio is time-to-empty; while charging use
                     // (full-now)/rate, never label it time-to-full
                     // from the discharging ratio.
-                    let num = |f: &str| read(&dir.join(f)).and_then(|s| s.parse::<f64>().ok());
+                    let num = |f: &str| {
+                        read(&dir.join(f))
+                            .and_then(|s| canon_u64(&s))
+                            .map(|v| v as f64)
+                    };
                     b.minutes_left = if b.charging {
                         match (num("energy_full"), num("energy_now"), num("power_now")) {
                             (Some(full), Some(now), Some(w)) if full > now => {
@@ -357,7 +437,13 @@ pub fn probe_linux() -> Probe {
     // CPU governor hints at the active power profile.
     let gov = read(Path::new(
         "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
-    ));
+    ))
+    .filter(|g| {
+        !g.is_empty()
+            && g.len() <= 32
+            && g.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    });
     p.cpu_governor = gov.clone();
     match &gov {
         Some(g) => row(
@@ -403,10 +489,12 @@ impl Probe {
     /// it as such (never presented as measured).
     pub fn seed_state(&self, state: &mut QuickState) {
         if let Some(b) = &self.battery {
-            state.battery = Some(b.clone());
+            let mut b = b.clone();
+            b.percent = b.percent.min(100);
+            state.battery = Some(b);
         }
         if let Some(v) = self.brightness_pct {
-            state.brightness = v.max(5);
+            state.brightness = v.clamp(5, 100);
         }
         // Adapter presence / interface operstate do not prove
         // radio power (unassociated wifi is operstate down with
@@ -494,6 +582,21 @@ mod tests {
     }
 
     #[test]
+    fn proof41_probe_values_canonical_decimal_only() {
+        assert!(parse_battery("+50", "Charging", "BAT0").is_none());
+        assert!(parse_battery("050", "Charging", "BAT0").is_none());
+        assert_eq!(parse_brightness("75.0", "100"), None);
+        assert_eq!(parse_brightness("1e2", "1000"), None);
+        assert_eq!(parse_brightness("+75", "100"), None);
+        assert_eq!(parse_brightness("075", "100"), None);
+        assert_eq!(parse_loadavg("1e2 0.1 0.2 1/2 3"), None);
+        assert_eq!(parse_loadavg("+1.0 0.1 0.2 1/2 3"), None);
+        assert_eq!(parse_loadavg("01.0 0.1 0.2 1/2 3"), None);
+        assert_eq!(parse_loadavg(".5 0.1 0.2 1/2 3"), None);
+        assert_eq!(parse_loadavg("1. 0.1 0.2 1/2 3"), None);
+    }
+
+    #[test]
     fn depth_unknown_battery_status_and_adapter_presence_are_not_claims() {
         let b = parse_battery("50", "Unknown", "BAT0").unwrap();
         assert!(!b.plugged && !b.charging);
@@ -544,5 +647,53 @@ mod tests {
             crate::model::PowerProfile::Performance,
             "governor is a hint, not the profile"
         );
+    }
+    #[test]
+    fn proof62_loadavg_exact_shape_and_battery_name_safe() {
+        assert_eq!(parse_loadavg("0.52 0.58 0.59"), None);
+        assert_eq!(parse_loadavg("0.52 0.58 0.59 2/123 4567 extra"), None);
+        assert_eq!(parse_loadavg("0.52 0.58 0.59 garbage 4567"), None);
+        assert_eq!(parse_loadavg("0.52 0.58 0.59 2/123 +4567"), None);
+        assert!(parse_battery("50", "Charging", "../evil").is_none());
+        assert!(parse_battery("50", "Charging", "BAT 0").is_none());
+        assert!(parse_battery("50", "Charging", "").is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_probe_canonical_values_and_seed_coherence() {
+        // sysfs status is exact-case; padded/lowercase is unknown,
+        // never charging/plugged evidence.
+        for st in ["charging", " Charging", "CHARGING"] {
+            let b = parse_battery("50", st, "BAT0").unwrap();
+            assert!(!b.charging && !b.plugged, "{st:?}");
+        }
+        assert!(parse_battery(" 50", "Charging", "BAT0").is_none());
+        assert_eq!(parse_brightness(" 75", "100"), None);
+        assert_eq!(parse_rfkill_state(" 1"), None);
+        // /proc/loadavg: single spaces, two-decimal loads.
+        assert_eq!(parse_loadavg("0.5 0.58 0.59 2/123 4567"), None);
+        assert_eq!(parse_loadavg("0.52  0.58 0.59 2/123 4567"), None);
+        assert_eq!(parse_loadavg("0.52\t0.58 0.59 2/123 4567"), None);
+        // A directly-constructed hostile probe cannot seed an
+        // out-of-range panel state.
+        let probe = Probe {
+            brightness_pct: Some(200),
+            battery: Some(crate::model::Battery {
+                percent: 200,
+                charging: false,
+                plugged: false,
+                minutes_left: None,
+                source: "x".into(),
+            }),
+            ..Default::default()
+        };
+        let mut state = QuickState::default();
+        probe.seed_state(&mut state);
+        assert_eq!(state.brightness, 100);
+        assert_eq!(state.battery.unwrap().percent, 100);
     }
 }

@@ -31,7 +31,10 @@ pub fn evaluate(expr: &str) -> Option<f64> {
     if expr.chars().count() > MAX_EXPR_CHARS {
         return None;
     }
-    let s = expr.trim().trim_start_matches('=').trim();
+    let s = expr.trim().strip_prefix('=').unwrap_or(expr.trim()).trim();
+    if s.starts_with('=') {
+        return None; // one leading '=' only; '==' is not math
+    }
     if s.is_empty() || !s.chars().any(|c| c.is_ascii_digit()) {
         return None;
     }
@@ -93,6 +96,16 @@ pub fn format_result(v: f64) -> String {
     if v == v.trunc() && v.abs() < 1e15 {
         return format!("{}", v as i64);
     }
+    // Magnitudes the fixed form would render as 0 or as a
+    // wall of false-precision digits use scientific notation.
+    if !(1e-10..1e15).contains(&v.abs()) {
+        let s = format!("{v:.10e}");
+        if let Some((mantissa, exp)) = s.split_once('e') {
+            let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+            return format!("{mantissa}e{exp}");
+        }
+        return s;
+    }
     let mut s = format!("{v:.10}");
     while s.contains('.') && s.ends_with('0') {
         s.pop();
@@ -111,7 +124,9 @@ struct Parser {
 
 impl Parser {
     fn ws(&mut self) {
-        while self.pos < self.chars.len() && self.chars[self.pos].is_whitespace() {
+        // ASCII space/tab only: a NBSP or other Unicode space
+        // inside an expression is spoofed spacing, not math.
+        while self.pos < self.chars.len() && matches!(self.chars[self.pos], ' ' | '\t') {
             self.pos += 1;
         }
     }
@@ -166,7 +181,10 @@ impl Parser {
                 // before an operator is percent, handled in atom.
                 let save = self.pos;
                 self.pos += 1;
-                let spaced = self.chars.get(self.pos).is_some_and(|c| c.is_whitespace());
+                let spaced = self
+                    .chars
+                    .get(self.pos)
+                    .is_some_and(|c| matches!(c, ' ' | '\t'));
                 if spaced {
                     let d = self.unary()?;
                     if d == 0.0 {
@@ -195,9 +213,9 @@ impl Parser {
         let after = self.chars.get(self.pos + 1).copied();
         let value_start = match after {
             Some(c) if c.is_ascii_digit() || c == '.' || c == '(' => true,
-            Some(c) if c.is_whitespace() => self.chars[self.pos + 1..]
+            Some(c) if matches!(c, ' ' | '\t') => self.chars[self.pos + 1..]
                 .iter()
-                .find(|c| !c.is_whitespace())
+                .find(|c| !matches!(c, ' ' | '\t'))
                 .is_some_and(|c| c.is_ascii_digit() || *c == '.' || *c == '('),
             _ => false,
         };
@@ -312,7 +330,10 @@ impl Parser {
                     self.pos += 1;
                     let next_is_value =
                         matches!(self.peek(), Some(c) if c.is_ascii_digit() || c == '(');
-                    let spaced_mod = self.chars.get(save + 1).is_some_and(|c| c.is_whitespace());
+                    let spaced_mod = self
+                        .chars
+                        .get(save + 1)
+                        .is_some_and(|c| matches!(c, ' ' | '\t'));
                     if next_is_value && spaced_mod {
                         self.pos = save; // leave for term() modulo
                         break;
@@ -384,6 +405,15 @@ impl Parser {
 /// silently `12`.
 fn valid_grouping(raw: &str) -> bool {
     let int_part = raw.split('.').next().unwrap_or(raw);
+    // Separators belong to the integer part only: '.,000' and
+    // '.5,0' must not silently become 0 / 0.50.
+    if raw
+        .split('.')
+        .nth(1)
+        .is_some_and(|frac| frac.contains([',', '_']))
+    {
+        return false;
+    }
     if !int_part.contains([',', '_']) {
         return !raw.ends_with(['_', ',']);
     }
@@ -507,5 +537,30 @@ mod tests {
         assert_eq!(format_result(-0.0), "0");
         assert_eq!(format_result(f64::NAN), "not a number");
         assert_eq!(format_result(f64::INFINITY), "infinity");
+    }
+}
+
+#[cfg(test)]
+mod proof65_tests {
+    use super::*;
+    #[test]
+    fn proof65_calc_strict_prefix_grouping_whitespace_and_format() {
+        assert_eq!(evaluate("==2+2"), None);
+        assert_eq!(evaluate(".,000+1"), None);
+        assert_eq!(evaluate(".5,0+1"), None);
+        assert_eq!(evaluate("2\u{00a0}+\u{00a0}2"), None);
+        assert_ne!(format_result(1e-12), "0");
+        assert!(
+            format_result(1e-12).contains("e-12"),
+            "{}",
+            format_result(1e-12)
+        );
+        assert!(
+            format_result(1.5e20).contains("e20"),
+            "{}",
+            format_result(1.5e20)
+        );
+        assert_eq!(evaluate("=2+2"), Some(4.0));
+        assert_eq!(evaluate("1,000+0.5"), Some(1000.5));
     }
 }

@@ -116,8 +116,26 @@ pub fn snapshot_from_windows_volumes(volumes: Vec<WindowsVolume>) -> DiskSnapsho
 /// Parse a diskutil size token pair like `500.3 GB` / `524.3 MB` /
 /// `1024 B`. diskutil uses decimal (SI) units.
 pub fn parse_diskutil_size(number: &str, unit: &str) -> Option<u64> {
-    let value: f64 = number.trim().trim_start_matches('*').parse().ok()?;
-    let mult: f64 = match unit.trim() {
+    // ASCII padding only: NBSP/format padding is not diskutil.
+    let number = number.trim_matches(|c| c == ' ' || c == '\t');
+    let number = number.strip_prefix('*').unwrap_or(number);
+    // diskutil prints plain decimal (no sign/exponent/NaN/inf);
+    // anything else is a different writer, not a size.
+    let (int, frac) = match number.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (number, None),
+    };
+    if int.is_empty()
+        || int.len() > 15
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || (int.len() > 1 && int.starts_with('0'))
+        || frac
+            .is_some_and(|f| f.is_empty() || f.len() > 6 || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let value: f64 = number.parse().ok()?;
+    let mult: f64 = match unit.trim_matches(|c| c == ' ' || c == '\t') {
         "B" => 1.0,
         "KB" => 1e3,
         "MB" => 1e6,
@@ -126,7 +144,14 @@ pub fn parse_diskutil_size(number: &str, unit: &str) -> Option<u64> {
         "PB" => 1e15,
         _ => return None,
     };
-    Some((value * mult).round() as u64)
+    let bytes = (value * mult).round();
+    // u64::MAX as f64 is 2^64, so a >= check is required: the
+    // saturating cast would otherwise mint u64::MAX for a size
+    // that does not fit.
+    if !bytes.is_finite() || bytes < 0.0 || bytes >= 18_446_744_073_709_551_616.0 {
+        return None;
+    }
+    Some(bytes as u64)
 }
 
 /// Parse `diskutil list` into disks with partitions. Sizes are the
@@ -248,26 +273,57 @@ fn exact_bytes(value: &str) -> Option<u64> {
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == ',')
         .collect();
-    num.replace(',', "").parse().ok()
+    if num.is_empty() || !rest[num.len()..].starts_with(" Bytes)") {
+        return None;
+    }
+    // Grouping, when present, must be exact thousands groups;
+    // `1,00,0` is not 1000.
+    if num.contains(',') {
+        let groups: Vec<&str> = num.split(',').collect();
+        if groups[0].is_empty() || groups[0].len() > 3 || groups[1..].iter().any(|g| g.len() != 3) {
+            return None;
+        }
+    }
+    crate::canonical_u64(&num.replace(',', ""))
 }
 
 /// Parse `diskutil info disk0s2` key: value output.
 pub fn parse_diskutil_info(text: &str) -> DiskutilInfo {
     let mut info = DiskutilInfo::default();
-    for line in text.lines() {
+    let mut seen: Vec<String> = Vec::new();
+    for line in text.lines().take(512) {
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
         let value = value.trim();
+        // First wins per key (aliases share a slot below): an
+        // appended duplicate cannot rewrite identity/read-only.
+        let slot = match key.trim() {
+            "Volume Total Space" | "Disk Size" => "total",
+            "Volume Free Space" | "Container Free Space" => "free",
+            "Volume UUID" | "Disk / Partition UUID" => "uuid",
+            "Read-Only Media" | "Read-Only Volume" => "read_only",
+            other => other,
+        };
+        if seen.iter().any(|s| s == slot) {
+            continue;
+        }
+        seen.push(slot.to_string());
         match key.trim() {
-            "Device Identifier" => info.identifier = value.to_string(),
-            "Volume Name" if value != "Not applicable (no file system)" => {
-                info.volume_name = Some(value.to_string())
+            "Device Identifier" if crate::clean_device_name(value) => {
+                info.identifier = value.to_string()
             }
-            "Mount Point" if value != "Not applicable (no file system)" => {
+            "Volume Name" if value != "Not applicable (no file system)" => {
+                info.volume_name = Some(crate::sanitize_untrusted(value, 256))
+            }
+            "Mount Point"
+                if value != "Not applicable (no file system)" && value.starts_with('/') =>
+            {
                 info.mount_point = Some(value.to_string())
             }
-            "File System Personality" => info.filesystem = Some(value.to_string()),
+            "File System Personality" => {
+                info.filesystem = Some(crate::sanitize_untrusted(value, 128))
+            }
             "Volume Total Space" | "Disk Size" => {
                 if info.total_bytes.is_none() {
                     info.total_bytes = exact_bytes(value);
@@ -279,7 +335,10 @@ pub fn parse_diskutil_info(text: &str) -> DiskutilInfo {
                 }
             }
             "Volume UUID" | "Disk / Partition UUID" => {
-                if info.uuid.is_none() {
+                if info.uuid.is_none()
+                    && crate::sanitize_untrusted(value, 129) == value
+                    && value.len() <= 128
+                {
                     info.uuid = Some(value.to_string());
                 }
             }
@@ -626,5 +685,34 @@ mod tests {
         assert_eq!(part.label.as_deref(), Some("Macintosh HD - Data"));
         assert!(part.is_mounted());
         assert_eq!(part.usage.unwrap().used_bytes(), 394_384_795_648);
+    }
+}
+
+#[cfg(test)]
+mod proof39_tests {
+    use super::*;
+    #[test]
+    fn proof39_diskutil_strict() {
+        assert_eq!(parse_diskutil_size("NaN", "GB"), None);
+        assert_eq!(parse_diskutil_size("inf", "GB"), None);
+        assert_eq!(parse_diskutil_size("-5", "GB"), None);
+        assert_eq!(parse_diskutil_size("1e3", "GB"), None);
+        assert_eq!(parse_diskutil_size("999999999999999999", "PB"), None);
+        assert_eq!(parse_diskutil_size("500.3", "GB"), Some(500_300_000_000));
+        // Duplicate identity keys: first wins, appended cannot rewrite.
+        let info = parse_diskutil_info("Device Identifier: disk0s1\nDevice Identifier: disk9s9\nVolume Name: Data\nVolume Name: Evil\nRead-Only Volume: No\nRead-Only Volume: Yes\nVolume Total Space: 1 GB (1000 Bytes)\nVolume Total Space: 9 GB (9000 Bytes)\n");
+        assert_eq!(info.identifier, "disk0s1");
+        assert_eq!(info.volume_name.as_deref(), Some("Data"));
+        assert!(!info.read_only);
+        assert_eq!(info.total_bytes, Some(1000));
+        // Exact bytes: malformed grouping refused, not reinterpreted.
+        assert_eq!(
+            parse_diskutil_info("Disk Size: 1 GB (1,00,0 Bytes)\n").total_bytes,
+            None
+        );
+        assert_eq!(
+            parse_diskutil_info("Disk Size: 1 GB (1,000 Bytes)\n").total_bytes,
+            Some(1000)
+        );
     }
 }

@@ -9,9 +9,12 @@
 //! `$SSL_CERT_FILE`); no roots are embedded. Chain building checks
 //! signatures, validity at connect time, basicConstraints CA flag and
 //! path length, keyUsage `keyCertSign` when present, leaf
-//! extendedKeyUsage `serverAuth` when present, and the hostname
-//! against SANs. It does not check revocation (CRL/OCSP), name
-//! constraints, certificate policies, or SCTs.
+//! extendedKeyUsage `serverAuth` when present (leaf and issuers),
+//! and the hostname against SANs. It does not check revocation
+//! (CRL/OCSP), name constraints, certificate policies, or SCTs:
+//! non-critical pointers to them (CRLDP/AIA/SCT list) are ignored,
+//! never treated as proof, while critical spellings and the
+//! constraint extensions themselves are refused outright.
 //!
 //! All three TLS 1.3 cipher suites and both X25519 / secp256r1 groups
 //! are offered, and a HelloRetryRequest is answered. Honest limits:
@@ -156,16 +159,24 @@ impl RootStore {
     }
 
     pub fn add_certificate(&mut self, cert: Certificate) {
-        self.certs.push(cert);
+        // The same anchor twice is one trust anchor; duplicates
+        // only inflate issuer-candidate counts during chain search.
+        if !self.certs.iter().any(|c| c.raw == cert.raw) {
+            self.certs.push(cert);
+        }
     }
 
     /// Parse a PEM bundle, adding every `CERTIFICATE` block that
     /// parses. Returns how many blocks were skipped as unparseable.
     pub fn add_pem_bundle(&mut self, pem: &[u8]) -> usize {
-        let mut skipped = 0;
-        for der in pem_blocks(pem, "CERTIFICATE") {
+        // Skipped counts every CERTIFICATE block that did not
+        // become a root, including undecodable base64 -- a
+        // bundle that silently drops a block must not report 0.
+        let (blocks, undecodable) = pem_blocks_counted(pem, "CERTIFICATE");
+        let mut skipped = undecodable;
+        for der in blocks {
             match crate::tls::parse_certificate(&der) {
-                Ok(cert) => self.certs.push(cert),
+                Ok(cert) => self.add_certificate(cert),
                 Err(_) => skipped += 1,
             }
         }
@@ -220,29 +231,63 @@ impl RootStore {
 }
 
 /// Extract and base64-decode every PEM block of the given label.
-/// Text outside blocks and other labels are ignored.
+/// Text outside blocks and other labels are ignored. Blocks are
+/// strict: BEGIN/END on their own lines, canonical base64
+/// (length a multiple of 4, padding only at the end, zero pad
+/// bits), headers only before the blank line.
 pub fn pem_blocks(pem: &[u8], label: &str) -> Vec<Vec<u8>> {
-    let text = String::from_utf8_lossy(pem);
+    pem_blocks_counted(pem, label).0
+}
+
+fn pem_blocks_counted(pem: &[u8], label: &str) -> (Vec<Vec<u8>>, usize) {
+    let Ok(text) = std::str::from_utf8(pem) else {
+        // Not UTF-8: every block of this label in the bytes is
+        // undecodable and must count as skipped, not invisible.
+        let begin = format!("-----BEGIN {label}-----");
+        let skipped = pem
+            .windows(begin.len())
+            .filter(|w| *w == begin.as_bytes())
+            .count();
+        return (Vec::new(), skipped);
+    };
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");
     let mut out = Vec::new();
-    let mut rest = text.as_ref();
-    while let Some(start) = rest.find(&begin) {
-        let after = &rest[start + begin.len()..];
-        let Some(stop) = after.find(&end) else { break };
-        let body = &after[..stop];
-        // Skip any PEM headers (e.g. "Proc-Type:") before the blank line.
-        let b64: String = body
-            .lines()
-            .filter(|line| !line.contains(':'))
-            .collect::<Vec<_>>()
-            .concat();
-        if let Some(der) = base64_decode(b64.trim()) {
-            out.push(der);
+    let mut skipped = 0;
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.trim() != begin {
+            continue;
         }
-        rest = &after[stop + end.len()..];
+        let mut b64 = String::new();
+        let mut in_headers = true;
+        let mut closed = false;
+        for line in lines.by_ref() {
+            let line = line.trim();
+            if line == end {
+                closed = true;
+                break;
+            }
+            if line.is_empty() {
+                in_headers = false;
+                continue;
+            }
+            if in_headers && line.contains(':') {
+                continue; // PEM header (e.g. Proc-Type:)
+            }
+            in_headers = false;
+            b64.push_str(line);
+        }
+        if !closed {
+            skipped += 1;
+            break;
+        }
+        match base64_decode(&b64) {
+            Some(der) if !der.is_empty() => out.push(der),
+            _ => skipped += 1,
+        }
     }
-    out
+    (out, skipped)
 }
 
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
@@ -256,30 +301,36 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     }
-    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let pad = bytes.iter().rev().take_while(|b| **b == b'=').count();
+    if pad > 2 || bytes[..bytes.len() - pad].contains(&b'=') {
+        return None;
+    }
+    // Canonical pad bits: the unused low bits of the last
+    // significant character must be zero.
+    if pad == 1 && value(bytes[bytes.len() - 2])? & 0x03 != 0 {
+        return None;
+    }
+    if pad == 2 && value(bytes[bytes.len() - 3])? & 0x0f != 0 {
+        return None;
+    }
     let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks(4) {
-        if chunk.len() < 2 {
-            return None;
-        }
+    for chunk in bytes.chunks_exact(4) {
         let mut n: u32 = 0;
-        let mut pad = 0;
-        for i in 0..4 {
+        for &b in chunk {
             n <<= 6;
-            match chunk.get(i) {
-                Some(b'=') => pad += 1,
-                Some(&b) => n |= value(b)?,
-                None => pad += 1,
+            if b != b'=' {
+                n |= value(b)?;
             }
         }
         out.push((n >> 16) as u8);
-        if pad < 2 {
-            out.push((n >> 8) as u8);
-        }
-        if pad < 1 {
-            out.push(n as u8);
-        }
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
     }
+    out.truncate(out.len() - pad);
     Some(out)
 }
 
@@ -301,12 +352,15 @@ fn der_children(content: &[u8]) -> Option<Vec<(u8, &[u8])>> {
             first as usize
         } else {
             let n = (first & 0x7f) as usize;
-            if n == 0 || n > 4 || pos + n > content.len() {
+            if n == 0 || n > 4 || pos + n > content.len() || content[pos] == 0 {
                 return None;
             }
             let mut v = 0usize;
             for i in 0..n {
                 v = (v << 8) | content[pos + i] as usize;
+            }
+            if v < 128 {
+                return None;
             }
             pos += n;
             v
@@ -329,63 +383,147 @@ fn der_sequence(content: &[u8]) -> Option<Vec<(u8, &[u8])>> {
 }
 
 fn oid_string(content: &[u8]) -> Option<String> {
-    let first = *content.first()? as u32;
-    let mut parts = vec![
-        (first / 40).min(2),
-        if first >= 80 { first - 80 } else { first % 40 },
-    ];
-    let mut value: u64 = 0;
-    let mut in_arc = false;
-    for &byte in &content[1..] {
-        value = (value << 7) | (byte & 0x7f) as u64;
-        in_arc = true;
-        if byte & 0x80 == 0 {
-            parts.push(value as u32);
-            value = 0;
-            in_arc = false;
-        }
-    }
-    if in_arc {
+    if content.is_empty() {
         return None;
     }
-    Some(
-        parts
-            .iter()
-            .map(|p| p.to_string())
-            .collect::<Vec<_>>()
-            .join("."),
-    )
+    let mut subids: Vec<u64> = Vec::new();
+    let mut i = 0;
+    while i < content.len() {
+        if content[i] == 0x80 {
+            return None;
+        }
+        let mut value = 0u64;
+        loop {
+            let byte = *content.get(i)?;
+            i += 1;
+            if value > (u64::MAX >> 7) {
+                return None;
+            }
+            value = (value << 7) | (byte & 0x7f) as u64;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        subids.push(value);
+    }
+    let first = subids[0];
+    let (arc0, arc1) = if first < 40 {
+        (0, first)
+    } else if first < 80 {
+        (1, first - 40)
+    } else {
+        (2, first - 80)
+    };
+    let mut parts = vec![arc0.to_string(), arc1.to_string()];
+    parts.extend(subids[1..].iter().map(|v| v.to_string()));
+    Some(parts.join("."))
 }
 
 fn extension<'a>(cert: &'a Certificate, oid: &str) -> Option<&'a [u8]> {
-    cert.extensions
-        .iter()
-        .find(|(o, _, _)| o == oid)
-        .map(|(_, _, v)| v.as_slice())
+    let mut found = cert.extensions.iter().filter(|(o, _, _)| o == oid);
+    match (found.next(), found.next()) {
+        (Some((_, _, v)), None) => Some(v.as_slice()),
+        // Absent, or duplicate (ambiguous: verify_chain refuses
+        // duplicates before consulting extensions).
+        _ => None,
+    }
 }
 
-/// basicConstraints pathLenConstraint, when present.
+/// Extensions this validator actually processes. Any other
+/// *critical* extension must refuse the certificate (RFC 5280):
+/// ignoring it would validate a cert under rules we never
+/// checked. That includes critical certificatePolicies,
+/// cRLDistributionPoints, authorityInfoAccess, and SCT lists —
+/// revocation/policy/CT are not checked here, so a critical
+/// spelling cannot be waved through as "known". Their usual
+/// non-critical spellings stay accepted and ignored.
+const KNOWN_EXTENSIONS: &[&str] = &[
+    "2.5.29.15", // keyUsage
+    "2.5.29.17", // subjectAltName
+    "2.5.29.19", // basicConstraints
+    "2.5.29.37", // extKeyUsage
+];
+
+/// Constraint extensions this validator does not enforce. They
+/// are refused at any criticality: a non-critical spelling must
+/// not evade the critical-extension check while the constraint
+/// itself goes unenforced.
+const UNENFORCED_CONSTRAINT_EXTENSIONS: &[&str] = &[
+    "2.5.29.30", // nameConstraints
+    "2.5.29.33", // policyMappings
+    "2.5.29.36", // policyConstraints
+    "2.5.29.54", // inhibitAnyPolicy
+];
+
+fn check_extensions(cert: &Certificate) -> std::result::Result<(), String> {
+    let mut seen: Vec<&str> = Vec::new();
+    for (oid, critical, _) in &cert.extensions {
+        if seen.contains(&oid.as_str()) {
+            return Err(format!("duplicate extension {oid}"));
+        }
+        seen.push(oid);
+        if UNENFORCED_CONSTRAINT_EXTENSIONS.contains(&oid.as_str()) {
+            return Err(format!("unenforced constraint extension {oid}"));
+        }
+        if *critical && !KNOWN_EXTENSIONS.contains(&oid.as_str()) {
+            return Err(format!("unknown critical extension {oid}"));
+        }
+    }
+    Ok(())
+}
+
+/// basicConstraints pathLenConstraint, when present and valid.
+/// A malformed/negative/overflowing value reads as `Some(0)`
+/// (most restrictive), never as absent.
 fn path_len(cert: &Certificate) -> Option<usize> {
     let value = extension(cert, "2.5.29.19")?;
-    for (tag, content) in der_sequence(value)? {
+    let children = der_sequence(value)?;
+    for (tag, content) in children {
         if tag == 0x02 {
-            return content
-                .iter()
-                .fold(Some(0usize), |acc, &b| acc.map(|a| (a << 8) | b as usize));
+            if content.is_empty()
+                || content[0] & 0x80 != 0
+                || (content.len() > 1 && content[0] == 0 && content[1] & 0x80 == 0)
+                || content.len() > 4
+            {
+                return Some(0);
+            }
+            return Some(
+                content
+                    .iter()
+                    .fold(0usize, |acc, &b| (acc << 8) | b as usize),
+            );
         }
     }
     None
 }
 
 /// keyUsage keyCertSign bit; `None` when the extension is absent.
-fn key_usage_allows_cert_signing(cert: &Certificate) -> Option<bool> {
+fn key_usage_bit(cert: &Certificate, mask: u8) -> Option<bool> {
     let value = extension(cert, "2.5.29.15")?;
-    let outer = der_children(value)?;
-    if outer.len() != 1 || outer[0].0 != 0x03 || outer[0].1.len() < 2 {
-        return None;
+    // Present but malformed must read as "forbidden", not absent.
+    let Some(outer) = der_children(value) else {
+        return Some(false);
+    };
+    if outer.len() != 1
+        || outer[0].0 != 0x03
+        || outer[0].1.len() < 2
+        || outer[0].1[0] > 7
+        || (outer[0].1[0] > 0
+            && outer[0].1[outer[0].1.len() - 1] & ((1u16 << outer[0].1[0]) - 1) as u8 != 0)
+    {
+        return Some(false);
     }
-    // BIT STRING: unused-bits byte, then bits MSB-first; keyCertSign is bit 5.
-    Some(outer[0].1[1] & 0x04 != 0)
+    Some(outer[0].1[1] & mask != 0)
+}
+
+/// keyUsage keyCertSign bit; `None` when the extension is absent.
+fn key_usage_allows_cert_signing(cert: &Certificate) -> Option<bool> {
+    key_usage_bit(cert, 0x04)
+}
+
+/// Leaf keyUsage digitalSignature bit (bit 0).
+fn key_usage_allows_digital_signature(cert: &Certificate) -> Option<bool> {
+    key_usage_bit(cert, 0x80)
 }
 
 /// Leaf EKU must allow serverAuth (or anyEKU) when the extension exists.
@@ -396,13 +534,20 @@ fn eku_allows_server_auth(cert: &Certificate) -> bool {
     let Some(oids) = der_sequence(value) else {
         return false;
     };
-    oids.iter().any(|(tag, content)| {
-        *tag == 0x06
-            && matches!(
+    !oids.is_empty()
+        && oids
+            .iter()
+            .all(|(tag, content)| *tag == 0x06 && oid_string(content).is_some())
+        && oids
+            .iter()
+            .enumerate()
+            .all(|(i, (_, c))| !oids[..i].iter().any(|(_, p)| p == c))
+        && oids.iter().any(|(_, content)| {
+            matches!(
                 oid_string(content).as_deref(),
                 Some("1.3.6.1.5.5.7.3.1") | Some("2.5.29.37.0")
             )
-    })
+        })
 }
 
 fn check_validity(cert: &Certificate, now: i64) -> std::result::Result<(), String> {
@@ -460,7 +605,15 @@ impl<'a> ChainSearch<'a> {
             );
             return None;
         }
+        if candidates.len() > 16 {
+            self.best_error = "too many issuer candidates".into();
+            return None;
+        }
         for (issuer, is_root) in candidates {
+            if let Err(e) = check_extensions(issuer) {
+                self.best_error = e;
+                continue;
+            }
             if chain.iter().any(|c| c.raw == issuer.raw) {
                 continue; // loop
             }
@@ -485,6 +638,13 @@ impl<'a> ChainSearch<'a> {
             if key_usage_allows_cert_signing(issuer) == Some(false) {
                 self.best_error = format!(
                     "issuer {} keyUsage forbids certificate signing",
+                    issuer.subject.display()
+                );
+                continue;
+            }
+            if !eku_allows_server_auth(issuer) {
+                self.best_error = format!(
+                    "issuer {} extendedKeyUsage does not allow serverAuth",
                     issuer.subject.display()
                 );
                 continue;
@@ -535,6 +695,18 @@ pub fn verify_chain(
     let Some(leaf) = chain.first() else {
         return cert_err("server presented no certificate");
     };
+    if chain.len() > 32
+        || chain
+            .iter()
+            .enumerate()
+            .any(|(i, c)| chain[..i].iter().any(|p| p.raw == c.raw))
+    {
+        return cert_err("presented chain too long or contains duplicates");
+    }
+    check_extensions(leaf).map_err(TlsClientError::Certificate)?;
+    if key_usage_allows_digital_signature(leaf) == Some(false) {
+        return cert_err("leaf keyUsage does not allow digitalSignature");
+    }
     check_validity(leaf, now_unix_seconds).map_err(TlsClientError::Certificate)?;
     if !verify_hostname(leaf, hostname) {
         return cert_err(format!(
@@ -641,6 +813,11 @@ fn read_record(tcp: &mut TcpStream) -> Result<Option<(u8, Vec<u8>, [u8; 5])>> {
             }
             n => read += n,
         }
+    }
+    if !matches!(header[0], 20..=23)
+        || !matches!(u16::from_be_bytes([header[1], header[2]]), 0x0301..=0x0303)
+    {
+        return protocol("record header type/version");
     }
     let len = u16::from_be_bytes([header[3], header[4]]) as usize;
     if len > MAX_CIPHERTEXT {
@@ -837,10 +1014,15 @@ impl TlsStream {
             for message in messages {
                 match message.msg_type {
                     handshake_type::NEW_SESSION_TICKET => {
-                        // Resumption is not implemented; tickets are ignored.
+                        // Resumption is not implemented; tickets are
+                        // ignored after structural validation.
+                        validate_new_session_ticket(&message.body)?;
                     }
                     handshake_type::KEY_UPDATE => {
-                        let requested = message.body.first().copied().unwrap_or(0);
+                        if message.body.len() != 1 || message.body[0] > 1 {
+                            return protocol("malformed KeyUpdate");
+                        }
+                        let requested = message.body[0];
                         self.rotate_rx();
                         if requested == 1 {
                             let update = encode_handshake(handshake_type::KEY_UPDATE, &[0]);
@@ -867,19 +1049,23 @@ impl TlsStream {
                 return Ok(false);
             };
             match record_type {
-                content_type::CHANGE_CIPHER_SPEC => continue, // middlebox compat
+                content_type::CHANGE_CIPHER_SPEC => {
+                    if fragment != [1] {
+                        return protocol("malformed ChangeCipherSpec");
+                    }
+                    continue;
+                }
                 content_type::ALERT => {
                     // Plaintext alert post-handshake is not legal TLS 1.3,
                     // but treat close_notify/fatal sensibly anyway.
-                    if fragment.len() >= 2 {
-                        if fragment[1] == 0 {
-                            self.received_close_notify = true;
-                            self.eof = true;
-                            return Ok(false);
-                        }
-                        if fragment[0] == 2 {
-                            return Err(TlsClientError::Alert(fragment[0], fragment[1]));
-                        }
+                    let (level, description) = parse_alert(&fragment)?;
+                    if description == 0 {
+                        self.received_close_notify = true;
+                        self.eof = true;
+                        return Ok(false);
+                    }
+                    if level == 2 {
+                        return Err(TlsClientError::Alert(level, description));
                     }
                     continue;
                 }
@@ -909,16 +1095,14 @@ impl TlsStream {
                             self.process_post_handshake()?;
                         }
                         content_type::ALERT => {
-                            if plaintext.len() < 2 {
-                                return protocol("short alert");
-                            }
-                            if plaintext[1] == 0 {
+                            let (level, description) = parse_alert(&plaintext)?;
+                            if description == 0 {
                                 self.received_close_notify = true;
                                 self.eof = true;
                                 return Ok(false);
                             }
-                            if plaintext[0] == 2 {
-                                return Err(TlsClientError::Alert(plaintext[0], plaintext[1]));
+                            if level == 2 {
+                                return Err(TlsClientError::Alert(level, description));
                             }
                         }
                         other => {
@@ -977,7 +1161,70 @@ impl Write for TlsStream {
 
 // --------------------------------------------------------------- handshake
 
-fn parse_encrypted_extensions(body: &[u8], offered_alpn: &[String]) -> Result<Option<String>> {
+/// An alert is exactly level(1) || description(1), level
+/// warning(1) or fatal(2) (RFC 8446 §6). Longer bodies or other
+/// levels are malformed, not a warning to wave through.
+fn parse_alert(body: &[u8]) -> Result<(u8, u8)> {
+    if body.len() != 2 || !matches!(body[0], 1 | 2) {
+        return protocol("malformed alert");
+    }
+    Ok((body[0], body[1]))
+}
+
+/// Structural validation of a NewSessionTicket we will ignore:
+/// ticket_lifetime(4) ticket_age_add(4) ticket_nonce<0..255>
+/// ticket<1..2^16-1> extensions<0..2^16-1>, exact consumption.
+/// Lifetime is capped at 7 days (RFC 8446 §4.6.1); the only
+/// defined ticket extension is early_data (42) with a 4-byte
+/// max_early_data_size, duplicates refuse.
+fn validate_new_session_ticket(b: &[u8]) -> Result<()> {
+    if b.len() < 13 {
+        return protocol("malformed NewSessionTicket");
+    }
+    let lifetime = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    if lifetime > 604_800 {
+        return protocol("NewSessionTicket lifetime over 7 days");
+    }
+    let nonce_len = b[8] as usize;
+    let ticket_at = 9 + nonce_len;
+    if b.len() < ticket_at + 4 {
+        return protocol("malformed NewSessionTicket");
+    }
+    let ticket_len = u16::from_be_bytes([b[ticket_at], b[ticket_at + 1]]) as usize;
+    let ext_at = ticket_at + 2 + ticket_len;
+    if ticket_len == 0 || b.len() < ext_at + 2 {
+        return protocol("malformed NewSessionTicket");
+    }
+    let ext_len = u16::from_be_bytes([b[ext_at], b[ext_at + 1]]) as usize;
+    if ext_at + 2 + ext_len != b.len() {
+        return protocol("malformed NewSessionTicket");
+    }
+    let mut pos = ext_at + 2;
+    let mut seen: Vec<u16> = Vec::new();
+    while pos < b.len() {
+        if pos + 4 > b.len() {
+            return protocol("malformed NewSessionTicket extension");
+        }
+        let ext_type = u16::from_be_bytes([b[pos], b[pos + 1]]);
+        let len = u16::from_be_bytes([b[pos + 2], b[pos + 3]]) as usize;
+        pos += 4;
+        if pos + len > b.len() || seen.contains(&ext_type) {
+            return protocol("malformed NewSessionTicket extension");
+        }
+        seen.push(ext_type);
+        if ext_type != 42 || len != 4 {
+            return protocol("unoffered NewSessionTicket extension");
+        }
+        pos += len;
+    }
+    Ok(())
+}
+
+fn parse_encrypted_extensions(
+    body: &[u8],
+    offered_alpn: &[String],
+    offered_sni: bool,
+) -> Result<Option<String>> {
     if body.len() < 2 {
         return protocol("short EncryptedExtensions");
     }
@@ -987,6 +1234,7 @@ fn parse_encrypted_extensions(body: &[u8], offered_alpn: &[String]) -> Result<Op
     }
     let mut pos = 2;
     let mut alpn = None;
+    let mut seen: Vec<u16> = Vec::new();
     while pos + 4 <= body.len() {
         let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
         let len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
@@ -994,25 +1242,67 @@ fn parse_encrypted_extensions(body: &[u8], offered_alpn: &[String]) -> Result<Op
         if pos + len > body.len() {
             return protocol("extension overruns EncryptedExtensions");
         }
+        if seen.contains(&ext_type) {
+            return protocol("duplicate EncryptedExtensions extension");
+        }
+        seen.push(ext_type);
         let ext = &body[pos..pos + len];
-        if ext_type == 16 {
-            // ProtocolNameList: vec_u16 of vec_u8 names; exactly one.
-            if ext.len() < 3 {
-                return protocol("short ALPN extension");
+        match ext_type {
+            // server_name acknowledgement must be empty;
+            // supported_groups may echo our offer. Anything else
+            // was not offered for EncryptedExtensions.
+            0 => {
+                if !offered_sni {
+                    return protocol("server_name acknowledgement not offered");
+                }
+                if !ext.is_empty() {
+                    return protocol("server_name acknowledgement not empty");
+                }
             }
-            let list_len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
-            if 2 + list_len != ext.len() {
-                return protocol("ALPN list length mismatch");
+            10 => {
+                // NamedGroupList: u16 length, then that many bytes
+                // of u16 groups — non-empty, no zero/duplicate group.
+                if ext.len() < 4
+                    || u16::from_be_bytes([ext[0], ext[1]]) as usize != ext.len() - 2
+                    || (ext.len() - 2) % 2 != 0
+                {
+                    return protocol("malformed supported_groups in EncryptedExtensions");
+                }
+                let groups: Vec<u16> = ext[2..]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                if groups.contains(&0)
+                    || groups
+                        .iter()
+                        .enumerate()
+                        .any(|(i, g)| groups[..i].contains(g))
+                {
+                    return protocol("malformed supported_groups in EncryptedExtensions");
+                }
             }
-            let name_len = ext[2] as usize;
-            if 3 + name_len != ext.len() {
-                return protocol("ALPN must select exactly one protocol");
+            16 => {
+                // ProtocolNameList: vec_u16 of vec_u8 names; exactly one.
+                if ext.len() < 3 {
+                    return protocol("short ALPN extension");
+                }
+                let list_len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
+                if 2 + list_len != ext.len() {
+                    return protocol("ALPN list length mismatch");
+                }
+                let name_len = ext[2] as usize;
+                if name_len == 0 || 3 + name_len != ext.len() {
+                    return protocol("ALPN must select exactly one protocol");
+                }
+                let name = std::str::from_utf8(&ext[3..])
+                    .map_err(|_| TlsClientError::Protocol("ALPN not UTF-8".into()))?
+                    .to_string();
+                if !offered_alpn.iter().any(|p| p == &name) {
+                    return Err(TlsClientError::Alert(2, 120)); // no_application_protocol
+                }
+                alpn = Some(name);
             }
-            let name = String::from_utf8_lossy(&ext[3..]).into_owned();
-            if !offered_alpn.iter().any(|p| p == &name) {
-                return Err(TlsClientError::Alert(2, 120)); // no_application_protocol
-            }
-            alpn = Some(name);
+            _ => return protocol("unoffered EncryptedExtensions extension"),
         }
         pos += len;
     }
@@ -1044,12 +1334,15 @@ fn handshake(
             return protocol("eof before ServerHello");
         };
         match record_type {
-            content_type::CHANGE_CIPHER_SPEC => continue,
-            content_type::ALERT => {
-                if fragment.len() >= 2 {
-                    return Err(TlsClientError::Alert(fragment[0], fragment[1]));
+            content_type::CHANGE_CIPHER_SPEC => {
+                if fragment != [1] {
+                    return protocol("malformed ChangeCipherSpec");
                 }
-                return protocol("short plaintext alert");
+                continue;
+            }
+            content_type::ALERT => {
+                let (level, description) = parse_alert(&fragment)?;
+                return Err(TlsClientError::Alert(level, description));
             }
             content_type::HANDSHAKE => {
                 hs_buf.extend_from_slice(&fragment);
@@ -1119,12 +1412,15 @@ fn handshake(
             return protocol("eof during handshake flight");
         };
         match record_type {
-            content_type::CHANGE_CIPHER_SPEC => continue,
-            content_type::ALERT => {
-                if fragment.len() >= 2 {
-                    return Err(TlsClientError::Alert(fragment[0], fragment[1]));
+            content_type::CHANGE_CIPHER_SPEC => {
+                if fragment != [1] {
+                    return protocol("malformed ChangeCipherSpec");
                 }
-                return protocol("short plaintext alert");
+                continue;
+            }
+            content_type::ALERT => {
+                let (level, description) = parse_alert(&fragment)?;
+                return Err(TlsClientError::Alert(level, description));
             }
             content_type::APPLICATION_DATA => {}
             other => return protocol(format!("unexpected record type {other} in handshake")),
@@ -1141,10 +1437,8 @@ fn handshake(
         match inner_type {
             content_type::HANDSHAKE => hs_buf.extend_from_slice(&plaintext),
             content_type::ALERT => {
-                if plaintext.len() >= 2 {
-                    return Err(TlsClientError::Alert(plaintext[0], plaintext[1]));
-                }
-                return protocol("short encrypted alert");
+                let (level, description) = parse_alert(&plaintext)?;
+                return Err(TlsClientError::Alert(level, description));
             }
             other => {
                 fail!(
@@ -1171,7 +1465,11 @@ fn handshake(
             for message in messages {
                 match (message.msg_type, &expect) {
                     (handshake_type::ENCRYPTED_EXTENSIONS, Expect::EncryptedExtensions) => {
-                        match parse_encrypted_extensions(&message.body, &config.alpn) {
+                        match parse_encrypted_extensions(
+                            &message.body,
+                            &config.alpn,
+                            !is_ip_literal(server_name),
+                        ) {
                             Ok(selected) => alpn = selected,
                             Err(e) => fail!(50, e),
                         }
@@ -1199,6 +1497,19 @@ fn handshake(
                             );
                         }
                         for entry in entries {
+                            // We offer neither status_request (OCSP
+                            // staple) nor signed_certificate_timestamp,
+                            // so a per-entry extension is unoffered —
+                            // never silently treated as revocation
+                            // or CT proof.
+                            if !entry.extensions.is_empty() {
+                                fail!(
+                                    110,
+                                    TlsClientError::Protocol(
+                                        "unoffered certificate entry extension".into()
+                                    )
+                                );
+                            }
                             match crate::tls::parse_certificate(&entry.cert_data) {
                                 Ok(cert) => peer_certs.push(cert),
                                 Err(e) => fail!(42, TlsClientError::Tls(e)),
@@ -1769,5 +2080,118 @@ mod tests {
         );
         assert!(response.contains("Example Domain"));
         stream.shutdown().unwrap();
+    }
+
+    #[test]
+    fn proof77_encrypted_extensions_strict() {
+        let alpn = vec!["h2".to_string()];
+        let ext = |t: u16, body: &[u8]| {
+            let mut e = t.to_be_bytes().to_vec();
+            e.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            e.extend_from_slice(body);
+            e
+        };
+        let wrap = |exts: Vec<Vec<u8>>| {
+            let body = exts.concat();
+            [(body.len() as u16).to_be_bytes().to_vec(), body].concat()
+        };
+        let alpn_body = [0u8, 3, 2, b'h', b'2'];
+        assert_eq!(
+            parse_encrypted_extensions(&wrap(vec![ext(16, &alpn_body)]), &alpn, true).unwrap(),
+            Some("h2".to_string())
+        );
+        // Duplicate ALPN: last must not win.
+        assert!(parse_encrypted_extensions(
+            &wrap(vec![ext(16, &alpn_body), ext(16, &alpn_body)]),
+            &alpn,
+            true
+        )
+        .is_err());
+        // Unoffered extension types refuse.
+        assert!(parse_encrypted_extensions(&wrap(vec![ext(57, &[1])]), &alpn, true).is_err());
+        assert!(parse_encrypted_extensions(&wrap(vec![ext(0, &[1])]), &alpn, true).is_err());
+        // Invalid UTF-8 ALPN must not lossy-match an offered name.
+        let offered = vec!["\u{fffd}".to_string()];
+        assert!(
+            parse_encrypted_extensions(&wrap(vec![ext(16, &[0, 2, 1, 0xff])]), &offered, true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn proof84_encrypted_extensions_supported_groups_strict() {
+        let alpn: Vec<String> = Vec::new();
+        let ext = |t: u16, body: &[u8]| {
+            let mut e = t.to_be_bytes().to_vec();
+            e.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            e.extend_from_slice(body);
+            e
+        };
+        let wrap = |exts: Vec<Vec<u8>>| {
+            let body = exts.concat();
+            [(body.len() as u16).to_be_bytes().to_vec(), body].concat()
+        };
+        // Well-formed NamedGroupList is accepted.
+        assert!(parse_encrypted_extensions(
+            &wrap(vec![ext(10, &[0, 4, 0, 0x1d, 0, 0x17])]),
+            &alpn,
+            true
+        )
+        .is_ok());
+        // SNI acknowledgement when no SNI was offered (IP literal).
+        assert!(parse_encrypted_extensions(&wrap(vec![ext(0, &[])]), &alpn, false).is_err());
+        assert!(parse_encrypted_extensions(&wrap(vec![ext(0, &[])]), &alpn, true).is_ok());
+        // Empty list, odd length, length mismatch, duplicate and
+        // zero groups are malformed, not an ignored echo.
+        for bad in [
+            vec![0, 0],
+            vec![0, 1, 0],
+            vec![0, 4, 0, 0x1d],
+            vec![0, 4, 0, 0x1d, 0, 0x1d],
+            vec![0, 2, 0, 0],
+            vec![1],
+        ] {
+            assert!(
+                parse_encrypted_extensions(&wrap(vec![ext(10, &bad)]), &alpn, true).is_err(),
+                "supported_groups {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof84_alert_and_ticket_strict() {
+        assert_eq!(parse_alert(&[1, 0]).unwrap(), (1, 0));
+        assert_eq!(parse_alert(&[2, 40]).unwrap(), (2, 40));
+        for bad in [&[][..], &[1][..], &[1, 0, 0][..], &[0, 0][..], &[3, 40][..]] {
+            assert!(parse_alert(bad).is_err(), "alert {bad:?}");
+        }
+        let ticket = |lifetime: u32, exts: &[(u16, &[u8])]| {
+            let mut b = lifetime.to_be_bytes().to_vec();
+            b.extend_from_slice(&[0, 0, 0, 1]); // age_add
+            b.push(0); // nonce
+            b.extend_from_slice(&[0, 3, 1, 2, 3]); // ticket
+            let mut e = Vec::new();
+            for (t, body) in exts {
+                e.extend_from_slice(&t.to_be_bytes());
+                e.extend_from_slice(&(body.len() as u16).to_be_bytes());
+                e.extend_from_slice(body);
+            }
+            b.extend_from_slice(&(e.len() as u16).to_be_bytes());
+            b.extend_from_slice(&e);
+            b
+        };
+        assert!(validate_new_session_ticket(&ticket(3600, &[])).is_ok());
+        assert!(validate_new_session_ticket(&ticket(3600, &[(42, &[0, 0, 0x40, 0])])).is_ok());
+        assert!(validate_new_session_ticket(&ticket(604_801, &[])).is_err());
+        assert!(validate_new_session_ticket(&ticket(3600, &[(57, &[1])])).is_err());
+        assert!(validate_new_session_ticket(&ticket(
+            3600,
+            &[(42, &[0, 0, 0x40, 0]), (42, &[0, 0, 0x40, 0])]
+        ))
+        .is_err());
+        assert!(validate_new_session_ticket(&ticket(3600, &[(42, &[0, 0, 0])])).is_err());
+        let mut truncated = ticket(3600, &[]);
+        truncated.pop();
+        assert!(validate_new_session_ticket(&truncated).is_err());
     }
 }

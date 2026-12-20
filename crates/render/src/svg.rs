@@ -153,9 +153,15 @@ struct Element {
 
 impl Element {
     fn attr(&self, name: &str) -> Option<&str> {
+        // Exact name first (href beats xlink:href), then local name.
         self.attrs
             .iter()
             .find(|(k, _)| k == name)
+            .or_else(|| {
+                self.attrs
+                    .iter()
+                    .find(|(k, _)| k.rsplit(':').next() == Some(name))
+            })
             .map(|(_, v)| v.as_str())
     }
     fn num(&self, name: &str, default: f32) -> f32 {
@@ -225,6 +231,11 @@ pub fn decode_svg(data: &[u8]) -> Result<Image> {
     }
     let text =
         std::str::from_utf8(data).map_err(|_| ImageError::Corrupt("SVG is not valid UTF-8"))?;
+    if text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) || c == '\u{fffe}' || c == '\u{ffff}'
+    }) {
+        return Err(ImageError::Corrupt("SVG contains non-XML characters"));
+    }
     let mut count = 0usize;
     let root =
         parse_xml(text, &mut count)?.ok_or(ImageError::Corrupt("SVG has no root element"))?;
@@ -237,20 +248,23 @@ pub fn decode_svg(data: &[u8]) -> Result<Image> {
 // ------------------------------------------------------------ XML subset
 
 fn parse_xml(text: &str, count: &mut usize) -> Result<Option<Element>> {
-    let chars: Vec<char> = text.chars().collect();
+    let chars: Vec<char> = text.trim_start_matches('\u{feff}').chars().collect();
     let mut pos = 0usize;
-    // Skip prolog / comments / doctype / text before the root.
-    loop {
-        skip_misc(&chars, &mut pos);
-        if pos >= chars.len() {
-            return Ok(None);
-        }
-        if chars[pos] == '<' {
-            break;
-        }
-        pos += 1;
+    // Only prolog / comments / doctype may precede the root; junk
+    // text before it is not a well-formed document.
+    skip_misc(&chars, &mut pos);
+    if pos >= chars.len() {
+        return Ok(None);
     }
-    parse_element(&chars, &mut pos, count, 0).map(Some)
+    if chars[pos] != '<' || starts_with(&chars, pos, "</") {
+        return Err(ImageError::Corrupt("junk before SVG root element"));
+    }
+    let root = parse_element(&chars, &mut pos, count, 0)?;
+    skip_misc(&chars, &mut pos);
+    if pos != chars.len() {
+        return Err(ImageError::Corrupt("junk after SVG root element"));
+    }
+    Ok(Some(root))
 }
 
 fn skip_misc(chars: &[char], pos: &mut usize) {
@@ -349,47 +363,56 @@ fn parse_element(
                 while *pos < chars.len() && chars[*pos].is_whitespace() {
                     *pos += 1;
                 }
-                let mut value = String::new();
-                if chars.get(*pos) == Some(&'=') {
-                    *pos += 1;
-                    while *pos < chars.len() && chars[*pos].is_whitespace() {
-                        *pos += 1;
-                    }
-                    let quote = chars.get(*pos).copied();
-                    if quote == Some('"') || quote == Some('\'') {
-                        let quote = quote.unwrap();
-                        *pos += 1;
-                        while *pos < chars.len() && chars[*pos] != quote {
-                            value.push(chars[*pos]);
-                            *pos += 1;
-                        }
-                        *pos = (*pos + 1).min(chars.len());
-                    } else {
-                        while *pos < chars.len()
-                            && !chars[*pos].is_whitespace()
-                            && chars[*pos] != '>'
-                            && chars[*pos] != '/'
-                        {
-                            value.push(chars[*pos]);
-                            *pos += 1;
-                        }
-                    }
+                if chars.get(*pos) != Some(&'=') {
+                    return Err(ImageError::Corrupt("SVG attribute without value"));
                 }
-                // Local name only (xlink:href -> href).
-                let local = name.rsplit(':').next().unwrap_or(&name).to_string();
-                attrs.push((local, decode_entities(&value)));
+                *pos += 1;
+                while *pos < chars.len() && chars[*pos].is_whitespace() {
+                    *pos += 1;
+                }
+                let quote = chars.get(*pos).copied();
+                if quote != Some('"') && quote != Some('\'') {
+                    return Err(ImageError::Corrupt("unquoted SVG attribute value"));
+                }
+                let quote = quote.unwrap();
+                *pos += 1;
+                let mut value = String::new();
+                while *pos < chars.len() && chars[*pos] != quote {
+                    if chars[*pos] == '<' {
+                        return Err(ImageError::Corrupt("raw '<' in SVG attribute"));
+                    }
+                    value.push(chars[*pos]);
+                    *pos += 1;
+                }
+                if *pos >= chars.len() {
+                    return Err(ImageError::Corrupt("unterminated SVG attribute value"));
+                }
+                *pos += 1;
+                if attrs.iter().any(|(k, _)| *k == name) {
+                    return Err(ImageError::Corrupt("duplicate SVG attribute"));
+                }
+                attrs.push((name, decode_entities(&value)?));
             }
         }
     }
     let mut children = Vec::new();
     loop {
         if *pos >= chars.len() {
-            break; // unterminated: keep what we have (recovery)
+            return Err(ImageError::Corrupt("unterminated SVG element"));
         }
         if starts_with(chars, *pos, "</") {
             *pos += 2;
-            let _ = read_name(chars, pos);
-            skip_until(chars, pos, ">");
+            let closing = read_name(chars, pos);
+            if closing != tag {
+                return Err(ImageError::Corrupt("mismatched SVG closing tag"));
+            }
+            while *pos < chars.len() && chars[*pos].is_whitespace() {
+                *pos += 1;
+            }
+            if chars.get(*pos) != Some(&'>') {
+                return Err(ImageError::Corrupt("bad SVG closing tag"));
+            }
+            *pos += 1;
             break;
         }
         if starts_with(chars, *pos, "<!--") || starts_with(chars, *pos, "<?") {
@@ -427,9 +450,9 @@ fn read_name(chars: &[char], pos: &mut usize) -> String {
     chars[start..*pos].iter().collect()
 }
 
-fn decode_entities(text: &str) -> String {
+fn decode_entities(text: &str) -> Result<String> {
     if !text.contains('&') {
-        return text.to_string();
+        return Ok(text.to_string());
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -437,8 +460,7 @@ fn decode_entities(text: &str) -> String {
         out.push_str(&rest[..at]);
         let tail = &rest[at..];
         let Some(semi) = tail.find(';') else {
-            out.push_str(tail);
-            return out;
+            return Err(ImageError::Corrupt("unterminated SVG entity"));
         };
         let entity = &tail[1..semi];
         let decoded = match entity {
@@ -450,22 +472,28 @@ fn decode_entities(text: &str) -> String {
             _ => entity
                 .strip_prefix("#x")
                 .or_else(|| entity.strip_prefix("#X"))
-                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .and_then(|hex| {
+                    (!hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| u32::from_str_radix(hex, 16).ok())
+                        .flatten()
+                })
                 .or_else(|| {
-                    entity
-                        .strip_prefix('#')
-                        .and_then(|dec| dec.parse::<u32>().ok())
+                    entity.strip_prefix('#').and_then(|dec| {
+                        (!dec.is_empty() && dec.bytes().all(|b| b.is_ascii_digit()))
+                            .then(|| dec.parse::<u32>().ok())
+                            .flatten()
+                    })
                 })
                 .and_then(char::from_u32),
         };
         match decoded {
-            Some(ch) => out.push(ch),
-            None => out.push_str(&tail[..=semi]),
+            Some(ch) if !ch.is_control() || matches!(ch, '\t' | '\n' | '\r') => out.push(ch),
+            _ => return Err(ImageError::Corrupt("unknown or invalid SVG entity")),
         }
         rest = &tail[semi + 1..];
     }
     out.push_str(rest);
-    out
+    Ok(out)
 }
 
 // ------------------------------------------------------------ values
@@ -487,10 +515,14 @@ fn parse_length(text: &str) -> Option<f32> {
         ("rem", 16.0),
     ] {
         if let Some(num) = text.strip_suffix(suffix) {
-            return num.trim().parse::<f32>().ok().map(|n| n * factor);
+            return num
+                .parse::<f32>()
+                .ok()
+                .map(|n| n * factor)
+                .filter(|n| n.is_finite());
         }
     }
-    text.parse::<f32>().ok()
+    text.parse::<f32>().ok().filter(|n| n.is_finite())
 }
 
 fn parse_numbers(text: &str) -> Vec<f32> {
@@ -583,24 +615,29 @@ fn parse_color(text: &str) -> Option<Color> {
         .and_then(|s| s.strip_suffix(')'))
     {
         let parts: Vec<&str> = inner.split([',', '/']).collect();
-        if parts.len() < 3 {
+        if !(3..=4).contains(&parts.len()) {
             return None;
         }
         let channel = |part: &str| -> Option<f32> {
             let part = part.trim();
-            if let Some(pct) = part.strip_suffix('%') {
+            let value = if let Some(pct) = part.strip_suffix('%') {
                 pct.parse::<f32>().ok().map(|v| v * 255.0 / 100.0)
             } else {
                 part.parse::<f32>().ok()
-            }
+            }?;
+            value.is_finite().then_some(value)
         };
         let alpha = if parts.len() > 3 {
             let part = parts[3].trim();
-            if let Some(pct) = part.strip_suffix('%') {
+            let value = if let Some(pct) = part.strip_suffix('%') {
                 pct.parse::<f32>().ok()? / 100.0
             } else {
                 part.parse::<f32>().ok()?
+            };
+            if !value.is_finite() {
+                return None;
             }
+            value
         } else {
             1.0
         };
@@ -814,7 +851,9 @@ fn collect_defs(
     gradients: &mut HashMap<String, Gradient>,
 ) {
     if let Some(id) = el.attr("id") {
-        by_id.insert(id.to_string(), el.clone());
+        // First element with an id wins, as in the DOM; a later
+        // duplicate must not silently retarget <use> references.
+        by_id.entry(id.to_string()).or_insert_with(|| el.clone());
     }
     if el.tag == "linearGradient" || el.tag == "radialGradient" {
         if let Some(id) = el.attr("id") {
@@ -871,21 +910,18 @@ fn collect_defs(
                 })
                 .collect();
             stops.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            gradients.insert(
-                id.to_string(),
-                Gradient {
-                    radial,
-                    user_space: el
-                        .attr("gradientUnits")
-                        .is_some_and(|u| u == "userSpaceOnUse"),
-                    coords,
-                    transform: el
-                        .attr("gradientTransform")
-                        .map(parse_transform)
-                        .unwrap_or(Transform::IDENTITY),
-                    stops,
-                },
-            );
+            gradients.entry(id.to_string()).or_insert(Gradient {
+                radial,
+                user_space: el
+                    .attr("gradientUnits")
+                    .is_some_and(|u| u == "userSpaceOnUse"),
+                coords,
+                transform: el
+                    .attr("gradientTransform")
+                    .map(parse_transform)
+                    .unwrap_or(Transform::IDENTITY),
+                stops,
+            });
         }
     }
     for child in &el.children {
@@ -1684,13 +1720,28 @@ struct Renderer<'a> {
     by_id: &'a HashMap<String, Element>,
     gradients: &'a HashMap<String, Gradient>,
     use_depth: usize,
+    /// Total element renders, including <use> expansion: the
+    /// element cap does not bound fan-out (each group can
+    /// reference the previous twice), so expansion past this
+    /// budget refuses instead of rendering a partial document.
+    renders: usize,
+    /// Total shape points painted, across all expansions.
+    points: usize,
 }
 
+const MAX_RENDERS: usize = 16_384;
+const MAX_SHAPE_POINTS: usize = 16_384;
+const MAX_TOTAL_POINTS: usize = 262_144;
+
 impl<'a> Renderer<'a> {
-    fn render(&mut self, el: &Element, parent_style: &Style, transform: Transform) {
+    fn render(&mut self, el: &Element, parent_style: &Style, transform: Transform) -> Result<()> {
+        self.renders += 1;
+        if self.renders > MAX_RENDERS {
+            return Err(ImageError::Unsupported("SVG use-expansion render cap"));
+        }
         let style = styled(el, parent_style);
         if style.hidden {
-            return;
+            return Ok(());
         }
         let transform = match el.attr("transform") {
             Some(text) => transform.then(parse_transform(text)),
@@ -1698,10 +1749,10 @@ impl<'a> Renderer<'a> {
         };
         match el.tag.as_str() {
             "defs" | "linearGradient" | "radialGradient" | "title" | "desc" | "metadata"
-            | "style" | "script" => {}
+            | "style" | "script" => Ok(()),
             "use" => {
                 if self.use_depth >= 16 {
-                    return;
+                    return Err(ImageError::Unsupported("SVG use nesting cap"));
                 }
                 let href = el.attr("href").unwrap_or("");
                 // Local references only; external <use> is never
@@ -1714,30 +1765,49 @@ impl<'a> Renderer<'a> {
                             ..Transform::IDENTITY
                         };
                         self.use_depth += 1;
-                        self.render(&target, &style, transform.then(offset));
+                        let result = self.render(&target, &style, transform.then(offset));
                         self.use_depth -= 1;
+                        return result;
                     }
                 }
+                Ok(())
             }
             "g" | "svg" | "a" | "switch" => {
                 for child in &el.children {
-                    self.render(child, &style, transform);
+                    self.render(child, &style, transform)?;
                 }
+                Ok(())
             }
             _ => {
                 if let Some(subpaths) = shape_subpaths(el) {
-                    self.paint_shape(&subpaths, &style, transform);
+                    self.paint_shape(&subpaths, &style, transform)?;
                 }
                 // Unknown container-ish elements: still walk
                 // children so nested shapes are not lost.
                 for child in &el.children {
-                    self.render(child, &style, transform);
+                    self.render(child, &style, transform)?;
                 }
+                Ok(())
             }
         }
     }
 
-    fn paint_shape(&mut self, subpaths: &[Subpath], style: &Style, transform: Transform) {
+    fn paint_shape(
+        &mut self,
+        subpaths: &[Subpath],
+        style: &Style,
+        transform: Transform,
+    ) -> Result<()> {
+        // Scanline fill is O(rows * points); cap one shape and
+        // the document total (across <use> expansions).
+        let shape_points: usize = subpaths.iter().map(|sub| sub.points.len()).sum();
+        if shape_points > MAX_SHAPE_POINTS {
+            return Err(ImageError::Unsupported("SVG shape point cap"));
+        }
+        self.points += shape_points;
+        if self.points > MAX_TOTAL_POINTS {
+            return Err(ImageError::Unsupported("SVG total point cap"));
+        }
         let device: Vec<Subpath> = subpaths
             .iter()
             .map(|sub| Subpath {
@@ -1764,7 +1834,7 @@ impl<'a> Renderer<'a> {
             }
         }
         if !bbox.0.is_finite() {
-            return;
+            return Ok(());
         }
         let shape = ShapePaint {
             fill: &style.fill,
@@ -1782,25 +1852,34 @@ impl<'a> Renderer<'a> {
             &shape,
             stroke_width,
         );
+        Ok(())
     }
 }
 
 fn rasterize(root: &Element) -> Result<Image> {
     let view_box = root.attr("viewBox").map(parse_numbers);
     let (vb_x, vb_y, vb_w, vb_h) = match &view_box {
-        Some(nums) if nums.len() >= 4 && nums[2] > 0.0 && nums[3] > 0.0 => {
+        Some(nums) if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 => {
             (nums[0], nums[1], nums[2], nums[3])
         }
-        _ => (0.0, 0.0, 0.0, 0.0),
+        Some(_) => return Err(ImageError::Corrupt("malformed SVG viewBox")),
+        None => (0.0, 0.0, 0.0, 0.0),
     };
-    let attr_w = root
-        .attr("width")
-        .filter(|w| !w.trim().ends_with('%'))
-        .and_then(parse_length);
-    let attr_h = root
-        .attr("height")
-        .filter(|h| !h.trim().ends_with('%'))
-        .and_then(parse_length);
+    // A present width/height that is neither a percentage nor
+    // "auto" must be a usable positive length; silently falling
+    // back to a default viewport would false-ready the document.
+    let dim = |name: &str| -> Result<Option<f32>> {
+        match root.attr(name) {
+            None => Ok(None),
+            Some(raw) if raw.trim().ends_with('%') || raw.trim() == "auto" => Ok(None),
+            Some(raw) => match parse_length(raw) {
+                Some(v) if v > 0.0 => Ok(Some(v)),
+                _ => Err(ImageError::Corrupt("malformed SVG width/height")),
+            },
+        }
+    };
+    let attr_w = dim("width")?;
+    let attr_h = dim("height")?;
     let (mut width, mut height) = match (attr_w, attr_h) {
         (Some(w), Some(h)) => (w, h),
         (Some(w), None) if vb_w > 0.0 => (w, w * vb_h / vb_w),
@@ -1866,10 +1945,12 @@ fn rasterize(root: &Element) -> Result<Image> {
         by_id: &by_id,
         gradients: &gradients,
         use_depth: 0,
+        renders: 0,
+        points: 0,
     };
     let base = Style::default();
     for child in &root.children {
-        renderer.render(child, &base, root_transform);
+        renderer.render(child, &base, root_transform)?;
     }
 
     // Downsample supersamples, un-premultiplying.
@@ -2010,5 +2091,81 @@ mod tests {
         )
         .unwrap();
         assert_eq!((image.width, image.height), (1024, 512));
+    }
+
+    #[test]
+    fn proof44_svg_strictness() {
+        let bad: &[&[u8]] = &[
+            br#"<svg width="10" width="20" height="10"></svg>"#,
+            br#"<svg width="10" height="10"><rect width="10" height="10"></g></svg>"#,
+            br#"<svg width="10" height="10"><rect width="10" height="10"/>"#,
+            br#"<svg width=10 height="10"></svg>"#,
+            br#"<svg width height="10"></svg>"#,
+            br#"<svg width="10 height="10"></svg>"#,
+            br#"<svg width="10" height="10"></svg><svg width="1" height="1"></svg>"#,
+            br#"<svg width="10" height="10"></svg>junk"#,
+            br##"<svg width="10" height="10"><rect width="10" height="10" fill="&bogus;"/></svg>"##,
+            br##"<svg width="10" height="10"><rect width="10" height="10" fill="&#0;"/></svg>"##,
+            br#"<svg width="NaN" height="10"></svg>"#,
+            br#"<svg width="inf" height="10"></svg>"#,
+            br#"<svg width="1e999" height="10"></svg>"#,
+            br#"<svg width="10 px" height="10"></svg>"#,
+            br#"<svg viewBox="0 0 10"><rect width="10" height="10"/></svg>"#,
+            br#"<svg viewBox="0 0 10 10 10"><rect width="10" height="10"/></svg>"#,
+            br#"<svg viewBox="0 0 -10 10"><rect width="10" height="10"/></svg>"#,
+        ];
+        for (i, doc) in bad.iter().enumerate() {
+            assert!(
+                decode_svg(doc).is_err(),
+                "case {i}: {}",
+                String::from_utf8_lossy(doc)
+            );
+        }
+        assert_eq!(parse_length("10px"), Some(10.0));
+        assert_eq!(parse_length("NaN"), None);
+        assert_eq!(parse_length("inf"), None);
+        assert_eq!(parse_length("10 px"), None);
+        assert!(parse_color("rgb(1,2,3,4,5)").is_none());
+        assert!(parse_color("rgb(NaN,0,0)").is_none());
+        assert!(parse_color("rgba(1,2,3,inf)").is_none());
+    }
+
+    #[test]
+    fn proof77_svg_use_expansion_and_points_capped() {
+        // <use> fan-out: each group references the previous one
+        // twice, so a handful of elements expands to 2^14 rect
+        // renders. The element cap alone does not bound this;
+        // expansion past the render budget must refuse, not
+        // silently render a partial document.
+        let mut doc = String::from(
+            "<svg width=\"10\" height=\"10\" viewBox=\"0 0 10 10\"><defs>\
+             <g id=\"a0\"><rect width=\"10\" height=\"10\" fill=\"red\"/></g>",
+        );
+        for level in 1..=14 {
+            doc.push_str(&format!(
+                "<g id=\"a{level}\"><use href=\"#a{}\"/><use href=\"#a{}\"/></g>",
+                level - 1,
+                level - 1
+            ));
+        }
+        doc.push_str("</defs><use href=\"#a14\"/></svg>");
+        assert!(decode_svg(doc.as_bytes()).is_err(), "use fan-out");
+        // A modest fan-out still renders.
+        let small = "<svg width=\"10\" height=\"10\"><defs>\
+            <rect id=\"r\" width=\"10\" height=\"10\" fill=\"red\"/></defs>\
+            <use href=\"#r\"/><use href=\"#r\"/></svg>";
+        assert!(decode_svg(small.as_bytes()).is_ok(), "small use ok");
+
+        // A single shape with an unbounded point list makes the
+        // scanline fill O(rows * points); past the per-shape
+        // point cap the document refuses.
+        let mut points = String::new();
+        for i in 0..20_000 {
+            points.push_str(if i % 2 == 0 { "0,0 " } else { "10,10 " });
+        }
+        let doc = format!(
+            "<svg width=\"10\" height=\"10\"><polygon points=\"{points}\" fill=\"red\"/></svg>"
+        );
+        assert!(decode_svg(doc.as_bytes()).is_err(), "polygon point flood");
     }
 }

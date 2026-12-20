@@ -13,12 +13,25 @@ pub enum Locale {
 }
 
 pub fn parse_locale(s: &str) -> Option<Locale> {
-    match s
-        .to_ascii_lowercase()
-        .split(['-', '_'])
-        .next()
-        .unwrap_or("")
-    {
+    // Shape-checked: `en-`, `en--US` and `-en` are not locales a
+    // system reports; accepting them let a truncated/garbled
+    // persisted value silently select a language. A suffix such
+    // as `_US.UTF-8` or `@euro` is a real locale spelling.
+    let (lang, rest) = match s.find(['-', '_']) {
+        Some(i) => (&s[..i], Some(&s[i + 1..])),
+        None => (s, None),
+    };
+    if let Some(rest) = rest {
+        if rest.is_empty()
+            || rest.starts_with(['-', '_'])
+            || !rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
+        {
+            return None;
+        }
+    }
+    match lang.to_ascii_lowercase().as_str() {
         "en" => Some(Locale::En),
         "fr" => Some(Locale::Fr),
         "de" => Some(Locale::De),
@@ -150,12 +163,29 @@ pub fn parse_filter(s: &str) -> Option<StateFilter> {
     StateFilter::ALL.into_iter().find(|f| filter_name(*f) == s)
 }
 
+/// Extended invisible/format set (proof57/64 parity): soft hyphen,
+/// ALM, Khmer inherent, MVS, ZW/bidi, invisible operators and
+/// deprecated formats, braille/Hangul blanks, interlinear
+/// annotation and tag characters. None render as themselves, so
+/// keeping them only lets hostile text spoof a clean identity.
+pub(crate) fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                        | '\u{17b4}'..='\u{17b5}' | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{206f}'
+                        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                        | '\u{ffa0}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
+                        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+                        | '\u{e0100}'..='\u{e01ef}'
+    )
+}
+
 pub(crate) fn sanitize_text(s: &str, cap: usize) -> String {
     s.chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-        })
+        .filter(|c| !c.is_control() && !is_format_char(*c))
         .take(cap)
         .collect()
 }
@@ -172,7 +202,12 @@ pub fn serialize_prefs(p: &Prefs) -> String {
         filter_name(p.filter),
         p.locale.code(),
         sanitize_text(&p.query, 200),
-        &sanitize_text(p.selected.as_deref().unwrap_or(""), 255),
+        // A selected id that is not a valid service id (or would
+        // truncate into a different one) is dropped, not persisted.
+        p.selected
+            .as_deref()
+            .filter(|s| crate::validate_service_id(s).is_ok())
+            .unwrap_or(""),
     )
 }
 
@@ -202,9 +237,12 @@ pub fn parse_prefs(text: &str) -> Prefs {
             }
             "query" => p.query = sanitize_text(v.trim(), 200),
             "selected" if !v.trim().is_empty() => {
-                let s = sanitize_text(v.trim(), 255);
-                if !s.is_empty() {
-                    p.selected = Some(s);
+                // Exact valid id only: a path/flag-shaped or
+                // over-long value must not truncate into a
+                // different service selection.
+                let s = v.trim();
+                if crate::validate_service_id(s).is_ok() {
+                    p.selected = Some(s.to_string());
                 }
             }
             _ => {}
@@ -214,10 +252,22 @@ pub fn parse_prefs(text: &str) -> Prefs {
 }
 
 pub fn prefs_path() -> Option<std::path::PathBuf> {
-    if let Ok(p) = std::env::var("CRABBY_SERVICES_PREFS") {
-        return Some(p.into());
+    prefs_path_from(
+        std::env::var("CRABBY_SERVICES_PREFS").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+/// Absolute paths only (proof36): a relative
+/// `CRABBY_SERVICES_PREFS` resolved against cwd, so a
+/// planted prefs file in the launch directory was read —
+/// and save_prefs would write there. Empty is not a path.
+fn prefs_path_from(env: Option<&str>, home: Option<&str>) -> Option<std::path::PathBuf> {
+    if let Some(p) = env.filter(|p| !p.is_empty()) {
+        let p = std::path::PathBuf::from(p);
+        return p.is_absolute().then_some(p);
     }
-    let home = std::path::PathBuf::from(std::env::var("HOME").ok()?);
+    let home = std::path::PathBuf::from(home?);
     if !home.is_absolute() {
         return None;
     }
@@ -236,7 +286,14 @@ pub fn load_prefs() -> Prefs {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o4000); // O_NONBLOCK
+        // O_NONBLOCK raw value (no libc dep): Linux/Android
+        // 0o4000, macOS/BSD 0x0004. The Linux value is
+        // O_EXCL on macOS, so a FIFO would block the open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        opts.custom_flags(nonblock);
     }
     let Ok(mut f) = opts.open(&path) else {
         return Prefs::default();
@@ -306,11 +363,7 @@ fn csv_field(s: &str) -> String {
     // exported CSV cannot inject escapes when viewed in a terminal.
     let cleaned: String = s
         .chars()
-        .filter(|c| {
-            matches!(c, '\t' | '\r' | '\n')
-                || (!c.is_control()
-                    && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
-        })
+        .filter(|c| matches!(c, '\t' | '\r' | '\n') || (!c.is_control() && !is_format_char(*c)))
         .take(4096)
         .collect();
     let s = &cleaned;
@@ -320,7 +373,7 @@ fn csv_field(s: &str) -> String {
     // `"\t=cmd"` and `"\r=cmd"` are guarded like `"=cmd"`.
     // Detection also skips a leading BOM/zero-width char, which
     // some importers strip before evaluating a formula.
-    let probe = s.trim_start_matches(['\u{feff}', '\u{200b}', '\u{200e}', '\u{200f}']);
+    let probe = s.trim_start_matches(['\u{feff}', '\u{200b}', '\u{200e}', '\u{200f}', '\u{2060}']);
     let guarded = if probe.trim_start().starts_with(['=', '+', '-', '@', '|']) {
         format!("'{s}")
     } else {
@@ -434,6 +487,14 @@ mod tests {
     }
 
     #[test]
+    fn proof36_prefs_path_absolute_only() {
+        assert_eq!(prefs_path_from(Some("prefs.txt"), Some("/home/u")), None);
+        assert_eq!(prefs_path_from(Some(""), Some("relative")), None);
+        assert!(prefs_path_from(Some("/x/prefs.txt"), None).is_some());
+        assert!(prefs_path_from(None, Some("/home/u")).is_some());
+    }
+
+    #[test]
     fn csv_escapes_and_health() {
         let mut svcs = demo_services();
         svcs[0].description = "a, \"quoted\" desc".into();
@@ -491,5 +552,70 @@ mod tests {
             labels(Locale::Es).dependencies,
             labels(Locale::De).dependencies
         );
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_prefs_selected_and_locale_shape() {
+        assert_eq!(parse_prefs("selected=../../etc\n").selected, None);
+        assert_eq!(parse_prefs("selected=-evil.service\n").selected, None);
+        let long = format!("selected={}.service\n", "a".repeat(300));
+        assert_eq!(parse_prefs(&long).selected, None);
+        assert_eq!(
+            parse_prefs("selected=sshd.service\n").selected.as_deref(),
+            Some("sshd.service")
+        );
+        let p = Prefs {
+            selected: Some("../../etc".into()),
+            ..Prefs::default()
+        };
+        assert!(serialize_prefs(&p).contains("selected=\n"));
+        assert_eq!(parse_locale("en-"), None);
+        assert_eq!(parse_locale("en--US"), None);
+        assert_eq!(parse_locale("-en"), None);
+        assert_eq!(parse_locale("en_US.UTF-8"), Some(Locale::En));
+        assert_eq!(parse_locale("fr-FR"), Some(Locale::Fr));
+    }
+
+    #[test]
+    fn proof49_sanitize_format_chars_and_csv_formula() {
+        assert_eq!(sanitize_text("a\u{200b}b\u{2060}c\u{200e}d", 64), "abcd");
+        let mut svcs = crate::demo_services();
+        svcs[0].description = "\u{2060}=cmd".into();
+        assert!(export_csv(&svcs).contains("'=cmd"), "{}", export_csv(&svcs));
+    }
+}
+
+#[cfg(test)]
+mod proof64_tests {
+    use super::*;
+    #[test]
+    fn proof64_sanitize_extended_invisible_and_csv() {
+        // Extended invisible/format set (proof57 parity): ALM, MVS,
+        // invisible operators/deprecated formats, interlinear
+        // annotation, Hangul/braille blanks, Khmer inherent, tags.
+        let s = "a\u{061c}b\u{180e}c\u{2061}d\u{206a}e\u{fff9}f\u{3164}g\u{ffa0}h\u{2800}i\u{17b4}j\u{e0041}k\u{00ad}l";
+        assert_eq!(sanitize_text(s, 64), "abcdefghijkl");
+        let mut svcs = crate::demo_services();
+        svcs[0].description = "\u{061c}\u{2061}=cmd".into();
+        assert!(export_csv(&svcs).contains("'=cmd"), "{}", export_csv(&svcs));
+        assert_eq!(crate::sanitize_untrusted(s, 64), "abcdefghijkl");
+    }
+}
+
+#[cfg(test)]
+mod proof81_tests {
+    use super::*;
+    #[test]
+    fn proof81_extended_format_set_parity() {
+        let s =
+            "a\u{34f}b\u{115f}c\u{1160}d\u{2028}e\u{2029}f\u{fe0f}g\u{1bca0}h\u{1d173}i\u{e0100}j";
+        assert_eq!(sanitize_text(s, 64), "abcdefghij");
+        let p = parse_prefs(&format!("query={s}\n"));
+        assert_eq!(p.query, "abcdefghij");
     }
 }

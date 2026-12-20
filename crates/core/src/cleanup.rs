@@ -523,8 +523,25 @@ impl CleanupExecution {
 pub fn is_protected_path(path: &Path) -> bool {
     let comps: Vec<String> = path
         .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .map(|c| {
+            let text = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+            // RootDir spells itself "\\" on Windows; the
+            // system-tree table anchors at "/".
+            if text == "\\" {
+                "/".to_string()
+            } else {
+                text
+            }
+        })
         .collect();
+    // A Windows drive path carries Prefix + RootDir
+    // (`c:`, `/`, `windows`, ...); drop the RootDir so the
+    // drive-anchored system-tree match below sees the tree
+    // name directly after the drive.
+    let mut comps = comps;
+    if comps.len() >= 2 && comps[0].ends_with(':') && comps[1] == "/" {
+        comps.remove(1);
+    }
     // Root ("/", "C:\") or a bare drive.
     if comps.len() <= 1 {
         return true;
@@ -558,7 +575,7 @@ pub fn is_protected_path(path: &Path) -> bool {
         // drive component ("c:") followed by the tree name.
         let anchored: Vec<&str> = if sys[0] == "/" {
             sys.to_vec()
-        } else if comps[0].ends_with(':') {
+        } else if comps[0].ends_with(':') || (cfg!(windows) && comps[0] == "/") {
             let mut v = vec![comps[0].as_str()];
             v.extend_from_slice(sys);
             // leak-free comparison below handles this by length

@@ -1831,7 +1831,13 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             }
             "--query" => {
                 dup(a.query.is_some(), "--query")?;
-                a.query = Some(value(&mut it, "--query")?);
+                let v = value(&mut it, "--query")?;
+                if v.chars().count() > 256 || v.chars().any(|c| c.is_control()) {
+                    return Err(
+                        "--query must be at most 256 characters with no control characters".into(),
+                    );
+                }
+                a.query = Some(v);
             }
             "--section" => {
                 dup(a.section.is_some(), "--section")?;
@@ -1857,7 +1863,14 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
 
 fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        #[cfg(unix)]
+        let hardlinked = {
+            use std::os::unix::fs::MetadataExt;
+            meta.nlink() > 1
+        };
+        #[cfg(not(unix))]
+        let hardlinked = false;
+        if meta.file_type().is_symlink() || !meta.is_file() || hardlinked {
             return Err(format!(
                 "refusing symlinked/non-regular render destination {}",
                 path.display()
@@ -2131,6 +2144,8 @@ mod args_tests {
     fn strict_args_utf8_render_guard() {
         let p = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()).collect());
         assert!(p(&["--demo", "--query", "clock"]).is_ok());
+        assert!(p(&["--query", "bad\nquery"]).is_err());
+        assert!(p(&["--query", &"x".repeat(257)]).is_err());
         assert!(p(&["--query=-clock"]).is_ok());
         for bad in [
             vec!["--demo", "--demo"],
@@ -2159,6 +2174,10 @@ mod args_tests {
             assert!(
                 write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"x").is_err()
             );
+            // A hard link to another file is not a safe render
+            // destination either: writing would truncate it.
+            std::fs::hard_link(base.join("real/victim.png"), base.join("hard.png")).unwrap();
+            assert!(write_render_png(base.join("hard.png").to_str().unwrap(), b"x").is_err());
             assert_eq!(
                 std::fs::read(base.join("real/victim.png")).unwrap(),
                 b"keep"
