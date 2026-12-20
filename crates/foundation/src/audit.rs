@@ -1311,6 +1311,12 @@ impl PersistentAuditLog {
                 source: io::Error::new(io::ErrorKind::NotFound, "parent directory missing"),
             });
         }
+        // The final component is O_NOFOLLOW, but a symlinked
+        // immediate parent would silently redirect the log,
+        // anchor, and lock into another directory. Refuse
+        // that component only: a real parent under a symlinked
+        // ancestor (the macOS /tmp shape) still opens.
+        refuse_symlink(&dir)?;
         refuse_symlink(&path)?;
         refuse_symlink(&anchor_path)?;
         refuse_non_regular(&path, "audit log")?;
@@ -2217,6 +2223,33 @@ mod tests {
             before,
             "refused recovery must not truncate the log"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof60_open_refuses_symlinked_parent_dir() {
+        use std::os::unix::fs::symlink;
+        // The final component is O_NOFOLLOW, but a symlinked
+        // immediate parent silently redirects the whole log
+        // (and anchor/lock) into another directory.
+        let dir = TempDir::new("parent-symlink");
+        let real = dir.0.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = dir.0.join("link");
+        symlink(&real, &link).unwrap();
+        let path = link.join("audit.jsonl");
+        assert!(matches!(
+            PersistentAuditLog::open(&path, AuditConfig::default()),
+            Err(AuditError::SymlinkRefused { .. })
+        ));
+        assert!(!real.join("audit.jsonl").exists(), "nothing created");
+        // A real parent under a symlinked ancestor (the macOS
+        // /tmp shape) still opens: only the immediate parent
+        // component is refused.
+        let inner = link.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        let mut log = open(&inner.join("audit.jsonl"));
+        log.append(record("a", "one")).unwrap();
     }
 
     #[cfg(unix)]
