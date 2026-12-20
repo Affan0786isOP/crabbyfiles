@@ -233,6 +233,11 @@ fn escape_for_prompt(text: &str) -> String {
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
             | '\u{fe00}'..='\u{fe0f}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}'
             | '\u{feff}' => {
                 out.push_str(&format!("\\u{{{:04x}}}", c as u32));
             }
@@ -698,14 +703,24 @@ impl Host {
         // characters would let one label impersonate another
         // in prompts and audit views. Host-chosen, so reject
         // loudly instead of silently rewriting it.
+        // Padding / exotic whitespace / invisible format
+        // characters let one label impersonate another
+        // ("agent " vs "agent", NBSP/tag/variation-selector
+        // variants) in prompts and audit views.
         if actor.trim().is_empty()
+            || actor != actor.trim()
+            || actor.contains("  ")
             || actor.chars().count() > 128
             || actor.chars().any(|c| {
-                (c as u32) < 0x20
-                    || (c as u32) == 0x7f
-                    || matches!(c, '\u{0085}' | '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                c.is_control()
+                    || (c.is_whitespace() && c != ' ')
+                    || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}'
+                        | '\u{180b}'..='\u{180f}'
                         | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+                        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                        | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
             })
         {
             return Err(HostError::InvalidSession {
@@ -918,7 +933,8 @@ impl Host {
         // plan itself is already recorded (redacted where
         // required) by the planning step.
         let detail = match err {
-            HostError::ConfirmationNotApproved { .. } => err.code().to_string(),
+            HostError::ConfirmationNotApproved { .. }
+            | HostError::Bus(BusError::NeedsConfirmation { .. }) => err.code().to_string(),
             _ => err.to_string(),
         };
         self.registry
@@ -999,7 +1015,7 @@ impl Host {
         let charge_mutation = !dry_run
             && descriptor
                 .as_ref()
-                .is_some_and(|d| d.mutates && !d.requires_confirmation);
+                .is_some_and(|d| d.mutates && !d.effective_requires_confirmation());
         if let Err(e) = self.charge_quota(session, true, charge_mutation, now_unix) {
             self.audit_denial(&actor, action_id, &e, now_unix);
             return Err(e);
@@ -1155,7 +1171,7 @@ impl Host {
             return Err(err);
         }
 
-        if !descriptor.requires_confirmation && !dry_run {
+        if !descriptor.effective_requires_confirmation() && !dry_run {
             // Ungated action: registry re-checks its own grants.
             // `confirmed` is never forwarded from the agent.
             let result = self.registry.call(
@@ -1188,7 +1204,7 @@ impl Host {
                 action_id: action_id.to_string(),
                 plan: planned.plan,
                 mutates: planned.descriptor.mutates,
-                requires_confirmation: planned.descriptor.requires_confirmation,
+                requires_confirmation: planned.descriptor.effective_requires_confirmation(),
             });
         }
 

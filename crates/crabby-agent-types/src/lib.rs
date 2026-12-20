@@ -775,6 +775,14 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
         "key4.db",
         "login data",
         "cookies",
+        "api_key",
+        "secret_key",
+        "private_key",
+        "access_token",
+        "auth_token",
+        "session_token",
+        "master_key",
+        ".git",
         "web data",
         ".bash_history",
         ".zsh_history",
@@ -813,9 +821,25 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
         "service-account",
         "firebase-adminsdk",
         "terraform.tfstate",
+        "api_key",
+        "secret_key",
+        "private_key",
+        "access_token",
+        "auth_token",
     ];
     if PREFIXES.iter().any(|p| lower.starts_with(p)) {
         return true;
+    }
+    if let Some((stem, rest)) = lower.split_once('~') {
+        if !rest.is_empty()
+            && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && (EXACT.contains(&stem)
+                || PREFIXES
+                    .iter()
+                    .any(|p| stem.starts_with(p) || p.starts_with(stem) && stem.len() >= 6))
+        {
+            return true;
+        }
     }
     const SUFFIXES: &[&str] = &[
         ".pem",
@@ -863,7 +887,12 @@ pub fn windows_unsafe_name_reason(name: &str) -> Option<&'static str> {
         return Some("leading space (trimmed by Windows shells)");
     }
     if name.chars().any(|c| {
-        matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20 || c as u32 == 0x7f
+        matches!(c, '<' | '>' | '"' | '|' | '?' | '*')
+            || c.is_control()
+            || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}')
     }) {
         return Some("character illegal on Windows");
     }

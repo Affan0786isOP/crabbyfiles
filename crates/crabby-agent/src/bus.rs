@@ -103,6 +103,24 @@ pub struct ActionDescriptor {
 }
 
 impl ActionDescriptor {
+    /// Confirmation is required if either flag says so: a
+    /// host-confirmation-only descriptor that forgot
+    /// `requires_confirmation` is incoherent, and the runtime
+    /// must fail closed (gate) rather than execute ungated.
+    pub fn effective_requires_confirmation(&self) -> bool {
+        self.requires_confirmation || self.host_confirmation_only
+    }
+    /// `id` is exactly `app.name` in the grant grammar. A
+    /// malformed descriptor (id prefix disagreeing with `app`)
+    /// must never be grantable: `files.*` covering `evil.copy`
+    /// is a grant the operator never wrote.
+    pub fn is_well_formed(&self) -> bool {
+        is_valid_grant_pattern(&self.id)
+            && self
+                .id
+                .split_once('.')
+                .is_some_and(|(app, name)| app == self.app && name == self.name)
+    }
     pub fn to_json(&self, allowed: bool, reason: &str) -> Json {
         Json::obj(vec![
             ("id", Json::s(&self.id)),
@@ -549,8 +567,26 @@ pub fn validate_against_schema(desc: &ActionDescriptor, args: &Json) -> Result<(
             }
         }
     }
-    if let Some(Json::Arr(required)) = desc.input_schema.get("required") {
-        for name in required.iter().filter_map(Json::as_str) {
+    if let Some(required) = desc.input_schema.get("required") {
+        let Json::Arr(required) = required else {
+            return Err(invalid(format!(
+                "schema for {} is malformed: required is not an array",
+                desc.id
+            )));
+        };
+        for entry in required {
+            let Some(name) = entry.as_str() else {
+                return Err(invalid(format!(
+                    "schema for {} is malformed: required entry is not a string",
+                    desc.id
+                )));
+            };
+            if !properties.contains_key(name) {
+                return Err(invalid(format!(
+                    "schema for {} is malformed: required {name:?} is not declared",
+                    desc.id
+                )));
+            }
             if supplied.get(name).is_none_or(Json::is_null) {
                 return Err(invalid(format!(
                     "missing required argument {name:?} for {}",
@@ -589,18 +625,25 @@ fn schema_type_label(prop_schema: &Json) -> String {
 }
 
 fn value_matches_schema(value: &Json, prop_schema: &Json) -> bool {
-    if let Some(Json::Arr(branches)) = prop_schema.get("anyOf") {
-        return branches.iter().any(|b| value_matches_schema(value, b));
+    if let Some(any_of) = prop_schema.get("anyOf") {
+        let Json::Arr(branches) = any_of else {
+            return false;
+        };
+        return !branches.is_empty() && branches.iter().any(|b| value_matches_schema(value, b));
     }
     let type_ok = match prop_schema.get("type").and_then(Json::as_str) {
         Some("string") => {
             // The one pattern the catalog declares (decimal
             // u64 operands); unknown patterns are not guessed.
-            let pattern_ok = match prop_schema.get("pattern").and_then(Json::as_str) {
-                Some("^[0-9]+$") => value
+            // Only the one pattern the catalog declares is
+            // enforced; any other declared pattern fails
+            // closed instead of silently passing every value.
+            let pattern_ok = match prop_schema.get("pattern") {
+                None => true,
+                Some(Json::Str(p)) if p == "^[0-9]+$" => value
                     .as_str()
                     .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())),
-                _ => true,
+                Some(_) => false,
             };
             matches!(value, Json::Str(_)) && pattern_ok
         }
@@ -614,23 +657,24 @@ fn value_matches_schema(value: &Json, prop_schema: &Json) -> bool {
         Some("number") => value.as_f64().is_some_and(f64::is_finite),
         Some("array") => matches!(value, Json::Arr(_)),
         Some("object") => matches!(value, Json::Obj(_)),
-        // An undeclared/unknown type in a shipped schema is a
-        // catalog bug the audit test catches; do not invent a
-        // meaning for it here.
-        _ => true,
+        // An undeclared/unknown type is a catalog bug; fail
+        // closed rather than pass every value. (A property
+        // schema with no type at all is likewise malformed:
+        // shipped schemas always declare one, anyOf aside.)
+        _ => false,
     };
     if !type_ok {
         return false;
     }
-    if let Some(n) = value.as_f64() {
-        if let Some(min) = prop_schema.get("minimum").and_then(Json::as_f64) {
-            if n < min {
-                return false;
-            }
-        }
-        if let Some(max) = prop_schema.get("maximum").and_then(Json::as_f64) {
-            if n > max {
-                return false;
+    for bound in ["minimum", "maximum"] {
+        if let Some(b) = prop_schema.get(bound) {
+            match (value.as_f64(), b.as_f64()) {
+                (Some(n), Some(limit)) if limit.is_finite() => {
+                    if (bound == "minimum" && n < limit) || (bound == "maximum" && n > limit) {
+                        return false;
+                    }
+                }
+                _ => return false,
             }
         }
     }
@@ -685,7 +729,7 @@ pub fn sanitize_grants(grants: Vec<String>) -> Vec<String> {
 /// so a wide layer can never widen a narrow one by grammar
 /// drift.
 pub fn grant_pattern_matches(grants: &[String], desc: &ActionDescriptor) -> bool {
-    if !desc.available {
+    if !desc.available || !desc.is_well_formed() {
         return false;
     }
     grants.iter().any(|g| {
@@ -821,7 +865,7 @@ impl Registry {
             PersistentAuditLog::open(path.clone(), config).map_err(|e| BusError::Failed {
                 reason: format!("audit sink {}: {e}", path.display()),
             })?;
-        self.next_seq = sink.head().seq + 1;
+        self.next_seq = sink.head().seq.saturating_add(1);
         self.audit_sink = Some(sink);
         Ok(())
     }
@@ -912,12 +956,14 @@ impl Registry {
             for desc in app.descriptors() {
                 let allowed =
                     !duplicates.contains(&desc.id) && grant_pattern_matches(&self.grants, &desc);
-                let reason = if duplicates.contains(&desc.id) {
+                let reason = if !desc.is_well_formed() {
+                    "malformed descriptor (id/app/name disagree; denied until fixed)".to_string()
+                } else if duplicates.contains(&desc.id) {
                     "duplicate action id (ambiguous; denied until fixed)".to_string()
                 } else if !desc.available {
                     "not available to agents".to_string()
                 } else if allowed {
-                    if desc.requires_confirmation {
+                    if desc.effective_requires_confirmation() {
                         "granted; confirmation required".to_string()
                     } else {
                         "granted".to_string()
@@ -1010,6 +1056,12 @@ impl Registry {
                 | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{2064}'
                 | '\u{2066}'..='\u{2069}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}'
                 | '\u{feff}' => {
                     out.push_str(&format!("\\u{{{:04x}}}", c as u32));
                 }
@@ -1038,8 +1090,15 @@ impl Registry {
         let action_id = Self::audit_field(action_id, 128);
         let actor = actor.as_str();
         let action_id = action_id.as_str();
-        let detail = if action_id.rsplit('.').next() == Some("search") {
-            format!("search (detail {} chars)", detail.chars().count())
+        // Search/query-like verbs in any naming shape
+        // (search, search_notes, full_text_search, query_*):
+        // plan/error detail may embed the query text itself.
+        let search_like = action_id.rsplit('.').next().is_some_and(|name| {
+            name.split('_')
+                .any(|seg| matches!(seg, "search" | "query" | "grep" | "lookup" | "find"))
+        });
+        let detail = if search_like {
+            format!("search-like (detail {} chars)", detail.chars().count())
         } else {
             Self::audit_field(&detail, 2048)
         };
@@ -1079,7 +1138,7 @@ impl Registry {
                 }
             }
         }
-        self.next_seq = entry.seq + 1;
+        self.next_seq = entry.seq.saturating_add(1);
         self.audit.push(entry);
         if self.audit.len() > AUDIT_RING_CAP {
             let excess = self.audit.len() - AUDIT_RING_CAP;
@@ -1143,7 +1202,7 @@ impl Registry {
         app_idx: usize,
         host_approved: bool,
     ) -> Result<bool, BusError> {
-        if !desc.requires_confirmation || host_approved {
+        if !desc.effective_requires_confirmation() || host_approved {
             return Ok(true);
         }
         // Host-confirmation-only actions ignore any
@@ -1151,7 +1210,9 @@ impl Registry {
         if opts.confirmed && self.trust_client_confirmation && !desc.host_confirmation_only {
             return Ok(true);
         }
-        let plan = self.apps[app_idx].plan(&desc.name, args).ok();
+        // A plan error must not become a prompt with no plan:
+        // the approver would approve blind. Propagate it.
+        let plan = Some(self.apps[app_idx].plan(&desc.name, args)?);
         if let Some(prompt) = &mut self.prompt {
             let approved = prompt(&Prompt {
                 actor: actor.to_string(),
@@ -1426,7 +1487,7 @@ impl Registry {
                 ("mutates", Json::Bool(planned.descriptor.mutates)),
                 (
                     "requires_confirmation",
-                    Json::Bool(planned.descriptor.requires_confirmation),
+                    Json::Bool(planned.descriptor.effective_requires_confirmation()),
                 ),
             ]));
         }
@@ -1646,7 +1707,7 @@ impl Registry {
                                 action_id: desc.id.clone(),
                                 app: desc.app.clone(),
                                 token,
-                                requires_confirmation: desc.requires_confirmation,
+                                requires_confirmation: desc.effective_requires_confirmation(),
                                 used: false,
                             });
                             // Bounded retention: drop spent
@@ -1680,6 +1741,20 @@ impl Registry {
                     if let Some(note) = &outcome.note {
                         map.insert("note".into(), Json::s(note));
                     }
+                } else if undo_id.is_some() || outcome.note.is_some() {
+                    // A non-object result must not silently drop
+                    // the undo id / note: wrap it.
+                    let mut pairs = vec![
+                        ("result", result),
+                        (
+                            "undo_id",
+                            undo_id.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                    ];
+                    if let Some(note) = &outcome.note {
+                        pairs.push(("note", Json::s(note)));
+                    }
+                    result = Json::obj(pairs);
                 }
                 self.record(
                     actor,
@@ -1877,6 +1952,12 @@ impl Registry {
                 if let Json::Obj(map) = &mut result {
                     map.insert("undone".into(), Json::s(undo_id));
                     map.insert("action".into(), Json::s(&original));
+                } else {
+                    result = Json::obj(vec![
+                        ("result", result),
+                        ("undone", Json::s(undo_id)),
+                        ("action", Json::s(&original)),
+                    ]);
                 }
                 // Undo detail carries the original token
                 // description unless redacted above.
@@ -1954,12 +2035,15 @@ pub(crate) fn introspection_json(
             .filter(|(desc, allowed, _)| pred(desc, *allowed))
             .count()
     };
+    // Scoped to what the caller may use: catalog shape (app
+    // names, total/denied counts) is itself discovery a
+    // zero-grant caller must not get.
     let mut apps: std::collections::BTreeMap<&str, (usize, usize)> =
         std::collections::BTreeMap::new();
     for (desc, allowed, _) in descriptors {
-        let entry = apps.entry(desc.app.as_str()).or_default();
-        entry.0 += 1;
         if *allowed {
+            let entry = apps.entry(desc.app.as_str()).or_default();
+            entry.0 += 1;
             entry.1 += 1;
         }
     }
@@ -1983,11 +2067,11 @@ pub(crate) fn introspection_json(
         (
             "counts",
             Json::obj(vec![
-                ("total", num(descriptors.len())),
-                ("available", num(count(&|d, _| d.available))),
-                ("unavailable", num(count(&|d, _| !d.available))),
+                ("total", num(count(&|_, a| a))),
+                ("available", num(count(&|d, a| a && d.available))),
+                ("unavailable", num(count(&|d, a| a && !d.available))),
                 ("allowed", num(count(&|_, a| a))),
-                ("denied", num(count(&|_, a| !a))),
+                ("denied", num(0)),
                 (
                     "allowed_readonly",
                     num(count(&|d, a| a && !d.mutates)),
@@ -1998,7 +2082,7 @@ pub(crate) fn introspection_json(
                 ),
                 (
                     "allowed_requires_confirmation",
-                    num(count(&|d, a| a && d.requires_confirmation)),
+                    num(count(&|d, a| a && d.effective_requires_confirmation())),
                 ),
                 (
                     "allowed_sensitive",
@@ -2201,7 +2285,13 @@ pub fn arg_u64(args: &Json, key: &str) -> Result<u64, BusError> {
 pub fn arg_f64(args: &Json, key: &str) -> Result<f64, BusError> {
     match supplied(args, key) {
         None => Err(missing(key, "number")),
-        Some(v) => v.as_f64().ok_or_else(|| wrong_type(key, "a number", v)),
+        // NaN/Infinity (only constructible programmatically;
+        // the JSON parser refuses them) must not reach a verb
+        // as a silently-accepted magnitude.
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| wrong_type(key, "a finite number", v)),
     }
 }
 
@@ -2260,8 +2350,9 @@ pub fn opt_f64(args: &Json, key: &str) -> Result<Option<f64>, BusError> {
         None => Ok(None),
         Some(v) => v
             .as_f64()
+            .filter(|n| n.is_finite())
             .map(Some)
-            .ok_or_else(|| wrong_type(key, "a number", v)),
+            .ok_or_else(|| wrong_type(key, "a finite number", v)),
     }
 }
 

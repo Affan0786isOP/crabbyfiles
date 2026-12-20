@@ -65,6 +65,11 @@ pub struct AuditFilter {
 
 impl AuditFilter {
     pub fn matches(&self, entry: &AuditEntry) -> bool {
+        let needle = self.query.to_ascii_lowercase();
+        self.matches_with_needle(entry, &needle)
+    }
+
+    fn matches_with_needle(&self, entry: &AuditEntry, needle: &str) -> bool {
         if let Some(actor) = &self.actor {
             if &entry.actor != actor {
                 return false;
@@ -96,8 +101,7 @@ impl AuditFilter {
         if self.max_seq.is_some_and(|max| entry.seq > max) {
             return false;
         }
-        if !self.query.is_empty() {
-            let needle = self.query.to_ascii_lowercase();
+        if !needle.is_empty() {
             let haystack = format!(
                 "{} {} {} {}",
                 entry.actor,
@@ -106,7 +110,7 @@ impl AuditFilter {
                 entry.detail
             )
             .to_ascii_lowercase();
-            if !haystack.contains(&needle) {
+            if !haystack.contains(needle) {
                 return false;
             }
         }
@@ -114,7 +118,12 @@ impl AuditFilter {
     }
 
     pub fn apply<'a>(&self, entries: &'a [AuditEntry]) -> Vec<&'a AuditEntry> {
-        entries.iter().filter(|e| self.matches(e)).collect()
+        // Lowercase the needle once, not per entry.
+        let needle = self.query.to_ascii_lowercase();
+        entries
+            .iter()
+            .filter(|e| self.matches_with_needle(e, &needle))
+            .collect()
     }
 }
 
@@ -211,6 +220,11 @@ const SENSITIVE_KEYS: &[&str] = &[
     "credential",
     "credentials",
     "bearer",
+    "pass",
+    "privatekey",
+    "clientsecret",
+    "accesskey",
+    "secretkey",
 ];
 
 fn is_token_char(c: char) -> bool {
@@ -466,47 +480,46 @@ fn redact_key_values(text: &str) -> String {
 }
 
 fn redact_home_paths(text: &str) -> String {
-    let mut out = text.to_string();
-    for prefix in ["/home/", "/Users/"] {
-        loop {
-            let Some(idx) = out.find(prefix) else { break };
-            let after = &out[idx + prefix.len()..];
-            let user_len = after
-                .chars()
-                .take_while(|c| *c != '/' && !c.is_whitespace() && !matches!(c, '"' | '\'' | ','))
-                .map(char::len_utf8)
-                .sum::<usize>();
-            if user_len == 0 {
-                break;
-            }
-            out = format!("{}~{}", &out[..idx], &after[user_len..]);
-        }
-    }
-    // Windows: C:\Users\<user>\… and C:/Users/<user>/…
-    // (any drive letter, every occurrence).
-    for sep in ['\\', '/'] {
-        let needle = format!(":{sep}users{sep}");
-        loop {
-            let lower = out.to_ascii_lowercase();
-            let Some(idx) = lower.find(&needle) else {
-                break;
-            };
-            if idx < 1 {
-                break;
-            }
-            let after = &out[idx + needle.len()..];
+    // Single pass: reformatting/lowercasing the whole string
+    // per occurrence made many-home-path detail quadratic.
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let unix_prefix = ["/home/", "/Users/"]
+            .iter()
+            .find(|p| rest.starts_with(**p))
+            .map(|p| p.len());
+        // Windows C:\\Users\\<user>\\ or C:/Users/<user>/ (any drive).
+        let windows_prefix = {
+            let b = &bytes[i..];
+            let shape = b.len() >= 9
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && matches!(b[2], b'\\' | b'/')
+                && b[3..8].eq_ignore_ascii_case(b"users")
+                && matches!(b[8], b'\\' | b'/');
+            shape.then_some(9)
+        };
+        if let Some(prefix_len) = unix_prefix.or(windows_prefix) {
+            let after = &rest[prefix_len..];
             let user_len = after
                 .chars()
                 .take_while(|c| {
-                    *c != '\\' && *c != '/' && !c.is_whitespace() && !matches!(c, '"' | '\'')
+                    *c != '/' && *c != '\\' && !c.is_whitespace() && !matches!(c, '"' | '\'' | ',')
                 })
                 .map(char::len_utf8)
                 .sum::<usize>();
-            if user_len == 0 {
-                break;
+            if user_len > 0 {
+                out.push('~');
+                i += prefix_len + user_len;
+                continue;
             }
-            out = format!("{}~{}", &out[..idx - 1], &after[user_len..]);
         }
+        let c = rest.chars().next().unwrap_or(' ');
+        out.push(c);
+        i += c.len_utf8();
     }
     out
 }
@@ -554,7 +567,7 @@ fn entry_json(entry: &AuditEntry, options: &ExportOptions) -> Json {
         ("seq", Json::Num(entry.seq as f64)),
         ("unix_time", Json::Num(entry.unix_time as f64)),
         ("actor", Json::s(redact_text(&entry.actor, options))),
-        ("action", Json::s(&entry.action_id)),
+        ("action", Json::s(redact_text(&entry.action_id, options))),
         ("outcome", Json::s(entry.outcome.label())),
         ("detail", Json::s(export_detail(entry, options))),
     ];
@@ -578,6 +591,12 @@ fn entry_json(entry: &AuditEntry, options: &ExportOptions) -> Json {
 /// humans and auditors.
 pub fn pretty_json(value: &Json) -> String {
     fn write(value: &Json, indent: usize, out: &mut String) {
+        if indent > 128 {
+            // Programmatically deep value: compact form is
+            // iterative and cannot stack-overflow.
+            out.push_str(&value.to_string_compact());
+            return;
+        }
         match value {
             Json::Arr(items) if !items.is_empty() => {
                 out.push_str("[\n");
@@ -795,7 +814,24 @@ pub fn export_entries(
                 ("home_paths_redacted", Json::Bool(options.redact_home_paths)),
                 ("entries_total", Json::Num(entries.len() as f64)),
                 ("entries_exported", Json::Num(selected.len() as f64)),
-                ("summary", summarize(selected.iter().copied()).to_json()),
+                ("summary", {
+                    // Summary names are entry fields too: an
+                    // actor/action carrying a credential shape
+                    // must not bypass per-entry redaction here.
+                    let mut summary = summarize(selected.iter().copied());
+                    let redact_names = |names: Vec<(String, usize)>| {
+                        let mut merged: BTreeMap<String, usize> = BTreeMap::new();
+                        for (name, count) in names {
+                            *merged.entry(redact_text(&name, options)).or_default() += count;
+                        }
+                        let mut v: Vec<(String, usize)> = merged.into_iter().collect();
+                        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        v
+                    };
+                    summary.by_actor = redact_names(summary.by_actor);
+                    summary.by_app = redact_names(summary.by_app);
+                    summary.to_json()
+                }),
                 (
                     "entries",
                     Json::Arr(selected.iter().map(|e| entry_json(e, options)).collect()),
@@ -812,7 +848,7 @@ fn csv_cell(raw: &str) -> String {
     // = + - @ (or tab/CR before them) executes as a formula
     // in Excel/Sheets. Audit detail is agent-influenced, so
     // neutralise with a leading apostrophe.
-    let trimmed = raw.trim_start_matches(['\t', '\r']);
+    let trimmed = raw.trim_start_matches(['\t', '\r', ' ', '\u{0b}', '\u{0c}']);
     let guarded = if trimmed.starts_with(['=', '+', '-', '@', '|', '%']) {
         format!("'{raw}")
     } else {
@@ -842,7 +878,7 @@ fn export_csv(selected: &[&AuditEntry], options: &ExportOptions) -> String {
             entry.seq.to_string(),
             entry.unix_time.to_string(),
             redact_text(&entry.actor, options),
-            entry.action_id.clone(),
+            redact_text(&entry.action_id, options),
             entry.outcome.label().to_string(),
             export_detail(entry, options),
             undo.to_string(),
