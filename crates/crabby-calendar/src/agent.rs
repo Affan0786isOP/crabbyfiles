@@ -3577,6 +3577,71 @@ impl AgentApi {
         Ok(out)
     }
 
+    /// Leap-34 meeting-load analytics over visible
+    /// calendars. Sensitive read.
+    pub fn meeting_load(&mut self, days: i64, now: i64) -> Result<crate::leap34::MeetingLoad, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(now, "meeting_load", format!("refused: {e}"), false, "no state changed");
+            return Err(e);
+        }
+        let out = crate::leap34::meeting_load(&self.store, DateTime::from_epoch_seconds_utc(now), days, 9, 17);
+        self.log(now, "meeting_load", out.summary(), true, "read only; visible calendars, wall-clock");
+        Ok(out)
+    }
+
+    /// Leap-34 focus-block finder (free work-hour blocks).
+    pub fn focus_blocks(&mut self, days: i64, min_minutes: i64, now: i64) -> Result<Vec<crate::leap34::FreeBlock>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(now, "focus_blocks", format!("refused: {e}"), false, "no state changed");
+            return Err(e);
+        }
+        let out = crate::leap34::focus_blocks(&self.store, DateTime::from_epoch_seconds_utc(now), days, min_minutes, 9, 17, false);
+        self.log(now, "focus_blocks", format!("{} focus block(s)", out.len()), true, "read only; nothing booked");
+        Ok(out)
+    }
+
+    /// Leap-34 book a focus block (slot re-checked free).
+    /// Always-confirm.
+    pub fn focus_block_apply(&mut self, calendar_id: &str, start_unix: i64, minutes: i64, confirmed: bool, now: i64) -> Result<String, String> {
+        self.gate("focus_block_apply", confirmed, now)?;
+        let id = crate::leap34::book_focus_block(&mut self.store, calendar_id, DateTime::from_epoch_seconds_utc(start_unix), minutes, "Focus time")?;
+        self.log(now, "focus_block_apply", format!("focus event {id} booked"), true, "delete the focus event to undo");
+        Ok(id)
+    }
+
+    /// Leap-34 RSVP tracker from stored PARTSTATs.
+    pub fn rsvp_tracker(&mut self, days: i64, now: i64) -> Result<Vec<crate::leap34::RsvpRow>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(now, "rsvp_tracker", format!("refused: {e}"), false, "no state changed");
+            return Err(e);
+        }
+        let out = crate::leap34::rsvp_tracker(&self.store, DateTime::from_epoch_seconds_utc(now), days);
+        self.log(now, "rsvp_tracker", format!("{} RSVP row(s)", out.len()), true, "read only; stored PARTSTAT, no reminder sent");
+        Ok(out)
+    }
+
+    /// Leap-34 alternative free slots near a desired time.
+    pub fn conflict_alternatives(&mut self, desired_unix: i64, duration_minutes: i64, now: i64) -> Result<Vec<crate::leap34::AlternativeSlot>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(now, "conflict_alternatives", format!("refused: {e}"), false, "no state changed");
+            return Err(e);
+        }
+        let out = crate::leap34::conflict_alternatives(&self.store, DateTime::from_epoch_seconds_utc(desired_unix), duration_minutes, 9, 17, 5);
+        self.log(now, "conflict_alternatives", format!("{} alternative slot(s)", out.len()), true, "suggestions only; nothing moved or booked");
+        Ok(out)
+    }
+
+    /// Leap-34 recurring-series structural health.
+    pub fn series_health(&mut self, now: i64) -> Result<crate::leap34::SeriesHealth, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(now, "series_health", format!("refused: {e}"), false, "no state changed");
+            return Err(e);
+        }
+        let out = crate::leap34::series_health(&self.store, DateTime::from_epoch_seconds_utc(now));
+        self.log(now, "series_health", out.summary(), true, "read only; structural facts from stored data");
+        Ok(out)
+    }
+
     /// Preview VAVAILABILITY documents from ICS text
     /// (Leap-15, RFC 7953): parse bounded, expand AVAILABLE
     /// periods (RRULE/EXDATE/RDATE) to merged free spans in
@@ -4549,6 +4614,12 @@ impl AgentApi {
             info("travel_dual_zone","Show an event in home and travel zones (all-day/floating labelled); read only",p.can_read,false,read_reason.clone()),
             info("reminder_escalation_list","List reminder escalations with snooze/dismiss/overdue states; sensitive read",p.can_read,false,read_reason.clone()),
             info("reminder_escalation_apply","Snooze or dismiss a reminder escalation; always-confirm",p.can_control,true,control_reason.clone()),
+            info("meeting_load","Meeting-load analytics: hours, back-to-back, gaps, work share; sensitive read",p.can_read,false,read_reason.clone()),
+            info("focus_blocks","Free focus blocks inside work hours, longest first; read only",p.can_read,false,read_reason.clone()),
+            info("focus_block_apply","Book a focus-time event after re-checking the slot is free; always-confirm",p.can_control,true,control_reason.clone()),
+            info("rsvp_tracker","Attendee response tracker from stored PARTSTATs with stale flags; sensitive read",p.can_read,false,read_reason.clone()),
+            info("conflict_alternatives","Alternative free slots near a desired time; suggestions only",p.can_read,false,read_reason.clone()),
+            info("series_health","Recurring-series health: orphan overrides, exceptions, ending soon; read only",p.can_read,false,read_reason.clone()),
             info(
                 "list_tasks",
                 "List persisted VTODO tasks, overdue first (descriptions only with details grant; audited)",
@@ -5735,7 +5806,7 @@ mod tests {
         assert!(
             !find("build_itip_message").allowed && find("build_itip_message").requires_confirmation
         );
-        assert_eq!(actions.len(), 97); // +Leap-33 picker/attach/search/planner/travel/escalation (10); +Leap-32 resources/sharing/year (8); +Leap-31 categories/work-hours/agenda (7); +Leap-30 polls/templates/scope (6); +Leap-29 tz/conflict/import-preview (4); +Leap-28 scheduling parse/freebusy plan/webcal (6); +Leap-27 presence publish preview/export (2); +Leap-26 tasks/journal/presence mutations (12); +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
+        assert_eq!(actions.len(), 103); // +Leap-34 load/focus/RSVP/alternatives/series (6); +Leap-33 picker/attach/search/planner/travel/escalation (10); +Leap-32 resources/sharing/year (8); +Leap-31 categories/work-hours/agenda (7); +Leap-30 polls/templates/scope (6); +Leap-29 tz/conflict/import-preview (4); +Leap-28 scheduling parse/freebusy plan/webcal (6); +Leap-27 presence publish preview/export (2); +Leap-26 tasks/journal/presence mutations (12); +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
     }
 
     #[test]
@@ -6847,6 +6918,33 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn leap34_verbs_gate_and_work() {
+        let now = 1_797_422_400;
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo_api(perms);
+        let load = api.meeting_load(7, now).unwrap();
+        assert_eq!(load.days.len(), 7);
+        let blocks = api.focus_blocks(7, 60, now).unwrap();
+        let cal = api.store.calendars[0].id.clone();
+        if let Some(block) = blocks.first() {
+            let start = block.start.epoch_seconds_as_utc();
+            assert!(api.focus_block_apply(&cal, start, 60, false, now).is_err());
+            assert!(api.focus_block_apply(&cal, start, 60, true, now).is_ok());
+        }
+        let _ = api.rsvp_tracker(14, now).unwrap();
+        let _ = api.conflict_alternatives(now, 60, now).unwrap();
+        let health = api.series_health(now).unwrap();
+        assert!(health.series >= 1);
+        for name in ["meeting_load", "focus_blocks", "focus_block_apply", "rsvp_tracker", "conflict_alternatives", "series_health"] {
+            assert!(api.actions().iter().any(|a| a.name == name), "{name} advertised");
+        }
+    }
+
     #[test]
     fn leap33_verbs_gate_and_work() {
         let now = 1_797_422_400;

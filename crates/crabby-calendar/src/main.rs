@@ -58,11 +58,13 @@ mod leap30_gui;
 mod leap31_gui;
 mod leap32_gui;
 mod leap33_gui;
+mod leap34_gui;
 use leap29_gui::*;
 use leap30_gui::*;
 use leap31_gui::*;
 use leap32_gui::*;
 use leap33_gui::*;
+use leap34_gui::*;
 
 const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23); // crab orange
 const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
@@ -1037,6 +1039,8 @@ struct App {
     leap33: Option<Leap33Dialog>,
     /// Leap-33 attachments/filters/travel/escalations.
     leap33_state: crabby_calendar::Leap33State,
+    /// Leap-34 load/focus-blocks/RSVP/series dialog.
+    leap34: Option<Leap34Dialog>,
     /// Background feed refresh result: updated subs + store.
     webcal_rx: Option<
         std::sync::mpsc::Receiver<(
@@ -3461,6 +3465,12 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
+        if id.starts_with("leap34:")
+            || matches!(id, "load-open" | "focusblocks-open" | "rsvp-open" | "series-open")
+        {
+            self.leap34_activate(id);
+            return;
+        }
         if id.starts_with("leap33:")
             || matches!(
                 id,
@@ -4863,7 +4873,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         || app.leap30.is_some()
         || app.leap31.is_some()
         || app.leap32.is_some()
-        || app.leap33.is_some();
+        || app.leap33.is_some()
+        || app.leap34.is_some();
     let blocked = app.is_syncing();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
@@ -5160,6 +5171,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     draw_leap31_doors(app, text, &mut p, &l, modal);
     draw_leap30_doors(app, text, &mut p, &l, modal);
     draw_sidebar(app, text, &mut p, &l);
+    draw_leap34_doors(app, text, &mut p, &l, modal);
     draw_leap33_doors(app, text, &mut p, &l, modal);
     draw_leap32_doors(app, text, &mut p, &l, modal);
     panel(app, &mut p, l.main, t.radius_lg);
@@ -5178,6 +5190,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         && app.leap31.is_none()
         && app.leap32.is_none()
         && app.leap33.is_none()
+        && app.leap34.is_none()
     {
         draw_search_results(app, text, &mut p, &l);
     }
@@ -5187,6 +5200,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         && app.leap31.is_none()
         && app.leap32.is_none()
         && app.leap33.is_none()
+        && app.leap34.is_none()
     {
         draw_reminder_banner(app, text, &mut p, w);
     }
@@ -5204,6 +5218,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.leap33.is_some() {
         draw_leap33_dialog(app, text, &mut p, w, h);
+    }
+    if app.leap34.is_some() {
+        draw_leap34_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer, keyboard and AT: sync this
     // frame's controls, apply any pending dialog focus move,
@@ -5613,7 +5630,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
     } else {
         for (i, r) in due.iter().take(4).enumerate() {
             let y = ry + 14.0 + i as f32 * 36.0;
-            if y + 30.0 > sb.bottom() - 270.0 {
+            if y + 30.0 > sb.bottom() - 292.0 {
                 break;
             }
             // A relative repeating firing carries its place in
@@ -10637,7 +10654,8 @@ drag renders a week timeline mid-drag;
 --dialog poll|templates|scope renders the Leap-30 dialogs;
 --dialog categories|workhours|agenda renders the Leap-31 dialogs;
 --dialog resources|sharing32|year32 renders the Leap-32 dialogs;
---dialog picker|attach|planner|escalate renders the Leap-33 dialogs.
+--dialog picker|attach|planner|escalate renders the Leap-33 dialogs;
+--dialog load|focusblocks|rsvp|series renders the Leap-34 dialogs.
 detail-invite renders an event with attendees (Invite via
 Crabby Mail) for screenshots. Scheduling replies and
 invitations are handed to Crabby Mail (Scheduling replies
@@ -11162,6 +11180,7 @@ fn build_app(args: &Args) -> Result<App, String> {
         sharing_book: initial_sharing_book,
         leap33: None,
         leap33_state: initial_leap33,
+        leap34: None,
         webcal_rx: None,
     };
     if let Some(q) = &args.search {
@@ -11213,6 +11232,10 @@ fn build_app(args: &Args) -> Result<App, String> {
         Some("attach") => app.seed_demo_attach_search(),
         Some("planner") => app.seed_demo_planner(),
         Some("escalate") => app.seed_demo_escalate(),
+        Some("load") => app.seed_demo_load(),
+        Some("focusblocks") => app.seed_demo_focusblocks(),
+        Some("rsvp") => app.seed_demo_rsvp(),
+        Some("series") => app.seed_demo_series(),
         Some("conflict") => {
             // Screenshot QA: new-event form on a slot that
             // overlaps the first timed demo event of the focus
@@ -11946,6 +11969,8 @@ fn main() {
                 Key::Escape => {
                     if app.drag.take().is_some() {
                         // Cancelled drag: nothing moved.
+                    } else if app.leap34.is_some() {
+                        app.leap34 = None;
                     } else if app.leap33.is_some() {
                         app.leap33 = None;
                     } else if app.leap32.is_some() {

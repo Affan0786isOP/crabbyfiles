@@ -7,6 +7,40 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail focus/waiting/attachments/forecast; Calendar load/focus/RSVP/series; Notes health (2026-12-19)
+- **Mail Leap-34** (`--view focus|waiting|attachaudit|forecast`):
+  focused-inbox queue with explainable per-message scores
+  (every point listed; snoozed mail hidden until due via
+  the existing snooze queue) and confirmed batch actions
+  (archive/flag/snooze/mark-read, never delete);
+  waiting-on tracker over all Sent mail (no stored reply
+  referencing it, nudge draft text only, watch adds a
+  follow-up reminder); attachment audit (risky/disguised
+  double-extension/large/duplicate by name+size, files
+  never opened); per-folder growth forecast (30-day
+  stored-size extrapolation, quota ETA unknown unless a
+  quota is recorded).
+- **Calendar Leap-34** (`--dialog load|focusblocks|rsvp|series`):
+  meeting-load analytics (union minutes, back-to-back,
+  longest gap, work share; visible calendars, all-day/free
+  excluded); focus-block finder with confirmed booking
+  that re-checks the slot is free; RSVP tracker from
+  stored PARTSTATs with stale flags and free-alternative
+  suggestions; recurring-series health (orphan overrides,
+  exception load, ending within 30 days).
+- **Notes Leap-34** (Health panel): library health score
+  aggregating orphan/broken-link/duplicate-title/stale/
+  untagged/empty/unfiled detection with click-to-note
+  rows; tag taxonomy near-duplicate suggestions
+  (plural/separator/typo) with two-click confirmed merge
+  (live notes only); hub notes by link graph; checklist
+  and reminder rollup.
+- Sixteen agent verbs (Mail 5, Calendar 6, Notes 5;
+  mutating always-confirm, sensitive; P1 pin 402 -> 418).
+  Audit substitutions: snooze/follow-up queues, link
+  primitives already existed; Leap-34 aggregates and
+  automates over them.
+
 ### Mail query/retention/source/identities; Calendar picker/attachments/planner/travel/escalation (2026-12-19)
 - **Leap-32 GUI gaps closed**: smart-folder query text
   editing with live operator validation (inline error names

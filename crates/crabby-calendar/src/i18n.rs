@@ -2717,6 +2717,34 @@ pub fn leap33_str(tag: &str, key: &'static str) -> &'static str {
     }
 }
 
+/// Leap-34 strings (load/focus-blocks/RSVP/series).
+pub fn leap34_str(tag: &str, key: &'static str) -> &'static str {
+    let row: (&str, &str, &str, &str) = match key {
+        "load" => ("Load", "Carga", "Charge", "Last"),
+        "load_title" => ("Meeting load", "Carga de reuniones", "Charge de réunions", "Besprechungslast"),
+        "load_hint" => ("Meeting hours, back-to-back count and longest free gap per day on visible calendars. All-day and free events never count as load.", "Horas, reuniones seguidas y hueco libre por día en calendarios visibles. Todo el día y libre no cuentan.", "Heures, enchaînements et plus grand créneau libre par jour, calendriers visibles. Journée entière et libre exclus.", "Stunden, Back-to-back und längste freie Lücke pro Tag, sichtbare Kalender. Ganztag und frei zählen nicht."),
+        "focusblocks" => ("Focus", "Enfoque", "Focus", "Fokus"),
+        "focusblocks_title" => ("Focus blocks", "Bloques de enfoque", "Blocs de concentration", "Fokusblöcke"),
+        "focusblocks_hint" => ("Free blocks of two hours or more inside work hours, longest first. Booking re-checks the slot and needs confirmation.", "Bloques libres de dos horas o más en horario laboral. Reservar revisa el hueco y pide confirmación.", "Blocs libres de deux heures ou plus aux heures de travail. La réservation revérifie et demande confirmation.", "Freie Blöcke ab zwei Stunden in Arbeitszeit, längste zuerst. Buchen prüft erneut und braucht Bestätigung."),
+        "rsvp" => ("RSVP", "RSVP", "RSVP", "RSVP"),
+        "rsvp_title" => ("RSVP tracker", "Seguimiento RSVP", "Suivi des réponses", "RSVP-Tracker"),
+        "rsvp_hint" => ("Attendee responses from stored PARTSTATs; stale pending replies first. No reminder is sent here.", "Respuestas desde PARTSTAT guardado; pendientes vencidos primero. No se envía recordatorio.", "Réponses depuis les PARTSTAT stockés ; en attente périmés d'abord. Aucun rappel envoyé.", "Antworten aus gespeicherten PARTSTATs; veraltete ausstehende zuerst. Keine Erinnerung gesendet."),
+        "series" => ("Series", "Series", "Séries", "Serien"),
+        "series_title" => ("Series health", "Salud de series", "Santé des séries", "Seriengesundheit"),
+        "series_hint" => ("Orphan overrides, exception load and series ending within 30 days, from stored data only.", "Excepciones huérfanas, carga de excepciones y series que terminan en 30 días, solo datos guardados.", "Exceptions orphelines, charge d'exceptions et séries finissant sous 30 jours, données stockées seulement.", "Verwaiste Ausnahmen, Ausnahmelast und in 30 Tagen endende Serien, nur gespeicherte Daten."),
+        "focus_book" => ("Book 2h focus", "Reservar 2h enfoque", "Réserver 2h focus", "2h Fokus buchen"),
+        "alternatives" => ("Free alternatives", "Alternativas libres", "Créneaux libres", "Freie Alternativen"),
+        "close" => ("Close", "Cerrar", "Fermer", "Schließen"),
+        _ => return key,
+    };
+    match tag {
+        "es" => row.1,
+        "fr" => row.2,
+        "de" => row.3,
+        _ => row.0,
+    }
+}
+
 #[cfg(test)]
 mod leap33_i18n_tests {
     use super::leap33_str;

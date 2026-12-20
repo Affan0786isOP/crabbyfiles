@@ -495,3 +495,29 @@ owed (TESTING_BACKLOG Calendar section).
   only) and `invitee_create`, `event_attachment_add`
   (reference only, no file read/write), `planner_move_apply`,
   `reminder_escalation_apply` (sensitive, always-confirm).
+
+## Leap-34: meeting load, focus blocks, RSVP, series health
+
+- **Meeting load** (`src/leap34.rs` + `src/leap34_gui.rs`,
+  `--dialog load`): per-day union meeting minutes (overlaps
+  not double-counted), back-to-back count (<=5 min gap),
+  longest free gap in work hours, first/last times, work-
+  share. Visible calendars, wall-clock; all-day and
+  transparent/free events never count.
+- **Focus blocks** (`--dialog focusblocks`): free blocks
+  of 2h+ in work hours (weekdays), longest first; booking
+  creates a busy "Focus time" event after re-checking the
+  slot is still free, with a confirming click.
+- **RSVP tracker** (`--dialog rsvp`): upcoming events with
+  accepted/declined/tentative/pending from stored
+  PARTSTATs, stale flag (pending and starting within
+  3 days), and free-alternative slot suggestions near the
+  selected event (suggestions only, nothing moved/sent).
+- **Series health** (`--dialog series`): orphan
+  RECURRENCE-ID overrides with no master, EXDATE/override
+  exception load, series ending within 30 days; problems
+  listed before healthy series.
+- **Agent facade (Leap-34)**: `meeting_load`,
+  `focus_blocks`, `rsvp_tracker`, `conflict_alternatives`,
+  `series_health` (sensitive reads) and
+  `focus_block_apply` (sensitive, always-confirm).

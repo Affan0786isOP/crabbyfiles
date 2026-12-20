@@ -191,6 +191,12 @@ pub use leap33::{
     RetentionDryRun, RetentionOutcome, RetentionRow, SourceInspection, LEGAL_HOLD_LABEL,
     MAX_FOLDER_POLICIES, MAX_IDENTITIES, SMART_QUERY_OPERATORS,
 };
+pub mod leap34;
+pub use leap34::{
+    apply_focus_action, attachment_audit, attachment_verdict, focus_queue, focus_score,
+    folder_forecasts, waiting_on, AttachmentAudit, AttachmentRow, FocusAction, FocusRow,
+    FolderForecast, WaitingOn, LARGE_ATTACHMENT_BYTES, MAX_FOCUS_ROWS,
+};
 pub mod managesieve_client;
 pub use managesieve_client::{
     check_script_local, classify_managesieve_response, extract_literal,
@@ -7328,6 +7334,14 @@ pub enum ViewChoice {
     SourcePrint,
     /// Identities and signatures (Leap-33).
     Identities,
+    /// Focused-inbox triage queue (Leap-34).
+    Focus,
+    /// Waiting-on follow-up tracker (Leap-34).
+    Waiting,
+    /// Attachment audit (Leap-34).
+    AttachAudit,
+    /// Folder growth/quota forecast (Leap-34).
+    Forecast,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7428,9 +7442,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "retention" => ViewChoice::Retention,
                     "sourceprint" => ViewChoice::SourcePrint,
                     "identities" => ViewChoice::Identities,
+                    "focus" => ViewChoice::Focus,
+                    "waiting" => ViewChoice::Waiting,
+                    "attachaudit" => ViewChoice::AttachAudit,
+                    "forecast" => ViewChoice::Forecast,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities|focus|waiting|attachaudit|forecast)"
                     ))
                     }
                 };
@@ -7488,9 +7506,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "retention" => ViewChoice::Retention,
                     "sourceprint" => ViewChoice::SourcePrint,
                     "identities" => ViewChoice::Identities,
+                    "focus" => ViewChoice::Focus,
+                    "waiting" => ViewChoice::Waiting,
+                    "attachaudit" => ViewChoice::AttachAudit,
+                    "forecast" => ViewChoice::Forecast,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities|focus|waiting|attachaudit|forecast)"
                     ))
                     }
                 };
@@ -7505,7 +7527,7 @@ pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
 Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
-                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities]
+                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities|focus|waiting|attachaudit|forecast]
                    [--render out.png] [--once] [--version]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;

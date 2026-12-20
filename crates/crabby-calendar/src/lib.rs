@@ -127,6 +127,12 @@ pub use leap33::{
     ReminderEscalation, SavedFilter, SavedFilterBook, ScanState, TravelLeg, TravelLegKind,
     TravelMode, INVITEE_ROLES, MAX_ATTACHMENTS_PER_EVENT, MAX_INLINE_ATTACHMENT_BYTES,
 };
+pub mod leap34;
+pub use leap34::{
+    book_focus_block, conflict_alternatives, focus_blocks, meeting_load, rsvp_tracker,
+    series_health, AlternativeSlot, LoadDay, FreeBlock, MeetingLoad, RsvpRow, SeriesHealth,
+    SeriesRow,
+};
 pub mod jscalendar;
 pub use journal::{
     journal_between, journal_category_counts, journal_on, journal_streak_days, parse_journal,
@@ -262,7 +268,7 @@ pub use graph::{
     GraphWriteQueue, HttpsGraphTransport, GRAPH_BASE, GRAPH_CALENDAR_SCOPE,
     MAX_GRAPH_PENDING_WRITES,
 };
-pub use i18n::{leap30_str, leap31_str, leap32_str, leap33_str, LocaleNames};
+pub use i18n::{leap30_str, leap31_str, leap32_str, leap33_str, leap34_str, LocaleNames};
 pub use ics::{
     merge_import, parse_ics, parse_vtimezone, write_ics, write_invitation_ics, write_vtimezone,
     IcsError, IcsImport, MergeReport, MAX_ICS_BYTES, MAX_ICS_EVENTS,

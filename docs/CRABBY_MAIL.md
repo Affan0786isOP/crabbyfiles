@@ -677,3 +677,33 @@ JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client plannin
   `identity_list` (sensitive reads, assess/plan only, no
   file writes) and `retention_apply`, `identity_upsert`
   (sensitive, always-confirm).
+
+## Leap-34: focus queue, waiting-on, attachment audit, forecast
+
+- **Focused inbox** (`src/leap34.rs` + `src/leap34_gui.rs`,
+  `--view focus`): deterministic explainable score over
+  stored fields (unread/flagged/age/direct/list/auto-
+  submitted/attachment/known-correspondent/action-subject),
+  every point listed as a reason; snoozed mail (existing
+  Leap-3 snooze queue) hidden until due. Batch actions
+  archive (confirming click, Archive folder only)/flag/
+  snooze-tomorrow/mark-read; never delete.
+- **Waiting-on** (`--view waiting`): Sent mail older than
+  3 days with no stored message citing its Message-ID in
+  In-Reply-To/References; nudge is draft text copied to
+  the clipboard (nothing sent), Watch adds a Leap-3
+  follow-up reminder. Absence of a stored reply is not
+  proof of being ignored, stated in the UI.
+- **Attachment audit** (`--view attachaudit`): risky
+  extensions, disguised double extensions (e.g.
+  `invoice.pdf.exe`), 10 MiB+ large, duplicate groups by
+  filename+size with wasted bytes. Name/size only; files
+  are never opened or deleted.
+- **Folder forecast** (`--view forecast`): per-folder
+  message count, stored bytes, 30-day growth rate; quota
+  ETA only when a quota is supplied/recorded, otherwise
+  labelled unknown.
+- **Agent facade (Leap-34)**: `focus_queue`,
+  `waiting_on_list`, `attachment_audit`, `folder_forecast`
+  (sensitive reads) and `focus_batch_apply` (sensitive,
+  always-confirm, never delete).

@@ -31,6 +31,7 @@ mod leap30_gui;
 mod leap31_gui;
 mod leap32_gui;
 mod leap33_gui;
+mod leap34_gui;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
@@ -40,6 +41,7 @@ use leap30_gui::*;
 use leap31_gui::*;
 use leap32_gui::*;
 use leap33_gui::*;
+use leap34_gui::*;
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{LiveRegion, Role, Theme, ThemeKind};
@@ -1033,6 +1035,8 @@ struct App {
     leap32: Option<Leap32Dialog>,
     /// Leap-33 query/files/retention/source/identities dialog.
     leap33: Option<Leap33Dialog>,
+    /// Leap-34 focus/waiting/attachment-audit/forecast dialog.
+    leap34: Option<Leap34Dialog>,
     /// Text queued for the OS clipboard (drained by the
     /// event loop, which owns the window).
     pending_clipboard: Option<String>,
@@ -1188,6 +1192,7 @@ impl App {
             leap31: None,
             leap32: None,
             leap33: None,
+            leap34: None,
             pending_clipboard: None,
             carddav_rx: None,
         }
@@ -5216,6 +5221,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.leap33.is_some() {
         draw_leap33_dialog(app, text, &mut p, w, h);
     }
+    if app.leap34.is_some() {
+        draw_leap34_dialog(app, text, &mut p, w, h);
+    }
     // Keyboard focus ring from the shared a11y wiring (only
     // visible for keyboard modality / always-visible setting).
     app.a11y.draw_focus_ring(&mut p, &suite::palette(t.kind));
@@ -5737,6 +5745,8 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     draw_leap32_doors(app, text, p, l);
     // Leap-33: Query + Retain + Source + Identity doors.
     draw_leap33_doors(app, text, p, l);
+    // Leap-34: Focus + Waiting + Attach + Forecast doors.
+    draw_leap34_doors(app, text, p, l);
 
     // Rules + queue summary pinned to the bottom of the
     // pane (one line since Leap-26 added the Contacts /
@@ -11313,6 +11323,31 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         }
         return hits;
     }
+    if app.leap34.is_some() {
+        let card = Rect::new(
+            (w - 920.0f32.min(w - 48.0)) / 2.0,
+            (h - 660.0f32.min(h - 48.0)) / 2.0,
+            920.0f32.min(w - 48.0),
+            660.0f32.min(h - 48.0),
+        );
+        let count = match &app.leap34 {
+            Some(Leap34Dialog::Focus(_)) => 5,
+            Some(Leap34Dialog::Waiting(_)) => 3,
+            _ => 2,
+        };
+        let x = card.x() + 28.0;
+        let width = card.width() - 56.0;
+        let bw = (width - (count - 1) as f32 * 10.0) / count as f32;
+        for i in 0..count {
+            btn(
+                &mut hits,
+                Rect::new(x + i as f32 * (bw + 10.0), card.bottom() - 62.0, bw, 38.0),
+                format!("leap34-btn-{i}"),
+                format!("Focus / waiting / attachment audit / forecast action {}", i + 1),
+            );
+        }
+        return hits;
+    }
     if app.leap33.is_some() {
         let card = Rect::new(
             (w - 920.0f32.min(w - 48.0)) / 2.0,
@@ -11939,6 +11974,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let l = layout(w, h);
 
+    if click_leap34(app, pt, w, h) {
+        return;
+    }
     if click_leap33(app, pt, w, h) {
         return;
     }
@@ -12854,6 +12892,25 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
     }
+    {
+        let doors = leap34_door_rects(app, &l);
+        if doors[0].contains(pt) {
+            app.open_focus();
+            return;
+        }
+        if doors[1].contains(pt) {
+            app.open_waiting();
+            return;
+        }
+        if doors[2].contains(pt) {
+            app.open_attachaudit();
+            return;
+        }
+        if doors[3].contains(pt) {
+            app.open_forecast();
+            return;
+        }
+    }
     if click_threaded(app, pt, &l) {
         return;
     }
@@ -13430,6 +13487,18 @@ fn main() {
         if args.view == ViewChoice::Identities {
             app.seed_demo_identities();
         }
+        if args.view == ViewChoice::Focus {
+            app.seed_demo_focus();
+        }
+        if args.view == ViewChoice::Waiting {
+            app.seed_demo_waiting();
+        }
+        if args.view == ViewChoice::AttachAudit {
+            app.seed_demo_attachaudit();
+        }
+        if args.view == ViewChoice::Forecast {
+            app.seed_demo_forecast();
+        }
         if args.view == ViewChoice::Threads {
             app.store.conversation_view.enabled = true;
             app.status = "Conversation view - threaded message list (screenshot demo)".into();
@@ -13757,7 +13826,9 @@ fn main() {
                 modifiers,
             }) => match key {
                 Key::Escape => {
-                    if app.leap33.is_some() {
+                    if app.leap34.is_some() {
+                        app.leap34 = None;
+                    } else if app.leap33.is_some() {
                         app.leap33 = None;
                     } else if app.leap32.is_some() {
                         app.leap32 = None;

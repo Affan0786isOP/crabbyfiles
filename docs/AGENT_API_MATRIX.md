@@ -484,3 +484,23 @@ missing and no extras; the pin assert sits after set
 equality and is not reached until those lanes wire
 their verbs).
 
+
+## Update: focus/waiting/attachment/forecast + load/focus/RSVP/series + notes health (2026-12-19)
+
+Sixteen facade verbs joined the bus (Mail/Calendar/Notes
+Leap-34): `mail.focus_queue`, `mail.waiting_on_list`,
+`mail.attachment_audit`, `mail.folder_forecast`,
+`calendar.meeting_load`, `calendar.focus_blocks`,
+`calendar.rsvp_tracker`, `calendar.conflict_alternatives`,
+`calendar.series_health`, `notes.note_health`,
+`notes.tag_taxonomy`, `notes.hub_notes`,
+`notes.checklist_rollup` (reads, audited, sensitive;
+assess/plan only, nudge/alternatives are text/suggestions,
+attachment files never opened), `mail.focus_batch_apply`
+(archive/flag/snooze/mark-read, never delete),
+`calendar.focus_block_apply` (slot re-checked free),
+`notes.tag_merge_apply` (live notes only) (control,
+sensitive, always confirm via the destructive bus class).
+P1 registry catalog pin 402 -> 418 (+5 Mail, +6 Calendar,
++5 Notes; the 17 missing backup/store verbs from other
+lanes are unchanged, pin assert sits after set equality).

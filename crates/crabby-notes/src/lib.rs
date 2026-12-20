@@ -21,6 +21,12 @@ pub mod agent;
 pub mod attachments;
 pub mod editing;
 pub mod i18n;
+pub mod leap34;
+pub use leap34::{
+    apply_tag_merge, checklist_rollup, hub_notes, note_health, tag_counts,
+    tag_merge_suggestions, ChecklistRollup, HealthRow, HubNote, NoteHealth,
+    TagMergeSuggestion,
+};
 pub mod links;
 pub mod markdown;
 pub mod model;

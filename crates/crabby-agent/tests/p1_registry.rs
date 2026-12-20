@@ -385,7 +385,18 @@ fn every_facade_action_registered_exactly_once() {
     // other lanes, no mail/calendar verbs missing, no
     // extras). This pin assert sits after set equality, so
     // it is not reached until those lanes wire their verbs.
-    assert_eq!(actual.len(), 402);
+    // +16 Leap-34 facade verbs (mail focus_queue,
+    // focus_batch_apply, waiting_on_list, attachment_audit,
+    // folder_forecast; calendar meeting_load, focus_blocks,
+    // focus_block_apply, rsvp_tracker,
+    // conflict_alternatives, series_health; notes
+    // note_health, tag_taxonomy, tag_merge_apply,
+    // hub_notes, checklist_rollup; Mail/Calendar/Notes
+    // chief lane): 402 + 16 = 418 by construction (each
+    // facade verb registered once above; verify against
+    // the set-equality failure output when run). The 17
+    // missing backup/store verbs are unchanged.
+    assert_eq!(actual.len(), 418);
 }
 
 #[test]

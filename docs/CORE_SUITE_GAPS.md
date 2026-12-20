@@ -8,6 +8,26 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Mail/Calendar/Notes Leap-34, chief)
+
+- Mail: focused-inbox explainable triage queue + confirmed
+  batch actions (never delete), automatic waiting-on
+  detection over Sent mail with nudge draft/watch,
+  attachment audit (risky/disguised/large/duplicate),
+  folder growth forecast with honest quota ETA. Calendar:
+  meeting-load analytics, focus-block finder + confirmed
+  booking with slot re-check, RSVP tracker with stale
+  flags + free alternatives, recurring-series health
+  (orphan overrides/exceptions/ending soon). Notes:
+  library health score + issue rows, tag taxonomy
+  suggestions + confirmed merge, hub notes, checklist/
+  reminder rollup. Sixteen agent verbs (Mail 5, Calendar
+  6, Notes 5; mutating always-confirm, sensitive; P1 pin
+  402 -> 418). Audit substitutions: snooze/follow-up
+  queues and link primitives already existed. Still open:
+  real provider/printing/scanner/desktop proof
+  (TESTING_BACKLOG).
+
 ## Closed 2026-12-19 (Mail/Calendar Leap-33, chief)
 
 - Leap-32 GUI gaps closed: smart-query text editing

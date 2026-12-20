@@ -2434,3 +2434,22 @@ app, the testing still owed before the app can be called done.
       Windows/macOS incl. high-DPI, screen reader, es/fr/de
       native review. VM proof: unit tests and
       Light/Dark/Glass screenshots only.
+
+- [ ] Mail/Calendar/Notes Leap-34 live proof: focus-queue
+      scoring against real large mailboxes (known-
+      correspondent scan cost, snooze resurface timing),
+      waiting-on detection against providers (replies that
+      do not cite Message-ID, list replies), attachment
+      audit against real risky/duplicate corpora and a real
+      scanner verdict, folder forecast vs provider quota
+      (IMAP QUOTA/JMAP) over weeks of growth, meeting-load/
+      focus-block/RSVP/series-health against real CalDAV/
+      Google/Outlook calendars (PARTSTAT round-trip, orphan
+      override sync behaviour, focus-event visibility to
+      other clients), notes health/tag-merge on a large
+      real library (merge undo, sync propagation), and the
+      focus/waiting/attachaudit/forecast, load/focusblocks/
+      rsvp/series and Notes Health surfaces on real
+      Windows/macOS incl. high-DPI, screen reader, es/fr/de
+      native review. VM proof: unit tests and
+      Light/Dark/Glass screenshots only.
