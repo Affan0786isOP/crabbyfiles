@@ -1513,9 +1513,9 @@ impl UnlockedVault {
         rng: &mut dyn RandomSource,
         now_unix: u64,
     ) -> VaultResult<bool> {
-        if !self.needs_rehash() {
-            return Ok(false);
-        }
+        // Verify first, even when already current: returning
+        // Ok(false) for a wrong password would let a caller
+        // believe the password was checked when it was not.
         if password.is_empty() || password.len() > MAX_MASTER_PASSWORD_LEN {
             return Err(VaultError::WrongPasswordOrCorrupt);
         }
@@ -1524,6 +1524,9 @@ impl UnlockedVault {
         wipe(&mut candidate);
         if !matches {
             return Err(VaultError::WrongPasswordOrCorrupt);
+        }
+        if !self.needs_rehash() {
+            return Ok(false);
         }
         let params = match self.kdf {
             KdfParams::Argon2id(p) => p.raised_to_default(),
@@ -1587,6 +1590,13 @@ impl UnlockedVault {
     pub fn auto_lock_remaining(&self, now_unix: u64) -> Option<u64> {
         if self.auto_lock_secs == 0 {
             return None;
+        }
+        // A future-dated activity stamp (clock jumped forward,
+        // then corrected) must not disable auto-lock until that
+        // date. It is indistinguishable from a rollback, so
+        // fail closed: already due.
+        if self.last_activity_unix > now_unix {
+            return Some(0);
         }
         let idle = now_unix.saturating_sub(self.last_activity_unix);
         Some(self.auto_lock_secs.saturating_sub(idle))
@@ -2682,6 +2692,61 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
     if classes_present >= 3 {
         points += 1;
     }
+    // Keyboard walks (qwerty rows, 1qaz columns) span classes
+    // and length without entropy: measure how much of the
+    // password is contiguous runs on a keyboard.
+    let keyboard_walk = {
+        let lower_chars: Vec<char> = lower.chars().collect();
+        let mut covered = vec![false; lower_chars.len()];
+        for seq in [
+            "`1234567890-=",
+            "qwertyuiop[]",
+            "asdfghjkl;'",
+            "zxcvbnm,./",
+            "1qaz",
+            "2wsx",
+            "3edc",
+            "4rfv",
+            "5tgb",
+            "6yhn",
+            "7ujm",
+            "8ik,",
+            "9ol.",
+            "0p;/",
+        ] {
+            let pos = |c: char| seq.chars().position(|s| s == c);
+            let mut run_start = 0usize;
+            let mut run_dir: i32 = 0;
+            for i in 1..=lower_chars.len() {
+                let step = if i < lower_chars.len() {
+                    match (pos(lower_chars[i - 1]), pos(lower_chars[i])) {
+                        (Some(a), Some(b)) => b as i32 - a as i32,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                if step != 0 && (run_dir == 0 || step == run_dir) && step.abs() == 1 {
+                    if run_dir == 0 {
+                        run_dir = step;
+                    }
+                    continue;
+                }
+                if i - run_start >= 3 {
+                    for slot in &mut covered[run_start..i] {
+                        *slot = true;
+                    }
+                }
+                run_start = i.saturating_sub(1);
+                run_dir = if step.abs() == 1 { step } else { 0 };
+                if step == 0 {
+                    run_start = i;
+                }
+            }
+        }
+        let coverage = covered.iter().filter(|c| **c).count();
+        coverage >= 8 || (coverage >= 5 && coverage * 5 >= lower_chars.len() * 4)
+    };
     // Repetition / sequence penalties.
     let mut chars: Vec<char> = password.chars().collect();
     wipe_string(&mut lower);
@@ -2716,6 +2781,10 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
     if repeated || sequential {
         points -= 1;
         suggestions.push("Avoid repeated or sequential characters (aaa, abcd).");
+    }
+    if keyboard_walk {
+        points = points.min(1);
+        suggestions.push("Avoid keyboard walks (qwerty, 1qaz2wsx); they are guessed early.");
     }
     if len < 12 {
         suggestions.push("Use at least 12 characters; 16+ is better.");
@@ -4168,6 +4237,42 @@ mod tests {
             let e = VaultEntry::new_login(title, username, "secret", 100);
             assert!(e.validate().is_err(), "{title:?}/{username:?}");
         }
+    }
+
+    #[test]
+    fn proof26_future_touch_and_keyboard_walk_and_migrate_wrong_password() {
+        // A future-dated activity stamp (clock jumped forward,
+        // then corrected) must not disable auto-lock until that
+        // future date: fail closed instead.
+        let mut vault = sample_vault();
+        vault.auto_lock_secs = 60;
+        vault.touch(1_000);
+        vault.touch(9_999_999);
+        assert_eq!(vault.auto_lock_remaining(1_030), Some(0));
+        assert!(vault.should_auto_lock(1_030));
+        // Keyboard walks are not strong however many classes
+        // they span.
+        for pw in [
+            "1Qaz2Wsx3Edc!",
+            "zxcvbnm12345",
+            "asdfghjkl123",
+            "Qazwsxedcrfv1!",
+        ] {
+            assert!(estimate_strength(pw).score <= 1, "{pw}");
+        }
+        assert!(estimate_strength("correct horse battery staple").score >= 2);
+        // Migration on an already-current vault still verifies
+        // the password: Ok(false) must not bless a wrong one.
+        let mut rng = SeqRandom(21);
+        let mut current = UnlockedVault::create(b"master pw", &mut rng, 0).unwrap();
+        assert!(!current.needs_rehash());
+        assert_eq!(
+            current.migrate_to_argon2id(b"wrong", &mut rng, 0),
+            Err(VaultError::WrongPasswordOrCorrupt)
+        );
+        assert!(!current
+            .migrate_to_argon2id(b"master pw", &mut rng, 0)
+            .unwrap());
     }
 
     #[test]

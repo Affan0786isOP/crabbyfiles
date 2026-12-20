@@ -80,6 +80,11 @@ pub fn post_coalescing(
                     // one resurrects it. Those stack fresh.
                     && !n.is_snoozed(now_unix)
                     && !n.is_expired(now_unix)
+                    // Never coalesce across the transient
+                    // boundary: that would either persist
+                    // live-only content or make a persistent
+                    // item vanish from store/history.
+                    && n.transient == new.transient
             });
             if let Some(existing) = hit {
                 new.replaces_id = Some(existing.id);

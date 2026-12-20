@@ -462,6 +462,15 @@ impl TotpAccount {
         if account.trim().is_empty() {
             return Err(TotpError::Validation("account must not be empty".into()));
         }
+        // Issuer/account are binding identity for replay and
+        // throttle state. Whitespace padding must not mint a
+        // second spelling of one identity, nor be silently
+        // trimmed into it later: refuse it at enrollment.
+        if issuer.trim() != issuer || account.trim() != account {
+            return Err(TotpError::Validation(
+                "issuer/account must not have leading or trailing whitespace".into(),
+            ));
+        }
         if secret.len() < 10 || secret.len() > MAX_SECRET_LEN {
             return Err(TotpError::InvalidSecret(
                 "secret must be 80..=2048 bits; refusing weak/oversized enrollment".into(),
@@ -1496,5 +1505,29 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(ok.issuer, "Bank");
+    }
+
+    #[test]
+    fn proof26_whitespace_padded_binding_names_refused() {
+        // Issuer/account are replay/throttle binding identity.
+        // Padding must not create a second spelling of the same
+        // identity (or silently trim into it at verify time).
+        for (issuer, account) in [
+            (" Bank", "alice"),
+            ("Bank ", "alice"),
+            ("Bank", " alice"),
+            ("Bank", "alice "),
+        ] {
+            assert!(
+                TotpAccount::new(issuer, account, vec![7u8; 20], TotpAlgorithm::Sha256, 6, 30)
+                    .is_err(),
+                "{issuer:?}/{account:?}"
+            );
+        }
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        assert!(TotpAccount::from_otpauth_uri(&format!(
+            "otpauth://totp/alice?secret={secret}&issuer=%20Bank%20"
+        ))
+        .is_err());
     }
 }
