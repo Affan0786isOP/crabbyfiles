@@ -310,6 +310,11 @@ pub fn evaluate_entitlement(
         EntitlementState::Refunded => return AccessDecision::DeniedRefunded,
         EntitlementState::None => return AccessDecision::DeniedNone,
         EntitlementState::Expired => return AccessDecision::DeniedExpired,
+        // A trial is time-boxed by definition: no end recorded
+        // is incoherent, never unbounded access.
+        EntitlementState::Trial if entitlement.ends_unix.is_none() => {
+            return AccessDecision::DeniedExpired;
+        }
         EntitlementState::Trial | EntitlementState::Owned => {}
     }
     // Time-boxed end: grace only when the end passed without a
@@ -496,9 +501,10 @@ pub fn install_rollout_bucket(app_id: &str, install_id: &str) -> u8 {
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ENTITLEMENT_ID_LEN
+        && id.trim() == id
         && !id
             .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}'))
+            .any(|c| c.is_control() || c.is_whitespace() || crate::is_format_char(c))
 }
 
 /// Inputs for one combined channel + entitlement + rollout plan.

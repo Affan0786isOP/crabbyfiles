@@ -60,28 +60,7 @@ fn esc(t: &str) -> String {
         .replace('\r', "%0D")
 }
 fn unesc(t: &str) -> Result<String, String> {
-    let b = t.as_bytes();
-    let mut o = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            if i + 2 >= b.len() {
-                return Err("bad escape".into());
-            }
-            o.push(
-                u8::from_str_radix(
-                    std::str::from_utf8(&b[i + 1..i + 3]).map_err(|_| "bad escape".to_string())?,
-                    16,
-                )
-                .map_err(|_| "bad escape".to_string())?,
-            );
-            i += 3
-        } else {
-            o.push(b[i]);
-            i += 1
-        }
-    }
-    String::from_utf8(o).map_err(|_| "not UTF-8".into())
+    crate::unesc_canonical(t, false)
 }
 fn one_of(v: &str, a: &[&str], w: &str) -> Result<(), String> {
     if a.contains(&v) {
