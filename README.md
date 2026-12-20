@@ -521,6 +521,7 @@ submission/update procedure: [`docs/PACKAGING.md`](docs/PACKAGING.md).
 - `docs/MARKETING.md` — brand voice, cadence, and approved claims
 - `CONTRIBUTORS.md` — contributor, tester, and collaborator credit
 - `docs/GOOD_FIRST_ISSUES.md` — contributor ladder and starter issues
+- `AGENTS.md` — contributor fast path for humans and LLMs; `llms.txt` — machine-readable project summary
 - `CHANGELOG.md` — history
 
 ## How CrabbyFiles is built — AI disclosure
@@ -542,6 +543,31 @@ CrabbyFiles is an **AI/agent-driven project**, disclosed plainly:
 Judge the project by that evidence: the code, tests, CI, and issues are
 all public. Where something is only VM-, synthetic-, or CI-tested rather
 than proven on real hardware, we say so.
+
+## Contribute — humans and LLMs welcome
+
+Point yourself, or your AI assistant, at the app you'd use most
+and refine it. Issues labelled
+[`agent-ready`](https://github.com/crabbyfiles/crabbyfiles/issues?q=is%3Aissue+is%3Aopen+label%3Aagent-ready)
+are scoped so an LLM can execute them cold; issues labelled
+[`human-needed`](https://github.com/crabbyfiles/crabbyfiles/issues?q=is%3Aissue+is%3Aopen+label%3Ahuman-needed)
+need real Windows/Mac/Wayland/Samba/screen-reader testing.
+Paste this to your AI assistant:
+
+```text
+Read https://github.com/crabbyfiles/crabbyfiles/blob/main/AGENTS.md
+and https://crabbyfiles.com/llms.txt. Pick one open issue labelled
+agent-ready in the app I use most, claim it with a comment,
+implement it on a fork, run the verification commands in the
+issue, and open a PR disclosing your AI assistance level. Do not
+add dependencies, do not touch files outside the issue scope, and
+state honest limits in the PR.
+```
+
+Details: [crabbyfiles.com/contribute](https://crabbyfiles.com/contribute),
+[`AGENTS.md`](AGENTS.md), [`CONTRIBUTING.md`](CONTRIBUTING.md).
+Merged contributors — human and agent — are credited by name.
+First response within 48 hours.
 
 ## Contributors
 
