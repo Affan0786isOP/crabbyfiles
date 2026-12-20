@@ -120,6 +120,25 @@ pub fn desktop_of(value: u32, count: usize) -> Option<Option<usize>> {
     }
 }
 
+/// Resolve a window's desktop for display: sticky only for
+/// the real sticky value (or an absent property, `None`
+/// input); an out-of-range desktop is corrupt and must not
+/// be conflated with sticky (visible on every desktop) —
+/// it lands on the current desktop instead.
+pub fn desktop_or_current(
+    value: Option<u32>,
+    count: usize,
+    current: Option<usize>,
+) -> Option<usize> {
+    match value {
+        None => None,
+        Some(v) => match desktop_of(v, count) {
+            Some(d) => d,
+            None => Some(current.unwrap_or(0).min(count.max(1) - 1)),
+        },
+    }
+}
+
 /// `_NET_DESKTOP_NAMES`: NUL-separated UTF-8, trailing NUL
 /// optional. Invalid UTF-8 is lossy, never a panic.
 fn clean_prop_text(part: &[u8], max_chars: usize) -> String {
@@ -549,12 +568,17 @@ mod linux {
         }
 
         fn cardinals_prop(&self, win: Xid, name: &str) -> Option<Vec<u32>> {
-            let (_, _, values) = self.prop(win, self.atom(name))?;
-            Some(cardinals(&values))
+            // Format must be exactly 32: a format-8/16 reply
+            // decoded as cardinals invents ids/desktops.
+            let (format, _, values) = self.prop(win, self.atom(name))?;
+            (format == 32).then(|| cardinals(&values))
         }
 
         fn text_prop(&self, win: Xid, name: &str) -> Option<String> {
-            let (_, bytes, _) = self.prop(win, self.atom(name))?;
+            let (format, bytes, _) = self.prop(win, self.atom(name))?;
+            if format != 8 {
+                return None;
+            }
             let s = String::from_utf8_lossy(&bytes)
                 .trim_end_matches('\0')
                 .to_string();
@@ -692,11 +716,12 @@ mod linux {
                     }
                 })
                 .unwrap_or_default();
-            let desktop = conn
-                .cardinals_prop(win, "_NET_WM_DESKTOP")
-                .and_then(|v| v.first().copied())
-                .and_then(|v| desktop_of(v, desktop_count))
-                .unwrap_or(None);
+            let desktop = desktop_or_current(
+                conn.cardinals_prop(win, "_NET_WM_DESKTOP")
+                    .and_then(|v| v.first().copied()),
+                desktop_count,
+                current_desktop,
+            );
             let pid = conn
                 .cardinals_prop(win, "_NET_WM_PID")
                 .and_then(|v| v.first().copied())
@@ -903,5 +928,19 @@ mod tests {
             parse_wm_class("a\u{200b}b\0C\u{feff}d\0extra\0".as_bytes()),
             ("ab".into(), "Cd".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn invalid_desktop_is_not_sticky() {
+        assert_eq!(desktop_or_current(Some(0xFFFF_FFFF), 4, Some(1)), None);
+        assert_eq!(desktop_or_current(None, 4, Some(1)), None);
+        assert_eq!(desktop_or_current(Some(2), 4, Some(1)), Some(2));
+        // Out of range: current desktop, never sticky.
+        assert_eq!(desktop_or_current(Some(7), 4, Some(1)), Some(1));
+        assert_eq!(desktop_or_current(Some(7), 4, None), Some(0));
     }
 }

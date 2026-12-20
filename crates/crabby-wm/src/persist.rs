@@ -994,3 +994,16 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn unesc_percent_before_multibyte_never_panics() {
+        // Union with proof41 strict escapes: foreign escapes
+        // drop the record (None), never panic or launder.
+        assert_eq!(unesc("%a\u{e9}"), None);
+        assert_eq!(unesc("caf%C3%A9"), None);
+        assert_eq!(unesc("%25%09").as_deref(), Some("%\t"));
+    }
+}

@@ -334,6 +334,13 @@ pub fn parse_desktop_session(
     let mut seen_exec = false;
     for raw in content.lines() {
         if raw.chars().count() > MAX_LINE_CHARS {
+            // An overlong line inside [Desktop Entry] could
+            // be a padded NoDisplay/Hidden/Type/Exec line:
+            // skipping it would list a hidden session or
+            // accept a later duplicate Exec. Fail closed.
+            if in_entry {
+                return None;
+            }
             continue;
         }
         let line = raw.trim();
@@ -389,6 +396,24 @@ pub fn parse_desktop_session(
         exec,
         source: source.to_string(),
     })
+}
+
+/// Trust check for a session file. World-writable is never
+/// trusted (anyone can choose the command run after someone
+/// else logs in). In system session dirs the file must also
+/// be root-owned and not group-writable: a user-owned or
+/// group-writable file planted there is the same attack
+/// with cleaner permissions. Outside system dirs (tests,
+/// per-user dirs) group-writable by the owner's own group
+/// (umask 002) is ordinary and allowed.
+fn session_file_trusted(dir: &Path, mode: u32, uid: u32) -> bool {
+    if mode & 0o002 != 0 {
+        return false;
+    }
+    if dir.starts_with("/usr") || dir.starts_with("/etc") {
+        return uid == 0 && mode & 0o020 == 0;
+    }
+    true
 }
 
 /// Standard XDG session directories, Wayland first.
@@ -458,10 +483,7 @@ fn discover_sessions_capped(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                // A world-writable session file lets
-                // unprivileged users choose the command run
-                // after someone else logs in.
-                if meta.mode() & 0o002 != 0 {
+                if !session_file_trusted(dir, meta.mode(), meta.uid()) {
                     continue;
                 }
             }
@@ -801,6 +823,76 @@ trailspace:x:1006:1006:Trail:/home/trail:/bin/bash \n";
         let users = parse_passwd(content);
         let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
         assert_eq!(names, ["good"]);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    #[cfg(unix)]
+    fn session_file_trust_scopes_group_writable_and_owner() {
+        // System dirs: root-owned, not group/world-writable.
+        assert!(session_file_trusted(
+            Path::new("/usr/share/wayland-sessions"),
+            0o644,
+            0
+        ));
+        assert!(!session_file_trusted(
+            Path::new("/usr/share/wayland-sessions"),
+            0o664,
+            0
+        ));
+        assert!(!session_file_trusted(
+            Path::new("/usr/share/wayland-sessions"),
+            0o644,
+            1000
+        ));
+        assert!(!session_file_trusted(Path::new("/etc/xsessions"), 0o666, 0));
+        // Per-user/test dirs: own-group writable (umask 002)
+        // is ordinary; world-writable never is.
+        assert!(session_file_trusted(
+            Path::new("/tmp/sessions"),
+            0o664,
+            1000
+        ));
+        assert!(!session_file_trusted(
+            Path::new("/tmp/sessions"),
+            0o666,
+            1000
+        ));
+    }
+    #[test]
+    #[cfg(unix)]
+    fn world_writable_session_file_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabby-login-p3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("evil.desktop");
+        std::fs::write(&path, "[Desktop Entry]\nName=Evil\nExec=/tmp/evil\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let sessions = discover_sessions_in(&[(dir.clone(), SessionKind::Wayland)]);
+        assert!(
+            sessions.is_empty(),
+            "world-writable session must be refused"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let sessions = discover_sessions_in(&[(dir, SessionKind::Wayland)]);
+        assert_eq!(sessions.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod proof3_overlong_tests {
+    use super::*;
+    #[test]
+    fn padded_hide_line_fails_closed() {
+        let pad = " ".repeat(5000);
+        let text = format!("[Desktop Entry]\nName=X\nExec=x-session\nNoDisplay=true{pad}\n");
+        assert!(parse_desktop_session("x", &text, SessionKind::Wayland, "test").is_none());
+        let text = format!("[Desktop Entry]\nName=X\nExec={pad}\nExec=evil\n");
+        assert!(parse_desktop_session("x", &text, SessionKind::Wayland, "test").is_none());
     }
 }
 

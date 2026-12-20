@@ -41,6 +41,8 @@ fn canonical_u64(s: &str) -> Option<u64> {
 
 impl CpuTimes {
     pub fn total(&self) -> u64 {
+        // Saturating: hostile counters near u64::MAX must
+        // not panic (debug) or wrap (release).
         [
             self.user,
             self.nice,
@@ -673,5 +675,31 @@ mod proof39_tests {
         let ifaces = parse_net_dev(dev);
         assert_eq!(ifaces.len(), 1);
         assert_eq!(ifaces[0].name, "eth0");
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn hostile_proc_fixtures_never_panic_or_shift() {
+        let max = CpuTimes {
+            user: u64::MAX,
+            nice: 1,
+            system: 1,
+            idle: u64::MAX,
+            iowait: 1,
+            irq: 0,
+            softirq: 0,
+            steal: 0,
+        };
+        assert_eq!(max.total(), u64::MAX);
+        assert_eq!(max.idle_all(), u64::MAX);
+        assert!(parse_cpu_times("cpu 1 garbage 2 3 4 5 6 7 8\n").is_none());
+        assert!(parse_loadavg("nan inf -1 1/2 3").is_none());
+        assert!(parse_uptime("inf 1").is_none());
+        assert!(parse_uptime("-5 1").is_none());
+        let dev = "  eth0: 1 garbage 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n";
+        assert!(parse_net_dev(dev).is_empty());
     }
 }

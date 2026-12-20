@@ -220,8 +220,29 @@ impl StartPins {
         if self.folders.len() >= MAX_FOLDERS {
             return Err("too many folders".into());
         }
-        let id = format!("f{}", self.next_folder);
-        self.next_folder = self.next_folder.saturating_add(1);
+        // Never reuse an existing folder id: a persisted
+        // f4294967295 saturates next_folder at u32::MAX, and
+        // blindly formatting it would duplicate that folder.
+        // Scan forward for a free id; at the ceiling with the
+        // ceiling taken, refuse honestly.
+        let id = {
+            // Bounded scan (at most folders+1 candidates,
+            // wrapping past u32::MAX back to 1): a free id
+            // always exists because folders are capped.
+            let mut candidate = self.next_folder.max(1);
+            let mut found = None;
+            for _ in 0..=self.folders.len() {
+                let id = format!("f{candidate}");
+                if !self.folders.iter().any(|f| f.id == id) {
+                    found = Some(id);
+                    break;
+                }
+                candidate = candidate.checked_add(1).unwrap_or(1);
+            }
+            let id = found.ok_or("folder id space exhausted")?;
+            self.next_folder = candidate.saturating_add(1);
+            id
+        };
         let pos = self
             .order
             .iter()
@@ -544,7 +565,9 @@ impl RecentItem {
     /// Frecency: opens decayed by age. Future timestamps (clock
     /// skew) clamp to age zero rather than inflating the score.
     pub fn score(&self, now_unix: i64) -> f64 {
-        let age = (now_unix - self.last_opened_unix).max(0) as f64;
+        // Saturating: a corrupt i64::MIN timestamp overflowed
+        // the subtraction (panic in debug, wrap in release).
+        let age = now_unix.saturating_sub(self.last_opened_unix).max(0) as f64;
         (self.opens.max(1) as f64) * 0.5f64.powf(age / RECENT_HALF_LIFE_SECS)
     }
 }
@@ -979,5 +1002,41 @@ mod tests {
         assert_eq!(ids, vec!["1", "2", "3", "4", "5"]);
         assert!(rank_start_search("  ", &apps, 10).is_empty());
         assert!(rank_start_search("zzz", &apps, 10).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn recent_score_extreme_timestamps_never_overflow() {
+        let item = RecentItem {
+            id: "a".into(),
+            label: "A".into(),
+            kind: RecentKind::App,
+            last_opened_unix: i64::MIN,
+            opens: 3,
+        };
+        assert_eq!(item.score(1_700_000_000), 0.0);
+        let future = RecentItem {
+            last_opened_unix: i64::MAX,
+            ..item.clone()
+        };
+        assert!(future.score(i64::MIN) > 0.0);
+    }
+    #[test]
+    fn folder_id_saturation_never_duplicates() {
+        let text = "crabby-start-pins\t1\npin\ta\tA\npin\tb\tB\npin\tc\tC\npin\td\tD\nfolder\tf4294967295\tOld\ta,b\norder\tfolder:f4294967295,c,d\n";
+        let mut s = StartPins::from_text(text);
+        // Grouping the remaining two must not reuse f4294967295.
+        match s.group("c", "d") {
+            Ok(id) => assert_ne!(id, "f4294967295"),
+            Err(_) => {} // refusing is also honest; duplicating is not
+        }
+        let ids: Vec<&str> = s.folders().iter().map(|f| f.id.as_str()).collect();
+        let mut dedup = ids.clone();
+        dedup.sort();
+        dedup.dedup();
+        assert_eq!(ids.len(), dedup.len(), "folder ids must be unique: {ids:?}");
     }
 }

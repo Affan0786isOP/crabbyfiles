@@ -249,16 +249,28 @@ pub fn resolve_program_in(argv: &[String], dirs: &[&Path]) -> Result<Vec<String>
     ))
 }
 
+/// Trust check for a session program: executable and never
+/// world-writable; in system dirs also root-owned and not
+/// group-writable (someone else must not be able to replace
+/// the session command). Outside system dirs, own-group
+/// writable (umask 002) is ordinary.
+fn program_trusted(path: &Path, mode: u32, uid: u32) -> bool {
+    if mode & 0o111 == 0 || mode & 0o002 != 0 {
+        return false;
+    }
+    if path.starts_with("/usr") || path.starts_with("/bin") || path.starts_with("/etc") {
+        return uid == 0 && mode & 0o020 == 0;
+    }
+    true
+}
+
 fn is_executable_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(path)
-            .map(|m| {
-                m.is_file()
-                    && m.permissions().mode() & 0o111 != 0
-                    && m.permissions().mode() & 0o002 == 0
-            })
+            .map(|m| m.is_file() && program_trusted(path, m.permissions().mode(), m.uid()))
             .unwrap_or(false)
     }
     #[cfg(not(unix))]
@@ -1041,6 +1053,35 @@ mod tests {
                 "{program} must not be PATH-searched"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    #[cfg(unix)]
+    fn program_trust_scopes_group_writable_and_owner() {
+        assert!(program_trusted(Path::new("/usr/bin/session"), 0o755, 0));
+        assert!(!program_trusted(Path::new("/usr/bin/session"), 0o775, 0));
+        assert!(!program_trusted(Path::new("/usr/bin/session"), 0o755, 1000));
+        assert!(program_trusted(Path::new("/home/u/session"), 0o775, 1000));
+        assert!(!program_trusted(Path::new("/home/u/session"), 0o777, 1000));
+        assert!(!program_trusted(Path::new("/usr/bin/session"), 0o644, 0));
+    }
+    #[test]
+    #[cfg(unix)]
+    fn world_writable_program_is_not_startable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabby-login-live-p3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prog = dir.join("session-bin");
+        std::fs::write(&prog, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(resolve_program(&[prog.to_string_lossy().into_owned()]).is_err());
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(resolve_program(&[prog.to_string_lossy().into_owned()]).is_ok());
     }
 }
 
