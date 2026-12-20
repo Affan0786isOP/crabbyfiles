@@ -4515,3 +4515,41 @@ mod proof87_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof111_tests {
+    use super::*;
+
+    #[test]
+    fn proof111_entry_canonical_extra_format_set_pin() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            let bad = format!("Ba{c}nk");
+            assert!(
+                VaultEntry::new_login(&bad, "alice", "pw", 100)
+                    .validate()
+                    .is_err(),
+                "title {c:?}"
+            );
+            assert!(
+                VaultEntry::new_login("Bank", &bad, "pw", 100)
+                    .validate()
+                    .is_err(),
+                "username {c:?}"
+            );
+            let mut entry = VaultEntry::new_login("Bank", "alice", "pw", 100);
+            entry.url = format!("https://example.com/{c}");
+            assert!(entry.validate().is_err(), "url {c:?}");
+        }
+    }
+}

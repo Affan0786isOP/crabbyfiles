@@ -1628,3 +1628,34 @@ mod proof87_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proof111_tests {
+    use super::*;
+
+    #[test]
+    fn proof111_issuer_account_canonical_extra_format_set_pin() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            let bad = format!("Ba{c}nk");
+            assert!(
+                TotpAccount::new(&bad, "alice", vec![7u8; 20], TotpAlgorithm::Sha1, 6, 30).is_err(),
+                "issuer {c:?}"
+            );
+            assert!(
+                TotpAccount::new("Bank", &bad, vec![7u8; 20], TotpAlgorithm::Sha1, 6, 30).is_err(),
+                "account {c:?}"
+            );
+        }
+    }
+}
