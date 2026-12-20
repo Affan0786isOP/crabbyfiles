@@ -186,30 +186,40 @@ impl Prefs {
         // rewrite earlier prefs. Invalid values are ignored, never
         // coerced (junk problems_only must not flip the flag off, a
         // bogus category must not widen to "all").
+        // Oversized input defaults whole: a truncated prefix must
+        // not parse as if it were the complete prefs file.
+        if text.len() > 64 * 1024 {
+            return Prefs::default();
+        }
         let mut p = Prefs::default();
         let mut seen: Vec<&str> = Vec::new();
         for line in text.lines() {
-            let line = line.trim();
+            // Exact writer shape only: no surrounding whitespace,
+            // BOM or spaces around '=' are silently repaired.
+            let line = line.strip_suffix('\r').unwrap_or(line);
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            let (k, v) = (k.trim(), v.trim());
             if seen.contains(&k) {
                 continue;
             }
             seen.push(k);
             match (k, v) {
                 ("theme", v @ ("light" | "dark" | "glass")) => p.theme = v.into(),
-                ("locale", v) => {
+                ("locale", v @ ("en" | "fr" | "de" | "es")) => {
                     if let Some(l) = Locale::parse(v) {
                         p.locale = l;
                     }
                 }
                 ("category", "all") => p.category = None,
-                ("category", v) => {
+                ("category", v)
+                    if Category::all()
+                        .iter()
+                        .any(|c| c.short_label().to_ascii_lowercase() == v) =>
+                {
                     if let Some(c) = Category::parse(v) {
                         p.category = Some(c);
                     }
@@ -249,7 +259,7 @@ impl Prefs {
             .and_then(|f| {
                 use std::io::Read;
                 let mut buf = Vec::new();
-                f.take(64 * 1024).read_to_end(&mut buf).ok()?;
+                f.take(64 * 1024 + 1).read_to_end(&mut buf).ok()?;
                 String::from_utf8(buf).ok()
             })
             .map(|t| Prefs::parse(&t))
@@ -529,5 +539,29 @@ mod tests {
         let p = Prefs::parse("problems_only=yes\ncategory=bogus\n");
         assert!(!p.problems_only);
         assert_eq!(p.category, None);
+    }
+}
+
+#[cfg(test)]
+mod proof72_tests {
+    use super::*;
+    #[test]
+    fn proof72_prefs_exact_writer_shape() {
+        for bad in [
+            " theme=dark\n",
+            "theme =dark\n",
+            "theme= dark\n",
+            "theme=dark \n",
+            "\u{feff}theme=dark\n",
+            "theme=dark\u{200b}\n",
+            "locale=fr-FR\n",
+            "locale=FR\n",
+        ] {
+            assert_eq!(Prefs::parse(bad), Prefs::default(), "{bad:?}");
+        }
+        // Oversized input defaults whole: no partial-prefix parse.
+        let big = format!("theme=dark\n{}", "#".repeat(70_000));
+        assert_eq!(Prefs::parse(&big), Prefs::default());
+        assert_eq!(Prefs::parse("theme=dark\nlocale=fr\n").theme, "dark");
     }
 }
