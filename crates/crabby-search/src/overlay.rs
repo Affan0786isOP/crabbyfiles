@@ -68,6 +68,9 @@ impl HotkeyChord {
     /// Parse "ctrl+shift+space", "Super+K", "alt+f2" etc.
     /// Modifier aliases: control, super/win/meta/cmd, option.
     pub fn parse(text: &str) -> Result<HotkeyChord, String> {
+        if text.chars().count() > 64 {
+            return Err("hotkey chord is too long".into());
+        }
         let mut chord = HotkeyChord {
             ctrl: false,
             alt: false,
@@ -75,24 +78,30 @@ impl HotkeyChord {
             meta: false,
             key: String::new(),
         };
-        let parts: Vec<&str> = text
-            .split('+')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .collect();
-        if parts.is_empty() {
-            return Err("empty hotkey chord".into());
+        let parts: Vec<&str> = text.split('+').map(str::trim).collect();
+        if parts.iter().any(|p| p.is_empty()) {
+            return Err("empty part in hotkey chord".into());
         }
         for (i, part) in parts.iter().enumerate() {
             let lower = part.to_ascii_lowercase();
             let is_last = i + 1 == parts.len();
+            let dup = match lower.as_str() {
+                "ctrl" | "control" => chord.ctrl,
+                "alt" | "option" => chord.alt,
+                "shift" => chord.shift,
+                "meta" | "super" | "win" | "cmd" | "command" => chord.meta,
+                _ => false,
+            };
+            if dup {
+                return Err("duplicate modifier in hotkey chord".into());
+            }
             match lower.as_str() {
                 "ctrl" | "control" => chord.ctrl = true,
                 "alt" | "option" => chord.alt = true,
                 "shift" => chord.shift = true,
                 "meta" | "super" | "win" | "cmd" | "command" => chord.meta = true,
                 _ if is_last => chord.key = normalize_key(part),
-                _ => return Err(format!("unknown modifier {part:?} in hotkey chord")),
+                _ => return Err("unknown modifier in hotkey chord".into()),
             }
         }
         if chord.key.is_empty() {
@@ -103,13 +112,21 @@ impl HotkeyChord {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        // A bare printable key would swallow typing everywhere.
-        let bare_printable = self.key.chars().count() == 1;
-        if bare_printable && !self.ctrl && !self.alt && !self.meta {
-            return Err(format!(
-                "hotkey {:?} needs Ctrl, Alt or Super so it does not swallow typing",
-                self.key
-            ));
+        if self.key.is_empty()
+            || self.key.chars().count() > 32
+            || self
+                .key
+                .chars()
+                .any(|c| c.is_control() || crate::model::is_format_char(c))
+            || normalize_key(&self.key) != self.key
+        {
+            return Err("hotkey key is empty, over-long, or not normalized".into());
+        }
+        // Any bare or Shift-only key would swallow typing or
+        // navigation everywhere (Tab/Space/Enter/F-keys too,
+        // not just printable characters).
+        if !self.ctrl && !self.alt && !self.meta {
+            return Err("hotkey needs Ctrl, Alt or Super so it does not swallow typing".into());
         }
         if self.key == "Escape" {
             return Err("Escape cannot be a global hotkey".into());
@@ -178,7 +195,7 @@ fn normalize_key(part: &str) -> String {
                 .parse::<u32>()
                 .is_ok_and(|n| (1..=12).contains(&n)) =>
         {
-            lower.to_ascii_uppercase()
+            format!("F{}", lower[1..].parse::<u32>().unwrap_or(0))
         }
         _ if part.chars().count() == 1 => part.to_ascii_uppercase(),
         _ => {
@@ -271,9 +288,11 @@ impl OverlayState {
         // i64 arithmetic: result_count/selected are public fields
         // and a hostile or buggy host could set values past i32,
         // where the old cast wrapped and selection jumped.
-        let next =
-            (self.selected.min(self.result_count - 1) as i64).saturating_add(i64::from(delta));
-        self.selected = next.clamp(0, self.result_count as i64 - 1) as usize;
+        // Cap the count before the i64 cast: usize::MAX as i64
+        // is -1, and clamp(0, -1) panics.
+        let count = self.result_count.min(i64::MAX as usize);
+        let next = (self.selected.min(count - 1) as i64).saturating_add(i64::from(delta));
+        self.selected = next.clamp(0, count as i64 - 1) as usize;
         Some(self.selected)
     }
     /// Escape first clears a query, then closes (Spotlight /
@@ -625,5 +644,61 @@ mod proof65_tests {
         let back = RecentQueries::deserialize(text);
         assert_eq!(back.list(), &["good%query".to_string()]);
         assert_eq!(sanitize_query_text("a\u{2061}b\u{fff9}c\u{3164}d"), "abcd");
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_hotkey_bare_named_keys_and_strict_chords() {
+        // Bare/shift-only named keys swallow typing/navigation.
+        for bad in [
+            "tab",
+            "space",
+            "enter",
+            "delete",
+            "f1",
+            "shift+tab",
+            "shift+space",
+            "ctrl++space",
+            "ctrl+ctrl+space",
+            "+ctrl+space",
+            "ctrl+space+",
+            "ctrl+\u{7}",
+            "ctrl+escape",
+        ] {
+            assert!(HotkeyChord::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(HotkeyChord::parse(&format!("ctrl+{}", "a".repeat(500))).is_err());
+        // F-key spelling canonicalizes so conflicts compare equal.
+        assert_eq!(HotkeyChord::parse("ctrl+f01").unwrap().key, "F1");
+        assert_eq!(
+            HotkeyChord::parse("ctrl+f01").unwrap(),
+            HotkeyChord::parse("ctrl+f1").unwrap()
+        );
+        // Directly-constructed chords validate the same way.
+        let esc = HotkeyChord {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            meta: false,
+            key: "escape".into(),
+        };
+        assert!(esc.validate().is_err());
+        let empty = HotkeyChord {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            meta: false,
+            key: String::new(),
+        };
+        assert!(empty.validate().is_err());
+        // Selection at the usize ceiling must not panic in clamp.
+        let mut o = OverlayState::new();
+        o.result_count = usize::MAX;
+        o.selected = usize::MAX - 1;
+        assert!(o.move_selection(1).is_some());
+        assert!(o.selected < usize::MAX);
     }
 }

@@ -328,7 +328,10 @@ pub struct FileEntry {
 impl FileEntry {
     pub fn new(path: &str, size_bytes: u64, modified_unix: i64) -> Self {
         let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
-        let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+        let ext = match name.rsplit_once('.') {
+            Some((stem, e)) if !stem.is_empty() => e,
+            _ => "",
+        };
         Self {
             kind: FileKind::from_extension(ext),
             hidden: name.starts_with('.'),
@@ -342,10 +345,12 @@ impl FileEntry {
         }
     }
     pub fn extension(&self) -> String {
-        self.name
-            .rsplit_once('.')
-            .map(|(_, e)| e.to_ascii_lowercase())
-            .unwrap_or_default()
+        // A leading dot marks a dotfile, not an extension:
+        // `.pdf` has no extension, `a.pdf` does.
+        match self.name.rsplit_once('.') {
+            Some((stem, e)) if !stem.is_empty() => e.to_ascii_lowercase(),
+            _ => String::new(),
+        }
     }
 }
 
@@ -431,17 +436,21 @@ fn criterion_key(c: &Criterion) -> String {
         Criterion::Tag(v) => format!("tag:{}", text(v)),
         Criterion::ContentContains(v) => format!("content-contains:{}", text(v)),
         Criterion::ExtensionIn(v) => {
+            // Bounded: an oversized list is already invalid;
+            // sorting a million hostile strings to say so is
+            // the DoS validation exists to prevent.
             let mut exts: Vec<String> = v
                 .iter()
+                .take(MAX_EXTENSIONS)
                 .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
                 .collect();
             exts.sort();
-            format!("extension-in:{}", exts.join(","))
+            format!("extension-in:{}:{}", v.len(), exts.join(","))
         }
         Criterion::KindIn(v) => {
-            let mut kinds: Vec<&str> = v.iter().map(|k| k.id()).collect();
+            let mut kinds: Vec<&str> = v.iter().take(MAX_KINDS).map(|k| k.id()).collect();
             kinds.sort_unstable();
-            format!("kind-in:{}", kinds.join(","))
+            format!("kind-in:{}:{}", v.len(), kinds.join(","))
         }
         Criterion::SizeAtLeast(n) => format!("size-at-least:{n}"),
         Criterion::SizeAtMost(n) => format!("size-at-most:{n}"),
@@ -585,7 +594,16 @@ pub fn validate_smart_folder(folder: &SmartFolder) -> Vec<String> {
 // ------------------------------------------------------------------ evaluation
 
 fn entry_is_valid(e: &FileEntry) -> bool {
-    !e.path.trim().is_empty()
+    // Name must be the path's basename: a mismatched pair is
+    // forged evidence (matches/output under a false name).
+    let basename = e
+        .path
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    basename == e.name
+        && !e.path.trim().is_empty()
         && e.path.chars().count() <= MAX_PATH_CHARS
         && !e
             .path
@@ -620,18 +638,31 @@ fn within_days(ts: i64, days: u32, now: i64) -> bool {
 }
 
 fn path_under(path: &str, prefix: &str) -> bool {
-    let norm = |s: &str| s.replace('\\', "/");
-    let (path, prefix) = (norm(path), norm(prefix));
-    let prefix = prefix.trim_end_matches('/');
-    if prefix.is_empty() {
-        return false;
+    // Lexically resolve `.`/`..` components before comparing:
+    // `/home/u/../etc` is not under `/home/u`, however it is
+    // spelled. (Symlinks are the host's concern; this is a
+    // pure planner over caller-supplied paths.)
+    fn normalize(s: &str) -> Vec<String> {
+        let mut parts: Vec<String> = Vec::new();
+        for part in s.replace('\\', "/").split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                _ => parts.push(part.to_ascii_lowercase()),
+            }
+        }
+        parts
     }
-    let path_l = path.to_ascii_lowercase();
-    let prefix_l = prefix.to_ascii_lowercase();
-    path_l == prefix_l
-        || path_l
-            .strip_prefix(&prefix_l)
-            .is_some_and(|rest| rest.starts_with('/'))
+    let (path_parts, prefix_parts) = (normalize(path), normalize(prefix));
+    // An empty prefix is the filesystem root: everything
+    // absolute is under it. A relative prefix with no
+    // components ("." / "") matches nothing.
+    if prefix_parts.is_empty() {
+        return prefix.trim().starts_with(['/', '\\']);
+    }
+    path_parts.len() >= prefix_parts.len() && path_parts[..prefix_parts.len()] == prefix_parts[..]
 }
 
 /// Criterion with its needle normalized once. Evaluation used
@@ -1398,4 +1429,41 @@ mod proof65_tests {
         assert!(!valid_extension("..pdf"));
         assert!(!valid_extension(" pdf"));
     }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_dotfile_extension_path_traversal_and_name_mismatch() {
+        // A dotfile's leading dot is not an extension separator.
+        let dot = FileEntry::new("/d/.pdf", 10, NOW);
+        assert_eq!(dot.extension(), "");
+        assert_eq!(dot.kind, FileKind::Other);
+        assert!(dot.hidden);
+        let folder = SmartFolder::new("PDFs", vec![Criterion::ExtensionIn(vec!["pdf".into()])]);
+        let r = evaluate_smart_folder(&folder, &[dot], NOW);
+        assert_eq!(r.matched_total, 0);
+        // PathUnder resolves `..` lexically and "/" is a real root.
+        let under = SmartFolder::new("Home", vec![Criterion::PathUnder("/home/u".into())]);
+        let entries = vec![
+            FileEntry::new("/home/u/docs/a.txt", 1, NOW),
+            FileEntry::new("/home/u/../etc/passwd", 1, NOW),
+            FileEntry::new("/home/u/docs/../../etc/shadow", 1, NOW),
+        ];
+        let r = evaluate_smart_folder(&under, &entries, NOW);
+        assert_eq!(r.matched_total, 1, "{:?}", r.matches);
+        let root = SmartFolder::new("Root", vec![Criterion::PathUnder("/".into())]);
+        let r = evaluate_smart_folder(&root, &[FileEntry::new("/a/b.txt", 1, NOW)], NOW);
+        assert_eq!(r.matched_total, 1);
+        // Name must be the path basename: a mismatched entry is
+        // invalid evidence, not a match under a false name.
+        let mut forged = FileEntry::new("/etc/passwd", 1, NOW);
+        forged.name = "innocent.pdf".into();
+        forged.kind = FileKind::Pdf;
+        let r = evaluate_smart_folder(&folder, &[forged], NOW);
+        assert_eq!(r.invalid_entries, 1);
+        assert_eq!(r.matched_total, 0);
+    }
+    const NOW: i64 = 1_700_000_000;
 }
