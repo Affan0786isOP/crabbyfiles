@@ -425,8 +425,8 @@ impl VerifyHistory {
                 if history.schedule.is_some() {
                     return Err("verify-schedule file duplicates the schedule".into());
                 }
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() != 5 {
+                let parts: Vec<&str> = rest.split(' ').collect();
+                if parts.len() != 5 || parts.iter().any(|p| p.is_empty()) {
                     return Err(format!("schedule record {line:?} is malformed"));
                 }
                 let schedule = VerifySchedule {
@@ -439,8 +439,8 @@ impl VerifyHistory {
                 schedule.validate()?;
                 history.schedule = Some(schedule);
             } else if let Some(rest) = line.strip_prefix("record: ") {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() != 6 {
+                let parts: Vec<&str> = rest.split(' ').collect();
+                if parts.len() != 6 || parts.iter().any(|p| p.is_empty()) {
                     return Err(format!("integrity record {line:?} is malformed"));
                 }
                 let record = IntegrityRecord {
@@ -470,9 +470,13 @@ fn parse_flag(text: &str, line: &str) -> Result<bool, String> {
     }
 }
 
-fn parse_num<T: std::str::FromStr>(text: &str, line: &str) -> Result<T, String> {
-    text.parse()
-        .map_err(|_| format!("record {line:?} has a bad number {text:?}"))
+fn parse_num<T>(text: &str, line: &str) -> Result<T, String>
+where
+    T: TryFrom<u64>,
+{
+    crate::parse_canonical_u64(text)
+        .and_then(|v| T::try_from(v).ok())
+        .ok_or_else(|| format!("record {line:?} has a bad number {text:?}"))
 }
 
 pub fn verify_schedule_path(job_dir: &Path) -> PathBuf {
@@ -494,7 +498,8 @@ pub fn load_verify_history(job_dir: &Path) -> Result<Option<VerifyHistory>, Stri
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_VERIFY_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -648,6 +653,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn proof79_verify_history_canonical_numbers() {
+        let mut h = VerifyHistory::default();
+        h.set_schedule(VerifySchedule::default()).unwrap();
+        h.record(record(42, true)).unwrap();
+        let text = h.encode();
+        assert!(VerifyHistory::decode(&text).is_ok());
+        for bad in [text.replace("42", "042"), text.replace("42", "+42")] {
+            assert!(VerifyHistory::decode(&bad).is_err(), "{bad:?}");
+        }
+    }
     #[test]
     fn schedule_parse_assess_and_record_bounds() {
         let s = VerifySchedule::parse("every:14d:manifest@03:30+90m").unwrap();

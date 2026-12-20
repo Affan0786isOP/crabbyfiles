@@ -224,12 +224,10 @@ impl RecoveryKitPlan {
             &unesc(parts[2])?,
             &unesc(parts[3])?,
             EscrowChoice::parse(parts[4])?,
-            parts[5]
-                .parse()
-                .map_err(|_| format!("recovery-kit record {line:?} has a bad count"))?,
-            parts[6]
-                .parse()
-                .map_err(|_| format!("recovery-kit record {line:?} has a bad time"))?,
+            crate::parse_canonical(parts[5])
+                .ok_or_else(|| format!("recovery-kit record {line:?} has a bad count"))?,
+            crate::parse_canonical(parts[6])
+                .ok_or_else(|| format!("recovery-kit record {line:?} has a bad time"))?,
         )
     }
 }
@@ -288,7 +286,8 @@ pub fn load_kit(job_dir: &Path) -> Result<Option<RecoveryKitPlan>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_KIT_BYTES as u64 + 1)
         .read_to_end(&mut buf)

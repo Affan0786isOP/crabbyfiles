@@ -314,9 +314,8 @@ impl JobTemplates {
                 destination: unesc(parts[2])?,
                 schedule: unesc(parts[3])?,
                 retention: unesc(parts[4])?,
-                exclusions: parts[5]
-                    .parse()
-                    .map_err(|_| format!("job template record {line:?} has a bad count"))?,
+                exclusions: crate::parse_canonical(parts[5])
+                    .ok_or_else(|| format!("job template record {line:?} has a bad count"))?,
             })?;
         }
         Ok(book)
@@ -379,7 +378,8 @@ pub fn load_job_templates(dir: &Path) -> Result<Option<JobTemplates>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_JOB_TEMPLATES_BYTES as u64 + 1)
         .read_to_end(&mut buf)

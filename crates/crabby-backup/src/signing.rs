@@ -370,7 +370,7 @@ pub fn load_signature_text(snapshot_dir: &Path) -> Result<Option<String>> {
         return invalid("manifest.sig is not a regular file");
     }
     let mut bytes = Vec::new();
-    fs::File::open(&path)?
+    crate::open_regular_no_follow(&path)?
         .take(MAX_SIGNATURE_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_SIGNATURE_BYTES {

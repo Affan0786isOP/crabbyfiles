@@ -43,15 +43,28 @@ fn valid_text(t: &str, w: &str, m: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(t: &str, w: &str) -> Result<u64, String> {
-    t.trim()
-        .parse()
-        .map_err(|_| format!("{w} wants a number, got {t:?}"))
+    crate::parse_canonical_u64(t.trim()).ok_or_else(|| format!("{w} wants a number, got {t:?}"))
 }
 #[allow(dead_code)]
 fn inum(t: &str, w: &str) -> Result<i64, String> {
-    t.trim()
-        .parse()
-        .map_err(|_| format!("{w} wants a whole number, got {t:?}"))
+    let t = t.trim();
+    let digits = t.strip_prefix('-').unwrap_or(t);
+    if digits == "0" && t.starts_with('-') {
+        return Err(format!("{w} wants a whole number, got {t:?}"));
+    }
+    crate::parse_canonical_u64(digits)
+        .and_then(|v| {
+            if t.starts_with('-') {
+                i64::try_from(v).ok().map(|v| -v).or(if v == 1 << 63 {
+                    Some(i64::MIN)
+                } else {
+                    None
+                })
+            } else {
+                i64::try_from(v).ok()
+            }
+        })
+        .ok_or_else(|| format!("{w} wants a whole number, got {t:?}"))
 }
 fn esc(t: &str) -> String {
     t.replace('%', "%25")
@@ -398,7 +411,7 @@ pub fn load(dir: &Path) -> Result<Option<CatalogSearchBook>, String> {
             p.display()
         ));
     }
-    let f = fs::File::open(&p).map_err(|e| e.to_string())?;
+    let f = crate::open_regular_no_follow(&p).map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
     f.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut buf)

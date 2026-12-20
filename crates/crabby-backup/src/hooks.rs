@@ -479,9 +479,8 @@ impl HooksBook {
                 id: unesc(parts[0])?,
                 phase: HookPhase::parse(parts[1])?,
                 program: unesc(parts[2])?,
-                timeout_secs: parts[3]
-                    .parse()
-                    .map_err(|_| "hooks timeout is malformed".to_string())?,
+                timeout_secs: crate::parse_canonical(parts[3])
+                    .ok_or_else(|| "hooks timeout is malformed".to_string())?,
                 on_failure: HookFailure::parse(parts[4])?,
                 enabled: match parts[5] {
                     "yes" => true,
@@ -548,7 +547,8 @@ pub fn load_hooks(dir: &Path) -> Result<Option<HooksBook>, String> {
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_HOOKS_BYTES as u64 + 1)
         .read_to_end(&mut buf)

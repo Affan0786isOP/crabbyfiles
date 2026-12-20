@@ -470,18 +470,14 @@ impl EncryptionAuditBook {
                 book.record(AuditEntry {
                     job: unesc(parts[0])?,
                     algorithm: Algorithm::parse(parts[1])?,
-                    key_bits: parts[2]
-                        .parse()
-                        .map_err(|_| "encryption audit key bits is malformed".to_string())?,
-                    key_age_days: parts[3]
-                        .parse()
-                        .map_err(|_| "encryption audit key age is malformed".to_string())?,
-                    coverage_pct: parts[4]
-                        .parse()
-                        .map_err(|_| "encryption audit coverage is malformed".to_string())?,
-                    last_verified_day: parts[5]
-                        .parse()
-                        .map_err(|_| "encryption audit verified day is malformed".to_string())?,
+                    key_bits: crate::parse_canonical(parts[2])
+                        .ok_or_else(|| "encryption audit key bits is malformed".to_string())?,
+                    key_age_days: crate::parse_canonical(parts[3])
+                        .ok_or_else(|| "encryption audit key age is malformed".to_string())?,
+                    coverage_pct: crate::parse_canonical(parts[4])
+                        .ok_or_else(|| "encryption audit coverage is malformed".to_string())?,
+                    last_verified_day: crate::parse_canonical(parts[5])
+                        .ok_or_else(|| "encryption audit verified day is malformed".to_string())?,
                     enabled: match parts[6] {
                         "yes" => true,
                         "no" => false,
@@ -559,7 +555,8 @@ pub fn load_encryption_audit(dir: &Path) -> Result<Option<EncryptionAuditBook>, 
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_ENCRYPTION_AUDIT_BYTES as u64 + 1)
         .read_to_end(&mut buf)

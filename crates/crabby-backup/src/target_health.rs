@@ -447,9 +447,9 @@ impl TargetHealthBook {
                 if s == "-" {
                     Ok(None)
                 } else {
-                    s.parse()
+                    crate::parse_canonical_u64(s)
                         .map(Some)
-                        .map_err(|_| format!("target health record {line:?} has a bad number"))
+                        .ok_or_else(|| format!("target health record {line:?} has a bad number"))
                 }
             };
             let id = unesc(parts[0])?;
@@ -466,9 +466,9 @@ impl TargetHealthBook {
                 last_success_unix: opt(parts[6])?,
                 last_check_unix: opt(parts[7])?,
                 reachability: Reachability::parse(parts[8])?,
-                stale_after_secs: parts[9]
-                    .parse()
-                    .map_err(|_| format!("target health record {line:?} has a bad stale window"))?,
+                stale_after_secs: crate::parse_canonical(parts[9]).ok_or_else(|| {
+                    format!("target health record {line:?} has a bad stale window")
+                })?,
             })?;
         }
         Ok(book)
@@ -567,7 +567,8 @@ pub fn load_target_health(dir: &Path) -> Result<Option<TargetHealthBook>, String
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_TARGET_HEALTH_BYTES as u64 + 1)
         .read_to_end(&mut buf)

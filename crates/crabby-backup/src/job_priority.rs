@@ -39,9 +39,8 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    text.trim()
-        .parse()
-        .map_err(|_| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text.trim())
+        .ok_or_else(|| format!("{what} wants a number, got {text:?}"))
 }
 pub const JOB_PRIORITY_FILE: &str = "job-priority.txt";
 
@@ -361,15 +360,12 @@ impl JobPriorityBook {
             book.record(PriorityJob {
                 job: unesc(p[0])?,
                 priority: p[1].into(),
-                weight: p[2]
-                    .parse()
-                    .map_err(|_| "job weight is malformed".to_string())?,
-                queued_day: p[3]
-                    .parse()
-                    .map_err(|_| "job queued day is malformed".to_string())?,
-                est_minutes: p[4]
-                    .parse()
-                    .map_err(|_| "job estimate is malformed".to_string())?,
+                weight: crate::parse_canonical(p[2])
+                    .ok_or_else(|| "job weight is malformed".to_string())?,
+                queued_day: crate::parse_canonical(p[3])
+                    .ok_or_else(|| "job queued day is malformed".to_string())?,
+                est_minutes: crate::parse_canonical(p[4])
+                    .ok_or_else(|| "job estimate is malformed".to_string())?,
                 state: p[5].into(),
             })?;
         }
@@ -431,7 +427,8 @@ pub fn load_job_priority(dir: &Path) -> Result<Option<JobPriorityBook>, String> 
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut buf)

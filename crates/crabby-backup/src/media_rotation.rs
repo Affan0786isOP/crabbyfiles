@@ -452,12 +452,10 @@ impl MediaRotationBook {
                 }
                 book = Some(MediaRotationBook {
                     pool: unesc(parts[0])?,
-                    cadence_days: parts[1]
-                        .parse()
-                        .map_err(|_| "media rotation cadence is malformed".to_string())?,
-                    offsite_within_days: parts[2]
-                        .parse()
-                        .map_err(|_| "media rotation offsite window is malformed".to_string())?,
+                    cadence_days: crate::parse_canonical(parts[1])
+                        .ok_or_else(|| "media rotation cadence is malformed".to_string())?,
+                    offsite_within_days: crate::parse_canonical(parts[2])
+                        .ok_or_else(|| "media rotation offsite window is malformed".to_string())?,
                     items: Vec::new(),
                 });
             } else if let Some(rest) = line.strip_prefix("media: ") {
@@ -469,9 +467,8 @@ impl MediaRotationBook {
                     return Err(format!("media rotation record {line:?} is malformed"));
                 }
                 let num = |i: usize| -> Result<u64, String> {
-                    parts[i]
-                        .parse()
-                        .map_err(|_| "media rotation number is malformed".to_string())
+                    crate::parse_canonical_u64(parts[i])
+                        .ok_or_else(|| "media rotation number is malformed".to_string())
                 };
                 book.record(MediaItem {
                     id: unesc(parts[0])?,
@@ -550,7 +547,8 @@ pub fn load_media_rotation(dir: &Path) -> Result<Option<MediaRotationBook>, Stri
             path.display()
         ));
     }
-    let file = fs::File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let file = crate::open_regular_no_follow(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_MEDIA_ROTATION_BYTES as u64 + 1)
         .read_to_end(&mut buf)
