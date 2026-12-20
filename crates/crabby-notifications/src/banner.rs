@@ -171,6 +171,12 @@ impl BannerQueue {
         // the same strings that get stored.
         let app_id = sanitize_text(&n.app_id, 128, false);
         let title = sanitize_text(&n.title, MAX_TITLE_CHARS, false);
+        // A banner with no id/app/title is not a banner: it
+        // would coalesce with every other empty banner and
+        // dismiss-by-id could never address it honestly.
+        if n.id == 0 || app_id.is_empty() || title.is_empty() {
+            return BannerOutcome::Dropped;
+        }
         let policy = self.policy;
         for banner in self.visible.iter_mut() {
             if banner.app_id == app_id && banner.title == title {
@@ -188,15 +194,25 @@ impl BannerQueue {
                 return BannerOutcome::Coalesced;
             }
         }
-        for queued in self.queue.iter_mut() {
-            if queued.banner.app_id == app_id && queued.banner.title == title {
-                queued.banner.count = queued.banner.count.saturating_add(1);
-                queued.banner.notification_id = n.id;
-                if n.urgency > queued.banner.urgency {
-                    queued.banner.urgency = n.urgency;
-                }
-                return BannerOutcome::Coalesced;
+        if let Some(pos) = self
+            .queue
+            .iter()
+            .position(|q| q.banner.app_id == app_id && q.banner.title == title)
+        {
+            let queued = &mut self.queue[pos];
+            queued.banner.count = queued.banner.count.saturating_add(1);
+            queued.banner.notification_id = n.id;
+            if n.urgency > queued.banner.urgency {
+                queued.banner.urgency = n.urgency;
             }
+            // Escalation to critical exempts the banner from
+            // the rate-limit cooldown it queued under
+            // (critical is never rate-limited at offer).
+            if queued.banner.urgency == Urgency::Critical && queued.ready_at > now {
+                queued.ready_at = now;
+            }
+            self.sort_queue();
+            return BannerOutcome::Coalesced;
         }
         let banner = Banner {
             notification_id: n.id,
@@ -522,5 +538,49 @@ mod tests {
         // After the window, the held banner promotes.
         q.tick(100 + 61);
         assert!(q.visible().iter().any(|b| b.notification_id == 4));
+    }
+
+    #[test]
+    fn proof25_banner_critical_coalesce_clears_cooldown_and_empty_dropped() {
+        let mut q = BannerQueue::new(BannerPolicy {
+            max_visible: 1,
+            rate_limit: 1,
+            rate_window_secs: 60,
+            ..BannerPolicy::default()
+        });
+        assert_eq!(
+            q.offer(&notif(1, "spam", "One", Urgency::Normal), 100),
+            BannerOutcome::Shown
+        );
+        assert_eq!(
+            q.offer(&notif(2, "spam", "Two", Urgency::Normal), 100),
+            BannerOutcome::RateLimited
+        );
+        // Same banner escalates to critical: critical is exempt
+        // from the rate-limit cooldown it was queued under.
+        assert_eq!(
+            q.offer(&notif(3, "spam", "Two", Urgency::Critical), 101),
+            BannerOutcome::Coalesced
+        );
+        assert!(q.dismiss(1, 101));
+        assert_eq!(q.visible().len(), 1);
+        assert_eq!(q.visible()[0].notification_id, 3);
+        assert_eq!(q.visible()[0].urgency, Urgency::Critical);
+
+        let mut q = BannerQueue::default();
+        assert_eq!(
+            q.offer(&notif(0, "mail", "Hi", Urgency::Normal), 100),
+            BannerOutcome::Dropped
+        );
+        assert_eq!(
+            q.offer(&notif(1, "", "Hi", Urgency::Normal), 100),
+            BannerOutcome::Dropped
+        );
+        assert_eq!(
+            q.offer(&notif(2, "mail", "  ", Urgency::Normal), 100),
+            BannerOutcome::Dropped
+        );
+        assert!(q.visible().is_empty());
+        assert_eq!(q.queued_count(), 0);
     }
 }
