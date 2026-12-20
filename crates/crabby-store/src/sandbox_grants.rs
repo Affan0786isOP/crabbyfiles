@@ -483,9 +483,8 @@ impl SandboxGrantsBook {
                     permission: Permission::parse(parts[1])?,
                     scope: GrantScope::parse(parts[2])?,
                     state: GrantState::parse(parts[3])?,
-                    expires_day: parts[4]
-                        .parse()
-                        .map_err(|_| "sandbox grants expiry day is malformed".to_string())?,
+                    expires_day: crate::parse_canonical_u64(parts[4])
+                        .ok_or_else(|| "sandbox grants expiry day is malformed".to_string())?,
                 })?;
             } else {
                 return Err(format!(

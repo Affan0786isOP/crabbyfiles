@@ -102,6 +102,15 @@ fn parse_window(text: &str) -> Result<(u64, u64), String> {
         let (h, m) = t
             .split_once(':')
             .ok_or_else(|| format!("update window {text:?} wants HH:MM-HH:MM; refusing"))?;
+        // HH:MM is exactly two digits each: "1:5" or "+01:05"
+        // would persist verbatim as a second spelling.
+        let two_digits = |v: &str| v.len() == 2 && v.bytes().all(|b| b.is_ascii_digit());
+        if !two_digits(h) {
+            return Err(format!("update window {text:?} has a bad hour; refusing"));
+        }
+        if !two_digits(m) {
+            return Err(format!("update window {text:?} has a bad minute; refusing"));
+        }
         let h: u64 = h
             .parse()
             .map_err(|_| format!("update window {text:?} has a bad hour; refusing"))?;

@@ -295,9 +295,8 @@ impl StorageUsage {
                     .ok_or_else(|| format!("storage usage record {line:?} is malformed"))?;
                 sizes.push((
                     UsageCategory::parse(token)?,
-                    bytes
-                        .parse()
-                        .map_err(|_| format!("storage usage record {line:?} has bad bytes"))?,
+                    crate::parse_canonical_u64(bytes)
+                        .ok_or_else(|| format!("storage usage record {line:?} has bad bytes"))?,
                 ));
             }
             // Re-validate through record(): hand-edited
@@ -305,9 +304,8 @@ impl StorageUsage {
             usage.record(
                 &unesc(parts[0])?,
                 sizes,
-                parts[2]
-                    .parse()
-                    .map_err(|_| format!("storage usage record {line:?} has a bad time"))?,
+                crate::parse_canonical_u64(parts[2])
+                    .ok_or_else(|| format!("storage usage record {line:?} has a bad time"))?,
             )?;
         }
         Ok(usage)

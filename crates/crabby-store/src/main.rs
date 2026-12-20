@@ -12909,6 +12909,14 @@ fn read_seed_file(path: &str) -> Result<[u8; 32], String> {
         .map_err(|_| "seed file must contain exactly 64 hex chars".to_string())
 }
 
+/// CLI version fields are canonical only: `Version::parse`
+/// leniently trims and strips a leading `v`, which would record
+/// a second spelling of the version (proof107, as --installed
+/// already required).
+fn canonical_version(text: &str) -> Option<Version> {
+    Version::parse(text).filter(|v| v.raw == text)
+}
+
 /// `--pending app:from:to:bytes:security:released[:attempts[:last-attempt]]`
 /// for `--plan-updates`. Versions are semver (no colons), so a
 /// plain split is unambiguous; every field is validated.
@@ -12928,8 +12936,8 @@ fn parse_pending_spec(spec: &str) -> Result<PendingUpdate, String> {
     let bad = |what: &str| format!("bad {what} in --pending {spec:?}");
     Ok(PendingUpdate {
         app_id: parts[0].to_string(),
-        from_version: Version::parse(parts[1]).ok_or_else(|| bad("from version"))?,
-        to_version: Version::parse(parts[2]).ok_or_else(|| bad("to version"))?,
+        from_version: canonical_version(parts[1]).ok_or_else(|| bad("from version"))?,
+        to_version: canonical_version(parts[2]).ok_or_else(|| bad("to version"))?,
         download_bytes: parse_canonical_u64(parts[3]).ok_or_else(|| bad("byte count"))?,
         security: match parts[4] {
             "1" | "true" | "security" => true,
@@ -13021,7 +13029,7 @@ fn parse_relation_specs(args: &[String]) -> Result<Vec<AppRelations>, String> {
                     Some((d, m)) => (
                         d,
                         Some(
-                            Version::parse(m)
+                            canonical_version(m)
                                 .ok_or_else(|| format!("bad min version in --depends {spec:?}"))?,
                         ),
                     ),
@@ -13173,9 +13181,11 @@ fn parse_present_spec(spec: &str) -> Result<PresentArtifact, String> {
         || parts[0]
             .chars()
             .any(|c| c.is_control() || is_format_char(c))
-        || Version::parse(parts[1]).is_none()
+        || canonical_version(parts[1]).is_none()
         || parts[3].len() != 64
-        || !parts[3].chars().all(|c| c.is_ascii_hexdigit())
+        || !parts[3]
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
     {
         return Err(format!(
             "bad --present {spec:?} (want app:version:bytes:sha256hex)"
@@ -13186,7 +13196,7 @@ fn parse_present_spec(spec: &str) -> Result<PresentArtifact, String> {
         version: parts[1].to_string(),
         size_bytes: parse_canonical_u64(parts[2])
             .ok_or_else(|| format!("bad byte count in --present {spec:?}"))?,
-        sha256_hex: parts[3].to_ascii_lowercase(),
+        sha256_hex: parts[3].to_string(),
     })
 }
 
@@ -15127,9 +15137,9 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .as_ref()
                 .map(|b| hex_encode(&foundation::crypto::sha256(b)));
             let installed_version = match arg_value(args, "--from-version") {
-                Some(raw) => {
-                    Some(Version::parse(raw).ok_or_else(|| format!("bad --from-version {raw:?}"))?)
-                }
+                Some(raw) => Some(
+                    canonical_version(raw).ok_or_else(|| format!("bad --from-version {raw:?}"))?,
+                ),
                 None => None,
             };
             let plan = plan_download(&entry, installed_version.as_ref(), base_sha.as_deref());
@@ -15212,7 +15222,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let app_id =
                 arg_value(args, "--install-staged").ok_or("--install-staged needs an app id")?;
             let version = arg_value(args, "--version")
-                .and_then(Version::parse)
+                .and_then(canonical_version)
                 .ok_or("--version <v> is required")?;
             let stage_dir = arg_value(args, "--stage-dir").ok_or("--stage-dir is required")?;
             let install_dir =
@@ -18634,5 +18644,27 @@ mod gui_wiring_tests {
         assert_eq!(app.query, "files");
         app.set_batch_field("batch-apps", "com.example.app\u{200b}".into());
         assert_eq!(app.batch_apps, "com.example.app");
+    }
+
+    #[test]
+    fn proof107_cli_version_and_hash_spellings_are_canonical() {
+        // The inline CLI spec parsers canonicalised byte/epoch
+        // counts (proof102) but still accepted Version::parse's
+        // lenient spellings ("v1.0.0", padded) and silently
+        // lowercased an uppercase --present sha256: second
+        // spellings of one recorded version/hash, refused by
+        // --installed and the library marker parser.
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert!(parse_pending_spec("crabby-files:v0.1.3:0.2.0:1000:1:1700000000").is_err());
+        assert!(parse_pending_spec("crabby-files:0.1.3: v0.2.0:1000:1:1700000000").is_err());
+        assert!(parse_pending_spec("crabby-files:0.1.3:0.2.0:1000:1:1700000000").is_ok());
+        assert!(parse_relation_specs(&args(&["--depends", "app:lib@v1.0.0"])).is_err());
+        assert!(parse_relation_specs(&args(&["--depends", "app:lib@1.0.0"])).is_ok());
+        let hash = "a".repeat(64);
+        assert!(parse_present_spec(&format!("com.example.app:v2.0.0:1234:{hash}")).is_err());
+        assert!(
+            parse_present_spec(&format!("com.example.app:2.0.0:1234:{}", "A".repeat(64))).is_err()
+        );
+        assert!(parse_present_spec(&format!("com.example.app:2.0.0:1234:{hash}")).is_ok());
     }
 }

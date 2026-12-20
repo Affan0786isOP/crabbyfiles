@@ -418,9 +418,8 @@ impl DevResponsesBook {
             book.record(DevResponse {
                 review_id: unesc(p[0])?,
                 app_id: unesc(p[1])?,
-                rating: p[2]
-                    .parse()
-                    .map_err(|_| "review rating is malformed".to_string())?,
+                rating: crate::parse_canonical_u64(p[2])
+                    .ok_or_else(|| "review rating is malformed".to_string())?,
                 state: p[3].into(),
                 template: p[4].into(),
                 text: if p[5] == "-" {

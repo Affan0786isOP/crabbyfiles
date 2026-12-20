@@ -473,15 +473,12 @@ impl SearchFacetsBook {
             book.record(FacetEntry {
                 app_id: unesc(p[0])?,
                 category: unesc(p[1])?,
-                rating_x10: p[2]
-                    .parse()
-                    .map_err(|_| "facet rating is malformed".to_string())?,
-                price_cents: p[3]
-                    .parse()
-                    .map_err(|_| "facet price is malformed".to_string())?,
-                size_mb: p[4]
-                    .parse()
-                    .map_err(|_| "facet size is malformed".to_string())?,
+                rating_x10: crate::parse_canonical_u64(p[2])
+                    .ok_or_else(|| "facet rating is malformed".to_string())?,
+                price_cents: crate::parse_canonical_u64(p[3])
+                    .ok_or_else(|| "facet price is malformed".to_string())?,
+                size_mb: crate::parse_canonical_u64(p[4])
+                    .ok_or_else(|| "facet size is malformed".to_string())?,
                 age_rating: p[5].into(),
                 platforms: p[6].split(',').map(str::to_string).collect(),
             })?;
