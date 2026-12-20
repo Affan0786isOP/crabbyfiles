@@ -375,6 +375,7 @@ mod tests {
             read: false,
             snoozed_until_unix: None,
             source: Source::Local,
+            transient: false,
         }
     }
 
