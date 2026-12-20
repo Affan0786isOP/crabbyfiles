@@ -501,7 +501,7 @@ impl Font {
                             (r.u16(end_codes + seg * 2), r.u16(start_codes + seg * 2))
                         {
                             if start <= end && end != 0xFFFF {
-                                ranges.push((start as u32, end as u32));
+                                push_coverage(&mut ranges, start as u32, end as u32);
                             }
                         }
                     }
@@ -519,7 +519,7 @@ impl Font {
                         let rec = sub + 16 + i * 12;
                         if let (Ok(start), Ok(end)) = (r.u32(rec), r.u32(rec + 4)) {
                             if start <= end && end <= 0x10FFFF {
-                                ranges.push((start, end));
+                                push_coverage(&mut ranges, start, end);
                             }
                         }
                     }
@@ -572,10 +572,18 @@ impl Font {
             };
             let (score, text) = match (platform, encoding) {
                 (3, 10) | (3, 1) | (0, _) => {
+                    // Odd byte count or a lone surrogate is a
+                    // malformed record, not a lossy FFFD identity.
+                    if bytes.len() % 2 != 0 {
+                        continue;
+                    }
                     let units: Vec<u16> = bytes
                         .chunks_exact(2)
                         .map(|c| u16::from_be_bytes([c[0], c[1]]))
                         .collect();
+                    let Ok(text) = String::from_utf16(&units) else {
+                        continue;
+                    };
                     let score = if platform == 3 && language == 0x0409 {
                         30
                     } else if platform == 3 {
@@ -583,11 +591,21 @@ impl Font {
                     } else {
                         10
                     };
-                    (score, String::from_utf16_lossy(&units))
+                    (score, text)
                 }
                 (1, 0) => (5, bytes.iter().map(|&b| mac_roman_char(b)).collect()),
                 _ => continue,
             };
+            // Interior control/format characters are display
+            // forgery in a family/full/PostScript name.
+            if text
+                .trim_matches('\0')
+                .trim()
+                .chars()
+                .any(|c| c.is_control() || is_format_char(c))
+            {
+                continue;
+            }
             if best.as_ref().map_or(true, |(s, _)| score > *s) {
                 best = Some((score, text));
             }
@@ -1034,6 +1052,22 @@ fn choose_cmap(r: &Reader, cmap: usize, cmap_len: usize) -> Result<(usize, u16)>
         .ok_or(FontError::Malformed("no format 4 or 12 cmap subtable"))
 }
 
+/// Push a coverage range, splitting out the surrogate block
+/// (U+D800..=U+DFFF are not characters a font can cover).
+fn push_coverage(ranges: &mut Vec<(u32, u32)>, start: u32, end: u32) {
+    if start < 0xD800 {
+        ranges.push((start, end.min(0xD7FF)));
+    }
+    if end > 0xDFFF {
+        ranges.push((start.max(0xE000), end));
+    }
+}
+
+fn is_format_char(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
 fn cmap_format4(r: &Reader, sub: usize, cp: u32) -> Option<GlyphId> {
     if cp > 0xFFFF {
         return None;
@@ -1386,5 +1420,88 @@ pub(crate) mod ttc_tests {
         }
         assert_eq!(base.advance(u16::MAX), 0.0);
         assert_eq!(base.measure("hello", f32::NAN), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod proof40_tests {
+    use super::*;
+    fn synthetic(name_units: &[u16], group: (u32, u32)) -> Vec<u8> {
+        let mut head = vec![0u8; 54];
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        let mut hhea = vec![0u8; 36];
+        hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+        let mut maxp = vec![0u8; 6];
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+        let hmtx = vec![0u8; 4];
+        let glyf: Vec<u8> = Vec::new();
+        let loca = vec![0u8; 6];
+        // cmap: one (3,10) record -> format 12, one group.
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&10u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&12u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&28u32.to_be_bytes());
+        cmap.extend_from_slice(&0u32.to_be_bytes());
+        cmap.extend_from_slice(&1u32.to_be_bytes());
+        cmap.extend_from_slice(&group.0.to_be_bytes());
+        cmap.extend_from_slice(&group.1.to_be_bytes());
+        cmap.extend_from_slice(&1u32.to_be_bytes());
+        // name: one Windows record id 1.
+        let storage = 18u16;
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes());
+        name.extend_from_slice(&1u16.to_be_bytes());
+        name.extend_from_slice(&storage.to_be_bytes());
+        for v in [3u16, 1, 0x0409, 1] {
+            name.extend_from_slice(&v.to_be_bytes());
+        }
+        name.extend_from_slice(&((name_units.len() * 2) as u16).to_be_bytes());
+        name.extend_from_slice(&0u16.to_be_bytes());
+        for u in name_units {
+            name.extend_from_slice(&u.to_be_bytes());
+        }
+        let tables: [(&[u8; 4], Vec<u8>); 8] = [
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"maxp", maxp),
+            (b"hmtx", hmtx),
+            (b"glyf", glyf),
+            (b"loca", loca),
+            (b"cmap", cmap),
+            (b"name", name),
+        ];
+        let dir_len = 12 + 16 * tables.len();
+        let mut out = vec![0u8; dir_len];
+        out[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        out[4..6].copy_from_slice(&(tables.len() as u16).to_be_bytes());
+        for (i, (tag, bytes)) in tables.iter().enumerate() {
+            let rec = 12 + 16 * i;
+            out[rec..rec + 4].copy_from_slice(*tag);
+            let off = out.len() as u32;
+            out[rec + 8..rec + 12].copy_from_slice(&off.to_be_bytes());
+            out[rec + 12..rec + 16].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+            out.extend_from_slice(bytes);
+        }
+        out
+    }
+    #[test]
+    fn proof40_name_forgery_and_surrogate_coverage_refused() {
+        // Interior bidi-override in family name: record refused.
+        let units: Vec<u16> = "Ev\u{202e}il".encode_utf16().collect();
+        let font = Font::load(synthetic(&units, (0x41, 0x5A))).unwrap();
+        assert_eq!(font.family_name(), None);
+        // Lone surrogate: strict decode, no FFFD identity.
+        let font = Font::load(synthetic(&[0x41, 0xD800, 0x42], (0x41, 0x5A))).unwrap();
+        assert_eq!(font.family_name(), None);
+        // Coverage must not claim surrogate code points.
+        let units: Vec<u16> = "Ok".encode_utf16().collect();
+        let font = Font::load(synthetic(&units, (0xD000, 0xE100))).unwrap();
+        assert_eq!(font.family_name().as_deref(), Some("Ok"));
+        assert_eq!(font.coverage(), vec![(0xD000, 0xD7FF), (0xE000, 0xE100)]);
     }
 }

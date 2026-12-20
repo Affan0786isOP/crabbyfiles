@@ -569,8 +569,20 @@ fn snippet(orig: &[char], start: usize, len: usize) -> String {
     }
     for ch in &orig[from..to] {
         // Snippets land in UI/log text: control chars from
-        // extracted text (ESC, NUL, ...) read as spaces.
-        s.push(if ch.is_control() { ' ' } else { *ch });
+        // extracted text (ESC, NUL, ...) read as spaces, and
+        // bidi/format spoofing chars (overrides, isolates,
+        // zero-width, tag chars) must not reorder the
+        // displayed snippet versus the searched text --
+        // same set CMap extraction sanitizes.
+        let spoofing = matches!(ch,
+            '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}'
+            | '\u{feff}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}');
+        s.push(if ch.is_control() || spoofing {
+            ' '
+        } else {
+            *ch
+        });
     }
     if to < orig.len() {
         s.push_str("...");
@@ -968,5 +980,23 @@ mod proof21_tests {
             }
         )
         .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof34_tests {
+    use super::*;
+    #[test]
+    fn proof34_snippet_strips_bidi_spoofing() {
+        let pages = vec!["invoice \u{202e}fdp.exe \u{2066}x\u{2069} \u{200b}y".to_string()];
+        let hits = find_all(&pages, "invoice", SearchOptions::default());
+        assert_eq!(hits.len(), 1);
+        for c in ['\u{202e}', '\u{2066}', '\u{2069}', '\u{200b}'] {
+            assert!(
+                !hits[0].snippet.contains(c),
+                "snippet {:?}",
+                hits[0].snippet
+            );
+        }
     }
 }

@@ -252,6 +252,20 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// Strict flag parse: only `0`/`1` count. Garbage keeps the
 /// current (safe default) value instead of silently turning a
 /// lock protection off.
+/// Canonical unsigned decimal as `serialize` emits: digits
+/// only, no sign, no leading zeros except `0` itself.
+/// `+1`/`01`/`-5` keep the safe default instead of being
+/// reinterpreted (or clamped) into a different policy.
+fn parse_canonical_u32(raw: &str) -> Option<u32> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse().ok()
+}
+
 fn parse_flag(raw: &str) -> Option<bool> {
     match raw {
         "1" => Some(true),
@@ -361,7 +375,7 @@ impl LockPrefs {
                 "idle" if parts.len() == 2 => {
                     if parts[1] == "never" {
                         prefs.policy.idle_minutes = None;
-                    } else if let Ok(m) = parts[1].parse::<u32>() {
+                    } else if let Some(m) = parse_canonical_u32(parts[1]) {
                         prefs.policy.idle_minutes = Some(m.clamp(1, 480));
                     }
                     // Unparseable: keep the default timeout.
@@ -377,8 +391,8 @@ impl LockPrefs {
                     }
                 }
                 "grace" if parts.len() == 2 => {
-                    if let Ok(g) = parts[1].parse::<i64>() {
-                        prefs.policy.grace_secs = g.clamp(0, 300);
+                    if let Some(g) = parse_canonical_u32(parts[1]) {
+                        prefs.policy.grace_secs = i64::from(g.min(300));
                     }
                 }
                 "privacy" if parts.len() == 2 => {
@@ -1036,5 +1050,18 @@ mod proof2_tests {
             ..AutoLockPolicy::default()
         };
         assert_eq!(tracker.decide(&never, 481 * 60), IdleDecision::LockNow);
+    }
+}
+
+#[cfg(test)]
+mod proof37_tests {
+    use super::*;
+    #[test]
+    fn proof37_noncanonical_numerics_keep_defaults() {
+        for bad in ["+1", "01", "-5", " 5"] {
+            let prefs =
+                LockPrefs::deserialize(&format!("crabby-lock\t1\nidle\t{bad}\ngrace\t{bad}\n"));
+            assert_eq!(prefs, LockPrefs::default(), "{bad:?}");
+        }
     }
 }

@@ -214,10 +214,22 @@ pub fn parse_prefs(text: &str) -> Prefs {
 }
 
 pub fn prefs_path() -> Option<std::path::PathBuf> {
-    if let Ok(p) = std::env::var("CRABBY_SERVICES_PREFS") {
-        return Some(p.into());
+    prefs_path_from(
+        std::env::var("CRABBY_SERVICES_PREFS").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+/// Absolute paths only (proof36): a relative
+/// `CRABBY_SERVICES_PREFS` resolved against cwd, so a
+/// planted prefs file in the launch directory was read —
+/// and save_prefs would write there. Empty is not a path.
+fn prefs_path_from(env: Option<&str>, home: Option<&str>) -> Option<std::path::PathBuf> {
+    if let Some(p) = env.filter(|p| !p.is_empty()) {
+        let p = std::path::PathBuf::from(p);
+        return p.is_absolute().then_some(p);
     }
-    let home = std::path::PathBuf::from(std::env::var("HOME").ok()?);
+    let home = std::path::PathBuf::from(home?);
     if !home.is_absolute() {
         return None;
     }
@@ -438,6 +450,14 @@ mod tests {
         assert_eq!(parse_prefs(&serialize_prefs(&p)), p);
         let g = parse_prefs("theme=neon\nfilter=bogus\nlocale=xx\njunk\n");
         assert_eq!(g, Prefs::default());
+    }
+
+    #[test]
+    fn proof36_prefs_path_absolute_only() {
+        assert_eq!(prefs_path_from(Some("prefs.txt"), Some("/home/u")), None);
+        assert_eq!(prefs_path_from(Some(""), Some("relative")), None);
+        assert!(prefs_path_from(Some("/x/prefs.txt"), None).is_some());
+        assert!(prefs_path_from(None, Some("/home/u")).is_some());
     }
 
     #[test]

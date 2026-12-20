@@ -378,7 +378,13 @@ impl FstabEntry {
         self.options.iter().any(|o| o == "nofail")
     }
     pub fn read_only(&self) -> bool {
-        self.options.iter().any(|o| o == "ro")
+        // Last ro/rw wins, matching mount option application order.
+        self.options
+            .iter()
+            .filter(|o| matches!(o.as_str(), "ro" | "rw"))
+            .last()
+            .map(String::as_str)
+            == Some("ro")
     }
 }
 pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
@@ -390,24 +396,38 @@ pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
                 return None;
             }
             let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() < 3 {
+            if !(3..=6).contains(&f.len()) {
+                return None;
+            }
+            // Present dump/pass must be canonical small numbers;
+            // junk must not silently become 0 (fsck order matters).
+            let dump = match f.get(4) {
+                None => 0,
+                Some(s) => crate::canonical_u64(s).filter(|v| *v <= 1)? as u32,
+            };
+            let pass = match f.get(5) {
+                None => 0,
+                Some(s) => crate::canonical_u64(s).filter(|v| *v <= 2)? as u32,
+            };
+            let mount_point = unescape_octal(f[1]);
+            if f[2] != "swap" && !mount_point.starts_with('/') {
+                return None;
+            }
+            if f.get(3)
+                .is_some_and(|s| s.split(',').any(|o| o.is_empty() || o.len() > 256))
+            {
                 return None;
             }
             Some(FstabEntry {
                 spec: unescape_octal(f[0]),
-                mount_point: unescape_octal(f[1]),
+                mount_point,
                 fs_type: f[2].into(),
                 options: f
                     .get(3)
-                    .map(|s| {
-                        s.split(',')
-                            .take(64)
-                            .map(|o| o.chars().take(256).collect())
-                            .collect()
-                    })
+                    .map(|s| s.split(',').take(64).map(str::to_string).collect())
                     .unwrap_or_default(),
-                dump: f.get(4).and_then(|s| s.parse().ok()).unwrap_or(0),
-                pass: f.get(5).and_then(|s| s.parse().ok()).unwrap_or(0),
+                dump,
+                pass,
             })
         })
         .collect()
@@ -425,7 +445,9 @@ fn unescape_octal(s: &str) -> String {
             let v = b[i + 1..i + 4]
                 .iter()
                 .fold(0u32, |a, c| a * 8 + (c - b'0') as u32);
-            if v <= 0xff {
+            // Only fstab escapes (space/tab/newline/backslash)
+            // decode; \057 etc. stay literal, never mint a slash.
+            if matches!(v, 0o040 | 0o011 | 0o012 | 0o134) {
                 out.push(v as u8);
             } else {
                 out.extend_from_slice(&b[i..i + 4]);
@@ -483,23 +505,28 @@ impl DiskPrefs {
     }
     pub fn parse(text: &str) -> Self {
         let mut p = Self::default();
+        let mut seen: Vec<&str> = Vec::new();
         for line in text.lines().take(64) {
             if let Some((k, v)) = line.split_once('=') {
-                match k.trim() {
+                let k = k.trim();
+                // First wins: appended rows cannot flip a pref.
+                if seen.contains(&k) {
+                    continue;
+                }
+                seen.push(k);
+                match k {
                     "theme" if ["light", "dark", "glass"].contains(&v.trim()) => {
                         p.theme = v.trim().into()
                     }
                     "locale" if ["en", "fr", "de", "es"].contains(&v.trim()) => {
                         p.locale = v.trim().into()
                     }
-                    "selected_disk"
-                        if !v.trim().is_empty()
-                            && v.trim().len() <= 128
-                            && !v.trim().chars().any(|c| c.is_control()) =>
-                    {
+                    "selected_disk" if crate::clean_device_name(v.trim()) => {
                         p.selected_disk = Some(v.trim().into())
                     }
-                    "show_pseudo" => p.show_pseudo = v.trim() == "true",
+                    "show_pseudo" if matches!(v.trim(), "true" | "false") => {
+                        p.show_pseudo = v.trim() == "true"
+                    }
                     _ => {}
                 }
             }
@@ -770,5 +797,37 @@ mod chunk3_probe_tests {
         }
         assert!(probe_partition_table(dir.to_str().unwrap()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof39_tests {
+    use super::*;
+    #[test]
+    fn proof39_fstab_and_prefs_strict() {
+        assert!(parse_fstab("UUID=x / ext4 rw,ro 0 1\n")
+            .first()
+            .is_some_and(|e| e.read_only()));
+        assert!(parse_fstab("UUID=x / ext4 ro,rw 0 1\n")
+            .first()
+            .is_some_and(|e| !e.read_only()));
+        assert!(parse_fstab("UUID=x / ext4 defaults junk 1\n").is_empty());
+        assert!(parse_fstab("UUID=x / ext4 defaults 0 1 extra\n").is_empty());
+        assert!(parse_fstab(r"UUID=x /mnt/\057etc ext4 defaults 0 1")
+            .first()
+            .is_some_and(|e| e.mount_point == r"/mnt/\057etc"));
+        assert!(parse_fstab("UUID=x relative ext4 defaults 0 1\n").is_empty());
+        // First wins: appended rows cannot flip prefs.
+        let p = DiskPrefs::parse("theme=dark\ntheme=light\nshow_pseudo=true\nshow_pseudo=false\nselected_disk=sda\nselected_disk=sdb\n");
+        assert_eq!(p.theme, "dark");
+        assert!(p.show_pseudo);
+        assert_eq!(p.selected_disk.as_deref(), Some("sda"));
+        assert_eq!(DiskPrefs::parse("show_pseudo=yes\n").show_pseudo, false);
+        assert!(DiskPrefs::parse("selected_disk=../evil\n")
+            .selected_disk
+            .is_none());
+        assert!(DiskPrefs::parse("selected_disk=a\u{200b}b\n")
+            .selected_disk
+            .is_none());
     }
 }

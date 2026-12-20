@@ -270,6 +270,10 @@ fn sort_devices(devices: &mut [Device]) {
 pub fn parse_hex_u32(s: &str) -> Option<u32> {
     let s = s.trim();
     let s = s.strip_prefix("0x").unwrap_or(s);
+    // from_str_radix accepts a leading '+'; hex ids never carry a sign.
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     u32::from_str_radix(s, 16).ok()
 }
 
@@ -1802,7 +1806,8 @@ pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
                 && !matches!(
                     c,
                     '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
-                        | '\u{feff}'
+                        | '\u{feff}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{00ad}'
+                        | '\u{180e}' | '\u{061c}'
                 )
         })
         .take(max_chars)
@@ -2806,6 +2811,17 @@ mod chunk3_defect_tests {
                 .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{2066}')),
             "{:?}",
             d.name
+        );
+    }
+    #[test]
+    fn proof38_hex_and_sanitize_format_chars() {
+        assert_eq!(super::parse_hex_u32("+8086"), None);
+        assert_eq!(super::parse_hex_u32("0x+86"), None);
+        assert_eq!(super::parse_hex_u32(""), None);
+        assert_eq!(super::parse_hex_u32("0x"), None);
+        assert_eq!(
+            super::sanitize_untrusted("a\u{200b}b\u{2060}c\u{00ad}d\u{061c}e", 99),
+            "abcde"
         );
     }
 }

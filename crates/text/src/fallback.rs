@@ -555,11 +555,11 @@ pub fn fontconfig_dirs_from_conf(
             let base = xdg_data_home
                 .map(PathBuf::from)
                 .or_else(|| home.map(|h| PathBuf::from(h).join(".local/share")));
-            base.map(|b| b.join(raw))
+            base.and_then(|b| safe_join(b, raw))
         } else if let Some(stripped) = raw.strip_prefix("~/") {
-            home.map(|h| PathBuf::from(h).join(stripped))
+            home.and_then(|h| safe_join(PathBuf::from(h), stripped))
         } else if let Some(stripped) = raw.strip_prefix("$HOME/") {
-            home.map(|h| PathBuf::from(h).join(stripped))
+            home.and_then(|h| safe_join(PathBuf::from(h), stripped))
         } else if raw.starts_with('/') {
             Some(PathBuf::from(raw))
         } else {
@@ -572,6 +572,27 @@ pub fn fontconfig_dirs_from_conf(
         }
     }
     out
+}
+
+fn is_format_char(c: char) -> bool {
+    matches!(c, '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// Join a config-supplied relative path under `base`, refusing
+/// absolute paths and `..` escapes (a crafted fonts.conf must not
+/// redirect the font search outside the home/xdg tree).
+fn safe_join(base: PathBuf, rel: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    if rel.is_empty()
+        || rel.chars().any(|c| c.is_control() || is_format_char(c))
+        || Path::new(rel)
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    Some(base.join(rel))
 }
 
 fn xml_unescape(s: &str) -> String {
@@ -593,11 +614,25 @@ fn xml_unescape(s: &str) -> String {
             "quot" => Some('"'),
             "apos" => Some('\''),
             "amp" => Some('&'),
-            _ => entity
-                .strip_prefix("#x")
-                .and_then(|h| u32::from_str_radix(h, 16).ok())
-                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
-                .and_then(char::from_u32),
+            _ => {
+                // Canonical digits only (`&#+47;` must not decode),
+                // and never a control/format character smuggled
+                // into a font directory path.
+                let value = if let Some(h) = entity.strip_prefix("#x") {
+                    (!h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| u32::from_str_radix(h, 16).ok())
+                        .flatten()
+                } else if let Some(d) = entity.strip_prefix('#') {
+                    (!d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| d.parse::<u32>().ok())
+                        .flatten()
+                } else {
+                    None
+                };
+                value
+                    .and_then(char::from_u32)
+                    .filter(|c| !c.is_control() && !is_format_char(*c))
+            }
         };
         match decoded {
             Some(c) => {
@@ -1192,5 +1227,23 @@ mod tests {
             dirs,
             vec![PathBuf::from("/a&b"), PathBuf::from("/cdata/fonts")]
         );
+    }
+}
+
+#[cfg(test)]
+mod proof40_tests {
+    use super::*;
+    #[test]
+    fn proof40_entity_and_dir_traversal_refused() {
+        // Non-canonical / control entities stay literal, never decode.
+        assert_eq!(xml_unescape("/a&#+47;b"), "/a&#+47;b");
+        assert_eq!(xml_unescape("/a&#x+2f;b"), "/a&#x+2f;b");
+        assert_eq!(xml_unescape("/a&#0;b"), "/a&#0;b");
+        assert_eq!(xml_unescape("/a&#x202e;b"), "/a&#x202e;b");
+        assert_eq!(xml_unescape("/a&#47;b"), "/a/b");
+        // Home/xdg joins must not escape via .. or absolute raw.
+        let xml = "<dir prefix=\"xdg\">../../etc</dir><dir>~/../../etc</dir><dir prefix=\"xdg\">/etc</dir><dir prefix=\"xdg\">fonts</dir>";
+        let dirs = fontconfig_dirs_from_conf(xml, Some("/home/u"), Some("/home/u/.local/share"));
+        assert_eq!(dirs, vec![PathBuf::from("/home/u/.local/share/fonts")]);
     }
 }
