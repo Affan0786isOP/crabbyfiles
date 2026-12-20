@@ -650,11 +650,7 @@ impl App {
                 "Exported {} tracks to {}{}",
                 report.written,
                 out.display(),
-                if report.skipped_dangling > 0 {
-                    format!(" ({} dangling skipped)", report.skipped_dangling)
-                } else {
-                    String::new()
-                }
+                report.loss_summary()
             ),
             Err(e) => format!("Playlist export failed: {e}"),
         };
@@ -4170,7 +4166,12 @@ fn playlist_cli(args: &[String]) -> i32 {
                 f.write_all(exported.text.as_bytes())
             });
         match write_result {
-            Ok(()) => println!("exported {} tracks to {}", exported.written, out.display()),
+            Ok(()) => println!(
+                "exported {} tracks to {}{}",
+                exported.written,
+                out.display(),
+                exported.loss_summary()
+            ),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 eprintln!("crabby-media: {} already exists; not overwriting", out.display());
                 return 1;
