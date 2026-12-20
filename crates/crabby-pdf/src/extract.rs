@@ -670,6 +670,21 @@ fn extract_into(
     // form-local stack starts visible because a hidden `Do`
     // never enters the form.
     let mut marked: Vec<bool> = Vec::new();
+    // Overflow past the stack caps is counted, not dropped:
+    // a dropped hidden BDC would leak its text as visible,
+    // and a dropped q would let its Q pop a real saved
+    // state. Excess marked visibility is the AND of every
+    // excess sequence (conservative until all excess EMCs
+    // arrive; the truncation flag is already set).
+    let mut saved_excess = 0usize;
+    // Outermost excess q's state, restored when the excess
+    // Qs balance: intermediate excess states are lost
+    // (signalled), but the final Q lands back where the
+    // first dropped q started instead of popping a real
+    // saved state or leaving the CTM moved.
+    let mut saved_excess_state: Option<State> = None;
+    let mut marked_excess = 0usize;
+    let mut marked_excess_visible = true;
 
     for tok in Tokenizer::new(content) {
         match tok {
@@ -701,14 +716,25 @@ fn extract_into(
             Tok::Word(w) => {
                 match w.as_str() {
                     "q" => {
-                        if saved.len() < MAX_GSTATE_STACK {
+                        if saved.len() < MAX_GSTATE_STACK && saved_excess == 0 {
                             saved.push(state.clone());
                         } else {
+                            if saved_excess == 0 {
+                                saved_excess_state = Some(state.clone());
+                            }
+                            saved_excess += 1;
                             *truncated = true;
                         }
                     }
                     "Q" => {
-                        if let Some(prev) = saved.pop() {
+                        if saved_excess > 0 {
+                            saved_excess -= 1;
+                            if saved_excess == 0 {
+                                if let Some(prev) = saved_excess_state.take() {
+                                    state = prev;
+                                }
+                            }
+                        } else if let Some(prev) = saved.pop() {
                             state = prev;
                         }
                     }
@@ -722,7 +748,7 @@ fn extract_into(
                         }
                     }
                     "Do" => {
-                        if marked.last().copied().unwrap_or(true) {
+                        if marked.last().copied().unwrap_or(true) && marked_excess_visible {
                             if let Some(name) = names.last().cloned() {
                                 enter_form(
                                     &name,
@@ -740,7 +766,8 @@ fn extract_into(
                         }
                     }
                     "BDC" => {
-                        let parent = marked.last().copied().unwrap_or(true);
+                        let parent =
+                            marked.last().copied().unwrap_or(true) && marked_excess_visible;
                         let own = if names.first().map(String::as_str) == Some("OC") {
                             match (names.get(1), &last_dict) {
                                 (Some(name), _) => properties.get(name).copied().unwrap_or(true),
@@ -754,22 +781,34 @@ fn extract_into(
                         } else {
                             true
                         };
-                        if marked.len() < MAX_GSTATE_STACK {
+                        if marked.len() < MAX_GSTATE_STACK && marked_excess == 0 {
                             marked.push(parent && own);
                         } else {
+                            marked_excess += 1;
+                            marked_excess_visible &= parent && own;
                             *truncated = true;
                         }
                     }
                     "BMC" => {
-                        let parent = marked.last().copied().unwrap_or(true);
-                        if marked.len() < MAX_GSTATE_STACK {
+                        let parent =
+                            marked.last().copied().unwrap_or(true) && marked_excess_visible;
+                        if marked.len() < MAX_GSTATE_STACK && marked_excess == 0 {
                             marked.push(parent);
                         } else {
+                            marked_excess += 1;
+                            marked_excess_visible &= parent;
                             *truncated = true;
                         }
                     }
                     "EMC" => {
-                        marked.pop();
+                        if marked_excess > 0 {
+                            marked_excess -= 1;
+                            if marked_excess == 0 {
+                                marked_excess_visible = true;
+                            }
+                        } else {
+                            marked.pop();
+                        }
                     }
                     "BT" => {
                         state.x = 0.0;
@@ -819,7 +858,8 @@ fn extract_into(
                     }
                     "Tj" => {
                         if let Some(s) = last_str.take() {
-                            let visible = marked.last().copied().unwrap_or(true);
+                            let visible =
+                                marked.last().copied().unwrap_or(true) && marked_excess_visible;
                             let (text, capped) = decode(&s, &state.current_font);
                             if visible && capped {
                                 *truncated = true;
@@ -831,7 +871,8 @@ fn extract_into(
                         for item in array.drain(..) {
                             match item {
                                 Tok::Str(s) => {
-                                    let visible = marked.last().copied().unwrap_or(true);
+                                    let visible = marked.last().copied().unwrap_or(true)
+                                        && marked_excess_visible;
                                     let (text, capped) = decode(&s, &state.current_font);
                                     if visible && capped {
                                         *truncated = true;
@@ -856,7 +897,8 @@ fn extract_into(
                         state.x = state.line_x;
                         state.y = state.line_y;
                         if let Some(s) = last_str.take() {
-                            let visible = marked.last().copied().unwrap_or(true);
+                            let visible =
+                                marked.last().copied().unwrap_or(true) && marked_excess_visible;
                             let (text, capped) = decode(&s, &state.current_font);
                             if visible && capped {
                                 *truncated = true;
@@ -1331,5 +1373,55 @@ mod proof8_tests {
             extract_runs_with_forms_capped(b"/Fm1 Do", &HashMap::new(), &mut resolve);
         assert!(runs.is_empty());
         assert!(truncated, "dropped form must be signalled, not silent");
+    }
+}
+
+#[cfg(test)]
+mod proof13_tests {
+    use super::*;
+
+    #[test]
+    fn proof13_marked_stack_overflow_does_not_leak_hidden_text() {
+        // Fill the marked-content stack with visible sequences,
+        // then open a hidden one past the cap: its text must
+        // stay hidden (and the drop signalled), not leak as
+        // visible because the push was refused.
+        let mut properties = HashMap::new();
+        properties.insert("Off".to_string(), false);
+        let mut content = Vec::new();
+        for _ in 0..MAX_GSTATE_STACK {
+            content.extend_from_slice(b"/Span BMC ");
+        }
+        content.extend_from_slice(
+            b"/OC /Off BDC BT /F1 12 Tf (Secret) Tj ET EMC BT /F1 12 Tf (Shown) Tj ET",
+        );
+        let (runs, truncated) = extract_runs_with_optional_content_capped(
+            &content,
+            &HashMap::new(),
+            &properties,
+            &mut |_, _| None,
+            &mut |_| true,
+        );
+        let texts: Vec<&str> = runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["Shown"], "hidden text leaked past stack cap");
+        assert!(truncated);
+    }
+
+    #[test]
+    fn proof13_gstate_stack_overflow_q_does_not_pop_real_state() {
+        // q past the cap is dropped; its matching Q must be a
+        // no-op, not restore a state saved before the overflow
+        // (which would move following text).
+        let mut content = Vec::new();
+        for _ in 0..MAX_GSTATE_STACK {
+            content.extend_from_slice(b"q ");
+        }
+        content.extend_from_slice(
+            b"1 0 0 1 100 0 cm q 1 0 0 1 0 500 cm Q BT /F1 12 Tf 0 700 Td (Here) Tj ET",
+        );
+        let (runs, truncated) = extract_runs_capped(&content, &HashMap::new());
+        assert_eq!(runs.len(), 1);
+        assert_eq!((runs[0].x, runs[0].y), (100.0, 700.0), "{runs:?}");
+        assert!(truncated);
     }
 }
