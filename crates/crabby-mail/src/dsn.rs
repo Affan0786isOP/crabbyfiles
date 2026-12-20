@@ -322,7 +322,8 @@ fn check_input(raw: &str) -> DsnResult<()> {
         return Err(DsnError::TooLarge);
     }
     if raw.chars().any(|c| {
-        (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        (c as u32 & 0xffff) >= 0xfffe
+            || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
             || matches!(c,
                 '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
                 | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
@@ -331,7 +332,7 @@ fn check_input(raw: &str) -> DsnResult<()> {
                 | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
                 | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
                 | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-                | '\u{e0100}'..='\u{e01ef}')
+                | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
     }) {
         return Err(DsnError::ControlCharacter);
     }
@@ -877,6 +878,28 @@ mod tests {
                 "Final-Recipient: rfc822; a{c}@example.com\nAction: failed\nStatus: 5.1.1\n"
             );
             assert!(parse_delivery_status(&raw).is_err(), "U+{:04X}", c as u32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof109_tests {
+    use super::*;
+    #[test]
+    fn proof109_canonical_parity_extra_format_set() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(check_input(&format!("a{c}b")).is_err(), "{c:?}");
         }
     }
 }

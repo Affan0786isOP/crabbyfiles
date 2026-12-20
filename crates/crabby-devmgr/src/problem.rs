@@ -810,6 +810,7 @@ pub fn reported_problem_code(d: &Device) -> Option<u32> {
     // spelling, and format chars anywhere refuse the value.
     if raw.chars().any(|c| {
         c.is_control()
+            || (c as u32 & 0xffff) >= 0xfffe
             || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
         | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
         | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
@@ -817,7 +818,7 @@ pub fn reported_problem_code(d: &Device) -> Option<u32> {
         | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
         | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
         | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-        | '\u{e0100}'..='\u{e01ef}')
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
     }) {
         return None;
     }
@@ -1258,6 +1259,7 @@ impl DriverDate {
         if t.is_empty()
             || t.chars().any(|c| {
                 c.is_control()
+                    || (c as u32 & 0xffff) >= 0xfffe
                     || (c.is_whitespace() && !matches!(c, ' ' | '\t'))
                     || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
         | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
@@ -1266,7 +1268,7 @@ impl DriverDate {
         | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
         | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
         | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-        | '\u{e0100}'..='\u{e01ef}')
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
             })
         {
             return None;
@@ -2784,5 +2786,27 @@ mod proof103_tests {
             assert_eq!(DriverDate::parse(bad), None, "{bad:?}");
         }
         assert!(DriverDate::parse("2024-01-15").is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof109_tests {
+    use super::*;
+    #[test]
+    fn proof109_canonical_parity_extra_format_set() {
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert_eq!(DriverDate::parse(&format!("2026-01-01{c}")), None, "{c:?}");
+        }
     }
 }

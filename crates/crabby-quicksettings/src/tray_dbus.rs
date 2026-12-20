@@ -387,6 +387,7 @@ fn walk_menu(
         .chars()
         .filter(|c| {
             !c.is_control()
+                && (*c as u32 & 0xffff) < 0xfffe
                 && !matches!(
                     c,
                     '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
@@ -396,7 +397,7 @@ fn walk_menu(
                     | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
                     | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
                     | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-                    | '\u{e0100}'..='\u{e01ef}'
+                    | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
                 )
         })
         .collect();
@@ -2125,5 +2126,48 @@ mod proof2_tests {
             ),
         ];
         assert_eq!(parse_menu_layout(&layout)[0].label, "ABCDE");
+    }
+}
+
+#[cfg(test)]
+mod proof109_tests {
+    use super::*;
+    #[test]
+    fn proof109_canonical_parity_extra_format_set() {
+        fn variant(v: Value) -> Value {
+            Value::variant(v).unwrap()
+        }
+        let entry = |id: i32, label: &str, kids: Vec<Value>| {
+            Value::Struct(vec![
+                Value::Int32(id),
+                Value::dict(
+                    "s",
+                    "v",
+                    vec![(
+                        Value::String("label".into()),
+                        variant(Value::String(label.into())),
+                    )],
+                ),
+                Value::array("v", kids.into_iter().map(variant).collect()),
+            ])
+        };
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            let layout = vec![
+                Value::UInt32(1),
+                entry(0, "", vec![entry(1, &format!("a{c}b"), vec![])]),
+            ];
+            assert_eq!(parse_menu_layout(&layout)[0].label, "ab", "{c:?}");
+        }
     }
 }

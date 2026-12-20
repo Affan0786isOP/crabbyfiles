@@ -137,7 +137,8 @@ pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
 
 pub fn xml_unescape(s: &str) -> String {
     fn bad_char(c: char) -> bool {
-        c.is_control() && !matches!(c, '\t' | '\n' | '\r')
+        (c as u32 & 0xffff) >= 0xfffe
+            || c.is_control() && !matches!(c, '\t' | '\n' | '\r')
             || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
         | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
         | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
@@ -145,7 +146,7 @@ pub fn xml_unescape(s: &str) -> String {
         | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
         | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
         | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-        | '\u{e0100}'..='\u{e01ef}' | '\u{fffe}' | '\u{ffff}')
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}' | '\u{fffe}' | '\u{ffff}')
     }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -782,6 +783,19 @@ mod proof103_tests {
         ] {
             let out = xml_unescape(&format!("a{ent}b"));
             assert_eq!(out, "a\u{fffd}b", "{ent} -> {out:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof109_tests {
+    use super::*;
+    #[test]
+    fn proof109_canonical_parity_extra_format_set() {
+        for hex in [
+            "13430", "1343f", "fdd0", "fdef", "fff0", "fff8", "fffe", "ffff", "1fffe", "10ffff",
+        ] {
+            assert_eq!(xml_unescape(&format!("a&#x{hex};b")), "a\u{fffd}b", "{hex}");
         }
     }
 }
