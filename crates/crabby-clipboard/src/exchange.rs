@@ -314,14 +314,19 @@ pub fn import_into(
         ));
     }
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut candidates = match format {
-        ExportFormat::Json => parse_json_candidates(text)?,
+    // Parsers materialise at most the entry cap and
+    // count the rest: a 16 MiB file of separators or
+    // commas must not allocate millions of candidates
+    // before the cap is applied.
+    let (mut candidates, counted_truncated) = match format {
+        ExportFormat::Json => (parse_json_candidates(text)?, 0),
         ExportFormat::Csv => parse_csv_candidates(text),
         ExportFormat::Text => parse_text_candidates(text),
     };
     let mut report = ImportReport::default();
+    report.truncated = counted_truncated;
     if candidates.len() > MAX_IMPORT_ENTRIES {
-        report.truncated = candidates.len() - MAX_IMPORT_ENTRIES;
+        report.truncated += candidates.len() - MAX_IMPORT_ENTRIES;
         candidates.truncate(MAX_IMPORT_ENTRIES);
     }
     // Candidates arrive newest-first (export order); apply
@@ -380,12 +385,19 @@ pub fn import_into(
     Ok(report)
 }
 
-fn parse_text_candidates(text: &str) -> Vec<Candidate> {
+fn parse_text_candidates(text: &str) -> (Vec<Candidate>, usize) {
     let mut blocks: Vec<String> = vec![String::new()];
+    let mut truncated = 0usize;
     for line in text.lines() {
         if line.trim() == "---" {
-            blocks.push(String::new());
-        } else {
+            if blocks.len() < MAX_IMPORT_ENTRIES {
+                blocks.push(String::new());
+            } else {
+                // Past the cap: count the block, do not
+                // materialise it or its lines.
+                truncated += 1;
+            }
+        } else if truncated == 0 {
             let block = blocks.last_mut().expect("blocks never empty");
             if !block.is_empty() {
                 block.push('\n');
@@ -393,39 +405,84 @@ fn parse_text_candidates(text: &str) -> Vec<Candidate> {
             block.push_str(line);
         }
     }
-    blocks
-        .into_iter()
-        .map(|text| Candidate {
-            text,
-            pinned: false,
-            created_unix: None,
-            copy_count: 0,
-            source: Source::Manual,
-        })
-        .collect()
+    (
+        blocks
+            .into_iter()
+            .map(|text| Candidate {
+                text,
+                pinned: false,
+                created_unix: None,
+                copy_count: 0,
+                source: Source::Manual,
+            })
+            .collect(),
+        truncated,
+    )
 }
+
+/// Total CSV fields materialised across the whole file.
+/// Rows are capped by the entry limit, but one row of
+/// millions of commas previously allocated a `String`
+/// per field before any cap applied.
+const MAX_CSV_FIELDS: usize = 200_000;
+/// Fields stored per row; later columns are scanned and
+/// discarded (import columns sit at the front).
+const MAX_CSV_FIELDS_PER_ROW: usize = 1_024;
 
 /// RFC 4180 rows: quoted fields may contain commas, quotes
 /// (doubled) and newlines; both LF and CRLF end a row. A
 /// quote only opens a quoted field at the field start, as
 /// spreadsheets write it; elsewhere it is literal text.
-fn parse_csv_rows(text: &str) -> Vec<Vec<String>> {
+/// Returns the stored rows plus the count of rows past the
+/// entry cap (counted, not materialised).
+// The final `push_field!` increment of the field budget
+// is accounting only; earlier increments gate storage.
+#[allow(unused_assignments)]
+fn parse_csv_rows(text: &str) -> (Vec<Vec<String>>, usize) {
     let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut extra_rows = 0usize;
+    let mut stored_fields = 0usize;
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
     let mut chars = text.chars().peekable();
     let mut in_quotes = false;
     let mut field_started = false;
+    // Store a finished field if budgets allow; otherwise
+    // discard its contents (the scan continues so row
+    // boundaries and quoting stay exact).
+    macro_rules! push_field {
+        () => {
+            if row.len() < MAX_CSV_FIELDS_PER_ROW && stored_fields < MAX_CSV_FIELDS {
+                row.push(std::mem::take(&mut field));
+                stored_fields += 1;
+            } else {
+                field.clear();
+            }
+        };
+    }
+    macro_rules! push_row {
+        () => {
+            if rows.len() <= MAX_IMPORT_ENTRIES {
+                rows.push(std::mem::take(&mut row));
+            } else {
+                extra_rows += 1;
+                row.clear();
+            }
+        };
+    }
     while let Some(c) = chars.next() {
         if in_quotes {
             if c == '"' {
                 if chars.peek() == Some(&'"') {
                     chars.next();
-                    field.push('"');
+                    if row.len() < MAX_CSV_FIELDS_PER_ROW && stored_fields < MAX_CSV_FIELDS {
+                        field.push('"');
+                    }
                 } else {
                     in_quotes = false;
                 }
-            } else {
+            } else if row.len() < MAX_CSV_FIELDS_PER_ROW && stored_fields < MAX_CSV_FIELDS {
+                // Discarded fields are scanned, not stored.
                 field.push(c);
             }
             continue;
@@ -436,46 +493,47 @@ fn parse_csv_rows(text: &str) -> Vec<Vec<String>> {
                 field_started = true;
             }
             ',' => {
-                row.push(std::mem::take(&mut field));
+                push_field!();
                 field_started = false;
             }
             '\r' => {
                 if chars.peek() == Some(&'\n') {
                     chars.next();
                 }
-                row.push(std::mem::take(&mut field));
+                push_field!();
                 field_started = false;
-                rows.push(std::mem::take(&mut row));
+                push_row!();
             }
             '\n' => {
-                row.push(std::mem::take(&mut field));
+                push_field!();
                 field_started = false;
-                rows.push(std::mem::take(&mut row));
+                push_row!();
             }
             c => {
-                field.push(c);
+                // Once field budgets are exhausted the
+                // contents are discarded anyway; do not
+                // accumulate a giant field either. A
+                // single field is still bounded by the
+                // import byte cap when budgets allow it.
+                if stored_fields < MAX_CSV_FIELDS {
+                    field.push(c);
+                }
                 field_started = true;
             }
         }
-        // Bound total work on a hostile file: rows past the
-        // entry cap are counted as truncated by the caller,
-        // but do not materialise unboundedly many.
-        if rows.len() > MAX_IMPORT_ENTRIES + 1 {
-            break;
-        }
     }
     if field_started || !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        rows.push(row);
+        push_field!();
+        push_row!();
     }
-    rows
+    (rows, extra_rows)
 }
 
-fn parse_csv_candidates(text: &str) -> Vec<Candidate> {
-    let rows = parse_csv_rows(text);
+fn parse_csv_candidates(text: &str) -> (Vec<Candidate>, usize) {
+    let (rows, extra_rows) = parse_csv_rows(text);
     let mut rows = rows.into_iter();
     let Some(first) = rows.next() else {
-        return Vec::new();
+        return (Vec::new(), extra_rows);
     };
     let header: Vec<String> = first
         .iter()
@@ -494,7 +552,8 @@ fn parse_csv_candidates(text: &str) -> Vec<Candidate> {
     let created_col = column("created_unix");
     let copies_col = column("copy_count");
     let source_col = column("source");
-    rest.into_iter()
+    let candidates = rest
+        .into_iter()
         .map(|row| {
             let get = |col: Option<usize>| col.and_then(|c| row.get(c)).map(|s| s.as_str());
             Candidate {
@@ -515,7 +574,8 @@ fn parse_csv_candidates(text: &str) -> Vec<Candidate> {
                     .unwrap_or(Source::Manual),
             }
         })
-        .collect()
+        .collect();
+    (candidates, extra_rows)
 }
 
 // ---------- minimal bounded JSON value parser ----------
