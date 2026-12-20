@@ -750,11 +750,17 @@ fn qcow2_ranges_overlap(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
 /// an unnecessary COW). This proves the cluster map and its
 /// refcounts are self-consistent, not that every guest
 /// cluster's contents are intact.
-fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file_len: u64) -> bool {
+/// On success, whether any bitmap carries the in-use flag
+/// (inconsistent dirty bits the caller must warn about).
+fn validate_qcow2_structure(
+    file: &mut std::fs::File,
+    header: &Qcow2Header,
+    file_len: u64,
+) -> Option<bool> {
     use std::io::{Read, Seek, SeekFrom};
     let cluster = 1u64 << header.cluster_bits;
     if file_len < cluster {
-        return false;
+        return None;
     }
     let mut budget = MAX_QCOW2_AUDIT_ENTRY_VISITS;
     let read_at = |file: &mut std::fs::File, offset: u64, buf: &mut [u8]| -> bool {
@@ -833,14 +839,14 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     if header.l1_size > 0 {
         match range_in_file(header.l1_table_offset, header.l1_size as u64 * 8) {
             Some(r) => ranges.push(r),
-            None => return false,
+            None => return None,
         }
         l1_tables.push((header.l1_table_offset, header.l1_size, true));
     }
     let refcount_table_bytes = header.refcount_table_clusters as u64 * cluster;
     match range_in_file(header.refcount_table_offset, refcount_table_bytes) {
         Some(r) => ranges.push(r),
-        None => return false,
+        None => return None,
     }
     // Bitmap directory and LUKS encryption header clusters
     // are metadata: in-file, overlapping nothing else, and
@@ -849,13 +855,14 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     // contents are walked after the metadata-overlap check.
     // (offset, copied, bits naming guest bytes in this cluster)
     let mut bitmap_data: Vec<(u64, bool, u64)> = Vec::new();
+    let mut bitmap_in_use = false;
     if let Some(dir) = &header.bitmap_directory {
         match range_in_file(dir.offset, dir.size) {
             Some(r) => ranges.push(r),
-            None => return false,
+            None => return None,
         }
         if dir.size / 8 + 1 > budget {
-            return false;
+            return None;
         }
         budget -= dir.size / 8 + 1;
         let dir_end = dir.offset + dir.size;
@@ -866,7 +873,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             if cursor.checked_add(32).is_none_or(|e| e > dir_end)
                 || !read_at(file, cursor, &mut fixed)
             {
-                return false;
+                return None;
             }
             let table_size = be_u32(&fixed, 0).unwrap();
             let bitmap_type = be_u32(&fixed, 4).unwrap();
@@ -878,7 +885,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             let entry_len = 32 + extra_size + name_size;
             let padded = entry_len.div_ceil(8) * 8;
             if cursor.checked_add(padded).is_none_or(|e| e > dir_end) {
-                return false;
+                return None;
             }
             // Only dirty-tracking bitmaps (type 0, no extra data
             // defined) are understood; unknown types/flags are
@@ -895,7 +902,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                 || !granularity.is_power_of_two()
                 || !(512..=(1u64 << 32)).contains(&granularity)
             {
-                return false;
+                return None;
             }
             // The table must cover exactly the virtual disk:
             // each entry names a cluster of bits, each bit
@@ -903,14 +910,14 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             let coverage = granularity as u128 * cluster as u128 * 8;
             let required = (header.virtual_size_bytes as u128).div_ceil(coverage);
             if table_size as u128 != required {
-                return false;
+                return None;
             }
             let mut name = vec![0u8; name_size as usize];
             if !read_at(file, cursor + 32 + extra_size, &mut name)
                 || name.iter().any(|&c| c < 0x20 || c == 0x7f)
                 || std::str::from_utf8(&name).is_err()
             {
-                return false;
+                return None;
             }
             // Entry padding to 8 bytes is written zero.
             let pad_len = (padded - entry_len) as usize;
@@ -919,27 +926,28 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                 if !read_at(file, cursor + entry_len, &mut pad[..pad_len])
                     || pad[..pad_len].iter().any(|&c| c != 0)
                 {
-                    return false;
+                    return None;
                 }
             }
+            bitmap_in_use |= flags & 1 != 0;
             names.push(name);
             if table_size == 0 {
                 if table_offset != 0 {
-                    return false;
+                    return None;
                 }
             } else {
                 if table_offset < cluster
                     || table_offset % cluster != 0
                     || table_offset >= QCOW2_OFFSET_LIMIT
                 {
-                    return false;
+                    return None;
                 }
                 match range_in_file(table_offset, table_size as u64 * 8) {
                     Some(r) => ranges.push(r),
-                    None => return false,
+                    None => return None,
                 }
                 if table_size as u64 > budget {
-                    return false;
+                    return None;
                 }
                 budget -= table_size as u64;
                 let scanned = scan_entries(
@@ -987,7 +995,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                     },
                 );
                 if !scanned {
-                    return false;
+                    return None;
                 }
             }
             cursor += padded;
@@ -995,17 +1003,17 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
         // Directory size is the exact sum of padded entries,
         // and bitmap names are unique.
         if cursor != dir_end {
-            return false;
+            return None;
         }
         names.sort_unstable();
         if names.windows(2).any(|w| w[0] == w[1]) {
-            return false;
+            return None;
         }
     }
     if let Some(enc) = &header.encryption_header {
         match range_in_file(enc.offset, enc.length) {
             Some(r) => ranges.push(r),
-            None => return false,
+            None => return None,
         }
     }
     if header.internal_snapshots > 0
@@ -1015,7 +1023,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
         )
         .is_none()
     {
-        return false;
+        return None;
     }
 
     // Snapshot table: entries are sequential, 40-byte fixed
@@ -1027,7 +1035,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
         for _ in 0..header.internal_snapshots {
             let mut fixed = [0u8; 40];
             if !read_at(file, cursor, &mut fixed) {
-                return false;
+                return None;
             }
             let snap_l1_offset = be_u64(&fixed, 0).unwrap();
             let snap_l1_size = be_u32(&fixed, 8).unwrap();
@@ -1049,18 +1057,18 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                 || id_size == 0
                 || name_size == 0
             {
-                return false;
+                return None;
             }
             let entry_len = 40 + extra_size + id_size + name_size;
             let padded = entry_len.div_ceil(8) * 8;
             let Some(entry_end) = cursor.checked_add(entry_len) else {
-                return false;
+                return None;
             };
             if entry_end > file_len || cursor.checked_add(padded).is_none_or(|e| e > file_len) {
-                return false;
+                return None;
             }
             if entry_len / 8 + 1 > budget {
-                return false;
+                return None;
             }
             budget -= entry_len / 8 + 1;
             // Extra data walk: the defined fields are
@@ -1077,11 +1085,11 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             // how a reader interprets old snapshots) plus the
             // VM state stored past it.
             if !matches!(extra_size, 0 | 8 | 16) {
-                return false;
+                return None;
             }
             let mut extra = [0u8; 16];
             if extra_size > 0 && !read_at(file, cursor + 40, &mut extra[..extra_size as usize]) {
-                return false;
+                return None;
             }
             let vm_state_bytes = if extra_size >= 8 {
                 let large = be_u64(&extra, 0).unwrap();
@@ -1091,7 +1099,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                     vm_state_size == 0 || vm_state_size == u32::MAX
                 };
                 if !agrees {
-                    return false;
+                    return None;
                 }
                 large
             } else {
@@ -1105,7 +1113,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             let coverage_per_l1 = (cluster / 8) as u128 * cluster as u128;
             if snap_l1_size as u128 * coverage_per_l1 < disk_bytes as u128 + vm_state_bytes as u128
             {
-                return false;
+                return None;
             }
             // Unique id and name: no NUL/control bytes, and no
             // duplicates across entries (checked after the
@@ -1119,7 +1127,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                 || std::str::from_utf8(&text[..id_size as usize]).is_err()
                 || std::str::from_utf8(&text[id_size as usize..]).is_err()
             {
-                return false;
+                return None;
             }
             // Entry padding to 8 bytes is written zero.
             let pad_len = (padded - entry_len) as usize;
@@ -1128,7 +1136,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                 if !read_at(file, cursor + entry_len, &mut pad[..pad_len])
                     || pad[..pad_len].iter().any(|&c| c != 0)
                 {
-                    return false;
+                    return None;
                 }
             }
             snap_ids.push(text[..id_size as usize].to_vec());
@@ -1143,23 +1151,23 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                 {
                     match range_in_file(offset, size as u64 * 8) {
                         Some(range) => ranges.push(range),
-                        None => return false,
+                        None => return None,
                     }
                     l1_tables.push((offset, size, false));
                 }
-                _ => return false,
+                _ => return None,
             }
             cursor += padded;
         }
         match range_in_file(header.snapshots_offset, cursor - header.snapshots_offset) {
             Some(range) => ranges.push(range),
-            None => return false,
+            None => return None,
         }
         snap_ids.sort_unstable();
         snap_names.sort_unstable();
         if snap_ids.windows(2).any(|w| w[0] == w[1]) || snap_names.windows(2).any(|w| w[0] == w[1])
         {
-            return false;
+            return None;
         }
     }
 
@@ -1172,7 +1180,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     let needed_entries = file_clusters.div_ceil(entries_per_block);
     let table_entries = refcount_table_bytes / 8;
     if needed_entries > table_entries || table_entries > budget {
-        return false;
+        return None;
     }
     budget -= table_entries;
     let mut refcount_blocks: Vec<u64> = Vec::new();
@@ -1197,13 +1205,13 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
         },
     );
     if !scanned {
-        return false;
+        return None;
     }
 
     // No two non-L2 metadata ranges may share a cluster.
     ranges.sort_unstable();
     if ranges.windows(2).any(|w| w[1].0 < w[0].1) {
-        return false;
+        return None;
     }
 
     // LUKS header contents: a LUKS1 header struct plus key
@@ -1211,7 +1219,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     // or forged header must not verify as an encrypted image.
     if let Some(enc) = &header.encryption_header {
         if budget < 74 {
-            return false;
+            return None;
         }
         budget -= 74;
         let mut h = [0u8; 592];
@@ -1219,7 +1227,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             || &h[0..6] != b"LUKS\xba\xbe"
             || u16::from_be_bytes([h[6], h[7]]) != 1
         {
-            return false;
+            return None;
         }
         // NUL-terminated, zero-padded printable tokens, and
         // only the cipher/mode/hash combinations QEMU's LUKS
@@ -1245,7 +1253,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             token(&h[72..104]),
             token(&h[168..208]),
         ) else {
-            return false;
+            return None;
         };
         let uuid_ok = uuid.len() == 36
             && uuid.iter().enumerate().all(|(i, &c)| {
@@ -1260,7 +1268,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             || !matches!(hash, b"sha1" | b"sha256" | b"sha512" | b"ripemd160")
             || !uuid_ok
         {
-            return false;
+            return None;
         }
         let payload_sectors = be_u32(&h, 104).unwrap() as u64;
         let key_bytes = be_u32(&h, 108).unwrap() as u64;
@@ -1290,7 +1298,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             || be_u32(&h, 164).unwrap() == 0
             || be_u32(&h, 164).unwrap() > 100_000_000
         {
-            return false;
+            return None;
         }
         // Key slots: known state markers, at least one enabled,
         // enabled slots carry iterations/stripes and AF key
@@ -1306,7 +1314,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                 // is garbage a reader must not half-trust.
                 0x0000_AC71 => {
                     if h[slot + 4..slot + 48].iter().any(|&c| c != 0) {
-                        return false;
+                        return None;
                     }
                 }
                 0x00AC_71F3 => {
@@ -1326,22 +1334,22 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                         || h[slot + 8..slot + 40] == h[132..164]
                         || salts.contains(&&h[slot + 8..slot + 40])
                     {
-                        return false;
+                        return None;
                     }
                     salts.push(&h[slot + 8..slot + 40]);
                     let start = material_sectors * 512;
                     let len = (key_bytes * stripes).div_ceil(512) * 512;
                     let Some(end) = start.checked_add(len) else {
-                        return false;
+                        return None;
                     };
                     if end > payload_bytes {
-                        return false;
+                        return None;
                     }
                     // AF material that is all zero was wiped: the
                     // slot can never unlock, however sane the
                     // header struct looks. Budget-charged scan.
                     if len / 8 + 1 > budget {
-                        return false;
+                        return None;
                     }
                     budget -= len / 8 + 1;
                     let mut any_nonzero = false;
@@ -1352,7 +1360,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                     while off < end {
                         let n = ((end - off) as usize).min(chunk.len());
                         if !read_at(file, enc.offset + off, &mut chunk[..n]) {
-                            return false;
+                            return None;
                         }
                         any_nonzero |= chunk[..n].iter().any(|&c| c != 0);
                         for &c in &chunk[..n] {
@@ -1367,19 +1375,19 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                     // All-zero was wiped; all-one-byte cannot be
                     // AFsplit output over a random salt either.
                     if !any_nonzero || all_same {
-                        return false;
+                        return None;
                     }
                     material.push((start, end));
                 }
-                _ => return false,
+                _ => return None,
             }
         }
         if enabled == 0 {
-            return false;
+            return None;
         }
         material.sort_unstable();
         if material.windows(2).any(|w| w[1].0 < w[0].1) {
-            return false;
+            return None;
         }
         // Byte-identical AF material in two slots (different
         // salts) is a copy, not two independently split keys:
@@ -1394,7 +1402,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                 }
                 let len = a_end - a;
                 if len / 8 + 1 > budget {
-                    return false;
+                    return None;
                 }
                 budget -= len / 8 + 1;
                 let mut identical = true;
@@ -1406,7 +1414,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                     if !read_at(file, enc.offset + a + off, &mut ca[..n])
                         || !read_at(file, enc.offset + b + off, &mut cb[..n])
                     {
-                        return false;
+                        return None;
                     }
                     if ca[..n] != cb[..n] {
                         identical = false;
@@ -1415,7 +1423,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                     off += n as u64;
                 }
                 if identical {
-                    return false;
+                    return None;
                 }
             }
         }
@@ -1429,7 +1437,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     let mut copied_clusters: Vec<u64> = Vec::new();
     for &(l1_offset, l1_size, active) in &l1_tables {
         if l1_size as u64 > budget {
-            return false;
+            return None;
         }
         budget -= l1_size as u64;
         let mut this_view: Vec<u64> = Vec::new();
@@ -1457,17 +1465,17 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             }
         });
         if !scanned {
-            return false;
+            return None;
         }
         this_view.sort_unstable_by_key(|p| p & QCOW2_ENTRY_OFFSET_MASK);
         if this_view
             .windows(2)
             .any(|w| w[0] & QCOW2_ENTRY_OFFSET_MASK == w[1] & QCOW2_ENTRY_OFFSET_MASK)
         {
-            return false;
+            return None;
         }
         if l2_refs.len() + this_view.len() > MAX_QCOW2_AUDIT_REFERENCES {
-            return false;
+            return None;
         }
         for &packed in &this_view {
             if packed & (1u64 << 63) != 0 {
@@ -1493,7 +1501,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     }
     for &(offset, _, _) in &distinct_l2 {
         if qcow2_ranges_overlap(&ranges, offset, offset + cluster) {
-            return false;
+            return None;
         }
     }
     // Metadata plus L2 tables, for data-overlap queries.
@@ -1512,7 +1520,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             .iter()
             .any(|&(o, _, _)| qcow2_ranges_overlap(&metadata_ranges, o, o + cluster))
     {
-        return false;
+        return None;
     }
     // Bitmap data contents, tail only: bits past the virtual
     // size in a partial last cluster must be zero (bit order
@@ -1525,14 +1533,14 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
         .map(|&(offset, _, valid)| (offset, valid))
         .collect();
     if partial.len() as u64 > budget / (cluster / 8) {
-        return false;
+        return None;
     }
     budget -= partial.len() as u64 * (cluster / 8);
     if !partial.is_empty() {
         let mut buf = vec![0u8; cluster as usize];
         for (offset, valid_bits) in partial {
             if !read_at(file, offset, &mut buf) {
-                return false;
+                return None;
             }
             let first_tail_byte = (valid_bits / 8) as usize;
             let rem = (valid_bits % 8) as u32;
@@ -1540,7 +1548,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                 rem != 0 && buf[first_tail_byte] & !((1u16 << rem) - 1) as u8 != 0;
             let tail_start = first_tail_byte + usize::from(rem != 0);
             if partial_byte_bad || buf[tail_start..].iter().any(|&c| c != 0) {
-                return false;
+                return None;
             }
         }
     }
@@ -1554,7 +1562,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     }
     drop(l2_refs);
     if refs.len() + bitmap_data.len() > MAX_QCOW2_AUDIT_REFERENCES {
-        return false;
+        return None;
     }
     for &(offset, copied, _) in &bitmap_data {
         refs.push(offset / cluster);
@@ -1571,7 +1579,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     let mut compressed_spans: Vec<(u64, u64)> = Vec::new();
     for &(l2_offset, weight, active) in &distinct_l2 {
         if entries_per_l2 > budget {
-            return false;
+            return None;
         }
         budget -= entries_per_l2;
         let weight = weight as usize;
@@ -1631,11 +1639,11 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                 },
             );
         if !scanned {
-            return false;
+            return None;
         }
     }
     if copied_clusters.len() > MAX_QCOW2_AUDIT_REFERENCES {
-        return false;
+        return None;
     }
 
     // No guest cluster is duplicated within one L1 view:
@@ -1645,7 +1653,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     // are snapshot sharing and pass.
     for &(l1_offset, l1_size, _) in &l1_tables {
         if l1_size as u64 > budget {
-            return false;
+            return None;
         }
         budget -= l1_size as u64;
         let mut view_l2: Vec<u64> = Vec::new();
@@ -1656,13 +1664,13 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             true
         });
         if !scanned {
-            return false;
+            return None;
         }
         let mut view_standard: Vec<u64> = Vec::new();
         let mut view_compressed: Vec<(u64, u64)> = Vec::new();
         for &l2_offset in &view_l2 {
             if entries_per_l2 > budget {
-                return false;
+                return None;
             }
             budget -= entries_per_l2;
             let scanned = scan_entries(file, l2_offset, entries_per_l2, &mut |_, entry| {
@@ -1692,16 +1700,16 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                 }
             });
             if !scanned {
-                return false;
+                return None;
             }
         }
         view_standard.sort_unstable();
         if view_standard.windows(2).any(|w| w[0] == w[1]) {
-            return false;
+            return None;
         }
         view_compressed.sort_unstable();
         if view_compressed.windows(2).any(|w| w[0] == w[1]) {
-            return false;
+            return None;
         }
     }
 
@@ -1718,7 +1726,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     let mut span_idx = 0usize;
     for &(offset, _, _) in &bitmap_data {
         if standard_clusters.binary_search(&(offset / cluster)).is_ok() {
-            return false;
+            return None;
         }
         while span_idx < compressed_spans.len() && compressed_spans[span_idx].1 <= offset {
             span_idx += 1;
@@ -1727,7 +1735,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             .get(span_idx)
             .is_some_and(|&(start, _)| start < offset + cluster)
         {
-            return false;
+            return None;
         }
     }
     for &(start, sector_end) in &compressed_spans {
@@ -1735,21 +1743,21 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
         let last = (sector_end - 1) / cluster;
         let i = standard_clusters.partition_point(|&c| c < first);
         if standard_clusters.get(i).is_some_and(|&c| c <= last) {
-            return false;
+            return None;
         }
     }
     for w in compressed_spans.windows(2) {
         let (prev_start, prev_end) = w[0];
         let (next_start, _) = w[1];
         if next_start == prev_start || (next_start < prev_end && next_start < prev_end - 512) {
-            return false;
+            return None;
         }
     }
 
     // Expand non-L2 metadata ranges into computed references.
     let metadata_clusters: u64 = ranges.iter().map(|&(s, e)| (e - s) / cluster).sum();
     if metadata_clusters > (MAX_QCOW2_AUDIT_REFERENCES - refs.len()) as u64 {
-        return false;
+        return None;
     }
     for &(start, end) in &ranges {
         for cluster_index in start / cluster..end / cluster {
@@ -1774,12 +1782,12 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     for &cluster_index in &copied_clusters {
         match computed.binary_search_by_key(&cluster_index, |&(c, _)| c) {
             Ok(i) if computed[i].1 == 1 => {}
-            _ => return false,
+            _ => return None,
         }
     }
 
     if header.lazy_refcounts {
-        return true;
+        return Some(bitmap_in_use);
     }
     // Stored refcounts cover computed references (and copied
     // clusters exactly), in cluster order through one reused
@@ -1822,29 +1830,29 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
     for &(cluster_index, count) in &computed {
         let Some(stored) = refcount_of(file, &mut block_buf, &mut cached_block, cluster_index)
         else {
-            return false;
+            return None;
         };
         if stored < count {
-            return false;
+            return None;
         }
         if copied_iter.peek() == Some(&&cluster_index) {
             copied_iter.next();
             if stored != 1 {
-                return false;
+                return None;
             }
         }
     }
     let past_eof = needed_entries * entries_per_block - file_clusters;
     if past_eof > budget {
-        return false;
+        return None;
     }
     for cluster_index in file_clusters..needed_entries * entries_per_block {
         match refcount_of(file, &mut block_buf, &mut cached_block, cluster_index) {
             Some(0) => {}
-            _ => return false,
+            _ => return None,
         }
     }
-    true
+    Some(bitmap_in_use)
 }
 
 #[derive(Clone, Debug)]
@@ -1946,10 +1954,10 @@ fn scan_le_u32(
 /// in disguise, whose parent nobody walked -- is refused.
 /// Undo/differencing types never verify here.
 ///
-/// Honest limits: block contents are not read, trailing
-/// bytes past the allocated extent are not walked, and the
-/// legacy/new geometry fields are not cross-checked against
-/// the disk size. This proves the block map is
+/// The legacy CHS geometry and description field contents
+/// are cross-checked against the disk size. Honest limits:
+/// block contents are not read and trailing bytes past the
+/// allocated extent are not walked. This proves the block map is
 /// self-consistent with the file, not that guest blocks are
 /// intact.
 fn validate_vdi_structure(file: &mut std::fs::File, head: &[u8], file_len: u64) -> bool {
@@ -1979,6 +1987,34 @@ fn validate_vdi_structure(file: &mut std::fs::File, head: &[u8], file_len: u64) 
         return false;
     };
     let uuid_nonzero = head[0x188..0x198].iter().any(|&x| x != 0);
+    // Legacy CHS geometry (0x15C..0x168): either unset (all
+    // zero, as some writers leave it) or a real geometry whose
+    // capacity fits the disk (one cylinder of rounding slack).
+    // A partial or disk-dwarfing geometry is forged header
+    // contents a BIOS-geometry consumer would trust.
+    let (cylinders, heads, sectors) = (
+        le_u32(head, 0x15C).unwrap_or(0) as u64,
+        le_u32(head, 0x160).unwrap_or(0) as u64,
+        le_u32(head, 0x164).unwrap_or(0) as u64,
+    );
+    let geometry_fields_ok = (cylinders == 0 && heads == 0 && sectors == 0)
+        || (cylinders >= 1
+            && (1..=255).contains(&heads)
+            && (1..=63).contains(&sectors)
+            && cylinders * heads * sectors * 512 <= cb_disk.saturating_add(heads * sectors * 512));
+    // Description (0x54..0x154): NUL-terminated printable
+    // text, zero-padded; control bytes or text past the
+    // terminator are forged contents.
+    let description = &head[0x54..0x154];
+    let desc_end = description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(description.len());
+    let description_ok = description[..desc_end]
+        .iter()
+        .all(|&c| c >= 0x20 && c != 0x7f)
+        && std::str::from_utf8(&description[..desc_end]).is_ok()
+        && description[desc_end..].iter().all(|&c| c == 0);
     let parent_uuid_zero = head[0x1A8..0x1C8].iter().all(|&x| x == 0);
     let geometry_ok = (version >> 16) == 1
         && (version & 0xFFFF) <= 1
@@ -2001,6 +2037,8 @@ fn validate_vdi_structure(file: &mut std::fs::File, head: &[u8], file_len: u64) 
         && u64::from(off_data) <= file_len
         && uuid_nonzero
         && parent_uuid_zero
+        && geometry_fields_ok
+        && description_ok
         && (image_type != 2 || c_allocated == c_blocks)
         // The allocated blocks themselves must be in the file,
         // for dynamic images too, not only fixed ones.
@@ -2056,16 +2094,19 @@ fn validate_vdi_structure(file: &mut std::fs::File, head: &[u8], file_len: u64) 
 /// zero; every other entry is unallocated (0), a zeroed
 /// grain (1, only under the zeroed-grain flag), or a grain
 /// sector at or past the overhead whose extent fits in the
-/// file and overlaps no other grain. Compressed/marker
-/// grains have variable on-disk length, so only their start
-/// sectors are proven unique and in-file. Descriptor-file
+/// file and overlaps no other grain. Compressed grains are
+/// walked to their GrainMarker: it must name the grain's
+/// logical sector and carry a plausible compressed size
+/// whose exact sector extent fits and overlaps no other
+/// grain; the markers flag (stream-optimized layout) does
+/// not verify. Descriptor-file
 /// VMDKs (text referencing extent files) never verify here:
 /// the extents are not walked, so claiming the disk would be
 /// claiming files nobody checked.
 ///
-/// Honest limits: grain contents are not read or
-/// decompressed, compressed grain lengths (and so their
-/// exact extents) are not walked, the descriptor's extent
+/// Honest limits: uncompressed grain contents are not read
+/// and compressed payloads are not inflated, the
+/// descriptor's extent
 /// file name is not checked against this file's name, and
 /// trailing sectors past the last grain (including any
 /// footer) are not walked. This proves the grain map is
@@ -2111,8 +2152,11 @@ fn validate_vmdk_structure(file: &mut std::fs::File, head: &[u8], file_len: u64)
     let compressed = flags & (1 << 16) != 0;
     let geometry_ok = (1..=3).contains(&version)
         // Known flag bits: newline detection, redundant GT,
-        // zeroed-grain, compressed grains, markers.
-        && flags & !0b11_0000_0000_0000_0111 == 0
+        // zeroed-grain, compressed grains. The markers bit
+        // (17) means stream-optimized marker layout, whose
+        // metadata markers are not walked here, so it does
+        // not verify rather than verifying unwalked.
+        && flags & !0b1_0000_0000_0000_0111 == 0
         && capacity > 0
         && capacity.checked_mul(512).is_some_and(|n| n <= MAX_IMAGE_BYTES)
         && grain > 0
@@ -2188,13 +2232,36 @@ fn validate_vmdk_structure(file: &mut std::fs::File, head: &[u8], file_len: u64)
         }
         let mut extents = 0u32;
         for line in text.lines() {
-            let mut fields = line.split_whitespace();
-            if fields.next() == Some("RW") {
-                extents += 1;
-                let claimed: Option<u64> = fields.next().and_then(|n| n.parse().ok());
-                if claimed != Some(capacity) || fields.next() != Some("SPARSE") {
+            // A parent hint makes this a delta disk whose base
+            // nobody walked, whatever the extent line claims.
+            if line.trim_start().starts_with("parentFileNameHint") {
+                return false;
+            }
+            if let Some(rest) = line.trim_start().strip_prefix("createType=") {
+                // The embedded descriptor must name a sparse
+                // layout this walk actually proves.
+                if !matches!(
+                    rest.trim().trim_matches('"'),
+                    "monolithicSparse" | "twoGbMaxExtentSparse"
+                ) {
                     return false;
                 }
+                continue;
+            }
+            let mut fields = line.split_whitespace();
+            match fields.next() {
+                // Every extent access counts: a second extent
+                // (even RDONLY/NOACCESS) means this file alone
+                // is not the whole claimed disk.
+                Some("RW") => {
+                    extents += 1;
+                    let claimed: Option<u64> = fields.next().and_then(|n| n.parse().ok());
+                    if claimed != Some(capacity) || fields.next() != Some("SPARSE") {
+                        return false;
+                    }
+                }
+                Some("RDONLY" | "NOACCESS") => extents += 1,
+                _ => {}
             }
         }
         if extents != 1 {
@@ -2254,8 +2321,11 @@ fn validate_vmdk_structure(file: &mut std::fs::File, head: &[u8], file_len: u64)
         return false;
     }
     // Grain entries: unused slots zero, allocated grains
-    // in-file past the overhead, extents disjoint.
-    let mut grain_ranges: Vec<(u64, u64)> = Vec::new();
+    // in-file past the overhead, extents disjoint. Allocated
+    // grains are collected as (grain index, start sector);
+    // extents are proven after the tables, when compressed
+    // grain markers can be read from the file.
+    let mut allocated: Vec<(u64, u64)> = Vec::new();
     for (table, &gt_off) in gd.iter().enumerate() {
         let base_grain = table as u64 * u64::from(num_gtes);
         let mut table_ok = true;
@@ -2275,28 +2345,58 @@ fn validate_vmdk_structure(file: &mut std::fs::File, head: &[u8], file_len: u64)
                     return true; // unallocated / zeroed grain
                 }
                 let start = u64::from(entry);
-                let end = if compressed {
-                    start + 1
-                } else {
-                    match start.checked_add(grain) {
-                        Some(end) => end,
-                        None => return false,
-                    }
-                };
-                if start < overhead || end > file_sectors {
+                if start < overhead || start >= file_sectors {
                     return false;
                 }
-                if grain_ranges.len() as u64 >= MAX_TABLE_RANGES {
+                if allocated.len() as u64 >= MAX_TABLE_RANGES {
                     table_ok = false;
                     return false;
                 }
-                grain_ranges.push((start, end));
+                allocated.push((base_grain + index, start));
                 true
             },
         );
         if !scanned || !table_ok {
             return false;
         }
+    }
+    // Grain extents. Uncompressed grains are exactly `grain`
+    // sectors. Compressed grains carry a GrainMarker at
+    // their first sector -- lba (u64) naming this grain's
+    // logical sector, then the compressed size (u32) -- so
+    // a zeroed, swapped, or size-forged grain sector does
+    // not verify: the marker must name this grain, the size
+    // must be a plausible deflate of one grain (never zero,
+    // which is a metadata marker, and never beyond twice
+    // the grain plus slack), and the exact sector extent
+    // must fit the file. The deflate stream itself is not
+    // inflated; that remains an honest limit below.
+    let mut grain_ranges: Vec<(u64, u64)> = Vec::new();
+    for &(grain_index, start) in &allocated {
+        let end = if compressed {
+            let mut marker = [0u8; 12];
+            if !read_exact_at(file, start * 512, &mut marker, file_len) {
+                return false;
+            }
+            let lba = le_u64(&marker, 0).unwrap();
+            let size = le_u32(&marker, 8).unwrap() as u64;
+            if lba != grain_index * grain || size == 0 || size > grain * 512 * 2 + 1024 {
+                return false;
+            }
+            match start.checked_add((12 + size).div_ceil(512)) {
+                Some(end) => end,
+                None => return false,
+            }
+        } else {
+            match start.checked_add(grain) {
+                Some(end) => end,
+                None => return false,
+            }
+        };
+        if end > file_sectors {
+            return false;
+        }
+        grain_ranges.push((start, end));
     }
     grain_ranges.sort_unstable();
     !grain_ranges.windows(2).any(|w| w[1].0 < w[0].1)
@@ -2358,6 +2458,7 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
     // snapshot tables validate against this same open file, so
     // a header-only fake never reports as a usable image.
     let mut head: Vec<u8> = Vec::new();
+    let mut bitmap_in_use = false;
     let mut opened_len = 0u64;
     let mut opened_file: Option<std::fs::File> = None;
     let qcow2 = crate::textfmt::open_store_file(path, "disk image")
@@ -2401,7 +2502,9 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
             opened_len = file_len;
             let header = parse_qcow2_header(&buf);
             let validated = header.and_then(|header| {
-                validate_qcow2_structure(&mut f, &header, file_len).then_some(header)
+                let in_use = validate_qcow2_structure(&mut f, &header, file_len)?;
+                bitmap_in_use = in_use;
+                Some(header)
             });
             opened_file = Some(f);
             validated
@@ -2431,8 +2534,8 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
         .is_some_and(|f| validate_vmdk_structure(f, &head, file_len))
     {
         warnings.push(
-            "VMDK sparse header, grain directory and grain tables verified; \
-             grain contents not walked"
+            "VMDK sparse header, grain directory, grain tables and \
+             compressed grain markers verified; grain payloads not read"
                 .into(),
         );
         (ImageFormat::Vmdk, true)
@@ -2490,6 +2593,20 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
         ));
     }
     if let Some(h) = &qcow2 {
+        if bitmap_in_use {
+            warnings.push(
+                "image carries an in-use bitmap: its dirty bits are \
+                 inconsistent and must not be trusted for backup"
+                    .into(),
+            );
+        }
+        if h.lazy_refcounts {
+            warnings.push(
+                "image uses lazy refcounts: stored refcounts may be \
+                 stale and were not proof of consistency"
+                    .into(),
+            );
+        }
         if h.encrypted {
             warnings.push("image is encrypted; QEMU will need the key at launch".into());
         }
@@ -6382,6 +6499,34 @@ mod proof3_qcow2_tests {
     }
 
     #[test]
+    fn proof11_inconsistent_bitmap_and_lazy_refcounts_warn() {
+        // Verified must not be silent about state that makes
+        // the proof weaker: an in-use bitmap's dirty bits are
+        // inconsistent, and lazy refcounts void refcount
+        // contents. Both verify (a reader may open them) but
+        // only with the warning attached.
+        let (mut b, lay) = bitmap_image();
+        put64(&mut b, 88, 0);
+        put32(&mut b, lay.data_off as usize + 28, 3); // in_use|auto
+        let got = inspect_bytes(&b);
+        assert!(got.format_verified, "in-use bitmap: {:?}", got.warnings);
+        assert!(
+            got.warnings.iter().any(|w| w.contains("in-use bitmap")),
+            "in-use bitmap silent: {:?}",
+            got.warnings
+        );
+        let (mut b, _) = build(&Spec::default());
+        put64(&mut b, 80, 1); // lazy refcounts
+        let got = inspect_bytes(&b);
+        assert!(got.format_verified, "lazy: {:?}", got.warnings);
+        assert!(
+            got.warnings.iter().any(|w| w.contains("lazy refcounts")),
+            "lazy refcounts silent: {:?}",
+            got.warnings
+        );
+    }
+
+    #[test]
     fn hostile_bitmap_contents_refused() {
         let (base, lay) = bitmap_image();
         let c = lay.cluster;
@@ -7291,7 +7436,9 @@ mod proof9_tests {
             // Header and tables walk; the unread contents must
             // be stated, not silently implied verified.
             assert!(
-                got.warnings.iter().any(|w| w.contains("not walked")),
+                got.warnings
+                    .iter()
+                    .any(|w| w.contains("not walked") || w.contains("not read")),
                 "{name}: {:?}",
                 got.warnings
             );
@@ -7474,12 +7621,17 @@ mod proof10_tests {
     fn proof10_vmdk_grain_tables_walked() {
         let dir = dir10("vmdk");
         assert!(verified(&dir, "ok.vmdk", &sparse_vmdk10()), "valid sparse");
-        // Compressed grains pack tighter than a full grain; the
-        // directory/tables still walk, payloads are not read.
+        // Compressed grains pack tighter than a full grain;
+        // each carries a GrainMarker naming its logical
+        // sector (grain 0 at sector 6, grain 2 at sector 20).
         let mut b = sparse_vmdk10();
         p32(&mut b, 8, 0b11 | (1 << 16));
         b[77..79].copy_from_slice(&1u16.to_le_bytes());
         p32(&mut b, 4 * 512 + 8, 20);
+        p64(&mut b, 6 * 512, 0);
+        p32(&mut b, 6 * 512 + 8, 100);
+        p64(&mut b, 20 * 512, 256);
+        p32(&mut b, 20 * 512 + 8, 100);
         assert!(verified(&dir, "compressed.vmdk", &b), "valid compressed");
         let cases: Vec<(&str, Vec<u8>)> = {
             let mut v: Vec<(&str, Vec<u8>)> = Vec::new();
@@ -7549,6 +7701,241 @@ mod proof10_tests {
         assert!(verified(&dir, "cap5.vmdk", &b), "capacity 5 grains");
         p32(&mut b, 5 * 512 + 4, 134);
         assert!(!verified(&dir, "unusedgte.vmdk", &b), "unused GTE nonzero");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof11_tests {
+    use super::*;
+
+    fn dir11(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-proof11-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    fn p32(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn p64(b: &mut [u8], off: usize, v: u64) {
+        b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    fn verified(dir: &Path, name: &str, bytes: &[u8]) -> bool {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        inspect_image(&path).format_verified
+    }
+
+    // Same layout as proof10 sparse_vmdk10: capacity 1024
+    // sectors, grain 128, 4 GTEs/GT, overhead 6, grains at
+    // sectors 6 (grain 0) and 134 (grain 2).
+    fn sparse_vmdk11() -> Vec<u8> {
+        let mut b = vec![0u8; 262 * 512];
+        b[0..4].copy_from_slice(b"KDMV");
+        p32(&mut b, 4, 1);
+        p32(&mut b, 8, 0b11);
+        p64(&mut b, 12, 1024);
+        p64(&mut b, 20, 128);
+        p64(&mut b, 28, 1);
+        p64(&mut b, 36, 1);
+        p32(&mut b, 44, 4);
+        p64(&mut b, 48, 3);
+        p64(&mut b, 56, 2);
+        p64(&mut b, 64, 6);
+        b[73] = b'\n';
+        b[74] = b' ';
+        b[75] = b'\r';
+        b[76] = b'\n';
+        let desc = b"# Disk DescriptorFile\nversion=1\nRW 1024 SPARSE \"ok.vmdk\"\n";
+        b[512..512 + desc.len()].copy_from_slice(desc);
+        p32(&mut b, 2 * 512, 4);
+        p32(&mut b, 2 * 512 + 4, 5);
+        p32(&mut b, 3 * 512, 4);
+        p32(&mut b, 3 * 512 + 4, 5);
+        p32(&mut b, 4 * 512, 6);
+        p32(&mut b, 4 * 512 + 8, 134);
+        b
+    }
+
+    fn compressed_vmdk11() -> Vec<u8> {
+        // Compressed grains at sectors 6 (grain 0, lba 0) and
+        // 20 (grain 2, lba 256), each a GrainMarker (lba u64,
+        // compressed size u32) plus 100 bytes of payload.
+        let mut b = sparse_vmdk11();
+        p32(&mut b, 8, 0b11 | (1 << 16));
+        b[77..79].copy_from_slice(&1u16.to_le_bytes());
+        p32(&mut b, 4 * 512 + 8, 20);
+        for (sector, lba) in [(6usize, 0u64), (20, 256)] {
+            p64(&mut b, sector * 512, lba);
+            p32(&mut b, sector * 512 + 8, 100);
+            b[sector * 512 + 12..sector * 512 + 112].fill(0x5a);
+        }
+        b
+    }
+
+    #[test]
+    fn proof11_vmdk_compressed_grain_markers_walked() {
+        let dir = dir11("vmdk");
+        assert!(
+            verified(&dir, "ok.vmdk", &compressed_vmdk11()),
+            "valid compressed markers"
+        );
+        let cases: Vec<(&str, Vec<u8>)> = {
+            let mut v: Vec<(&str, Vec<u8>)> = Vec::new();
+            // Zeroed grain sectors: the proof10 fixture shape.
+            // A compressed grain with no marker cannot inflate.
+            let mut b = compressed_vmdk11();
+            b[6 * 512..7 * 512].fill(0);
+            b[20 * 512..21 * 512].fill(0);
+            v.push(("zeroed.vmdk", b));
+            let mut b = compressed_vmdk11();
+            p64(&mut b, 20 * 512, 0); // grain 2 marker claims lba 0
+            v.push(("wronglba.vmdk", b));
+            let mut b = compressed_vmdk11();
+            p64(&mut b, 6 * 512, 128); // grain 0 marker claims grain 1
+            v.push(("swap.vmdk", b));
+            let mut b = compressed_vmdk11();
+            p32(&mut b, 6 * 512 + 8, 0); // size 0 is a metadata marker
+            v.push(("size0.vmdk", b));
+            let mut b = compressed_vmdk11();
+            // Size runs the extent into the next grain at 20.
+            p32(&mut b, 6 * 512 + 8, 14 * 512);
+            v.push(("overlap.vmdk", b));
+            let mut b = compressed_vmdk11();
+            // Size past EOF (file is 262 sectors).
+            p32(&mut b, 20 * 512 + 8, 300 * 512);
+            v.push(("pasteof.vmdk", b));
+            let mut b = compressed_vmdk11();
+            // Larger than any deflate of one 64 KiB grain.
+            p32(&mut b, 6 * 512 + 8, 4 * 128 * 512);
+            v.push(("huge.vmdk", b));
+            // Markers flag without compression: marker layout
+            // is not walked, so it must not verify silently.
+            let mut b = sparse_vmdk11();
+            p32(&mut b, 8, 0b11 | (1 << 17));
+            v.push(("markers.vmdk", b));
+            v
+        };
+        for (name, bytes) in &cases {
+            assert!(!verified(&dir, name, bytes), "{name} verified");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof11_vmdk_descriptor_extents_and_type_walked() {
+        let dir = dir11("desc");
+        assert!(verified(&dir, "ok.vmdk", &sparse_vmdk11()), "valid");
+        // A second extent (any access) means this file alone
+        // is not the whole disk the descriptor claims.
+        for (name, desc) in [
+            (
+                "extra.vmdk",
+                "# Disk DescriptorFile\nversion=1\nRW 1024 SPARSE \"ok.vmdk\"\nRDONLY 1024 FLAT \"base-flat.vmdk\" 0\n",
+            ),
+            (
+                "noaccess.vmdk",
+                "# Disk DescriptorFile\nversion=1\nNOACCESS 1024 ZERO\nRW 1024 SPARSE \"ok.vmdk\"\n",
+            ),
+            (
+                "type.vmdk",
+                "# Disk DescriptorFile\nversion=1\ncreateType=\"vmfs\"\nRW 1024 SPARSE \"ok.vmdk\"\n",
+            ),
+            (
+                "parent.vmdk",
+                "# Disk DescriptorFile\nversion=1\nparentFileNameHint=\"base.vmdk\"\nRW 1024 SPARSE \"ok.vmdk\"\n",
+            ),
+            (
+                "flat.vmdk",
+                "# Disk DescriptorFile\nversion=1\ncreateType=\"monolithicFlat\"\nRW 1024 SPARSE \"ok.vmdk\"\n",
+            ),
+        ] {
+            let mut b = sparse_vmdk11();
+            b[512..1024].fill(0);
+            b[512..512 + desc.len()].copy_from_slice(desc.as_bytes());
+            assert!(!verified(&dir, name, &b), "{name} verified");
+        }
+        // The sparse createTypes this layout can be.
+        for (name, desc) in [
+            (
+                "mono.vmdk",
+                "# Disk DescriptorFile\nversion=1\ncreateType=\"monolithicSparse\"\nRW 1024 SPARSE \"ok.vmdk\"\n",
+            ),
+            (
+                "twogb.vmdk",
+                "# Disk DescriptorFile\nversion=1\ncreateType=\"twoGbMaxExtentSparse\"\nRW 1024 SPARSE \"ok.vmdk\"\n",
+            ),
+        ] {
+            let mut b = sparse_vmdk11();
+            b[512..1024].fill(0);
+            b[512..512 + desc.len()].copy_from_slice(desc.as_bytes());
+            assert!(verified(&dir, name, &b), "{name} refused");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn dynamic_vdi11() -> Vec<u8> {
+        let mut b = vec![0u8; 8192 + 2 * 4096];
+        p32(&mut b, 0x40, 0xBEDA_107F);
+        p32(&mut b, 0x44, 0x0001_0001);
+        p32(&mut b, 0x48, 0x190);
+        p32(&mut b, 0x4C, 1);
+        p32(&mut b, 0x154, 1024);
+        p32(&mut b, 0x158, 8192);
+        p32(&mut b, 0x168, 512);
+        p64(&mut b, 0x170, 16 * 4096);
+        p32(&mut b, 0x178, 4096);
+        p32(&mut b, 0x180, 16);
+        p32(&mut b, 0x184, 2);
+        b[0x188] = 0x42;
+        for i in 0..16 {
+            p32(&mut b, 1024 + i * 4, 0xFFFF_FFFF);
+        }
+        p32(&mut b, 1024, 1);
+        p32(&mut b, 1028, 0xFFFF_FFFE);
+        p32(&mut b, 1032, 0);
+        b
+    }
+
+    #[test]
+    fn proof11_vdi_geometry_and_description_walked() {
+        let dir = dir11("vdi");
+        assert!(verified(&dir, "ok.vdi", &dynamic_vdi11()), "valid");
+        // Sane geometry for a 64 KiB disk: 2/2/32 * 512 = 64 KiB.
+        let mut b = dynamic_vdi11();
+        p32(&mut b, 0x15C, 2);
+        p32(&mut b, 0x160, 2);
+        p32(&mut b, 0x164, 32);
+        assert!(verified(&dir, "geom.vdi", &b), "sane geometry refused");
+        let cases: Vec<(&str, Vec<u8>)> = {
+            let mut v: Vec<(&str, Vec<u8>)> = Vec::new();
+            let mut b = dynamic_vdi11();
+            p32(&mut b, 0x15C, 100); // cylinders only, heads/sectors zero
+            v.push(("partial.vdi", b));
+            let mut b = dynamic_vdi11();
+            p32(&mut b, 0x15C, 16383);
+            p32(&mut b, 0x160, 255);
+            p32(&mut b, 0x164, 63); // geometry dwarfs the 64 KiB disk
+            v.push(("huge.vdi", b));
+            let mut b = dynamic_vdi11();
+            p32(&mut b, 0x15C, 2);
+            p32(&mut b, 0x160, 2);
+            p32(&mut b, 0x164, 255); // sectors past CHS limit
+            v.push(("sectors.vdi", b));
+            let mut b = dynamic_vdi11();
+            b[0x54] = 0x01; // control byte in the description field
+            v.push(("descctl.vdi", b));
+            let mut b = dynamic_vdi11();
+            b[0x54..0x58].copy_from_slice(b"text");
+            b[0x60] = b'x'; // text after the NUL terminator
+            v.push(("descafter.vdi", b));
+            v
+        };
+        for (name, bytes) in &cases {
+            assert!(!verified(&dir, name, bytes), "{name} verified");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
