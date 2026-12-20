@@ -434,7 +434,9 @@ pub struct Address {
 impl Address {
     pub fn new(name: Option<&str>, email: &str) -> Self {
         Self {
-            name: name.map(|n| n.trim().trim_matches('"').to_string()),
+            name: name
+                .map(|n| sanitize_display_text(n.trim().trim_matches('"'), 200))
+                .filter(|n| !n.is_empty()),
             email: email.trim().to_string(),
         }
     }
@@ -447,14 +449,39 @@ impl Address {
             return None;
         }
         if let (Some(lt), Some(gt)) = (raw.find('<'), raw.rfind('>')) {
-            if gt <= lt {
+            // The angle address must be the whole tail: trailing
+            // junk or a second angle address is not one address
+            // another reader would agree on.
+            if gt <= lt || gt != raw.len() - 1 {
                 return None;
             }
             let email = raw[lt + 1..gt].trim().to_string();
             if !is_valid_email(&email) {
                 return None;
             }
-            let name = sanitize_display_text(raw[..lt].trim().trim_matches('"'), 200);
+            let raw_name = raw[..lt].trim();
+            let unquoted =
+                if raw_name.len() >= 2 && raw_name.starts_with('"') && raw_name.ends_with('"') {
+                    // Quoted-string: backslash escapes the next char.
+                    let inner = &raw_name[1..raw_name.len() - 1];
+                    let mut out = String::with_capacity(inner.len());
+                    let mut chars = inner.chars();
+                    while let Some(c) = chars.next() {
+                        if c == '\\' {
+                            out.push(chars.next()?);
+                        } else if c == '"' {
+                            return None;
+                        } else {
+                            out.push(c);
+                        }
+                    }
+                    out
+                } else if raw_name.contains(['"', '<', '>', '(', ')', ':', ';', ',']) {
+                    return None;
+                } else {
+                    raw_name.to_string()
+                };
+            let name = sanitize_display_text(&unquoted, 200);
             return Some(Address {
                 name: if name.is_empty() { None } else { Some(name) },
                 email,
@@ -477,9 +504,19 @@ impl Address {
     }
 
     pub fn full(&self) -> String {
+        // Render sanitized even if the fields were mutated after
+        // construction: a stored name/email must never inject a
+        // header line or a bidi spoof into outgoing mail.
+        let email: String = self
+            .email
+            .chars()
+            .filter(|c| !c.is_whitespace() && !c.is_control() && !is_invisible_format(*c))
+            .collect();
         match &self.name {
-            Some(n) if !n.is_empty() => format!("{n} <{}>", self.email),
-            _ => self.email.clone(),
+            Some(n) if !sanitize_display_text(n, 200).is_empty() => {
+                format!("{} <{email}>", sanitize_display_text(n, 200))
+            }
+            _ => email,
         }
     }
 
@@ -527,7 +564,7 @@ pub fn is_valid_email(email: &str) -> bool {
         || local.ends_with('.')
         || local.contains("..")
         || !local.chars().all(|c| {
-            c.is_alphanumeric()
+            c.is_ascii_alphanumeric()
                 || matches!(
                     c,
                     '.' | '!'
@@ -554,9 +591,12 @@ pub fn is_valid_email(email: &str) -> bool {
     {
         return false;
     }
+    let tld = domain.rsplit('.').next().unwrap_or("");
     domain.len() >= 4
         && domain.len() <= 253
         && domain.contains('.')
+        && tld.len() >= 2
+        && tld.bytes().all(|b| b.is_ascii_alphabetic())
         && domain.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
@@ -595,9 +635,23 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
             continue;
         }
         match ch {
+            '\\' if in_quotes => {
+                // Quoted-pair: the next char is data, not syntax.
+                cur.push(ch);
+                escaped = true;
+            }
+            '"' if in_quotes && escaped => {
+                cur.push(ch);
+                escaped = false;
+            }
             '"' => {
                 in_quotes = !in_quotes;
                 cur.push(ch);
+                escaped = false;
+            }
+            _ if in_quotes && escaped => {
+                cur.push(ch);
+                escaped = false;
             }
             '(' if !in_quotes => comment_depth = 1,
             '<' if !in_quotes => {
@@ -617,7 +671,14 @@ pub fn parse_address_list(raw: &str) -> Vec<Address> {
             _ => cur.push(ch),
         }
     }
-    if !cur.trim().is_empty() && parts.len() < MAX_ADDRESSES_PER_FIELD {
+    // An unterminated quote/comment/angle tail is not trusted:
+    // drop that final partial entry, keep completed ones.
+    if !in_quotes
+        && comment_depth == 0
+        && depth <= 0
+        && !cur.trim().is_empty()
+        && parts.len() < MAX_ADDRESSES_PER_FIELD
+    {
         parts.push(cur);
     }
     parts
@@ -1307,16 +1368,25 @@ pub const MAX_RULES_PER_MESSAGE_LOG: usize = 256;
 /// extension, U+200B hiding a lookalike sender). Ordinary
 /// whitespace collapses to single spaces; length is capped by
 /// characters, never splitting a scalar.
+/// Invisible / bidi / tag format characters (extended set
+/// parity with the other Crabby parsers).
+fn is_invisible_format(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+        | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
 pub fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut kept = 0usize;
     let mut last_space = true; // also trims leading space
     for c in raw.chars() {
-        if matches!(c,
-            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
-            | '\u{feff}' | '\u{00ad}')
-        {
+        if is_invisible_format(c) {
             continue;
         }
         if c.is_control() || c.is_whitespace() {
@@ -1460,12 +1530,25 @@ pub fn sanitize_attachment_filename(raw: &str) -> String {
         return "attachment".into();
     }
     // Windows reserved device names, with or without extension.
-    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit()
-            && stem.as_bytes()[3] != b'0')
+    let stem_raw = out.split('.').next().unwrap_or("");
+    // Windows strips trailing spaces/dots from a stem and treats
+    // superscript digits as digits for device names.
+    let stem: String = stem_raw
+        .trim_end_matches([' ', '.'])
+        .chars()
+        .map(|c| match c {
+            '\u{b9}' => '1',
+            '\u{b2}' => '2',
+            '\u{b3}' => '3',
+            c => c.to_ascii_uppercase(),
+        })
+        .collect();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.as_bytes()[3].is_ascii_digit())
     {
         out = format!("_{out}");
     }
@@ -2797,67 +2880,119 @@ const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
 /// `Tue, 15 Dec 2026 16:33:57 -0500` (zone names GMT/UT/EST...
 /// and obsolete two-digit years are handled) into Unix seconds.
 pub fn parse_rfc2822_date(raw: &str) -> Option<i64> {
-    let cleaned: String = raw.split('(').next().unwrap_or(raw).replace(',', " ");
-    let toks: Vec<&str> = cleaned.split_whitespace().collect();
-    // Skip an optional weekday token.
-    let toks: &[&str] = match toks.first() {
-        Some(t)
-            if t.chars().all(|c| c.is_ascii_alphabetic())
-                && t.len() <= 3
-                && !MONTHS.contains(t) =>
-        {
-            &toks[1..]
+    // Strip RFC 5322 comments (nested, backslash-escaped)
+    // wherever they appear; an unterminated comment refuses.
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut depth = 0i32;
+    let mut escaped = false;
+    for c in raw.chars() {
+        if depth > 0 {
+            match c {
+                '\\' if !escaped => escaped = true,
+                '(' if !escaped => depth += 1,
+                ')' if !escaped => depth -= 1,
+                _ => escaped = false,
+            }
+            if c != '\\' {
+                escaped = false;
+            }
+            continue;
         }
-        _ => &toks[..],
-    };
-    if toks.len() < 4 {
+        match c {
+            '(' => {
+                depth = 1;
+                cleaned.push(' ');
+            }
+            ')' => return None,
+            ',' => cleaned.push(' '),
+            c if c.is_control() || is_invisible_format(c) => return None,
+            c => cleaned.push(c),
+        }
+    }
+    if depth != 0 {
         return None;
     }
-    let day: u32 = toks[0].parse().ok()?;
-    let month = MONTHS.iter().position(|m| *m == toks[1])? as u32 + 1;
-    let mut year: i64 = toks[2].parse().ok()?;
-    if (0..100).contains(&year) {
+    let toks: Vec<&str> = cleaned.split_whitespace().collect();
+    // Optional weekday: a real weekday name, and it must match
+    // the date it labels (a mismatched weekday is two different
+    // dates in one header).
+    const WEEKDAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let (weekday, toks): (Option<usize>, &[&str]) = match toks.first() {
+        Some(t) if WEEKDAY_NAMES.iter().any(|w| w.eq_ignore_ascii_case(t)) => (
+            WEEKDAY_NAMES.iter().position(|w| w.eq_ignore_ascii_case(t)),
+            &toks[1..],
+        ),
+        _ => (None, &toks[..]),
+    };
+    // Exactly: day month year time zone. Extra tokens are a
+    // second date/zone another reader might honour.
+    if toks.len() != 5 {
+        return None;
+    }
+    let digits = |t: &str, min: usize, max: usize| -> Option<i64> {
+        if t.len() < min || t.len() > max || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        t.parse().ok()
+    };
+    let day = digits(toks[0], 1, 2)? as u32;
+    let month = MONTHS
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(toks[1]))? as u32
+        + 1;
+    // Two-digit (obsolete) or four-digit year only.
+    let mut year = match toks[2].len() {
+        2 => digits(toks[2], 2, 2)?,
+        4 => digits(toks[2], 4, 4)?,
+        _ => return None,
+    };
+    if year < 100 {
         year += if year < 50 { 2000 } else { 1900 };
     }
-    let mut time = toks[3].split(':');
-    let hh: i64 = time.next()?.parse().ok()?;
-    let mm: i64 = time.next().unwrap_or("0").parse().ok()?;
-    let ss: i64 = time.next().unwrap_or("0").parse().ok()?;
-    let offset_secs: i64 = match toks.get(4) {
-        None => 0,
-        Some(z) => {
-            let z = *z;
-            if (z.starts_with('+') || z.starts_with('-'))
-                && z.len() == 5
-                && z[1..].bytes().all(|b| b.is_ascii_digit())
-            {
-                let sign = if z.starts_with('-') { -1 } else { 1 };
-                let zh: i64 = z[1..3].parse().ok()?;
-                let zm: i64 = z[3..5].parse().ok()?;
-                if zh > 23 || zm > 59 {
-                    return None;
-                }
-                sign * (zh * 3600 + zm * 60)
-            } else {
-                match z.to_ascii_uppercase().as_str() {
-                    "UT" | "GMT" | "UTC" | "Z" => 0,
-                    "EST" => -5 * 3600,
-                    "EDT" => -4 * 3600,
-                    "CST" => -6 * 3600,
-                    "CDT" => -5 * 3600,
-                    "MST" => -7 * 3600,
-                    "MDT" => -6 * 3600,
-                    "PST" => -8 * 3600,
-                    "PDT" => -7 * 3600,
-                    _ => 0,
-                }
-            }
+    let time_parts: Vec<&str> = toks[3].split(':').collect();
+    if !(2..=3).contains(&time_parts.len()) {
+        return None;
+    }
+    let hh = digits(time_parts[0], 2, 2)?;
+    let mm = digits(time_parts[1], 2, 2)?;
+    let ss = if time_parts.len() == 3 {
+        digits(time_parts[2], 2, 2)?
+    } else {
+        0
+    };
+    // Zone is required and must be known: an unknown zone is
+    // not GMT, and -0000 explicitly means "unknown offset".
+    let z = toks[4];
+    let offset_secs: i64 = if (z.starts_with('+') || z.starts_with('-'))
+        && z.len() == 5
+        && z[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        if z == "-0000" {
+            return None;
+        }
+        let sign = if z.starts_with('-') { -1 } else { 1 };
+        let zh: i64 = z[1..3].parse().ok()?;
+        let zm: i64 = z[3..5].parse().ok()?;
+        if zh > 23 || zm > 59 {
+            return None;
+        }
+        sign * (zh * 3600 + zm * 60)
+    } else {
+        match z.to_ascii_uppercase().as_str() {
+            "UT" | "GMT" | "UTC" | "Z" => 0,
+            "EST" => -5 * 3600,
+            "EDT" => -4 * 3600,
+            "CST" => -6 * 3600,
+            "CDT" => -5 * 3600,
+            "MST" => -7 * 3600,
+            "MDT" => -6 * 3600,
+            "PST" => -8 * 3600,
+            "PDT" => -7 * 3600,
+            _ => return None,
         }
     };
-    // Full range validation: negative time fields, impossible
-    // days (31 Feb rolling into March), and years outside the
-    // RFC 2822 four-digit form (whose civil arithmetic would
-    // overflow) are refused, not normalised into another date.
+    // Full range validation: impossible days (31 Feb rolling
+    // into March) are refused, not normalised into another date.
     let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
     let dim = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -2866,16 +3001,18 @@ pub fn parse_rfc2822_date(raw: &str) -> Option<i64> {
         2 => 28,
         _ => 0,
     };
-    if !(0..=9999).contains(&year)
-        || day == 0
-        || day > dim
-        || !(0..=23).contains(&hh)
-        || !(0..=59).contains(&mm)
-        || !(0..=60).contains(&ss)
-    {
+    if day == 0 || day > dim || hh > 23 || mm > 59 || ss > 60 {
         return None;
     }
-    Some(days_from_civil(year, month, day) * 86_400 + hh * 3600 + mm * 60 + ss - offset_secs)
+    let days = days_from_civil(year, month, day);
+    if let Some(want) = weekday {
+        // 1970-01-01 (day 0) was a Thursday (index 3, Mon=0).
+        let actual = (days + 3).rem_euclid(7) as usize;
+        if actual != want {
+            return None;
+        }
+    }
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset_secs)
 }
 
 /// Short list label in UTC: `16:33` today, `Yesterday`, a weekday
@@ -3029,6 +3166,18 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     if padding > 0 && (vals.len() + padding) % 4 != 0 {
         return None;
     }
+    // Canonical trailing bits: the unused low bits of the last
+    // symbol must be zero, else two encodings claim one payload.
+    if let Some(&last) = vals.last() {
+        let unused_mask = match (vals.len() % 4, padding) {
+            (2, _) => 0x0f,
+            (3, _) => 0x03,
+            _ => 0,
+        };
+        if last & unused_mask != 0 {
+            return None;
+        }
+    }
     let mut out = Vec::with_capacity(vals.len() * 3 / 4 + 3);
     for chunk in vals.chunks(4) {
         if chunk.len() < 2 {
@@ -3050,25 +3199,43 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
 /// used to record honest metadata for oversized attachments
 /// instead of allocating the whole decoded body first.
 pub fn base64_decoded_len(input: &str) -> Option<u64> {
+    // Exact parity with base64_decode's shape rules, without
+    // allocating: padding coherence and canonical trailing bits
+    // included, so the claimed size never vouches for a body the
+    // decoder would refuse.
     let mut chars = 0u64;
     let mut padding = 0u64;
+    let mut last_val: Option<u8> = None;
     for ch in input.chars() {
         if ch.is_whitespace() {
             continue;
         }
         if ch == '=' {
             padding += 1;
+            if padding > 2 {
+                return None;
+            }
             continue;
         }
-        if padding > 0 || !B64.iter().any(|&b| b as char == ch) {
+        if padding > 0 {
             return None;
         }
+        last_val = Some(B64.iter().position(|&b| b as char == ch)? as u8);
         chars += 1;
     }
-    if chars % 4 == 1 || padding > 2 {
+    if chars % 4 == 1 || (padding > 0 && (chars + padding) % 4 != 0) {
         return None;
     }
-    let _ = padding;
+    if let Some(last) = last_val {
+        let unused_mask = match chars % 4 {
+            2 => 0x0f,
+            3 => 0x03,
+            _ => 0,
+        };
+        if last & unused_mask != 0 {
+            return None;
+        }
+    }
     Some((chars / 4) * 3 + [0, 0, 1, 2][(chars % 4) as usize])
 }
 
@@ -7893,7 +8060,7 @@ mod tests {
         assert!(Address::parse("not an address").is_none());
         assert!(Address::parse("missing@dot").is_none());
         assert!(!is_valid_email("two@@example.com"));
-        let list = parse_address_list("\"Chen, Maya\" <maya@example.com>, sam@example.com");
+        let list = parse_address_list(r#""Chen, \"Maya\"" <maya@example.com>, sam@example.com"#);
         assert_eq!(list.len(), 2);
         assert_eq!(list[1].email, "sam@example.com");
     }
@@ -9143,5 +9310,66 @@ mod tests {
             vec!["id-1@example.com".to_string()]
         );
         assert_eq!(back.drafts[0].extra_headers[0].0, "Auto-Submitted");
+    }
+
+    #[test]
+    fn proof83_hostile_address_date_and_base64() {
+        // Trailing junk / a second angle address is not one address.
+        assert!(Address::parse("Maya <maya@example.com> trailing").is_none());
+        assert!(Address::parse("Maya <maya@example.com> <evil@example.com>").is_none());
+        assert!(Address::parse("<maya@example.com> (Maya)").is_none());
+        let quoted = Address::parse(r#""Chen \"Maya\"" <maya@example.com>"#).unwrap();
+        assert_eq!(quoted.email, "maya@example.com");
+        assert!(!quoted.display().contains('\\'));
+        // Address construction / rendering cannot inject headers or spoof.
+        let made = Address::new(
+            Some("Evil\r\nBcc: x@y.example.com\u{202e}"),
+            " maya@example.com ",
+        );
+        assert!(
+            !made.full().contains(['\r', '\n', '\u{202e}']),
+            "{:?}",
+            made.full()
+        );
+        // Email shape: ASCII local, alphabetic TLD of at least two chars, no IP-as-domain.
+        assert!(!is_valid_email("\u{fc}ser@example.com"));
+        assert!(!is_valid_email("maya@example.123"));
+        assert!(!is_valid_email("maya@bb.c"));
+        assert!(!is_valid_email("maya@127.0.0.1"));
+        assert!(is_valid_email("maya@example.co"));
+        // Extended invisible-format set parity.
+        assert_eq!(
+            sanitize_display_text("a\u{34f}b\u{61c}c\u{115f}d\u{180e}e\u{206a}f\u{2800}g\u{3164}h\u{ffa0}i\u{fff9}j\u{fe0f}k\u{1bca0}l\u{1d173}m\u{e0100}n", 100),
+            "abcdefghijklmn"
+        );
+        // Windows reserved stems survive trailing space/dot and superscript forms.
+        assert!(sanitize_attachment_filename("CON .txt").starts_with('_'));
+        assert!(sanitize_attachment_filename("COM0.txt").starts_with('_'));
+        assert!(sanitize_attachment_filename("COM\u{b9}.txt").starts_with('_'));
+        assert!(sanitize_attachment_filename("LPT\u{b2}").starts_with('_'));
+        // RFC 2822 date: unknown zone / extra fields / bogus or mismatched weekday refuse.
+        assert!(parse_rfc2822_date("Thu, 1 Jan 1970 00:00:00 XYZ").is_none());
+        assert!(parse_rfc2822_date("Thu, 1 Jan 1970 00:00:00 +0000 extra").is_none());
+        assert!(parse_rfc2822_date("Thu, 1 Jan 1970 00:00:00:99 +0000").is_none());
+        assert!(parse_rfc2822_date("Xyz, 1 Jan 1970 00:00:00 +0000").is_none());
+        assert!(parse_rfc2822_date("Mon, 1 Jan 1970 00:00:00 +0000").is_none());
+        assert!(parse_rfc2822_date("1 Jan 970 00:00:00 +0000").is_none());
+        assert!(parse_rfc2822_date("+1 Jan 1970 00:00:00 +0000").is_none());
+        assert_eq!(
+            parse_rfc2822_date("1 Jan 1970 00:00:00 (comment) EST"),
+            Some(5 * 3600)
+        );
+        // Base64 canonical trailing bits and decoded-length parity.
+        assert!(base64_decode("QR==").is_none());
+        assert!(base64_decode("QQF=").is_none());
+        assert_eq!(base64_decoded_len("QQ="), None);
+        assert_eq!(base64_decoded_len("QQQQ="), None);
+        assert_eq!(base64_decoded_len("QR=="), None);
+        assert_eq!(base64_decoded_len("QQ=="), Some(1));
+        // Address list honours escaped quotes; unterminated quote/comment yields nothing trusted.
+        let list = parse_address_list(r#""Chen, \"Maya\"" <maya@example.com>, sam@example.com"#);
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert!(parse_address_list("\"Maya <maya@example.com>").is_empty());
+        assert!(parse_address_list("(unterminated Maya <maya@example.com>").is_empty());
     }
 }
