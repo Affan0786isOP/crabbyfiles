@@ -788,7 +788,11 @@ impl History {
         let mut ids: Vec<&String> = self
             .entries
             .keys()
-            .filter(|id| valid_history_id(id))
+            .filter(|id| {
+                valid_history_id(id)
+                    && self.entries[*id].uses >= 1
+                    && self.entries[*id].last_used_unix >= 0
+            })
             .collect();
         ids.sort();
         let mut out = String::from("# crabby-search history v1\n");
@@ -884,12 +888,21 @@ const SCOPE_PREFIXES: &[(&str, Category)] = &[
 ];
 
 pub fn parse_query(raw: &str) -> ParsedQuery {
-    let q = raw.trim();
+    // Bounded like the engine path: direct callers (explain,
+    // suggestions) must not hand back unbounded text, and the
+    // escape below is deliberately non-recursive — a query of
+    // 100k backslashes used to recurse once per backslash and
+    // overflow the stack.
+    let bounded: String = raw.chars().take(MAX_SEARCH_QUERY_CHARS).collect();
+    parse_query_bounded(bounded.trim())
+}
+
+fn parse_query_bounded(q: &str) -> ParsedQuery {
     // `\app:term` searches for the literal text: the escape
     // exists for files actually named like a scope prefix.
+    // Exactly one backslash escapes; `\\app:term` is literal.
     if let Some(rest) = q.strip_prefix('\\') {
-        let unescaped = parse_query(rest);
-        if unescaped.scope.is_some() {
+        if !rest.starts_with('\\') && parse_query_bounded(rest).scope.is_some() {
             return ParsedQuery {
                 text: rest.to_string(),
                 scope: None,
@@ -991,9 +1004,12 @@ impl Engine {
                     break;
                 }
                 if scope.is_some_and(|s| s != item.category)
-                    || item.id.is_empty()
-                    || item.id.chars().count() > MAX_ITEM_ID_CHARS
+                    || !valid_history_id(&item.id)
                     || item.title.chars().count() > MAX_ITEM_TITLE_CHARS
+                    || !item
+                        .title
+                        .chars()
+                        .any(|c| !c.is_whitespace() && !c.is_control() && !is_format_char(c))
                 {
                     continue;
                 }
@@ -1479,5 +1495,98 @@ mod proof65_tests {
         );
         assert!(h.get("apps:ok").is_some());
         assert_eq!(History::deserialize("apps:ok\t1\t2\n").entries.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_parse_query_bounded_and_engine_rejects_spoof_items() {
+        // Backslash-escape recursion + unbounded text: a hostile
+        // query must stay bounded, never recurse per backslash.
+        let q = format!("{}app:term", "\\".repeat(100_000));
+        let parsed = parse_query(&q);
+        assert!(parsed.text.chars().count() <= MAX_SEARCH_QUERY_CHARS);
+        assert_eq!(parse_query("\\app:term").text, "app:term");
+        assert_eq!(parse_query("\\app:term").scope, None);
+        // Blank/format-only titles and control/format ids are not
+        // usable results, however a provider labels them.
+        let mk = |id: &str, title: &str| SearchItem {
+            id: id.into(),
+            title: title.into(),
+            subtitle: String::new(),
+            category: Category::App,
+            keywords: Vec::new(),
+            provider: "T".into(),
+            status: SourceStatus::Live,
+            action: ItemAction::Info,
+            preview: Preview {
+                heading: String::new(),
+                body: Vec::new(),
+                meta: Vec::new(),
+            },
+            sensitive: false,
+            rank_hint: None,
+        };
+        struct P(Vec<SearchItem>);
+        impl Provider for P {
+            fn id(&self) -> &'static str {
+                "p"
+            }
+            fn label(&self) -> &'static str {
+                "P"
+            }
+            fn category(&self) -> Category {
+                Category::App
+            }
+            fn status(&self) -> SourceStatus {
+                SourceStatus::Live
+            }
+            fn note(&self) -> String {
+                String::new()
+            }
+            fn items(&self, _q: &str) -> Vec<SearchItem> {
+                self.0.clone()
+            }
+        }
+        let engine = Engine::new(vec![Box::new(P(vec![
+            mk("apps:ok", "Terminal"),
+            mk("apps:blank", "  \u{200b} "),
+            mk("apps:bad\u{202e}id", "Terminal Two"),
+            mk("apps:ctl\tid", "Terminal Three"),
+        ]))]);
+        let ids: Vec<String> = engine
+            .search("terminal", None, 10, 0)
+            .into_iter()
+            .map(|r| r.item.id)
+            .collect();
+        assert_eq!(ids, vec!["apps:ok".to_string()]);
+        // History serialize must not emit entries deserialize drops.
+        let mut h = History::default();
+        h.entries.insert(
+            "apps:zero".into(),
+            HistoryEntry {
+                uses: 0,
+                last_used_unix: 5,
+            },
+        );
+        h.entries.insert(
+            "apps:neg".into(),
+            HistoryEntry {
+                uses: 1,
+                last_used_unix: -5,
+            },
+        );
+        h.entries.insert(
+            "apps:ok".into(),
+            HistoryEntry {
+                uses: 1,
+                last_used_unix: 5,
+            },
+        );
+        assert_eq!(History::deserialize(&h.serialize()).entries.len(), 1);
+        assert!(!h.serialize().contains("apps:zero"));
+        assert!(!h.serialize().contains("apps:neg"));
     }
 }

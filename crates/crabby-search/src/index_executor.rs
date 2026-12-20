@@ -74,6 +74,10 @@ fn valid_rel_path(rel: &str) -> bool {
     !rel.is_empty()
         && rel.chars().count() <= MAX_REL_PATH_CHARS
         && !rel.starts_with('/')
+        // Backslash is a separator on Windows: `a\..\evil`
+        // and drive-spelled `C:/evil` are not relative paths.
+        && !rel.contains('\\')
+        && !(rel.len() >= 2 && rel.as_bytes()[1] == b':' && rel.as_bytes()[0].is_ascii_alphabetic())
         && !rel
             .chars()
             .any(|c| c.is_control() || crate::model::is_format_char(c))
@@ -126,7 +130,7 @@ impl Manifest {
                 })
                 .collect()
         };
-        let label = clean(&self.root_label);
+        let label: String = clean(&self.root_label).chars().take(512).collect();
         let label = if label.trim().is_empty() {
             "root"
         } else {
@@ -138,8 +142,8 @@ impl Manifest {
             self.built_at_unix.max(0),
             label
         );
-        for e in self.entries.values() {
-            if valid_rel_path(&e.rel_path) {
+        for e in self.entries.values().take(MAX_SCAN_ENTRIES) {
+            if valid_rel_path(&e.rel_path) && e.mtime_unix >= 0 {
                 s.push_str(&format!("{}\t{}\t{}\n", e.size, e.mtime_unix, e.rel_path));
             }
         }
@@ -185,7 +189,7 @@ impl Manifest {
                     return None;
                 };
                 let size = crate::model::canonical_u64(size)?;
-                let mtime = crate::model::canonical_i64(mtime)?;
+                let mtime = crate::model::canonical_i64(mtime).filter(|t| *t >= 0)?;
                 if !valid_rel_path(rel) {
                     return None;
                 }
@@ -259,10 +263,14 @@ impl Manifest {
         // Bounded read: the entry cap bounds a real manifest
         // far below this; a runaway file is truncated and its
         // partial tail fails validation line by line.
-        let mut text = String::new();
+        let mut bytes = Vec::new();
         std::fs::File::open(path)?
             .take(256 * 1024 * 1024)
-            .read_to_string(&mut text)?;
+            .read_to_end(&mut bytes)?;
+        let text = match std::str::from_utf8(&bytes) {
+            Ok(t) => t.to_string(),
+            Err(e) => String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned(),
+        };
         Ok(Manifest::from_text(&text))
     }
     pub fn total_bytes(&self) -> u64 {
@@ -291,6 +299,12 @@ pub fn scan_root(root: &Path, exclusion_patterns: &[String]) -> ScanReport {
     let mut report = ScanReport::default();
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
     while let Some((dir, rel, depth)) = stack.pop() {
+        // Breadth bound: millions of empty dirs must not keep
+        // the walk (and stack) growing past the entry cap.
+        if report.dirs_visited >= 50_000 {
+            report.truncated = true;
+            break;
+        }
         report.dirs_visited += 1;
         let read = match std::fs::read_dir(&dir) {
             Ok(r) => r,
@@ -299,7 +313,14 @@ pub fn scan_root(root: &Path, exclusion_patterns: &[String]) -> ScanReport {
                 continue;
             }
         };
-        let mut children: Vec<_> = read.collect();
+        let mut children: Vec<_> = Vec::new();
+        for child in read {
+            if children.len() >= MAX_SCAN_ENTRIES + 1024 {
+                report.truncated = true;
+                break;
+            }
+            children.push(child);
+        }
         // Deterministic order regardless of FS enumeration.
         children.sort_by_key(|c| c.as_ref().map(|e| e.file_name()).unwrap_or_default());
         for child in children {
@@ -537,10 +558,22 @@ pub fn run_maintenance(
     let plan = plan_index_maintenance(&states, &conditions, policy);
     let mut report = ExecutionReport::default();
 
+    let mut used = vec![false; roots.len()];
     for root_plan in &plan.roots {
-        let Some(idx) = roots.iter().position(|r| r.label == root_plan.label) else {
+        // Plan labels are truncated to MAX_LABEL_CHARS; match
+        // on the truncated form (first unused) so a long-label
+        // root is executed, not silently skipped.
+        let Some(idx) = roots.iter().enumerate().position(|(i, r)| {
+            !used[i]
+                && r.label
+                    .chars()
+                    .take(crate::index_maintenance::MAX_LABEL_CHARS)
+                    .collect::<String>()
+                    == root_plan.label
+        }) else {
             continue;
         };
+        used[idx] = true;
         let (_, scan, diff) = &measured[idx];
         let root = &mut roots[idx];
         let mut exec = RootExecution {
@@ -625,9 +658,23 @@ pub fn query_manifests(roots: &[ManagedRoot], query: &str, limit: usize) -> Vec<
     let limit = limit.clamp(1, MAX_QUERY_RESULTS);
     let mut terms: Vec<String> = Vec::new();
     let mut ext: Option<String> = None;
-    for tok in query.split_whitespace().take(16) {
+    // Strict: extra tokens and empty/invalid ext are not
+    // silently dropped — dropping a constraint widens results.
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    if tokens.len() > 16 {
+        return Vec::new();
+    }
+    for tok in tokens {
         if let Some(e) = tok.strip_prefix("ext:") {
-            ext = Some(e.trim_start_matches('.').to_lowercase());
+            let e = e.trim_start_matches('.').to_lowercase();
+            if e.is_empty()
+                || e.chars().count() > 16
+                || !e.chars().all(|c| c.is_ascii_alphanumeric())
+                || ext.is_some()
+            {
+                return Vec::new();
+            }
+            ext = Some(e);
         } else {
             terms.push(tok.to_lowercase());
         }
@@ -1223,7 +1270,7 @@ impl IndexHost {
     /// Seconds until the armed run (None = nothing armed,
     /// 0 = due now). The host loop can sleep this long.
     pub fn arm_in_secs(&self, now: i64) -> Option<i64> {
-        self.next_run_at.map(|at| (at - now).max(0))
+        self.next_run_at.map(|at| at.saturating_sub(now).max(0))
     }
     pub fn dirty(&self) -> bool {
         self.dirty_since.is_some()
@@ -1261,7 +1308,7 @@ impl IndexHost {
             self.dirty_since = Some(now);
             if first {
                 return HostTick::ChangeDetected {
-                    run_at: now + WATCH_DEBOUNCE_SECS,
+                    run_at: now.saturating_add(WATCH_DEBOUNCE_SECS),
                 };
             }
         }
@@ -1273,9 +1320,11 @@ impl IndexHost {
         if !change_due && !timer_due {
             return HostTick::Armed {
                 next_run_at: match (self.next_run_at, self.dirty_since) {
-                    (Some(at), Some(since)) => Some(at.min(since + WATCH_DEBOUNCE_SECS)),
+                    (Some(at), Some(since)) => {
+                        Some(at.min(since.saturating_add(WATCH_DEBOUNCE_SECS)))
+                    }
                     (Some(at), None) => Some(at),
-                    (None, Some(since)) => Some(since + WATCH_DEBOUNCE_SECS),
+                    (None, Some(since)) => Some(since.saturating_add(WATCH_DEBOUNCE_SECS)),
                     (None, None) => None,
                 },
             };
@@ -1294,7 +1343,7 @@ impl IndexHost {
         // Re-arm: the plan's next stale time when it has one,
         // else the stale cadence from now (floored so a
         // pathological policy cannot busy-loop the host).
-        let fallback = now + self.policy.stale_after_secs.max(MIN_REARM_SECS);
+        let fallback = now.saturating_add(self.policy.stale_after_secs.max(MIN_REARM_SECS));
         self.next_run_at = Some(match plan.next_run_at {
             Some(at) if at > now => at,
             _ => fallback,
@@ -1347,7 +1396,18 @@ pub fn manifest_path_for(state_dir: &Path, label: &str) -> PathBuf {
     } else {
         safe
     };
-    state_dir.join(format!("{safe}.manifest"))
+    // Sanitizing/truncating alone collides (`a/b` vs `a-b`,
+    // long labels sharing a prefix): distinct roots sharing
+    // one manifest overwrite each other. A deterministic
+    // FNV-1a suffix over the full label keeps them apart.
+    // (Existing manifests under the old name are simply
+    // rebuilt on next run; nothing is trusted from them.)
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in label.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    state_dir.join(format!("{safe}-{hash:016x}.manifest"))
 }
 
 #[cfg(test)]
@@ -1792,10 +1852,13 @@ mod tests {
         let p = manifest_path_for(Path::new("/state"), "../etc/passwd");
         assert_eq!(p.parent(), Some(Path::new("/state")));
         assert!(!p.to_string_lossy().contains(".."));
-        assert_eq!(
-            manifest_path_for(Path::new("/state"), "///"),
-            Path::new("/state/root.manifest")
-        );
+        let fallback = manifest_path_for(Path::new("/state"), "///");
+        assert_eq!(fallback.parent(), Some(Path::new("/state")));
+        assert!(fallback
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("root-"));
     }
 }
 
@@ -1853,5 +1916,82 @@ mod proof65_tests {
         let back = Manifest::from_text(&forged.to_text());
         assert!(!back.entries.contains_key("forged.txt"));
         assert!(!back.entries.contains_key("forged2.txt"));
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_manifest_strictness_query_and_path_collisions() {
+        // Negative mtimes and backslash traversal are not
+        // manifest evidence.
+        let text = "crabby-index-manifest\t1\t100\troot\n\
+                    10\t-5\tneg.txt\n\
+                    10\t5\ta\\..\\..\\evil.txt\n\
+                    10\t5\tC:/evil.txt\n\
+                    10\t5\tgood.txt\n";
+        let m = Manifest::from_text(text);
+        assert_eq!(
+            m.entries.len(),
+            1,
+            "{:?}",
+            m.entries.keys().collect::<Vec<_>>()
+        );
+        assert!(m.entries.contains_key("good.txt"));
+        // Query: empty ext and >16 tokens must not silently
+        // widen into matches.
+        let mut root = ManagedRoot::open(
+            "r",
+            RootKind::Documents,
+            PathBuf::from("/nonexistent-proof82"),
+            PathBuf::from("/nonexistent-proof82/manifest"),
+        );
+        root.manifest.entries.insert(
+            "report.".into(),
+            ManifestEntry {
+                rel_path: "report.".into(),
+                size: 1,
+                mtime_unix: 1,
+            },
+        );
+        root.manifest.entries.insert(
+            "report.pdf".into(),
+            ManifestEntry {
+                rel_path: "report.pdf".into(),
+                size: 1,
+                mtime_unix: 1,
+            },
+        );
+        assert!(query_manifests(&[root], "ext:", 10).is_empty());
+        let mut root2 = ManagedRoot::open(
+            "r",
+            RootKind::Documents,
+            PathBuf::from("/nonexistent-proof82"),
+            PathBuf::from("/nonexistent-proof82/manifest"),
+        );
+        root2.manifest.entries.insert(
+            "a b c d e f g h i j k l m n o p.pdf".into(),
+            ManifestEntry {
+                rel_path: "a b c d e f g h i j k l m n o p.pdf".into(),
+                size: 1,
+                mtime_unix: 1,
+            },
+        );
+        // 17th token is a real constraint, not dropped.
+        assert!(
+            query_manifests(&[root2], "a b c d e f g h i j k l m n o p zzzmissing", 10).is_empty()
+        );
+        // Distinct labels must not share one manifest file.
+        assert_ne!(
+            manifest_path_for(Path::new("/state"), "a/b"),
+            manifest_path_for(Path::new("/state"), "a-b")
+        );
+        let long_a = format!("{}a", "x".repeat(100));
+        let long_b = format!("{}b", "x".repeat(100));
+        assert_ne!(
+            manifest_path_for(Path::new("/state"), &long_a),
+            manifest_path_for(Path::new("/state"), &long_b)
+        );
     }
 }

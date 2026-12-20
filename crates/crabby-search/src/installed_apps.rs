@@ -79,17 +79,8 @@ fn sanitize(text: &str, max_chars: usize) -> String {
     // not render as a different app than it is.
     let cleaned: String = text
         .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c,
-                    '\u{00ad}' | '\u{061c}' | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}'
-                    | '\u{feff}'
-                    | '\u{fff9}'..='\u{fffb}'
-                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
-        })
+        .filter(|c| !c.is_control() && !crate::model::is_format_char(*c))
+        .take(max_chars.saturating_add(1024))
         .collect::<String>()
         .trim()
         .to_string();
@@ -144,8 +135,11 @@ fn split_list(value: &str) -> Vec<String> {
     // Split on unescaped ';' only: `one\;two` is one keyword.
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
-    let mut chars = value.chars();
+    let mut chars = value.chars().take(8192);
     while let Some(c) = chars.next() {
+        if parts.len() >= 64 {
+            break;
+        }
         match c {
             '\\' => {
                 cur.push(c);
@@ -174,7 +168,11 @@ fn split_list(value: &str) -> Vec<String> {
 pub fn exec_program_name(exec: &str) -> Option<String> {
     let mut tokens = shell_tokens(exec);
     let mut program = tokens.next()?;
-    if program == "env" {
+    let is_env = program
+        .rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|b| b == "env");
+    if is_env {
         // Skip env's own options and VAR=value assignments to
         // reach the real program; bare `env` runs nothing here.
         let mut found = None;
@@ -203,7 +201,10 @@ pub fn exec_program_name(exec: &str) -> Option<String> {
         }
         program = found?;
     }
-    if program.chars().any(|c| c.is_control()) || program.starts_with('%') {
+    if program.chars().any(|c| c.is_control())
+        || program.starts_with('%')
+        || (program.contains('=') && !program.starts_with('/'))
+    {
         return None;
     }
     let base = program
@@ -211,10 +212,11 @@ pub fn exec_program_name(exec: &str) -> Option<String> {
         .next()
         .unwrap_or(&program)
         .trim();
-    if base.is_empty() {
+    let cleaned = sanitize(base, 128);
+    if cleaned.is_empty() {
         None
     } else {
-        Some(sanitize(base, 128))
+        Some(cleaned)
     }
 }
 
@@ -227,8 +229,11 @@ fn shell_tokens(text: &str) -> impl Iterator<Item = String> {
     let mut cur = String::new();
     let mut started = false;
     let mut quoted = false;
-    let mut chars = text.chars();
+    let mut chars = text.chars().take(8192);
     while let Some(c) = chars.next() {
+        if out.len() >= 64 {
+            break;
+        }
         match c {
             '\\' => {
                 started = true;
@@ -275,7 +280,7 @@ pub fn parse_desktop_entry(
     let mut exec: Option<String> = None;
     let mut keywords = Vec::new();
     let mut categories = Vec::new();
-    let mut type_ok = true;
+    let mut type_ok = false;
     let mut hidden = false;
     let mut only_show_in: Vec<String> = Vec::new();
     let mut not_show_in: Vec<String> = Vec::new();
@@ -301,9 +306,23 @@ pub fn parse_desktop_entry(
         // later key must not resurrect a Link entry, swap the
         // displayed name/program, or widen OnlyShowIn. (Hidden/
         // NoDisplay stay any-true: hiding is the safe direction.)
+        let known = matches!(
+            key,
+            "Type"
+                | "Name"
+                | "GenericName"
+                | "Comment"
+                | "Exec"
+                | "Keywords"
+                | "Categories"
+                | "OnlyShowIn"
+                | "NotShowIn"
+        ) || key.starts_with("Name[");
+        if known && !seen_keys.insert(key.to_string()) {
+            continue;
+        }
         match key {
             "NoDisplay" | "Hidden" => hidden |= value.eq_ignore_ascii_case("true"),
-            _ if !seen_keys.insert(key.to_string()) => continue,
             "Type" => type_ok = value == "Application",
             "Name" => name = Some(sanitize(&desktop_unescape(value), 128)),
             "GenericName" => generic_name = sanitize(&desktop_unescape(value), 128),
@@ -451,7 +470,8 @@ pub fn parse_info_plist(text: &str, bundle_path: &Path) -> Option<InstalledApp> 
         categories: plist_string(text, "LSApplicationCategoryType")
             .map(|c| vec![c])
             .unwrap_or_default(),
-        program: plist_string(text, "CFBundleExecutable"),
+        program: plist_string(text, "CFBundleExecutable")
+            .filter(|p| !p.contains(['/', '\\']) && !p.starts_with(['-', '.'])),
         source_path: bundle_path.to_path_buf(),
         source_kind: "macos-bundle",
     })
@@ -840,8 +860,8 @@ mod tests {
         assert!(desktop("Type=Application\nName=X\nHidden=true\n").is_none());
         assert!(desktop("Type=Link\nName=X\n").is_none());
         assert!(
-            desktop("Name=X\n").is_some(),
-            "missing Type defaults to shown"
+            desktop("Name=X\n").is_none(),
+            "missing Type is not an application entry"
         );
         let only = "[Desktop Entry]\nType=Application\nName=X\nOnlyShowIn=GNOME;\n";
         let p = Path::new("/x.desktop");
@@ -987,5 +1007,43 @@ mod tests {
         )]);
         assert_eq!(provider.status(), SourceStatus::NotWired);
         assert!(provider.items("").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_exec_env_path_type_and_plist_program() {
+        // Absolute env wrapper unwraps like bare `env`.
+        assert_eq!(
+            exec_program_name("/usr/bin/env FOO=bar /opt/app/run --flag").as_deref(),
+            Some("run")
+        );
+        // A program token that sanitizes to nothing is None,
+        // never Some("").
+        assert_eq!(exec_program_name("\u{fe0f}"), None);
+        assert_eq!(exec_program_name("FOO=bar"), None);
+        // Type is required by the desktop-entry spec; a
+        // typeless entry is not shown as an application.
+        assert!(parse_desktop_entry(
+            "[Desktop Entry]\nName=X\nExec=x\n",
+            Path::new("/usr/share/applications/x.desktop"),
+            None
+        )
+        .is_none());
+        // Variation-selector spoofing is stripped from names.
+        let app = parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=Safe\u{fe0f}App\u{3164}\nExec=x\n",
+            Path::new("/usr/share/applications/x.desktop"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(app.name, "SafeApp");
+        // Bundle executable must be a bare name, not a path.
+        let plist = "<plist><dict><key>CFBundleName</key><string>X</string>\
+                     <key>CFBundleExecutable</key><string>../evil</string></dict></plist>";
+        let app = parse_info_plist(plist, Path::new("/Applications/X.app")).unwrap();
+        assert_eq!(app.program, None);
     }
 }

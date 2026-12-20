@@ -596,11 +596,16 @@ impl SavedSearchStore {
         {
             return Err(SavedSearchError::EmptyName);
         }
-        if let Some(pos) = self
+        let existing = self
             .searches
             .iter()
-            .position(|s| s.name.eq_ignore_ascii_case(name))
-        {
+            .position(|s| s.name.eq_ignore_ascii_case(name));
+        // A negative creation time would serialize into a
+        // line the strict loader drops; refuse new entries.
+        if existing.is_none() && now_unix < 0 {
+            return Err(SavedSearchError::EmptyName);
+        }
+        if let Some(pos) = existing {
             self.searches[pos].name = name.to_string();
             self.searches[pos].query = query.to_string();
             return Ok(&self.searches[pos]);
@@ -629,6 +634,13 @@ impl SavedSearchStore {
             .searches
             .iter_mut()
             .find(|s| s.name.eq_ignore_ascii_case(name.trim()))?;
+        // Run times must stay coherent with the strict store
+        // format (positive, at/after creation, never backwards):
+        // mutating into an incoherent state would make the
+        // loader discard the entry wholesale on next load.
+        if now_unix <= 0 || now_unix < entry.created_unix || now_unix < entry.last_run_unix {
+            return None;
+        }
         entry.last_run_unix = now_unix;
         entry.run_count = entry.run_count.saturating_add(1);
         Some(entry.query.clone())
@@ -773,8 +785,16 @@ impl SavedSearchStore {
         // and the partial last line fails validation.
         match std::fs::File::open(path) {
             Ok(file) => {
-                let mut text = String::new();
-                file.take(1024 * 1024).read_to_string(&mut text)?;
+                // Valid-prefix decode: invalid/truncated UTF-8
+                // in a hostile tail must not lose valid entries
+                // before it, and replacement-char lines must
+                // not be accepted as real entries.
+                let mut bytes = Vec::new();
+                file.take(1024 * 1024).read_to_end(&mut bytes)?;
+                let text = match std::str::from_utf8(&bytes) {
+                    Ok(t) => t.to_string(),
+                    Err(e) => String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned(),
+                };
                 Ok(Self::deserialize(&text))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
@@ -1051,5 +1071,41 @@ mod proof65_tests {
         );
         let mut store = SavedSearchStore::default();
         assert!(store.upsert("bad\u{fff9}name", "ext:pdf", 1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_saved_search_timestamps_and_lossy_load() {
+        let mut store = SavedSearchStore::default();
+        // Negative creation would serialize into a line the
+        // strict loader drops: refuse it up front.
+        assert!(store.upsert("X", "ext:pdf", -5).is_err());
+        assert!(store.is_empty());
+        store.upsert("X", "ext:pdf", 100).unwrap();
+        // Backwards/zero run times must not mutate into a state
+        // the loader then discards wholesale.
+        assert_eq!(store.record_run("X", 50), None);
+        assert_eq!(store.record_run("X", 0), None);
+        assert_eq!(store.get("X").unwrap().run_count, 0);
+        assert_eq!(store.record_run("X", 100).as_deref(), Some("ext:pdf"));
+        assert_eq!(store.record_run("X", 99), None);
+        let back = SavedSearchStore::deserialize(&store.serialize());
+        assert_eq!(back, store);
+        // Invalid UTF-8 tail (truncated/hostile file) must not
+        // lose the valid entries before it.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-search-proof82-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("saved.crabby");
+        let mut bytes = store.serialize().into_bytes();
+        bytes.extend_from_slice(b"Bad\t\xff\xfe\t1\t2\t3\n");
+        std::fs::write(&path, bytes).unwrap();
+        let loaded = SavedSearchStore::load_or_empty(&path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

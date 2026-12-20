@@ -33,7 +33,6 @@ use crate::model::{DaySchedule, PowerProfile, QuickState, Slider, Toggle};
 
 /// Cap on persisted tray pins (service + object path pairs).
 pub const MAX_TRAY_PINS: usize = 128;
-const MAX_TRAY_ID_CHARS: usize = 256;
 
 fn esc_tray_id(s: &str) -> String {
     let mut out = String::new();
@@ -100,15 +99,11 @@ fn unesc_tray_id(s: &str) -> Option<String> {
 }
 
 fn clean_tray_pin(service: &str, path: &str) -> Option<(String, String)> {
-    let ok = |v: &str| {
-        !v.is_empty()
-            && v.chars().take(MAX_TRAY_ID_CHARS + 1).count() <= MAX_TRAY_ID_CHARS
-            && !v.chars().any(|c| {
-                c.is_control()
-                    || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}' | '\u{fff9}'..='\u{fffc}' | '\u{feff}')
-            })
-    };
-    (ok(service) && ok(path) && path.starts_with('/'))
+    // A pin is a tray identity, not a free-form label: only a
+    // D-Bus bus name + object path (the shapes the registry
+    // itself accepts) can ever match a real item, and anything
+    // else could spoof/collide with one in pin surfaces.
+    (crate::tray::valid_tray_bus_name(service) && crate::tray::valid_tray_object_path(path))
         .then(|| (service.to_string(), path.to_string()))
 }
 
@@ -191,9 +186,11 @@ fn canon_i64(s: &str) -> Option<i64> {
 }
 
 fn parse_on_off(s: Option<&str>) -> Option<bool> {
+    // Canonical writer values only; true/1 aliases are
+    // malformed records, not a second spelling of a setting.
     match s {
-        Some("on") | Some("true") | Some("1") => Some(true),
-        Some("off") | Some("false") | Some("0") => Some(false),
+        Some("on") => Some(true),
+        Some("off") => Some(false),
         _ => None,
     }
 }
@@ -260,17 +257,27 @@ pub fn deserialize_with_tray_pins(
             repairs.push(format!("line {} too long; ignored", lineno + 1));
             continue;
         }
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if raw.is_empty() || raw.starts_with('#') {
             continue;
         }
-        if line.chars().any(|c| c.is_control()) {
+        // Canonical records only: single-space separated, no
+        // leading/trailing or non-space whitespace, no control
+        // or invisible-format payload. Anything else is a
+        // repair note, never a silently applied setting (and
+        // never echoed back into a status line).
+        if raw.trim() != raw
+            || raw.contains("  ")
+            || raw
+                .chars()
+                .any(|c| (c.is_whitespace() && c != ' ') || crate::tray::is_format_spoof(c))
+        {
             repairs.push(format!(
-                "line {} contains control characters; ignored",
+                "line {} is not a canonical record; ignored",
                 lineno + 1
             ));
             continue;
         }
+        let line = raw;
         let parts: Vec<&str> = line.split_whitespace().collect();
         let trailing_note = |expected: usize, repairs: &mut Vec<String>| {
             if parts.len() > expected {
@@ -925,8 +932,9 @@ future-thing xyz
                 "org.example.App".to_string(),
                 "/StatusNotifierItem".to_string(),
             ),
-            // Spaces are escaped; a newline/control service is
-            // refused outright, never an extra record.
+            // A free-form label is not a tray identity and a
+            // newline/control service is refused outright,
+            // never an extra record.
             ("evil app".to_string(), "/x".to_string()),
             ("evil\ntoggle wifi on".to_string(), "/y".to_string()),
             ("bad".to_string(), "not-a-path".to_string()),
@@ -936,18 +944,18 @@ future-thing xyz
             ),
         ];
         let text = serialize_with_tray_pins(&state, &pins);
-        assert_eq!(text.matches("tray-pin ").count(), 2, "{text}");
+        assert_eq!(text.matches("tray-pin ").count(), 1, "{text}");
         assert!(!text.contains("\ntoggle wifi on\ntray"), "{text}");
         let (_back, repairs, back_pins) = deserialize_with_tray_pins(&text).unwrap();
         assert!(repairs.is_empty(), "{repairs:?}");
-        assert_eq!(back_pins.len(), 2);
-        assert_eq!(back_pins[1].0, "evil app");
+        assert_eq!(back_pins.len(), 1);
+        assert_eq!(back_pins[0].0, "org.example.App");
         // Malformed / duplicate / over-cap pins become notes.
         let mut hostile = String::from(
-            "crabby-quicksettings 1\ntray-pin %zz /x\ntray-pin a relative\ntray-pin a /x\ntray-pin a /x\n",
+            "crabby-quicksettings 1\ntray-pin %zz /x\ntray-pin org.example.A relative\ntray-pin org.example.A /x\ntray-pin org.example.A /x\n",
         );
         for i in 0..MAX_TRAY_PINS + 5 {
-            hostile.push_str(&format!("tray-pin svc{i} /p{i}\n"));
+            hostile.push_str(&format!("tray-pin org.example.Svc{i} /p{i}\n"));
         }
         let (_s, repairs, pins) = deserialize_with_tray_pins(&hostile).unwrap();
         assert_eq!(pins.len(), MAX_TRAY_PINS);
@@ -962,7 +970,7 @@ future-thing xyz
              tray-pin a\u{200b}b /x\ntray-pin a%20b /ok\n",
         )
         .unwrap();
-        assert_eq!(pins, vec![("a b".to_string(), "/ok".to_string())]);
+        assert!(pins.is_empty(), "no free-form pin identities: {pins:?}");
         let (state, repairs2) =
             deserialize("crabby-quicksettings 1\nslider brightness +72\nslider volume 072\n")
                 .unwrap();
@@ -1009,13 +1017,21 @@ future-thing xyz
     #[test]
     fn depth_tray_pin_unicode_whitespace_roundtrips_and_repairs_bounded() {
         let state = QuickState::default();
-        let pins = vec![(
-            "svc\u{a0}name".to_string(),
-            "/Status\u{2003}Item".to_string(),
-        )];
+        // Unicode-whitespace identities are not bus names/paths:
+        // dropped, while a real identity round-trips exactly.
+        let pins = vec![
+            (
+                "svc\u{a0}name".to_string(),
+                "/Status\u{2003}Item".to_string(),
+            ),
+            (
+                "org.example.App".to_string(),
+                "/StatusNotifierItem".to_string(),
+            ),
+        ];
         let text = serialize_with_tray_pins(&state, &pins);
         let (_back, _repairs, back_pins) = deserialize_with_tray_pins(&text).unwrap();
-        assert_eq!(back_pins, pins);
+        assert_eq!(back_pins, pins[1..].to_vec());
         let mut hostile = String::from("crabby-quicksettings 1\n");
         for i in 0..500 {
             hostile.push_str(&format!("bogus{i} x\n"));
@@ -1089,5 +1105,47 @@ mod proof3_tests {
         assert_eq!(state.volume, 30, "first slider stands");
         assert!(state.muted, "first muted stands");
         assert!(repairs.iter().any(|r| r.contains("duplicate")));
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_canonical_records_and_pin_identity() {
+        // Writer emits on/off only; aliases are malformed records.
+        let (state, repairs) = deserialize(
+            "crabby-quicksettings 1\ntoggle dnd true\nmuted 1\nsaved-radios true off\n",
+        )
+        .unwrap();
+        assert!(
+            !state.dnd && !state.muted && state.saved_radios().is_none(),
+            "{repairs:?}"
+        );
+        // Canonical spacing: indented/tabbed/double-spaced records
+        // are notes, not silently applied settings.
+        let (state, repairs) = deserialize(
+            "crabby-quicksettings 1\n toggle dnd on\ntoggle\twifi\toff\nslider  volume  30\n",
+        )
+        .unwrap();
+        assert!(
+            !state.dnd && state.wifi && state.volume == 45,
+            "{repairs:?}"
+        );
+        assert!(repairs.len() >= 3, "{repairs:?}");
+        // Pins are tray identities: a bus name + object path, never
+        // a free-form label that can spoof/collide with a real item.
+        let (_s, _r, pins) = deserialize_with_tray_pins(
+            "crabby-quicksettings 1\ntray-pin evil%20app /x\ntray-pin a /x\ntray-pin :01.42 /StatusNotifierItem\ntray-pin org.example.App /StatusNotifierItem\n").unwrap();
+        assert_eq!(
+            pins,
+            vec![(
+                "org.example.App".to_string(),
+                "/StatusNotifierItem".to_string()
+            )]
+        );
+        let text =
+            serialize_with_tray_pins(&QuickState::default(), &[("evil app".into(), "/x".into())]);
+        assert!(!text.contains("tray-pin"), "{text}");
     }
 }
