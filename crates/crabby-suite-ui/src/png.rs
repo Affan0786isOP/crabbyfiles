@@ -189,6 +189,13 @@ fn deflate_fixed(data: &[u8]) -> Vec<u8> {
 }
 
 fn encode(pixels: &[u32], width: u32, height: u32, bpp: usize, color_type: u8) -> Vec<u8> {
+    // Zero or over-cap geometry has no valid PNG encoding:
+    // return empty (callers already treat empty as no image)
+    // instead of emitting an IHDR no decoder may accept, or
+    // overflowing the raw-buffer size math.
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 100_000_000 {
+        return Vec::new();
+    }
     let (w, h) = (width as usize, height as usize);
     let stride = w * bpp;
     let mut raw = Vec::with_capacity(h * (1 + stride));
@@ -303,5 +310,13 @@ mod tests {
         assert_eq!(img.pixels, px);
         let img = render::decode_image(&encode_png_rgba(&[0x8012_3456], 1, 1)).expect("1x1");
         assert_eq!(img.pixels, vec![0x8012_3456]);
+    }
+
+    #[test]
+    fn proof42_zero_and_huge_geometry_encode_empty() {
+        assert!(encode_png_argb(&[], 0, 10).is_empty());
+        assert!(encode_png_rgba(&[0], 10, 0).is_empty());
+        assert!(encode_png_argb(&[], u32::MAX, u32::MAX).is_empty());
+        assert!(encode_png_argb(&[], 20_000, 20_000).is_empty());
     }
 }

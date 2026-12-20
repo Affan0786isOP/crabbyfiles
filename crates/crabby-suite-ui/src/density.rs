@@ -21,6 +21,16 @@ pub use ui::density::{
     UI_SCALE_MIN, UI_SCALE_STEP,
 };
 
+/// Canonical decimal percent for QA env overrides: no sign,
+/// no leading zeros, no padding/format characters.
+fn parse_env_pct(v: &str) -> Option<i64> {
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) || (v.len() > 1 && v.starts_with('0'))
+    {
+        return None;
+    }
+    v.parse().ok()
+}
+
 /// Parse settings from config text (pure; unit-tested).
 pub fn from_config(cfg: &Config) -> UiScaleSettings {
     let density = cfg
@@ -48,8 +58,16 @@ pub fn from_config_str(text: &str) -> UiScaleSettings {
 /// Shared settings file path (same rule as shell Settings).
 pub fn shared_settings_path() -> std::path::PathBuf {
     if let Ok(p) = std::env::var("CRABBY_SETTINGS_FILE") {
-        if !p.trim().is_empty() {
-            return std::path::PathBuf::from(p);
+        // Absolute, clean paths only: a relative override makes
+        // every suite app read whatever settings.toml the cwd
+        // happens to contain.
+        let path = std::path::PathBuf::from(&p);
+        if path.is_absolute()
+            && !p.chars().any(|c| {
+                c.is_control() || ('\u{200b}'..='\u{200f}').contains(&c) || c == '\u{feff}'
+            })
+        {
+            return path;
         }
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
@@ -68,12 +86,12 @@ pub fn load_shared() -> UiScaleSettings {
         }
     }
     if let Ok(v) = std::env::var("CRABBY_UI_SCALE") {
-        if let Ok(pct) = v.parse::<i64>() {
+        if let Some(pct) = parse_env_pct(&v) {
             s = s.with_ui_scale_pct(pct);
         }
     }
     if let Ok(v) = std::env::var("CRABBY_TEXT_SCALE") {
-        if let Ok(pct) = v.parse::<i64>() {
+        if let Some(pct) = parse_env_pct(&v) {
             s = s.with_text_scale_pct(pct);
         }
     }
@@ -339,7 +357,15 @@ pub fn metrics() -> Metrics {
 pub fn load_and_publish() -> UiDensity {
     let text = std::fs::read_to_string(shared_settings_path()).unwrap_or_default();
     let cfg = Config::parse(&text).unwrap_or_default();
-    let get = |k: &str, fallback: u16| cfg.get_int(k).map(|v| v as u16).unwrap_or(fallback);
+    // Clamp before the cast: `65686 as u16` wraps to 150 and
+    // `-65436 as u16` to 100, silently aliasing hostile config
+    // values into plausible slider positions. clamped() then
+    // snaps the clamped value to each slider's real range.
+    let get = |k: &str, fallback: u16| {
+        cfg.get_int(k)
+            .map(|v| v.clamp(0, 1000) as u16)
+            .unwrap_or(fallback)
+    };
     let base = load_shared();
     let mut d = UiDensity {
         ui_scale_pct: base.ui_scale_pct,
@@ -352,8 +378,8 @@ pub fn load_and_publish() -> UiDensity {
     }
     .clamped();
     if let Ok(v) = std::env::var("CRABBY_UI_PADDING") {
-        if let Ok(pct) = v.parse::<u16>() {
-            d.padding_pct = pct;
+        if let Some(pct) = parse_env_pct(&v) {
+            d.padding_pct = pct.clamp(0, 1000) as u16;
             d = d.clamped();
         }
     }
@@ -403,5 +429,53 @@ mod density_tests {
         // (Global current is process-wide; parallel tests may
         // also set it, so only smoke the setter here.)
         set_current(UiDensity::default());
+    }
+
+    #[test]
+    fn proof42_config_cast_and_relative_settings_path() {
+        let _guard = TEST_DENSITY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // padding 65686 = 65536+150 must clamp to the 160 ceiling,
+        // not wrap through `as u16` to 150; radius -65436 wraps
+        // to 100 today, must clamp to the 0 floor.
+        let dir = std::env::temp_dir().join(format!("crabby-proof42-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.toml");
+        std::fs::write(
+            &file,
+            "[appearance]\npadding_pct = 65686\nradius_pct = -65436\n",
+        )
+        .unwrap();
+        let old_file = std::env::var_os("CRABBY_SETTINGS_FILE");
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("CRABBY_SETTINGS_FILE", &file);
+        for k in [
+            "CRABBY_UI_DENSITY",
+            "CRABBY_UI_SCALE",
+            "CRABBY_TEXT_SCALE",
+            "CRABBY_UI_PADDING",
+        ] {
+            std::env::remove_var(k);
+        }
+        let d = load_and_publish();
+        assert_eq!(d.padding_pct, 160, "padding wrap");
+        assert_eq!(d.radius_pct, 0, "radius wrap");
+        // A relative settings path is cwd-dependent: refuse it and
+        // fall back to the HOME-derived absolute path.
+        std::env::set_var("CRABBY_SETTINGS_FILE", "relative/settings.toml");
+        std::env::set_var("HOME", &dir);
+        assert_eq!(
+            shared_settings_path(),
+            dir.join(".config/crabby/settings.toml")
+        );
+        match old_file {
+            Some(v) => std::env::set_var("CRABBY_SETTINGS_FILE", v),
+            None => std::env::remove_var("CRABBY_SETTINGS_FILE"),
+        }
+        match old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        set_current(UiDensity::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
