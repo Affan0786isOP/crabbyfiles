@@ -194,7 +194,7 @@ pub fn negotiate_action(suggested: Option<DropAction>, ctrl: bool, shift: bool) 
 /// and decoded NUL/control characters reject the whole path
 /// instead of lossily inventing a different one (a path with an
 /// embedded NUL or newline must never reach file operations).
-fn is_format_char(c: char) -> bool {
+pub(crate) fn is_format_char(c: char) -> bool {
     matches!(c, '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
         | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
@@ -293,7 +293,13 @@ pub fn parse_uri_list(data: &str) -> Vec<PathBuf> {
                 continue; // remote host
             };
             if let Some(decoded) = percent_decode(path) {
-                if decoded.starts_with('/') && decoded.len() <= MAX_DROP_PATH_BYTES {
+                // `//host/share` (raw or %2F-encoded) is a UNC /
+                // remote shape smuggled past the empty-host check,
+                // never a local path.
+                if decoded.starts_with('/')
+                    && !decoded.starts_with("//")
+                    && decoded.len() <= MAX_DROP_PATH_BYTES
+                {
                     // /C:/... is a Windows drive path in URI form.
                     let b = decoded.as_bytes();
                     if b.len() >= 4
@@ -311,7 +317,7 @@ pub fn parse_uri_list(data: &str) -> Vec<PathBuf> {
                     }
                 }
             }
-        } else if (line.starts_with('/')
+        } else if ((line.starts_with('/') && (cfg!(windows) || !line.starts_with("//")))
             || (cfg!(windows)
                 && (line.starts_with("\\\\")
                     || (line.len() >= 3
@@ -334,8 +340,14 @@ pub fn encode_uri_list(paths: &[PathBuf]) -> String {
     // (correctly) read as a remote host. Skip those, NUL-bearing
     // and oversize entries, and cap the list.
     for p in paths.iter().take(MAX_DROP_PATHS) {
-        let text = p.to_string_lossy();
-        if !p.is_absolute() || text.contains('\0') || text.len() > MAX_DROP_PATH_BYTES {
+        // Non-UTF-8 paths would lossy-rewrite to a different file
+        // identity; control/format chars encode into entries a
+        // strict receiver (including ours) refuses. Skip both.
+        let Some(text) = p.to_str() else { continue };
+        if !p.is_absolute()
+            || text.len() > MAX_DROP_PATH_BYTES
+            || text.chars().any(|c| c.is_control() || is_format_char(c))
+        {
             continue;
         }
         // Windows shapes: C:\\a b -> file:///C:/a%20b and
@@ -958,5 +970,49 @@ mod proof40_tests {
             parse_uri_list("file:///tmp/a\r\n"),
             vec![PathBuf::from("/tmp/a")]
         );
+    }
+}
+
+#[cfg(test)]
+mod proof52_tests {
+    use super::*;
+    #[test]
+    fn proof52_uri_list_double_slash_remote_bypass_refused() {
+        // Empty-host file URI whose path is //host/share is a UNC /
+        // remote shape, not a local path; same for encoded slashes
+        // and the plain-path fallback.
+        #[cfg(not(windows))]
+        {
+            assert!(parse_uri_list("file:////evil.example/share/x\r\n").is_empty());
+            assert!(parse_uri_list("file:///%2F%2Fevil.example/share\r\n").is_empty());
+            assert!(parse_uri_list("//evil.example/share/x\n").is_empty());
+            assert_eq!(
+                parse_uri_list("file:///tmp/ok\r\n"),
+                vec![PathBuf::from("/tmp/ok")]
+            );
+        }
+    }
+    #[test]
+    fn proof52_encode_uri_list_skips_unroundtrippable_paths() {
+        // Control/format chars percent-encode into entries our own
+        // parser refuses; non-UTF-8 lossy-rewrites to a different
+        // file identity. Both must be skipped, not emitted.
+        #[cfg(not(windows))]
+        {
+            let ok = PathBuf::from("/tmp/ok");
+            let mut paths = vec![
+                PathBuf::from("/tmp/a\nb"),
+                PathBuf::from("/tmp/\u{202e}evil"),
+                ok.clone(),
+            ];
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                paths.push(PathBuf::from(std::ffi::OsString::from_vec(
+                    b"/tmp/\xff".to_vec(),
+                )));
+            }
+            assert_eq!(parse_uri_list(&encode_uri_list(&paths)), vec![ok]);
+        }
     }
 }
