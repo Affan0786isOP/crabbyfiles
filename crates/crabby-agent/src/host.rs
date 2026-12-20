@@ -72,6 +72,7 @@ use crate::bus::{
 pub use crate::bus::RESERVED_ARGUMENT_KEYS;
 use crate::json::Json;
 
+use crabby_agent_types::is_invisible_format_char;
 pub use crabby_agent_types::SessionQuota;
 
 /// Default lifetime of a confirmation token, in seconds.
@@ -239,27 +240,12 @@ fn escape_for_prompt(text: &str) -> String {
             c if (c as u32) < 0x20 || (0x7f..=0x9f).contains(&(c as u32)) => {
                 out.push_str(&format!("\\u{{{:04x}}}", c as u32));
             }
-            // Bidi overrides/isolates, zero-width and BOM:
-            // invisible reordering of the displayed request.
-            // Also line/paragraph separators and NEL (some
-            // renderers break lines on them, forging prompt
-            // lines), soft hyphen, and variation selectors
-            // (invisible glyph substitution).
-            '\u{0085}'
-            | '\u{00ad}'
-            | '\u{061c}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{fe00}'..='\u{fe0f}'
-            | '\u{180b}'..='\u{180f}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e007f}'
-            | '\u{e0100}'..='\u{e01ef}'
-            | '\u{feff}' => {
+            // Bidi overrides/isolates, zero-width, line/paragraph
+            // separators, and every other invisible format char
+            // (canonical list in crabby-agent-types, shared with
+            // actor validation and audit rendering so the lists
+            // cannot drift apart again).
+            c if is_invisible_format_char(c) => {
                 out.push_str(&format!("\\u{{{:04x}}}", c as u32));
             }
             c => out.push(c),
@@ -736,15 +722,7 @@ impl Host {
             || actor.contains("  ")
             || actor.chars().count() > 128
             || actor.chars().any(|c| {
-                c.is_control()
-                    || (c.is_whitespace() && c != ' ')
-                    || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}'
-                        | '\u{180b}'..='\u{180f}'
-                        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                        | '\u{2060}'..='\u{206f}'
-                        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
-                        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-                        | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+                c.is_control() || (c.is_whitespace() && c != ' ') || is_invisible_format_char(c)
             })
         {
             return Err(HostError::InvalidSession {

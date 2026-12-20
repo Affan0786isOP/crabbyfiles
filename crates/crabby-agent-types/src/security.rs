@@ -74,6 +74,46 @@ pub fn truncate_labelled(text: &str, max_bytes: usize) -> (String, bool) {
     (format!("{}{marker}", &text[..cut]), true)
 }
 
+/// Invisible format characters that can impersonate, hide, or
+/// reorder text in a prompt, audit row, or actor label: soft
+/// hyphen, grapheme joiner, Arabic letter mark, Hangul/Khmer
+/// fillers, Mongolian variation selectors, zero-width and bidi
+/// controls, line/paragraph separators, word joiners and
+/// invisible operators, variation selectors, braille blank
+/// (renders as a space), Hangul filler, BOM, halfwidth filler,
+/// interlinear annotation anchors, object replacement, shorthand
+/// format controls, musical notation format controls, and the
+/// tag/variation-selector supplement planes. This is the one
+/// canonical list: prompt escaping, actor validation, CLI
+/// parsing, and audit rendering all consult it, because the
+/// hand-copied lists they used before had drifted apart and
+/// each surface let a different subset through raw.
+pub fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{fffc}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}'
+    )
+}
+
 /// Validate agent-influenced text: bounded, no control characters
 /// (including DEL and the line/paragraph separators that forge
 /// extra prompt or log lines). Returns the text unchanged on
@@ -88,32 +128,10 @@ pub fn validate_bounded_text<'a>(
             reason: format!("{field} exceeds {max_bytes} bytes"),
         });
     }
-    if text.chars().any(|c| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{00ad}'
-                    | '\u{034f}'
-                    | '\u{061c}'
-                    | '\u{115f}'..='\u{1160}'
-                    | '\u{17b4}'..='\u{17b5}'
-                    | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{2028}'..='\u{202e}'
-                    | '\u{180b}'..='\u{180f}'
-                    | '\u{2060}'..='\u{206f}'
-                    | '\u{fe00}'..='\u{fe0f}'
-                    | '\u{1bca0}'..='\u{1bca3}'
-                    | '\u{1d173}'..='\u{1d17a}'
-                    | '\u{e0000}'..='\u{e007f}'
-                    | '\u{e0100}'..='\u{e01ef}'
-                    | '\u{3164}'
-                    | '\u{feff}'
-                    | '\u{ffa0}'
-                    | '\u{fff9}'..='\u{fffb}'
-                    | '\u{fffc}'
-            )
-    }) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || is_invisible_format_char(c))
+    {
         return Err(AgentError::InvalidInput {
             reason: format!("{field} contains control characters"),
         });
@@ -639,6 +657,19 @@ fn find_subslice(chars: &[char], from: usize, pat: &str) -> Option<usize> {
 }
 
 fn token_is_secret(token: &str) -> bool {
+    // The suite's own bearer shapes, bare (no key= prefix):
+    // confirmation tokens ct_+64hex, undo ids undo_+32hex,
+    // session ids sess_+32hex. Exact shape only, so ordinary
+    // words containing those substrings (product_123456) are
+    // untouched; lowercase hex has no uppercase, so the
+    // generic long-base64 rule below never fires on them.
+    for (prefix, hex_len) in [("ct_", 64), ("undo_", 32), ("sess_", 32)] {
+        if let Some(rest) = token.strip_prefix(prefix) {
+            if rest.len() == hex_len && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return true;
+            }
+        }
+    }
     if SECRET_PREFIXES.iter().any(|p| token.contains(p)) && token.len() > 8 {
         return true;
     }
@@ -732,26 +763,7 @@ fn escape_audit_text(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control()
-                || matches!(
-                    c,
-                    '\u{00ad}'
-                        | '\u{034f}'
-                        | '\u{061c}'
-                        | '\u{180b}'..='\u{180f}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{2028}'..='\u{202e}'
-                        | '\u{2060}'..='\u{206f}'
-                        | '\u{fe00}'..='\u{fe0f}'
-                        | '\u{feff}'
-                        | '\u{fff9}'..='\u{fffb}'
-                        | '\u{fffc}'
-                        | '\u{1bca0}'..='\u{1bca3}'
-                        | '\u{1d173}'..='\u{1d17a}'
-                        | '\u{e0000}'..='\u{e007f}'
-                        | '\u{e0100}'..='\u{e01ef}'
-                ) =>
-            {
+            c if c.is_control() || is_invisible_format_char(c) => {
                 out.push_str(&format!("\\u{{{:x}}}", c as u32));
             }
             c => out.push(c),

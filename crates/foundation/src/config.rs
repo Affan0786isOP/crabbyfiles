@@ -13,7 +13,13 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-#[derive(Clone, Debug, PartialEq)]
+/// Clone, Debug, PartialEq and Drop are hand-written iterative
+/// below: the parser caps nesting at [`MAX_DEPTH`], but `Value`
+/// is a public enum and a programmatically built value can nest
+/// arbitrarily deep (settings merge/flatten/export paths clone,
+/// compare, Debug-format and drop such values, and
+/// [`Config::set`] drops a refused over-deep value). Derived
+/// impls recursed and stack-overflowed (abort) on deep values.
 pub enum Value {
     String(String),
     Integer(i64),
@@ -21,6 +27,139 @@ pub enum Value {
     Bool(bool),
     Array(Vec<Value>),
     Table(BTreeMap<String, Value>),
+}
+
+impl Clone for Value {
+    fn clone(&self) -> Value {
+        enum Task<'a> {
+            Visit(&'a Value),
+            Array(usize),
+            Table(Vec<String>),
+        }
+        let mut tasks = vec![Task::Visit(self)];
+        let mut done: Vec<Value> = Vec::new();
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Visit(Value::String(s)) => done.push(Value::String(s.clone())),
+                Task::Visit(Value::Integer(i)) => done.push(Value::Integer(*i)),
+                Task::Visit(Value::Float(f)) => done.push(Value::Float(*f)),
+                Task::Visit(Value::Bool(b)) => done.push(Value::Bool(*b)),
+                Task::Visit(Value::Array(items)) => {
+                    tasks.push(Task::Array(items.len()));
+                    tasks.extend(items.iter().rev().map(Task::Visit));
+                }
+                Task::Visit(Value::Table(map)) => {
+                    tasks.push(Task::Table(map.keys().cloned().collect()));
+                    tasks.extend(map.values().rev().map(Task::Visit));
+                }
+                Task::Array(n) => {
+                    let items = done.split_off(done.len() - n);
+                    done.push(Value::Array(items));
+                }
+                Task::Table(keys) => {
+                    let values = done.split_off(done.len() - keys.len());
+                    done.push(Value::Table(keys.into_iter().zip(values).collect()));
+                }
+            }
+        }
+        done.pop().unwrap_or(Value::Bool(false))
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Value) -> bool {
+        // Derived semantics exactly (Float NaN != NaN, -0.0 ==
+        // 0.0), with an explicit stack instead of recursion.
+        let mut pairs: Vec<(&Value, &Value)> = vec![(self, other)];
+        while let Some((a, b)) = pairs.pop() {
+            match (a, b) {
+                (Value::String(x), Value::String(y)) if x == y => {}
+                (Value::Integer(x), Value::Integer(y)) if x == y => {}
+                (Value::Float(x), Value::Float(y)) if x == y => {}
+                (Value::Bool(x), Value::Bool(y)) if x == y => {}
+                (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+                    pairs.extend(x.iter().zip(y.iter()));
+                }
+                (Value::Table(x), Value::Table(y)) if x.len() == y.len() => {
+                    for (k, v) in x {
+                        match y.get(k) {
+                            Some(w) => pairs.push((v, w)),
+                            None => return false,
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Same rendering as the derived impl (compact form;
+        // alternate/pretty also renders compact rather than
+        // recursing), produced with an explicit stack.
+        enum Act<'a> {
+            Val(&'a Value),
+            Key(&'a str),
+            Text(&'static str),
+        }
+        let mut stack = vec![Act::Val(self)];
+        while let Some(act) = stack.pop() {
+            match act {
+                Act::Text(t) => f.write_str(t)?,
+                Act::Key(k) => write!(f, "{k:?}: ")?,
+                Act::Val(Value::String(s)) => write!(f, "String({s:?})")?,
+                Act::Val(Value::Integer(i)) => write!(f, "Integer({i})")?,
+                Act::Val(Value::Float(v)) => write!(f, "Float({v:?})")?,
+                Act::Val(Value::Bool(b)) => write!(f, "Bool({b})")?,
+                Act::Val(Value::Array(items)) => {
+                    f.write_str("Array([")?;
+                    stack.push(Act::Text("])"));
+                    for (rev_idx, item) in items.iter().rev().enumerate() {
+                        stack.push(Act::Val(item));
+                        if rev_idx + 1 < items.len() {
+                            stack.push(Act::Text(", "));
+                        }
+                    }
+                }
+                Act::Val(Value::Table(map)) => {
+                    f.write_str("Table({")?;
+                    stack.push(Act::Text("})"));
+                    for (rev_idx, (k, v)) in map.iter().rev().enumerate() {
+                        stack.push(Act::Val(v));
+                        stack.push(Act::Key(k));
+                        if rev_idx + 1 < map.len() {
+                            stack.push(Act::Text(", "));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Value {
+    fn drop(&mut self) {
+        // Drain children into a worklist so dropping a deep
+        // value is a loop, not recursion: each popped value has
+        // its own children extracted before it drops, so its
+        // container is empty and its drop is shallow.
+        fn take_children(value: &mut Value, work: &mut Vec<Value>) {
+            match value {
+                Value::Array(items) => work.append(&mut std::mem::take(items)),
+                Value::Table(map) => work.extend(std::mem::take(map).into_values()),
+                _ => {}
+            }
+        }
+        let mut work: Vec<Value> = Vec::new();
+        take_children(self, &mut work);
+        while let Some(mut value) = work.pop() {
+            take_children(&mut value, &mut work);
+        }
+    }
 }
 
 impl Value {
@@ -89,6 +228,30 @@ impl Value {
             }
         }
         max
+    }
+    /// Consume into the array items, if this is an array.
+    /// (`Value` implements Drop for iterative deep-drop, so
+    /// callers cannot move fields out by pattern matching;
+    /// these are the sanctioned extractions.)
+    pub fn into_array(mut self) -> Option<Vec<Value>> {
+        match &mut self {
+            Value::Array(items) => Some(std::mem::take(items)),
+            _ => None,
+        }
+    }
+    /// Consume into the table map, if this is a table.
+    pub fn into_table(mut self) -> Option<BTreeMap<String, Value>> {
+        match &mut self {
+            Value::Table(map) => Some(std::mem::take(map)),
+            _ => None,
+        }
+    }
+    /// Consume into the string, if this is a string.
+    pub fn into_string(mut self) -> Option<String> {
+        match &mut self {
+            Value::String(s) => Some(std::mem::take(s)),
+            _ => None,
+        }
     }
 }
 

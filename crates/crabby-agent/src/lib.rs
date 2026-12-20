@@ -228,12 +228,7 @@ impl HostOptions {
                         || actor.chars().any(|c| {
                             c.is_control()
                                 || (c.is_whitespace() && c != ' ')
-                                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}'
-                                    | '\u{180b}'..='\u{180f}'
-                                    | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                                    | '\u{2060}'..='\u{206f}'
-                                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
-                                    | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+                                || crabby_agent_types::is_invisible_format_char(c)
                         })
                     {
                         return Err(
