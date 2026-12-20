@@ -105,7 +105,10 @@ pub fn scan_dir_capped(dir: &Path) -> (Vec<PathBuf>, bool) {
 /// old cap-while-iterating kept an arbitrary filesystem-order
 /// subset of a large folder.
 fn scan_dir_sorted(dir: &Path) -> (Vec<PathBuf>, bool) {
-    let mut out: Vec<PathBuf> = Vec::new();
+    // Store names only until sorted: 100k full paths each
+    // repeating a long directory prefix was ~100 MB of
+    // allocation before the 5k gallery cap applied.
+    let mut names: Vec<std::ffi::OsString> = Vec::new();
     let mut truncated = false;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for (examined, entry) in entries.enumerate() {
@@ -116,11 +119,14 @@ fn scan_dir_sorted(dir: &Path) -> (Vec<PathBuf>, bool) {
             let Ok(entry) = entry else { continue };
             let p = entry.path();
             if p.is_file() && is_image_path(&p) {
-                out.push(p);
+                names.push(entry.file_name());
             }
         }
     }
-    sort_paths(&mut out);
+    names.sort_by(|a, b| {
+        natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()).then_with(|| a.cmp(b))
+    });
+    let out = names.iter().map(|n| dir.join(n)).collect();
     (out, truncated)
 }
 
@@ -152,9 +158,14 @@ pub fn scan_gallery_capped(target: &Path) -> (Vec<PathBuf>, usize, bool) {
         let canon = target
             .canonicalize()
             .unwrap_or_else(|_| target.to_path_buf());
-        let found = paths
-            .iter()
-            .position(|p| p == target || p.canonicalize().unwrap_or_else(|_| p.clone()) == canon);
+        // Exact path first: an earlier symlink alias to the
+        // same inode must not steal the selection from the
+        // file the user actually opened.
+        let found = paths.iter().position(|p| p == target).or_else(|| {
+            paths
+                .iter()
+                .position(|p| p.canonicalize().unwrap_or_else(|_| p.clone()) == canon)
+        });
         let index = match found {
             Some(i) => i,
             None => {
@@ -210,14 +221,15 @@ impl Gallery {
         if self.paths.len() < 2 {
             return false;
         }
-        self.index = (self.index + 1) % self.paths.len();
+        // index is a public field: usize::MAX + 1 panicked.
+        self.index = (self.index % self.paths.len() + 1) % self.paths.len();
         true
     }
     pub fn prev(&mut self) -> bool {
         if self.paths.len() < 2 {
             return false;
         }
-        self.index = (self.index + self.paths.len() - 1) % self.paths.len();
+        self.index = (self.index % self.paths.len() + self.paths.len() - 1) % self.paths.len();
         true
     }
     pub fn select(&mut self, index: usize) -> bool {

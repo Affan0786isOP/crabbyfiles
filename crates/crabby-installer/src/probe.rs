@@ -80,6 +80,48 @@ fn valid_fstype(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
 }
 
+/// Fail-closed caps for mount evidence. The live caller
+/// already reads at most 4 MiB; the pure parser enforces the
+/// same bound itself so no caller can feed it an unbounded
+/// table. Exceeding any cap appends
+/// [`MOUNT_EVIDENCE_OVERFLOW_SOURCE`] instead of silently
+/// truncating: dropped mount evidence could launder a
+/// mounted/root disk into an offerable target, while the
+/// sentinel's `/dev/<dir>/...` shape is an unresolved device
+/// source the classifier refuses every disk for.
+const MAX_MOUNT_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_MOUNT_LINES: usize = 16_384;
+const MAX_MOUNTS: usize = 8_192;
+const MAX_MOUNT_FIELD_BYTES: usize = 4096;
+const MOUNT_EVIDENCE_OVERFLOW_SOURCE: &str = "/dev/crabby/mount-table-overflow";
+
+fn mount_evidence_overflow() -> Mount {
+    Mount {
+        source: MOUNT_EVIDENCE_OVERFLOW_SOURCE.into(),
+        target: String::new(),
+        fstype: "unknown".into(),
+    }
+}
+
+/// Decoded control characters other than the space/tab/
+/// newline the kernel legitimately escapes in paths (NUL
+/// above all) are never a real source/target.
+/// Canonical kernel decimal: digits only, no sign, no
+/// leading zeros (`+8`/`08` are spellings the kernel never
+/// emits; accepting them launders ambiguous evidence).
+fn canonical_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn has_forbidden_control(s: &str) -> bool {
+    s.chars()
+        .any(|c| (c.is_control() && !matches!(c, ' ' | '\t' | '\n')) || c == '\u{7f}')
+}
+
 /// Parse `/proc/mounts` text. Duplicate lines collapse.
 /// A truncated line is *kept* with the missing fields
 /// unknown rather than skipped: dropping a malformed
@@ -89,27 +131,88 @@ fn valid_fstype(s: &str) -> bool {
 /// token is reported as `unknown`, never echoed as fact,
 /// but the mount itself is preserved for the same reason.
 pub fn parse_mounts(text: &str) -> Vec<Mount> {
+    if text.len() > MAX_MOUNT_TEXT_BYTES {
+        return vec![mount_evidence_overflow()];
+    }
     let mut mounts: Vec<Mount> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
+    let mut overflow = false;
+    let mut lines = 0usize;
+    for line in text.split('\n') {
+        // Kernel fields are ASCII-space separated and paths
+        // escape real spaces as \040: a NBSP/Unicode-space or
+        // format char inside a field is part of that field,
+        // never a separator. split_whitespace shifted fields
+        // on it and could hide the running-root mount.
+        if line.chars().any(|c| {
+            (c.is_whitespace() && !matches!(c, ' ' | '\t'))
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        }) {
+            overflow = true;
+        }
+        let field_count = line.split_ascii_whitespace().count();
+        if field_count > 6 {
+            overflow = true;
+        }
+        let mut fields = line.split_ascii_whitespace();
         let Some(source) = fields.next() else {
             continue;
         };
+        lines += 1;
+        if lines > MAX_MOUNT_LINES || mounts.len() >= MAX_MOUNTS {
+            overflow = true;
+            break;
+        }
         let target = fields.next().unwrap_or("");
         let fstype = fields.next().unwrap_or("unknown");
+        if source.len() > MAX_MOUNT_FIELD_BYTES
+            || target.len() > MAX_MOUNT_FIELD_BYTES
+            || fstype.len() > MAX_MOUNT_FIELD_BYTES
+        {
+            // Never truncate an overlong field into a clean
+            // identity; the evidence is unusable, fail closed.
+            overflow = true;
+            continue;
+        }
+        // Unescape every field: an escaped fstype spelling
+        // (`over\\154ay`) must decode to `overlay`, or the
+        // classifier's overlay-root refusal would miss it.
         let m = Mount {
             source: unescape_mount_field(source),
             target: unescape_mount_field(target),
-            fstype: if valid_fstype(fstype) {
-                fstype.to_string()
-            } else {
-                "unknown".into()
+            fstype: {
+                let decoded = unescape_mount_field(fstype);
+                if valid_fstype(&decoded) {
+                    decoded
+                } else {
+                    "unknown".into()
+                }
             },
         };
+        if has_forbidden_control(&m.source) || has_forbidden_control(&m.target) {
+            overflow = true;
+        }
+        // Malformed overlay evidence on a critical target
+        // (missing/garbled fstype) would otherwise be ignored
+        // by the classifier and launder the lower store's
+        // disk into an offerable target.
+        let critical_target = m.target == "/"
+            || m.target == "/boot"
+            || m.target == "/boot/efi"
+            || LIVE_MEDIUM_TARGETS.contains(&m.target.as_str());
+        if critical_target && m.source == "overlay" && m.fstype != "overlay" {
+            overflow = true;
+        }
         if seen.insert((m.source.clone(), m.target.clone(), m.fstype.clone())) {
             mounts.push(m);
         }
+    }
+    if overflow
+        && !mounts
+            .iter()
+            .any(|m| m.source == MOUNT_EVIDENCE_OVERFLOW_SOURCE)
+    {
+        mounts.push(mount_evidence_overflow());
     }
     mounts
 }
@@ -146,14 +249,14 @@ pub fn parse_partitions(text: &str) -> Vec<PartitionRow> {
     let mut sizes: std::collections::HashMap<String, Option<u64>> =
         std::collections::HashMap::new();
     for line in text.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
+        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
         if fields.len() != 4 || !valid_block_name(fields[3]) {
             continue;
         }
-        let (Ok(_major), Ok(_minor), Ok(blocks)) = (
-            fields[0].parse::<u32>(),
-            fields[1].parse::<u32>(),
-            fields[2].parse::<u64>(),
+        let (Some(_major), Some(_minor), Some(blocks)) = (
+            canonical_u64(fields[0]),
+            canonical_u64(fields[1]),
+            canonical_u64(fields[2]),
         ) else {
             continue;
         };
@@ -684,16 +787,59 @@ pub struct ProbeResult {
 /// Parse `/proc/swaps` into (filename, type) rows. Header
 /// and malformed rows are skipped; never panics.
 pub fn parse_swaps(text: &str) -> Vec<(String, String)> {
-    let mut rows = Vec::new();
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        let (Some(name), Some(kind)) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        if name == "Filename" {
+    // Fail closed on malformed evidence: a truncated or
+    // garbled row dropped here launders a disk hosting live
+    // swap into an offerable target, so it becomes an
+    // unresolved row the classifier refuses every disk for.
+    let unresolved = || {
+        (
+            "/dev/[unresolved-swapfile]".to_string(),
+            "unknown".to_string(),
+        )
+    };
+    let mut rows: Vec<(String, String)> = Vec::new();
+    for line in text.split('\n') {
+        if line.trim_matches([' ', '\t']).is_empty() {
             continue;
         }
-        rows.push((unescape_mount_field(name), kind.to_string()));
+        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+        if fields.first() == Some(&"Filename") {
+            if fields != ["Filename", "Type", "Size", "Used", "Priority"]
+                && !rows.contains(&unresolved())
+            {
+                rows.push(unresolved());
+            }
+            continue;
+        }
+        let priority_ok = fields.get(4).is_some_and(|p| {
+            let digits = p.strip_prefix('-').unwrap_or(p);
+            canonical_u64(digits).is_some() && *p != "-0"
+        });
+        let well_formed = fields.len() == 5
+            && matches!(fields[1], "partition" | "file")
+            && canonical_u64(fields[2]).is_some()
+            && canonical_u64(fields[3]).is_some()
+            && priority_ok
+            && !fields[0].chars().any(|c| {
+                c.is_control()
+                    || (c.is_whitespace() && !c.is_ascii_whitespace())
+                    || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            });
+        if !well_formed {
+            if !rows.contains(&unresolved()) {
+                rows.push(unresolved());
+            }
+            continue;
+        }
+        let row = (unescape_mount_field(fields[0]), fields[1].to_string());
+        // Duplicate name with a conflicting kind is ambiguous.
+        if rows.iter().any(|(n, k)| *n == row.0 && *k != row.1) {
+            if !rows.contains(&unresolved()) {
+                rows.push(unresolved());
+            }
+        } else if !rows.contains(&row) {
+            rows.push(row);
+        }
     }
     rows
 }
@@ -725,8 +871,10 @@ pub fn swap_mounts(swaps: &[(String, String)], mounts: &[Mount]) -> Vec<Mount> {
                     .max_by_key(|m| m.target.len())
                     .map(|m| m.source.clone())
                     .unwrap_or_else(|| "/dev/[unresolved-swapfile]".into())
-            } else {
+            } else if kind == "partition" {
                 name.clone()
+            } else {
+                "/dev/[unresolved-swapfile]".into()
             };
             Mount {
                 source,
@@ -1313,6 +1461,93 @@ mod tests {
         assert_eq!(mounts[1].target, "/media/My USB");
     }
 
+    const OVERFLOW_SOURCE: &str = "/dev/crabby/mount-table-overflow";
+
+    #[test]
+    fn mounts_caps_fail_closed_with_sentinel() {
+        let f = vec![facts("sda", 256, false, &["sda1"])];
+        // Distinct-mount cap: truncation must not silently
+        // drop later evidence; a sentinel refuses every disk.
+        let mut text = String::new();
+        for i in 0..9000 {
+            text.push_str(&format!("tmpfs /mnt/m{i} tmpfs rw 0 0\n"));
+        }
+        let mounts = parse_mounts(&text);
+        assert!(mounts.len() <= 8193, "len {}", mounts.len());
+        assert!(mounts.iter().any(|m| m.source == OVERFLOW_SOURCE));
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        // Line cap even when lines are duplicates.
+        let mut text = "tmpfs /run tmpfs rw 0 0\n".repeat(20_000);
+        text.push_str("/dev/sda1 / ext4 rw 0 0\n");
+        let mounts = parse_mounts(&text);
+        assert!(mounts.iter().any(|m| m.source == OVERFLOW_SOURCE));
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        // Overlong source/target fields are bounded and
+        // fail closed, never truncated into a clean identity.
+        for text in [
+            format!("/dev/{} / ext4 rw 0 0\n", "a".repeat(5000)),
+            format!("tmpfs /{} tmpfs rw 0 0\n", "a".repeat(5000)),
+        ] {
+            let mounts = parse_mounts(&text);
+            assert!(mounts
+                .iter()
+                .all(|m| m.source.len() <= 4096 && m.target.len() <= 4096));
+            assert!(mounts.iter().any(|m| m.source == OVERFLOW_SOURCE));
+            assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        }
+        // Oversize table text: sentinel only, no huge alloc.
+        let text = "tmpfs /run tmpfs rw 0 0\n".repeat(200_000);
+        assert!(text.len() > 4 * 1024 * 1024);
+        let mounts = parse_mounts(&text);
+        assert!(mounts.len() <= 8193, "len {}", mounts.len());
+        assert!(mounts.iter().any(|m| m.source == OVERFLOW_SOURCE));
+    }
+
+    #[test]
+    fn mounts_escaped_or_malformed_overlay_fails_closed() {
+        let f = vec![facts("sda", 256, false, &["sda1"])];
+        // Escaped fstype spelling must decode to overlay so
+        // the classifier's overlay-root refusal applies.
+        let mounts = parse_mounts("overlay / over\\154ay rw 0 0\n");
+        assert_eq!(mounts[0].fstype, "overlay");
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        // Malformed/truncated overlay evidence on a critical
+        // target must not be laundered into an offerable disk.
+        for text in [
+            "overlay / garbage! rw 0 0\n",
+            "overlay /\n",
+            "overlay / overlay\\001 rw 0 0\n",
+        ] {
+            let mounts = parse_mounts(text);
+            assert!(
+                mounts.iter().any(|m| m.source == OVERFLOW_SOURCE),
+                "{text:?} -> {mounts:?}"
+            );
+            assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        }
+        // NUL/control escapes are never legitimate paths.
+        let mounts = parse_mounts("tmpfs /mnt/\\000x tmpfs rw 0 0\n");
+        assert!(mounts.iter().any(|m| m.source == OVERFLOW_SOURCE));
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+    }
+
+    #[test]
+    fn mounts_duplicate_and_truncated_evidence_stays_refused() {
+        let f = vec![facts("sda", 256, false, &["sda1"])];
+        // Duplicate mountpoint shadowing does not clear the
+        // device mount underneath.
+        let mounts = parse_mounts("/dev/sda1 / ext4 rw 0 0\ntmpfs / tmpfs rw 0 0\n");
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        // Truncated final line without newline is kept.
+        let mounts = parse_mounts("/dev/sda1 /");
+        assert_eq!(mounts.len(), 1);
+        assert!(classify(&f, &mounts).iter().all(|d| !d.offerable()));
+        // Escaped-spelling duplicates collapse after decoding.
+        let mounts = parse_mounts("/dev/sda\\061 / ext4 rw 0 0\n/dev/sda1 / ext4 rw 0 0\n");
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].source, "/dev/sda1");
+    }
+
     #[test]
     fn partitions_parse_skips_header_and_truncation() {
         let rows = parse_partitions(
@@ -1875,6 +2110,41 @@ mod tests {
         assert_eq!(disks[1].disk.serial, None, "unnormalisable is dropped");
         assert_eq!(disks[2].disk.serial, None, "absent stays absent");
     }
+
+    #[test]
+    fn proof45_probe_ascii_whitespace_and_canonical_numbers() {
+        // NBSP in a mounts source shifts fields under
+        // split_whitespace and hides the running root.
+        let mounts = parse_mounts("/dev/sda1\u{a0}x / ext4 rw 0 0\n");
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m.source == MOUNT_EVIDENCE_OVERFLOW_SOURCE),
+            "{mounts:?}"
+        );
+        // Truncated / malformed swap evidence must fail
+        // closed, never be dropped.
+        for text in [
+            "/dev/sda2\n",
+            "/dev/sda2 bogus 1 0 -2\n",
+            "/dev/sda2 partition extra\n",
+        ] {
+            let rows = parse_swaps(text);
+            let synth = swap_mounts(&rows, &[]);
+            assert!(
+                synth
+                    .iter()
+                    .any(|m| m.source == "/dev/[unresolved-swapfile]"),
+                "{text} {rows:?}"
+            );
+        }
+        assert!(parse_partitions("+8 0 100 sda\n").is_empty());
+        assert!(parse_partitions("08 0 100 sda\n").is_empty());
+        assert_eq!(parse_memtotal_gib("MemTotal: +16777216 kB\n"), None);
+        assert_eq!(parse_memtotal_gib("MemTotal: 016777216 kB\n"), None);
+        assert_eq!(parse_memtotal_gib("MemTotal: 16777216\u{a0}kB\n"), None);
+        assert_eq!(parse_memtotal_gib("MemTotal:16777216 kB\n"), None);
+    }
 }
 
 /// Parse `MemTotal` from `/proc/meminfo` text into whole GiB
@@ -1889,8 +2159,11 @@ pub fn parse_memtotal_gib(meminfo: &str) -> Option<u32> {
             // number) must not be read as KiB and pass the
             // RAM gate on a unit error, and duplicate lines
             // that disagree are ambiguous, not first-wins.
-            let mut fields = rest.split_whitespace();
-            let kib: u64 = fields.next()?.parse().ok()?;
+            if !rest.starts_with([' ', '\t']) {
+                return None;
+            }
+            let mut fields = rest.split_ascii_whitespace();
+            let kib: u64 = canonical_u64(fields.next()?)?;
             if fields.next() != Some("kB") || fields.next().is_some() {
                 return None;
             }

@@ -179,12 +179,34 @@ impl HealthSignals {
 /// (reads completed, reads merged, sectors read, ms reading,
 /// writes completed, writes merged, sectors written, ms writing,
 /// I/Os in progress, ...). Returns (reads, writes, in_progress).
+/// Writer-canonical unsigned decimal: digits only, no sign, no
+/// leading zeros (kernel/sysfs never emit them; `+1`/`001` in a
+/// fixture is a different writer and must not be reinterpreted).
+pub(crate) fn canonical_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || s.len() > 20 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse().ok()
+}
+
+pub(crate) fn clean_device_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && s != ".."
+        && !s.contains(['/', '\\'])
+        && sanitize_untrusted(s, 129) == s
+}
+
 pub fn parse_block_stat(text: &str) -> Option<(u64, u64, u64)> {
     let f: Vec<u64> = text
         .split_whitespace()
-        .map(|v| v.parse().ok())
+        .map(canonical_u64)
         .collect::<Option<Vec<u64>>>()?;
-    if f.len() < 9 {
+    if !(9..=17).contains(&f.len()) {
         return None;
     }
     Some((f[0], f[4], f[8]))
@@ -636,23 +658,33 @@ pub struct ProcPartition {
 
 /// Parse `/proc/partitions`. `#blocks` is in 1 KiB units.
 pub fn parse_proc_partitions(text: &str) -> Vec<ProcPartition> {
-    let mut out = Vec::new();
-    for line in text.lines() {
+    let mut out: Vec<ProcPartition> = Vec::new();
+    for line in text.lines().take(8192) {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.len() != 4 {
             continue;
         }
-        let (Ok(major), Ok(minor), Ok(blocks)) = (
-            f[0].parse::<u32>(),
-            f[1].parse::<u32>(),
-            f[2].parse::<u64>(),
+        let (Some(major), Some(minor), Some(blocks)) = (
+            canonical_u64(f[0]).and_then(|v| u32::try_from(v).ok()),
+            canonical_u64(f[1]).and_then(|v| u32::try_from(v).ok()),
+            canonical_u64(f[2]),
         ) else {
-            continue; // header line
+            continue; // header line / non-canonical
         };
+        let Some(size_bytes) = blocks.checked_mul(1024) else {
+            continue;
+        };
+        if !clean_device_name(f[3])
+            || out
+                .iter()
+                .any(|p| p.name == f[3] || (p.major, p.minor) == (major, minor))
+        {
+            continue;
+        }
         out.push(ProcPartition {
             major,
             minor,
-            size_bytes: blocks.saturating_mul(1024),
+            size_bytes,
             name: f[3].to_string(),
         });
     }
@@ -674,7 +706,15 @@ pub fn unescape_mount_field(s: &str) -> String {
             let v = (bytes[i + 1] - b'0') as u32 * 64
                 + (bytes[i + 2] - b'0') as u32 * 8
                 + (bytes[i + 3] - b'0') as u32;
-            out.push(v as u8);
+            // Kernel escapes only space/tab/newline/backslash.
+            // Any other octal (\057 slash, \000 NUL, ...) stays
+            // literal: decoding it would mint a path the record
+            // never named.
+            if matches!(v, 0o040 | 0o011 | 0o012 | 0o134) {
+                out.push(v as u8);
+            } else {
+                out.extend_from_slice(&bytes[i..i + 4]);
+            }
             i += 4;
         } else {
             out.push(bytes[i]);
@@ -687,16 +727,48 @@ pub fn unescape_mount_field(s: &str) -> String {
 /// Parse `/proc/mounts` (source target fstype options dump pass).
 pub fn parse_proc_mounts(text: &str) -> Vec<Volume> {
     let mut out = Vec::new();
-    for line in text.lines() {
+    for line in text.lines().take(8192) {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 4 {
+        if f.len() != 6
+            || canonical_u64(f[4]).is_none_or(|v| v > 1)
+            || canonical_u64(f[5]).is_none_or(|v| v > 2)
+            || f[2].is_empty()
+            || !f[2]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            || f[3].split(',').any(|o| o.is_empty())
+        {
+            continue;
+        }
+        let source = unescape_mount_field(f[0]);
+        let mount_point = unescape_mount_field(f[1]);
+        if source.is_empty()
+            || source.len() > 4096
+            || mount_point.len() > 4096
+            || !mount_point.starts_with('/')
+            || mount_point.contains("//")
+            || (mount_point.len() > 1 && mount_point.ends_with('/'))
+            || mount_point.split('/').any(|c| c == "." || c == "..")
+            || sanitize_untrusted(&source, 4097) != source
+            || sanitize_untrusted(&mount_point, 4097) != mount_point
+        {
             continue;
         }
         let options = f[3].to_string();
-        let read_only = options.split(',').any(|o| o == "ro");
+        // Last ro/rw wins, as the kernel applies options in order;
+        // an earlier `ro` must not mask a later `rw` (or vice versa).
+        let read_only = options
+            .split(',')
+            .filter(|o| matches!(*o, "ro" | "rw"))
+            .last()
+            == Some("ro");
+        // Stacked mounts: the last mount on a point is the visible
+        // one; an earlier shadowed mount must not be reported as
+        // the live volume.
+        out.retain(|v: &Volume| v.mount_point != mount_point);
         out.push(Volume {
-            source: unescape_mount_field(f[0]),
-            mount_point: unescape_mount_field(f[1]),
+            source,
+            mount_point,
             filesystem: f[2].to_string(),
             options,
             read_only,
@@ -709,16 +781,15 @@ pub fn parse_proc_mounts(text: &str) -> Vec<Volume> {
 /// sysfs `size` files count 512-byte sectors regardless of the
 /// device's logical block size.
 pub fn parse_sysfs_sectors(text: &str) -> Option<u64> {
-    text.trim()
-        .parse::<u64>()
-        .ok()
-        .map(|s| s.saturating_mul(512))
+    canonical_u64(text.trim_end_matches(['\n', '\r']))?.checked_mul(512)
 }
 
 pub fn parse_sysfs_bool(text: &str) -> Option<bool> {
-    match text.trim() {
-        "1" => Some(true),
-        "0" => Some(false),
+    // sysfs writes exactly "1\n"/"0\n"; Unicode padding, spaces
+    // or signs are a different writer, not a boolean.
+    match text {
+        "1" | "1\n" | "1\r\n" => Some(true),
+        "0" | "0\n" | "0\r\n" => Some(false),
         _ => None,
     }
 }
@@ -994,12 +1065,8 @@ pub fn devices_from_proc_partitions(parts: &[ProcPartition]) -> Vec<RawDevice> {
 #[cfg(target_os = "linux")]
 fn read_sysfs_device(name: &str) -> RawDevice {
     let base = format!("/sys/block/{name}");
-    let read = |rel: &str| {
-        read_bounded_text(
-            std::path::Path::new(&format!("{base}/{rel}")),
-            64 * 1024,
-        )
-    };
+    let read =
+        |rel: &str| read_bounded_text(std::path::Path::new(&format!("{base}/{rel}")), 64 * 1024);
     let mut partitions = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&base) {
         for entry in rd.flatten().take(8192) {
@@ -1012,10 +1079,7 @@ fn read_sysfs_device(name: &str) -> RawDevice {
                 continue;
             }
             let pread = |rel: &str| {
-                read_bounded_text(
-                    std::path::Path::new(&format!("{pbase}/{rel}")),
-                    64 * 1024,
-                )
+                read_bounded_text(std::path::Path::new(&format!("{pbase}/{rel}")), 64 * 1024)
             };
             partitions.push(RawPartition {
                 name: pname,
@@ -1678,7 +1742,10 @@ pub fn validate_label(filesystem: Option<&str>, label: &str) -> Result<String, S
     if label.is_empty() {
         return Err("label must not be empty".into());
     }
-    if label.chars().any(|c| c.is_control() || c == '/' || c == '\\') {
+    if label
+        .chars()
+        .any(|c| c.is_control() || c == '/' || c == '\\')
+    {
         return Err("label contains control or path characters".into());
     }
     let max_bytes = match filesystem.map(|f| f.to_ascii_lowercase()).as_deref() {
@@ -1767,7 +1834,6 @@ fn run_udisks_filesystem_call(
         "UDisks2 {method} is Linux-only in this build"
     )))
 }
-
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AuditEntry {
@@ -2031,9 +2097,8 @@ impl DiskManager {
                 let object_path = udisks_block_object_path(&device_name).ok_or_else(|| {
                     ActionError::Denied(format!("implausible device name {device_name:?}"))
                 })?;
-                let summary = format!(
-                    "UDisks2 Filesystem.Check on {object_path} ({device}, read-only)"
-                );
+                let summary =
+                    format!("UDisks2 Filesystem.Check on {object_path} ({device}, read-only)");
                 (
                     Vec::new(),
                     PlanTransport::UdisksCheck { object_path },
@@ -2048,17 +2113,17 @@ impl DiskManager {
                         self.get_disk(&req.target_id)
                             .and_then(|d| d.filesystem.clone())
                     });
-                let raw = req.new_label.as_deref().ok_or_else(|| {
-                    ActionError::Denied("change_label needs a new_label".into())
-                })?;
-                let label = validate_label(filesystem.as_deref(), raw)
-                    .map_err(ActionError::Denied)?;
+                let raw = req
+                    .new_label
+                    .as_deref()
+                    .ok_or_else(|| ActionError::Denied("change_label needs a new_label".into()))?;
+                let label =
+                    validate_label(filesystem.as_deref(), raw).map_err(ActionError::Denied)?;
                 let object_path = udisks_block_object_path(&device_name).ok_or_else(|| {
                     ActionError::Denied(format!("implausible device name {device_name:?}"))
                 })?;
-                let summary = format!(
-                    "UDisks2 Filesystem.SetLabel({label:?}) on {object_path} ({device})"
-                );
+                let summary =
+                    format!("UDisks2 Filesystem.SetLabel({label:?}) on {object_path} ({device})");
                 (
                     Vec::new(),
                     PlanTransport::UdisksSetLabel { object_path, label },
@@ -2358,7 +2423,6 @@ pub enum ThemeChoice {
     Glass,
 }
 
-
 // ---------- chunk3 hardening helpers (argv/render/audit/subprocess) ----------
 
 /// Collect argv as UTF-8 strings. `std::env::args()` panics on a
@@ -2444,8 +2508,14 @@ pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
             !c.is_control()
                 && !matches!(
                     c,
-                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
-                        | '\u{feff}'
+                    '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+                        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                        | '\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+                        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+                        | '\u{e0100}'..='\u{e01ef}'
                 )
         })
         .take(max_chars)
@@ -2513,7 +2583,14 @@ pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>>
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(0o4000); // O_NONBLOCK
+        // O_NONBLOCK raw value (no libc dep): Linux/Android
+        // 0o4000, macOS/BSD 0x0004. The Linux value is
+        // O_EXCL on macOS, so a FIFO would block the open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let nonblock = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let nonblock = 0x0004;
+        opts.custom_flags(nonblock);
     }
     let mut f = opts.open(path).ok()?;
     if !f.metadata().ok()?.is_file() {
@@ -2644,12 +2721,8 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
             }
         }
     };
-    let (stdout, t1) = out_thread
-        .and_then(|t| t.join().ok())
-        .unwrap_or_default();
-    let (stderr, t2) = err_thread
-        .and_then(|t| t.join().ok())
-        .unwrap_or_default();
+    let (stdout, t1) = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    let (stderr, t2) = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
     Ok(BoundedOutput {
         stdout,
         stderr,
@@ -2689,8 +2762,7 @@ mod chunk3_guard_tests {
             std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
             assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"evil").is_err());
             assert!(
-                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil")
-                    .is_err()
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil").is_err()
             );
             assert_eq!(
                 std::fs::read(base.join("real/victim.png")).unwrap(),
@@ -2741,12 +2813,17 @@ mod chunk3_guard_tests {
     }
 }
 
-
 #[cfg(test)]
 mod chunk3_args_tests {
     #[test]
     fn duplicate_and_boolean_value_flags_refused() {
-        for bad in [vec!["--once","--once"], vec!["--fstab=x"], vec!["--render","a.png","--render=b.png"], vec!["--render","--once"], vec!["--render="]] {
+        for bad in [
+            vec!["--once", "--once"],
+            vec!["--fstab=x"],
+            vec!["--render", "a.png", "--render=b.png"],
+            vec!["--render", "--once"],
+            vec!["--render="],
+        ] {
             let v: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
             assert!(super::parse_args(v.into_iter()).is_err(), "{bad:?}");
         }
@@ -2767,7 +2844,6 @@ pub struct Args {
 }
 
 pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
-
     fn no_value(inline: &Option<String>, name: &str) -> Result<(), String> {
         match inline {
             Some(v) => Err(format!("{name} takes no value, got {v:?}")),
@@ -2822,10 +2898,22 @@ pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
             seen.push(canon);
         }
         match key.as_str() {
-            "--help" | "-h" => { no_value(&inline, "--help")?; a.help = true; }
-            "--once" => { no_value(&inline, "--once")?; a.once = true; }
-            "--json" => { no_value(&inline, "--json")?; a.json = true; }
-            "--fstab" => { no_value(&inline, "--fstab")?; a.fstab = true; }
+            "--help" | "-h" => {
+                no_value(&inline, "--help")?;
+                a.help = true;
+            }
+            "--once" => {
+                no_value(&inline, "--once")?;
+                a.once = true;
+            }
+            "--json" => {
+                no_value(&inline, "--json")?;
+                a.json = true;
+            }
+            "--fstab" => {
+                no_value(&inline, "--fstab")?;
+                a.fstab = true;
+            }
             "--theme" => {
                 let v = take_value(inline, &mut it, "--theme")?;
                 a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
@@ -3385,7 +3473,7 @@ mod tests {
         assert!(mgr.audit.to_json().contains("\"outcome\":\"refused\""));
     }
 
-#[test]
+    #[test]
     fn check_and_label_plans_via_udisks2() {
         let mut mgr = DiskManager::with_snapshot(fixture());
         // Mounted partition: check denied; unmounted: UDisks2 plan.
@@ -3610,18 +3698,92 @@ mod chunk3_defect_tests {
     #[test]
     fn capacity_sums_saturate() {
         let mk = |name: &str, size: u64| Disk {
-            name: name.into(), kind: DiskKind::Physical, model: None, vendor: None,
-            mapper_name: None, size_bytes: size, removable: false, read_only: false,
-            rotational: None, partitions: vec![], mount_points: vec![],
-            filesystem: None, usage: None, health: Health::Unknown("x".into()),
+            name: name.into(),
+            kind: DiskKind::Physical,
+            model: None,
+            vendor: None,
+            mapper_name: None,
+            size_bytes: size,
+            removable: false,
+            read_only: false,
+            rotational: None,
+            partitions: vec![],
+            mount_points: vec![],
+            filesystem: None,
+            usage: None,
+            health: Health::Unknown("x".into()),
         };
         let snap = DiskSnapshot {
-            captured_at: 100, disks: vec![mk("sda", u64::MAX), mk("sdb", u64::MAX)],
-            volumes: vec![], note: String::new(), warnings: vec![],
+            captured_at: 100,
+            disks: vec![mk("sda", u64::MAX), mk("sdb", u64::MAX)],
+            volumes: vec![],
+            note: String::new(),
+            warnings: vec![],
         };
         assert_eq!(snap.total_capacity_bytes(), u64::MAX);
         assert!(snap.freshness_label(105, 30).contains("5s"));
     }
+}
 
+#[cfg(test)]
+mod proof39_tests {
+    use super::*;
+    #[test]
+    fn proof39_canonical_numbers_and_octal_identity() {
+        assert_eq!(parse_block_stat("+1 0 0 0 2 0 0 0 3"), None);
+        assert_eq!(parse_block_stat("001 0 0 0 2 0 0 0 3"), None);
+        assert_eq!(parse_sysfs_sectors("+001\n"), None);
+        assert_eq!(parse_sysfs_sectors("18446744073709551615"), None);
+        // Only kernel escapes decode; \057 must not mint a slash.
+        assert_eq!(unescape_mount_field(r"/mnt/\057etc"), r"/mnt/\057etc");
+        assert_eq!(unescape_mount_field(r"a\000b"), r"a\000b");
+        assert_eq!(unescape_mount_field(r"a\040b"), "a b");
+    }
+    #[test]
+    fn proof39_mounts_and_partitions_strict() {
+        assert!(parse_proc_mounts("/dev/sda1 / ext4 ro,rw 0 1\n")
+            .first()
+            .is_some_and(|v| !v.read_only));
+        assert!(parse_proc_mounts("/dev/sda1 / ext4 rw,ro 0 1\n")
+            .first()
+            .is_some_and(|v| v.read_only));
+        assert!(parse_proc_mounts("/dev/sda1 / ext4 rw\n").is_empty());
+        assert!(parse_proc_mounts("/dev/sda1 / ext4 rw 0 1 extra\n").is_empty());
+        assert!(parse_proc_mounts("/dev/sda1 relative ext4 rw 0 1\n").is_empty());
+        let p = parse_proc_partitions("8 0 100 sda\n8 0 100 sda\n8 1 99999999999999999999 sda1\n8 2 100 ../evil\n+8 3 100 sda3\n");
+        assert_eq!(p.len(), 1);
+        assert_eq!(
+            sanitize_untrusted("a\u{200b}b\u{2060}c\u{00ad}d\u{061c}e", 99),
+            "abcde"
+        );
+    }
+}
 
+#[cfg(test)]
+mod proof90_tests {
+    use super::*;
+    #[test]
+    fn proof90_sysfs_bool_and_diskutil_size_strict() {
+        assert_eq!(parse_sysfs_bool("1\n"), Some(true));
+        assert_eq!(parse_sysfs_bool("0"), Some(false));
+        for bad in ["\u{a0}1", "1 ", " 1\n", "1\n\n", "+1", "01"] {
+            assert_eq!(parse_sysfs_bool(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_diskutil_size("500.3", "GB"), Some(500_300_000_000));
+        assert_eq!(parse_diskutil_size("\u{a0}500.3", "GB"), None);
+        assert_eq!(parse_diskutil_size("500.3", "\u{a0}GB"), None);
+        assert_eq!(parse_diskutil_size("18446.744074", "PB"), None);
+    }
+    #[test]
+    fn proof90_fstab_and_mounts_strict() {
+        assert!(table::parse_fstab("UUID=x / ext4;rm defaults 0 1\n").is_empty());
+        assert!(table::parse_fstab("UUID=x / ext4 defaults,defaults 0 1\n").is_empty());
+        assert!(table::parse_fstab("UUID=x /mnt/../etc ext4 defaults 0 1\n").is_empty());
+        assert!(table::parse_fstab("UUID=x // ext4 defaults 0 1\n").is_empty());
+        assert_eq!(table::parse_fstab("UUID=x / ext4 defaults 0 1\n").len(), 1);
+        let m = parse_proc_mounts("/dev/sda1 / ext4 ro 0 1\n/dev/sdb1 / ext4 rw 0 1\n");
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m[0].source, "/dev/sdb1");
+        assert!(!m[0].read_only);
+    }
 }

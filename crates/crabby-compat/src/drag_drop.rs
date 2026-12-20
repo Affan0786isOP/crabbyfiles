@@ -565,15 +565,20 @@ mod tests {
         std::fs::write(hostile.join("CON.txt"), "x").unwrap();
         assert!(scan_drop_dir(&hostile).is_err(), "reserved device name");
 
-        // Non-UTF-8 name refuses whole.
-        let non_utf8 = root.join("non-utf8");
-        std::fs::create_dir_all(&non_utf8).unwrap();
+        // Non-UTF-8 name refuses whole. Not constructible on
+        // macOS: APFS rejects invalid UTF-8 names at create
+        // time (EILSEQ), so the scan can never meet one there.
+        #[cfg(not(target_os = "macos"))]
         {
-            use std::os::unix::ffi::OsStrExt;
-            let bad = std::ffi::OsStr::from_bytes(b"bad-\xff.txt");
-            std::fs::write(non_utf8.join(bad), "x").unwrap();
+            let non_utf8 = root.join("non-utf8");
+            std::fs::create_dir_all(&non_utf8).unwrap();
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let bad = std::ffi::OsStr::from_bytes(b"bad-\xff.txt");
+                std::fs::write(non_utf8.join(bad), "x").unwrap();
+            }
+            assert!(scan_drop_dir(&non_utf8).is_err(), "non-UTF-8 name");
         }
-        assert!(scan_drop_dir(&non_utf8).is_err(), "non-UTF-8 name");
 
         let _ = std::fs::remove_dir_all(&root);
     }

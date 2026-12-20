@@ -47,15 +47,32 @@ pub fn default_path_from(
         if text.is_empty() {
             return false;
         }
+        if text
+            .chars()
+            .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+        {
+            return false;
+        }
         if os == "windows" {
+            // Drive-absolute only: a UNC base would put greeter
+            // prefs on a network share another host controls.
             let b = text.as_bytes();
-            (b.len() >= 3
+            b.len() > 3
                 && b[0].is_ascii_alphabetic()
                 && b[1] == b':'
-                && (b[2] == b'\\' || b[2] == b'/'))
-                || text.starts_with("\\\\")
+                && (b[2] == b'\\' || b[2] == b'/')
+                && !text[3..]
+                    .split(['\\', '/'])
+                    .any(|part| part.is_empty() || part == "." || part == "..")
         } else {
-            text.starts_with('/')
+            // Clean absolute only: root, `//`, trailing slash
+            // and `.`/`..` detours are not a home/config base.
+            text.len() > 1
+                && text.starts_with('/')
+                && text
+                    .split('/')
+                    .skip(1)
+                    .all(|part| !part.is_empty() && part != "." && part != "..")
         }
     };
     let dir = match os {
@@ -91,8 +108,26 @@ fn read_bounded(path: &Path) -> Option<String> {
         options.custom_flags(flags);
     }
     let file = options.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // A group/world-writable or foreign-owned prefs file
+        // can preselect the user/session/locale/keyboard in
+        // the greeter; treat it as absent and load safe
+        // defaults, mirroring lock prefs. Save writes 0600
+        // owner-only, so anything looser was not written by us.
+        extern "C" {
+            fn getuid() -> u32;
+        }
+        // SAFETY: getuid takes no arguments and cannot fail.
+        let euid = unsafe { getuid() };
+        if meta.mode() & 0o022 != 0 || meta.uid() != euid {
+            return None;
+        }
     }
     // Read cap+1 bytes so oversize is proven, not truncated
     // into a parseable prefix: anything larger than the cap
@@ -102,7 +137,7 @@ fn read_bounded(path: &Path) -> Option<String> {
     if buf.len() as u64 > MAX_PREFS_BYTES {
         return None;
     }
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    String::from_utf8(buf).ok()
 }
 
 /// Every existing component of `parent` must be a plain
@@ -234,22 +269,16 @@ pub(crate) fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// format characters (bidi overrides, zero-width, word joiner
 /// and friends are name-spoofing kit, not identifier text).
 fn clean_value(raw: &str) -> Option<String> {
-    let value = unesc(raw);
-    let hostile = |c: char| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{200B}'..='\u{200F}'
-                    | '\u{061C}'
-                    | '\u{2060}'
-                    | '\u{180E}'
-                    | '\u{00AD}'
-                    | '\u{FEFF}'
-            )
-    };
-    if value.is_empty() || value.chars().count() > MAX_VALUE_CHARS || value.chars().any(hostile) {
+    let value = unesc(raw)?;
+    // Same spoof set as the credential/identity surfaces:
+    // a narrower local list remembered invisibles (braille
+    // blank, Khmer inherent, Hangul filler, NBSP) as identity.
+    let hostile = |c: char| c.is_control() || crabby_auth::is_format_spoof(c);
+    if value.is_empty()
+        || value.trim() != value
+        || value.chars().count() > MAX_VALUE_CHARS
+        || value.chars().any(hostile)
+    {
         None
     } else {
         Some(value)
@@ -274,10 +303,26 @@ fn esc(s: &str) -> String {
         .replace('\t', "%09")
         .replace('\n', "%0A")
 }
-fn unesc(s: &str) -> String {
-    s.replace("%0A", "\n")
-        .replace("%09", "\t")
-        .replace("%25", "%")
+/// Strict inverse of [`esc`]: only `%25`/`%09`/`%0A` decode.
+/// `%2F`, lowercase `%0a`, `%zz`, or a stray `%` is not a
+/// value this writer produced; preserving/decoding it would
+/// remember a user/session identity nobody signed in with.
+fn unesc(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match (chars.next(), chars.next()) {
+                (Some('2'), Some('5')) => out.push('%'),
+                (Some('0'), Some('9')) => out.push('\t'),
+                (Some('0'), Some('A')) => out.push('\n'),
+                _ => return None,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
 }
 fn flag(b: bool) -> &'static str {
     if b {
@@ -377,6 +422,14 @@ impl GreeterPrefs {
     }
 
     pub fn load_from(path: &Path) -> GreeterPrefs {
+        // Same parent discipline as save: a symlinked parent
+        // component means the file read is not where the
+        // spelled path says, so defaults win.
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if check_parent_components(parent).is_err() {
+                return GreeterPrefs::default();
+            }
+        }
         read_bounded(path)
             .map(|t| GreeterPrefs::deserialize(&t))
             .unwrap_or_default()
@@ -581,6 +634,13 @@ mod hostile_tests {
         assert_eq!(GreeterPrefs::load_from(&big), GreeterPrefs::default());
         text.truncate(MAX_PREFS_BYTES as usize);
         std::fs::write(&big, &text).unwrap();
+        // Owner-only like save writes (0600): a group-writable
+        // prefs file loads as defaults, so pin the fixture mode.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert_eq!(GreeterPrefs::load_from(&big), marked);
         // Plain parent still saves and loads.
         let plain = base.join("plain").join("prefs.txt");
@@ -650,5 +710,149 @@ mod hostile_tests {
             None
         );
         assert_eq!(default_path_from(None, None, None, "linux"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof5_writable_prefs_file_loads_as_defaults() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-login-prefs-proof5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.txt");
+        let prefs = GreeterPrefs {
+            last_user: Some("mallory".into()),
+            ..Default::default()
+        };
+        prefs.save_to(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(GreeterPrefs::load_from(&path), GreeterPrefs::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof32_noncanonical_percent_escapes_rejected() {
+        for raw in ["bad%2Fname", "bad%0aname", "bad%zzname", "trail%", "bad%2"] {
+            let prefs = GreeterPrefs::deserialize(&format!("crabby-greeter\t1\nuser\t{raw}\n"));
+            assert_eq!(prefs.last_user, None, "{raw}");
+        }
+        // Canonical %25 still decodes.
+        let prefs = GreeterPrefs::deserialize("crabby-greeter\t1\nuser\t100%25sure\n");
+        assert_eq!(prefs.last_user.as_deref(), Some("100%sure"));
+    }
+}
+
+#[cfg(test)]
+mod proof37_tests {
+    use super::*;
+    #[test]
+    fn proof37_format_chars_and_edge_space_refused() {
+        for bad in [
+            "ro\u{206a}shan",
+            "ro\u{034f}shan",
+            "ro\u{061c}shan",
+            " roshan",
+            "roshan ",
+        ] {
+            let prefs = GreeterPrefs::deserialize(&format!("crabby-greeter\t1\nuser\t{bad}\n"));
+            assert_eq!(prefs.last_user, None, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof70_tests {
+    use super::*;
+    #[test]
+    fn proof70_format_set_path_shape_and_group_writable() {
+        for bad in [
+            "ro\u{2800}shan",
+            "ro\u{17b4}shan",
+            "ro\u{ffa0}shan",
+            "ro\u{a0}shan",
+            "ro\u{115f}shan",
+        ] {
+            let prefs = GreeterPrefs::deserialize(&format!("crabby-greeter\t1\nuser\t{bad}\n"));
+            assert_eq!(prefs.last_user, None, "{bad:?}");
+        }
+        for bad in [
+            "/",
+            "//etc",
+            "/tmp/../etc",
+            "/home/\u{202e}evil",
+            "/home/u/",
+        ] {
+            assert_eq!(
+                default_path_from(
+                    Some(PathBuf::from(bad)),
+                    Some(PathBuf::from("/home/u")),
+                    None,
+                    "linux"
+                ),
+                Some(PathBuf::from("/home/u/.config/crabby/login-prefs.txt")),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            default_path_from(
+                None,
+                None,
+                Some(PathBuf::from(r"\\server\share")),
+                "windows"
+            ),
+            None
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir()
+                .join(format!("crabby-login-prefs-proof70-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("prefs.txt");
+            let prefs = GreeterPrefs {
+                last_user: Some("mallory".into()),
+                ..Default::default()
+            };
+            prefs.save_to(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+            assert_eq!(GreeterPrefs::load_from(&path), GreeterPrefs::default());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof4_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn load_refuses_group_writable_and_symlinked_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let base =
+            std::env::temp_dir().join(format!("crabby-login-proof4-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mut marked = GreeterPrefs::default();
+        marked.last_user = Some("victim-user".into());
+        // Group-writable prefs preselecting a user load as
+        // defaults, mirroring lock prefs.
+        let path = base.join("prefs.txt");
+        marked.save_to(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert_eq!(GreeterPrefs::load_from(&path), GreeterPrefs::default());
+        // Prefs beneath a symlinked parent component too.
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        marked.save_to(&real.join("prefs.txt")).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            GreeterPrefs::load_from(&link.join("prefs.txt")),
+            GreeterPrefs::default()
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

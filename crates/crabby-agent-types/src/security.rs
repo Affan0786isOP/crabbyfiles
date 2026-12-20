@@ -74,6 +74,53 @@ pub fn truncate_labelled(text: &str, max_bytes: usize) -> (String, bool) {
     (format!("{}{marker}", &text[..cut]), true)
 }
 
+/// Invisible format characters that can impersonate, hide, or
+/// reorder text in a prompt, audit row, or actor label: soft
+/// hyphen, grapheme joiner, Arabic letter mark, Hangul/Khmer
+/// fillers, Mongolian variation selectors, zero-width and bidi
+/// controls, line/paragraph separators, word joiners and
+/// invisible operators, variation selectors, braille blank
+/// (renders as a space), Hangul filler, BOM, halfwidth filler,
+/// interlinear annotation anchors, object replacement, shorthand
+/// format controls, musical notation format controls, and the
+/// tag/variation-selector supplement planes. This is the one
+/// canonical list: prompt escaping, actor validation, CLI
+/// parsing, and audit rendering all consult it, because the
+/// hand-copied lists they used before had drifted apart and
+/// each surface let a different subset through raw.
+pub fn is_invisible_format_char(c: char) -> bool {
+    // Noncharacters (every plane's *FFFE/*FFFF) and the
+    // unassigned specials render as nothing/replacement and
+    // must not ride raw into prompts or audit rows either.
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{fdd0}'..='\u{fdef}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{fffc}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}'
+        )
+}
+
 /// Validate agent-influenced text: bounded, no control characters
 /// (including DEL and the line/paragraph separators that forge
 /// extra prompt or log lines). Returns the text unchanged on
@@ -88,32 +135,10 @@ pub fn validate_bounded_text<'a>(
             reason: format!("{field} exceeds {max_bytes} bytes"),
         });
     }
-    if text.chars().any(|c| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{00ad}'
-                    | '\u{034f}'
-                    | '\u{061c}'
-                    | '\u{115f}'..='\u{1160}'
-                    | '\u{17b4}'..='\u{17b5}'
-                    | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{2028}'..='\u{202e}'
-                    | '\u{180b}'..='\u{180f}'
-                    | '\u{2060}'..='\u{206f}'
-                    | '\u{fe00}'..='\u{fe0f}'
-                    | '\u{1bca0}'..='\u{1bca3}'
-                    | '\u{1d173}'..='\u{1d17a}'
-                    | '\u{e0000}'..='\u{e007f}'
-                    | '\u{e0100}'..='\u{e01ef}'
-                    | '\u{3164}'
-                    | '\u{feff}'
-                    | '\u{ffa0}'
-                    | '\u{fff9}'..='\u{fffb}'
-                    | '\u{fffc}'
-            )
-    }) {
+    if text
+        .chars()
+        .any(|c| c.is_control() || is_invisible_format_char(c))
+    {
         return Err(AgentError::InvalidInput {
             reason: format!("{field} contains control characters"),
         });
@@ -126,7 +151,11 @@ pub fn validate_bounded_text<'a>(
 /// actor in a prompt or audit row.
 pub fn validate_actor_id(actor: &str) -> Result<&str, AgentError> {
     let actor = validate_bounded_text("actor", actor, MAX_ACTOR_BYTES)?;
-    if actor.is_empty() || actor.trim() != actor {
+    if actor.is_empty()
+        || actor.trim() != actor
+        || actor.contains("  ")
+        || actor.chars().any(|c| c.is_whitespace() && c != ' ')
+    {
         return Err(AgentError::InvalidInput {
             reason: "actor must be non-empty without surrounding whitespace".into(),
         });
@@ -145,10 +174,21 @@ pub fn validate_action_id(action: &str) -> Result<&str, AgentError> {
         });
     }
     let valid = action.split('.').all(|segment| {
+        // Segments start and end alphanumeric: `-files.copy`,
+        // `files._copy`, `files.copy-` are flag/option-shaped
+        // spellings, never catalog ids.
         !segment.is_empty()
             && segment
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+            && segment
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && segment
+                .bytes()
+                .last()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
     });
     if !valid {
         return Err(AgentError::InvalidInput {
@@ -247,6 +287,19 @@ const SECRET_KEYS: &[&str] = &[
     "cookie",
     "otp",
     "pin",
+    "pass",
+    "privatekey",
+    "accesskey",
+    "secretkey",
+    "clientsecret",
+    "accesstoken",
+    "refreshtoken",
+    "authtoken",
+    "sessionid",
+    "sessionkey",
+    "masterkey",
+    "dsn",
+    "connectionstring",
 ];
 
 /// Well-known credential prefixes; the whole token is redacted.
@@ -274,6 +327,14 @@ const SECRET_PREFIXES: &[&str] = &[
     "dop_v1_",
     "shpat_",
     "hf_",
+    "AGE-SECRET-KEY-",
+    "ya29.",
+    "whsec_",
+    "sq0atp-",
+    "r8_",
+    "doo_v1_",
+    "xoxe-",
+    "xoxe.xoxp-",
 ];
 
 fn is_token_char(c: char) -> bool {
@@ -304,13 +365,18 @@ fn is_secret_key(key: &str) -> bool {
         prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
         normalized.push(c.to_ascii_lowercase());
     }
+    if !normalized.contains(['-', '_', '.']) {
+        return SECRET_KEYS.contains(&normalized.as_str());
+    }
     let segments: Vec<&str> = normalized.split(['-', '_', '.']).collect();
     SECRET_KEYS.iter().any(|secret| {
+        if !secret.contains(['-', '_']) {
+            return segments.contains(secret);
+        }
         let secret_segments: Vec<&str> = secret.split(['-', '_']).collect();
-        !secret_segments.is_empty()
-            && segments
-                .windows(secret_segments.len())
-                .any(|window| window == secret_segments.as_slice())
+        segments
+            .windows(secret_segments.len())
+            .any(|window| window == secret_segments.as_slice())
     })
 }
 
@@ -327,7 +393,7 @@ fn is_secret_value_char(c: char) -> bool {
 /// Consume one secret value at `chars[*i..]`, appending
 /// `[REDACTED]` (preserving surrounding quotes) to `out`.
 fn redact_value(chars: &[char], i: &mut usize, out: &mut String) {
-    while *i < chars.len() && matches!(chars[*i], ' ' | '\t') {
+    while *i < chars.len() && matches!(chars[*i], ' ' | '\t' | '\n' | '\r') {
         out.push(chars[*i]);
         *i += 1;
     }
@@ -404,14 +470,121 @@ pub fn redact_secrets(text: &str) -> String {
         // Word-ish token starting here?
         if chars[i].is_ascii_alphanumeric() || chars[i] == '_' {
             let start = i;
-            while i < chars.len() && is_token_char(chars[i]) {
-                i += 1;
+            while i < chars.len() {
+                if is_token_char(chars[i]) || is_invisible_format_char(chars[i]) {
+                    i += 1;
+                    continue;
+                }
+                // Percent-encoded key characters (`pass%77ord=`,
+                // `api%5fkey=`) are the same key; encoded
+                // separators (`%3d`) stay for the pct_sep path.
+                if chars[i] == '%' && i + 2 < chars.len() {
+                    let hex: String = chars[i + 1..i + 3].iter().collect();
+                    if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                        let decoded = byte as char;
+                        if decoded.is_ascii_alphanumeric() || matches!(decoded, '_' | '-' | '.') {
+                            i += 3;
+                            continue;
+                        }
+                    }
+                }
+                break;
             }
             let token: String = chars[start..i].iter().collect();
+            // Key checks judge the cleaned spelling: format
+            // characters stripped, percent-encoding decoded, so
+            // `pass\u{200b}word=` cannot split past the list.
+            let key_token: String = {
+                let mut cleaned = String::with_capacity(token.len());
+                let token_chars: Vec<char> = token.chars().collect();
+                let mut j = 0;
+                while j < token_chars.len() {
+                    let c = token_chars[j];
+                    if is_invisible_format_char(c) {
+                        j += 1;
+                    } else if c == '%' && j + 2 < token_chars.len() {
+                        let hex: String = token_chars[j + 1..j + 3].iter().collect();
+                        match u8::from_str_radix(&hex, 16) {
+                            Ok(byte) => {
+                                cleaned.push(byte as char);
+                                j += 3;
+                            }
+                            Err(_) => {
+                                cleaned.push(c);
+                                j += 1;
+                            }
+                        }
+                    } else {
+                        cleaned.push(c);
+                        j += 1;
+                    }
+                }
+                cleaned
+            };
             // key=value / key: value, including JSON spelling
             // `"password": "value"` (closing quote before the
             // separator) and compound keys (`my_password=`).
-            let key = token.to_ascii_lowercase();
+            let key = key_token.to_ascii_lowercase();
+            // XML shape `<password>value</password>`: no =/: separator.
+            if is_secret_key(&key_token)
+                && start > 0
+                && chars[start - 1] == '<'
+                && i < chars.len()
+                && chars[i] == '>'
+            {
+                out.push_str(&token);
+                out.push('>');
+                out.push_str(REDACTED);
+                i += 1;
+                while i < chars.len() && chars[i] != '<' {
+                    i += 1;
+                }
+                continue;
+            }
+            // Flag shape `--password value` (argv in audit details).
+            if is_secret_key(&key_token)
+                && start >= 2
+                && chars[start - 1] == '-'
+                && chars[start - 2] == '-'
+                && i < chars.len()
+                && matches!(chars[i], ' ' | '\t' | '\n' | '\r')
+            {
+                out.push_str(&token);
+                redact_value(&chars, &mut i, &mut out);
+                continue;
+            }
+            // Two-word key `api key = value` / `client secret: value`.
+            if matches!(
+                key.as_str(),
+                "api" | "client" | "access" | "refresh" | "private" | "auth"
+            ) && i < chars.len()
+                && matches!(chars[i], ' ' | '\t')
+            {
+                let mut probe = i;
+                while probe < chars.len() && matches!(chars[probe], ' ' | '\t') {
+                    probe += 1;
+                }
+                let wstart = probe;
+                while probe < chars.len() && is_token_char(chars[probe]) {
+                    probe += 1;
+                }
+                let second: String = chars[wstart..probe]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                if matches!(second.as_str(), "key" | "secret" | "token") {
+                    let mut sep_probe = probe;
+                    while sep_probe < chars.len() && matches!(chars[sep_probe], ' ' | '\t') {
+                        sep_probe += 1;
+                    }
+                    if sep_probe < chars.len() && matches!(chars[sep_probe], '=' | ':') {
+                        out.extend(&chars[start..=sep_probe]);
+                        i = sep_probe + 1;
+                        redact_value(&chars, &mut i, &mut out);
+                        continue;
+                    }
+                }
+            }
             let mut sep_at = i;
             if sep_at < chars.len() && (chars[sep_at] == '"' || chars[sep_at] == '\'') {
                 sep_at += 1;
@@ -423,17 +596,41 @@ pub fn redact_secrets(text: &str) -> String {
             while sep_at < chars.len() && matches!(chars[sep_at], ' ' | '\t') {
                 sep_at += 1;
             }
-            let sep = if sep_at < chars.len() && (chars[sep_at] == '=' || chars[sep_at] == ':') {
-                Some(chars[sep_at])
+            // Percent-encoded separator (`password%3Dvalue` in a
+            // logged URL/form body) is the same assignment.
+            let pct_sep = if sep_at + 2 < chars.len() && chars[sep_at] == '%' {
+                let hex: String = chars[sep_at + 1..sep_at + 3]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                match hex.as_str() {
+                    "3d" => Some('='),
+                    "3a" => Some(':'),
+                    _ => None,
+                }
             } else {
                 None
             };
-            if is_secret_key(&token) && sep.is_some() {
+            let (sep, sep_len) = if sep_at + 1 < chars.len()
+                && ((chars[sep_at] == ':' && chars[sep_at + 1] == '=')
+                    || (chars[sep_at] == '=' && chars[sep_at + 1] == '>'))
+            {
+                // `password := value` / `password => value` are
+                // the same assignment in other config syntaxes.
+                (Some(chars[sep_at]), 2)
+            } else if sep_at < chars.len() && (chars[sep_at] == '=' || chars[sep_at] == ':') {
+                (Some(chars[sep_at]), 1)
+            } else if let Some(c) = pct_sep {
+                (Some(c), 3)
+            } else {
+                (None, 0)
+            };
+            if is_secret_key(&key_token) && sep.is_some() {
                 out.push_str(&token);
                 // Preserve a JSON closing quote, then the separator.
                 out.extend(&chars[i..sep_at]);
-                out.push(sep.unwrap());
-                i = sep_at + 1;
+                out.extend(&chars[sep_at..sep_at + sep_len]);
+                i = sep_at + sep_len;
                 // `Authorization: Bearer <credential>`: the scheme
                 // word is not the secret; keep it visible and
                 // redact the credential after it.
@@ -446,11 +643,20 @@ pub fn redact_secrets(text: &str) -> String {
                     .take_while(|c| c.is_ascii_alphabetic())
                     .collect::<String>()
                     .to_ascii_lowercase();
+                // Compound header names (`Proxy-Authorization`,
+                // `my_cookie`) carry the same whole-line secret;
+                // exact-key checks redacted only the scheme word
+                // and leaked the credential after it.
+                let header_segment =
+                    |want: &str| key.split(['-', '_', '.']).any(|segment| segment == want);
                 if key == "authorization" && (scheme == "bearer" || scheme == "basic") {
                     out.extend(&chars[i..probe + scheme.len()]);
                     i = probe + scheme.len();
                     redact_value(&chars, &mut i, &mut out);
-                } else if matches!(key.as_str(), "authorization" | "cookie" | "set-cookie") {
+                } else if header_segment("authorization")
+                    || header_segment("cookie")
+                    || header_segment("cookie2")
+                {
                     // Whole header value: Digest response=,
                     // sessionid= after ';', Token/ApiKey schemes
                     // all leak under first-token redaction.
@@ -473,8 +679,12 @@ pub fn redact_secrets(text: &str) -> String {
             }
             if (key == "bearer" || key == "basic")
                 && i < chars.len()
-                && matches!(chars[i], ' ' | '\t' | ':')
-                && chars[i..].iter().any(|c| !c.is_whitespace())
+                && matches!(chars[i], ' ' | '\t' | '\n' | '\r' | ':')
+                && chars[i..]
+                    .iter()
+                    .skip_while(|c| c.is_whitespace())
+                    .next()
+                    .is_some()
             {
                 out.push_str(&token);
                 if chars[i] == ':' {
@@ -501,7 +711,7 @@ pub fn redact_secrets(text: &str) -> String {
                     continue;
                 }
             }
-            if token_is_secret(&token) {
+            if token_is_secret(&key_token) {
                 out.push_str(REDACTED);
             } else {
                 out.push_str(&token);
@@ -541,19 +751,31 @@ pub fn redact_secrets(text: &str) -> String {
 }
 
 fn starts_with(chars: &[char], at: usize, pat: &str) -> bool {
-    let pat: Vec<char> = pat.chars().collect();
-    chars.len() >= at + pat.len() && chars[at..at + pat.len()] == pat[..]
+    let mut rest = chars.get(at..).unwrap_or(&[]).iter();
+    pat.chars().all(|p| rest.next() == Some(&p))
 }
 
 fn find_subslice(chars: &[char], from: usize, pat: &str) -> Option<usize> {
-    let pat: Vec<char> = pat.chars().collect();
-    if pat.is_empty() || chars.len() < pat.len() {
+    if pat.is_empty() || from >= chars.len() {
         return None;
     }
-    (from..=chars.len() - pat.len()).find(|&at| chars[at..at + pat.len()] == pat[..])
+    (from..chars.len()).find(|&at| starts_with(chars, at, pat))
 }
 
 fn token_is_secret(token: &str) -> bool {
+    // The suite's own bearer shapes, bare (no key= prefix):
+    // confirmation tokens ct_+64hex, undo ids undo_+32hex,
+    // session ids sess_+32hex. Exact shape only, so ordinary
+    // words containing those substrings (product_123456) are
+    // untouched; lowercase hex has no uppercase, so the
+    // generic long-base64 rule below never fires on them.
+    for (prefix, hex_len) in [("ct_", 64), ("undo_", 32), ("sess_", 32)] {
+        if let Some(rest) = token.strip_prefix(prefix) {
+            if rest.len() == hex_len && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return true;
+            }
+        }
+    }
     if SECRET_PREFIXES.iter().any(|p| token.contains(p)) && token.len() > 8 {
         return true;
     }
@@ -583,6 +805,7 @@ fn token_is_secret(token: &str) -> bool {
 fn redact_home_paths(text: &str) -> String {
     let mut out = text.to_string();
     for prefix in [
+        "/var/home/",
         "/home/",
         "/Users/",
         "/users/",
@@ -623,7 +846,16 @@ fn redact_home_paths(text: &str) -> String {
         let user_len = after
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
             .unwrap_or(after.len());
-        if user_len > 0 && after[user_len..].starts_with('/') {
+        // `~alice`, `~alice:`, `~alice/x` all name the user;
+        // `~5 minutes` (digit first) is prose, not a home dir.
+        if user_len > 0
+            && after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && (user_len == after.len()
+                || after[user_len..].starts_with(['/', ':', ' ', '\t', ',', ';', ')', ']']))
+        {
             out2.push_str(&rest[..pos]);
             out2.push_str("~[REDACTED]");
             rest = &after[user_len..];
@@ -647,21 +879,7 @@ fn escape_audit_text(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control()
-                || matches!(
-                    c,
-                    '\u{00ad}'
-                        | '\u{034f}'
-                        | '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{2028}'..='\u{202e}'
-                        | '\u{2060}'..='\u{206f}'
-                        | '\u{feff}'
-                        | '\u{fff9}'..='\u{fffb}'
-                        | '\u{fffc}'
-                ) =>
-            {
+            c if c.is_control() || is_invisible_format_char(c) => {
                 out.push_str(&format!("\\u{{{:x}}}", c as u32));
             }
             c => out.push(c),
@@ -718,7 +936,11 @@ impl AuditEntry {
             .0,
             paths,
             outcome: self.outcome,
-            ok: self.ok,
+            // Outcome and ok must agree in anything persisted:
+            // a denied/failed entry reading ok=true (or a
+            // completed one reading false) is a false audit row.
+            ok: matches!(self.outcome, crate::AuditOutcome::Completed)
+                || (matches!(self.outcome, crate::AuditOutcome::DryRun) && self.ok),
             detail: truncate_labelled(
                 &escape_audit_text(&redact_secrets(&self.detail)),
                 MAX_AUDIT_DETAIL_BYTES,
@@ -864,10 +1086,9 @@ impl Plan {
             });
         }
         if self.paths.iter().any(|p| {
-            p.to_string_lossy().chars().any(|c| {
-                c.is_control()
-                    || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-            })
+            p.to_string_lossy()
+                .chars()
+                .any(|c| c.is_control() || is_invisible_format_char(c))
         }) {
             // A path shown to an approver must not forge extra
             // prompt lines or reorder its own spelling.
@@ -1177,6 +1398,11 @@ impl ConfirmationRecord {
         if validate_actor_id(session_binding).is_err() {
             return Err(TokenError::WrongSession);
         }
+        if plan_digest == [0u8; 32] {
+            // An all-zero digest binds the approval to no plan:
+            // a host that failed to hash must hear about it.
+            return Err(TokenError::PlanMismatch);
+        }
         Ok(Self {
             session_binding: session_binding.to_string(),
             plan_digest,
@@ -1410,7 +1636,13 @@ impl RateWindow {
     }
 
     pub fn admit(&mut self, now_unix: i64) -> Result<(), AgentError> {
-        if now_unix >= self.window_start_unix.saturating_add(self.window_secs) {
+        // Elapsed-time form, not `now >= start + window` with
+        // saturating addition: near i64::MAX the saturated
+        // expiry equals `now` on every call, which reset the
+        // window (fresh budget) on every admit. i128 diff also
+        // keeps a backwards clock inside the window.
+        if i128::from(now_unix) - i128::from(self.window_start_unix) >= i128::from(self.window_secs)
+        {
             self.window_start_unix = now_unix;
             self.count = 0;
         }
@@ -2007,6 +2239,33 @@ mod tests {
     }
 
     #[test]
+    fn proof47_redaction_compound_headers_and_encoded_separator() {
+        for (input, secret) in [
+            ("Proxy-Authorization: Bearer hunter2x", "hunter2x"),
+            ("X-Authorization: Token hunter2x", "hunter2x"),
+            ("my_cookie: theme=light; sessionid=hunter2x", "hunter2x"),
+            ("password%3Dhunter2x", "hunter2x"),
+            ("api_key%3Ahunter2x", "hunter2x"),
+            ("Bearer\nhunter2x", "hunter2x"),
+            ("--password\nhunter2x", "hunter2x"),
+        ] {
+            let shown = redact_secrets(input);
+            assert!(!shown.contains(secret), "{input:?} -> {shown:?}");
+        }
+        // Plan paths use the canonical invisible-format set.
+        for c in ['\u{2800}', '\u{00ad}', '\u{ffa0}', '\u{fff9}', '\u{e0001}'] {
+            let plan = Plan {
+                action: "files.copy".into(),
+                description: "copy".into(),
+                mutates: true,
+                requires_confirmation: true,
+                paths: vec![PathBuf::from(format!("a{c}b"))],
+            };
+            assert!(plan.validate().is_err(), "{c:?}");
+        }
+    }
+
+    #[test]
     fn error_safe_message_hides_paths_and_secrets() {
         let e = AgentError::OutsideRoot {
             path: PathBuf::from("/home/alice/.ssh/id_rsa"),
@@ -2022,5 +2281,78 @@ mod tests {
         );
         assert!(e.is_retryable());
         assert!(!AgentError::Expired.is_retryable());
+    }
+}
+
+#[cfg(test)]
+mod proof86_tests {
+    use super::*;
+    use crate::AuditOutcome;
+
+    #[test]
+    fn proof86_redaction_split_and_encoded_keys() {
+        for (input, secret) in [
+            ("pass\u{200b}word=hunter2x done", "hunter2x"),
+            ("pass%77ord=hunter2x done", "hunter2x"),
+            ("api%5fkey=hunter2x done", "hunter2x"),
+            ("password := hunter2x done", "hunter2x"),
+            ("password => hunter2x done", "hunter2x"),
+            ("Cookie2: $Version=1; sessionid=hunter2x", "hunter2x"),
+            (
+                "key AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ end",
+                "AGE-SECRET-KEY",
+            ),
+            ("oauth ya29.AHES6ZRnQ_hunter2x end", "ya29."),
+            ("hook whsec_hunter2x123456 end", "whsec_"),
+            ("path /var/home/alice/secret", "alice"),
+            ("owner ~alice", "alice"),
+            ("owner ~alice: files", "alice"),
+        ] {
+            let shown = redact_secrets(input);
+            assert!(!shown.contains(secret), "{input:?} -> {shown:?}");
+        }
+        assert_eq!(redact_secrets("about ~5 minutes"), "about ~5 minutes");
+    }
+
+    #[test]
+    fn proof86_invisible_set_parity() {
+        for c in [
+            '\u{180e}',
+            '\u{13430}',
+            '\u{fdd0}',
+            '\u{fff0}',
+            '\u{fffe}',
+            '\u{1fffe}',
+        ] {
+            assert!(is_invisible_format_char(c), "{c:?}");
+            assert!(validate_bounded_text("x", &format!("a{c}b"), 16).is_err());
+        }
+    }
+
+    #[test]
+    fn proof86_action_id_segment_shape() {
+        for bad in [
+            "-files.copy",
+            "files.-copy",
+            "files.copy-",
+            "files._copy",
+            "_files.copy",
+        ] {
+            assert!(validate_action_id(bad).is_err(), "{bad}");
+        }
+        for ok in ["files.read_text", "oauth2.token", "bus.actions"] {
+            assert!(validate_action_id(ok).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn proof86_zero_digest_and_audit_coherence() {
+        assert!(ConfirmationRecord::issue("session-1", [0; 32], 1_000, 120).is_err());
+        let mut e = AuditEntry::new(7, "files.copy", "ok".into(), true, "");
+        e.outcome = AuditOutcome::Denied;
+        assert!(!e.redacted().ok, "denied entry must not read ok");
+        e.outcome = AuditOutcome::Completed;
+        e.ok = false;
+        assert!(e.redacted().ok, "completed entry must read ok");
     }
 }

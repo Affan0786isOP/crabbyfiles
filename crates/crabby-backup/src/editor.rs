@@ -344,9 +344,7 @@ pub fn orchestration_text(orch: &crate::orchestration::JobOrchestration) -> Stri
     parts.join(" ")
 }
 
-pub fn parse_orchestration_text(
-    text: &str,
-) -> Result<crate::orchestration::JobOrchestration> {
+pub fn parse_orchestration_text(text: &str) -> Result<crate::orchestration::JobOrchestration> {
     let mut orch = crate::orchestration::JobOrchestration::default();
     let mut seen: Vec<&str> = Vec::new();
     for pair in text.split_whitespace() {
@@ -688,11 +686,23 @@ mod tests {
         assert_eq!(orch.priority, 5);
         assert_eq!((orch.cpu_units, orch.io_units), (2, 3));
         assert_eq!((orch.est_bytes, orch.est_secs), (1024, 60));
-        assert_eq!(parse_orchestration_text(&orchestration_text(&orch)).unwrap(), orch);
+        assert_eq!(
+            parse_orchestration_text(&orchestration_text(&orch)).unwrap(),
+            orch
+        );
         assert_eq!(orchestration_text(&Default::default()), "");
         assert!(parse_orchestration_text("").unwrap().is_default());
-        for bad in ["after:", "group:", "cpu:0", "cpu:99999", "priority:99999",
-                    "bogus:1", "cpu:2 cpu:3", "after:docs,docs", "nocolon"] {
+        for bad in [
+            "after:",
+            "group:",
+            "cpu:0",
+            "cpu:99999",
+            "priority:99999",
+            "bogus:1",
+            "cpu:2 cpu:3",
+            "after:docs,docs",
+            "nocolon",
+        ] {
             assert!(parse_orchestration_text(bad).is_err(), "{bad}");
         }
     }

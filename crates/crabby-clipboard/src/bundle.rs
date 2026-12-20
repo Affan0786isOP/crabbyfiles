@@ -210,7 +210,10 @@ fn markdown_quote(text: &str) -> String {
         .map(|run| run.len())
         .max()
         .unwrap_or(0);
-    let fence = "`".repeat(longest.saturating_add(3).min(32));
+    // No cap below the payload run: a capped fence is
+    // exactly what a long backtick line breaks out of.
+    // The payload byte cap bounds the fence length.
+    let fence = "`".repeat(longest.saturating_add(3).max(3));
     format!("{fence}\n{text}\n{fence}")
 }
 
@@ -785,6 +788,21 @@ pub fn resolve_sync(
     fn find<'a>(side: &[&'a SyncSide], id: u64) -> Option<&'a SyncSide> {
         side.iter().find(|r| r.id == id).copied()
     }
+    // An id flagged sensitive on any side gets no
+    // decision at all: cleaning it out of one side made
+    // a withheld record indistinguishable from a
+    // deletion, so the planner emitted DeleteRemote /
+    // DeleteLocal (or a manufactured delete-vs-edit
+    // conflict) for an entry that still exists.
+    let mut sensitive_ids: Vec<u64> = base
+        .iter()
+        .chain(&local)
+        .chain(&remote)
+        .filter(|r| r.sensitive)
+        .map(|r| r.id)
+        .collect();
+    sensitive_ids.sort_unstable();
+    sensitive_ids.dedup();
     let mut refused_sensitive = 0usize;
     let base = clean(base, &mut refused_sensitive);
     let local = clean(local, &mut refused_sensitive);
@@ -802,6 +820,9 @@ pub fn resolve_sync(
 
     let mut decisions = Vec::with_capacity(ids.len());
     for id in ids {
+        if sensitive_ids.binary_search(&id).is_ok() {
+            continue;
+        }
         let b = find(&base, id);
         let l = find(&local, id);
         let r = find(&remote, id);
