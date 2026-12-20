@@ -34,6 +34,19 @@ version (currently 0.2.0, pre-release; packaging prep on
 - Fix: an array `bfrange` ending at `<FFFFFFFF>` no longer lets
   extra array elements overwrite the range's last code.
 
+### Mail TNEF (winmail.dat) mutation sweep (#760)
+- `decode_tnef` / `decompress_rtf` gain seeded (in-test xorshift)
+  sweeps: raw byte-flips, checksum-valid mutations and prefix
+  truncations inside every attribute value (so they reach the MAPI
+  property parser and the RTF decoder), compressed-RTF prefix and
+  flip sweeps, an LZFu back-reference expansion bomb capped at the
+  declared size / `MAX_RTF_BYTES`, and attachment length fields
+  that lie (attribute length, MAPI `PR_ATTACH_DATA` length,
+  `PR_ATTACH_SIZE`) refused.
+- Fix: `rtf_to_text` no longer panics when a control symbol or
+  `\'x` escape is followed by a multi-byte UTF-8 character (it
+  sliced mid-char); reachable from a hostile TNEF RTF body.
+
 ### Explorer file-operations safety (2026-12-20, chief lane1)
 - Parallel copy/move now routes files through the partial-file +
   rename-over path (never writes through a destination symlink,
