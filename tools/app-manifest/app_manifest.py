@@ -1324,15 +1324,24 @@ def check_readme_table(manifests, readme_text=None):
     return errors
 
 
+# Floor for the seeded suite, pinned at its proof19 size: an
+# emptied/truncated test_app_manifest.py runs 0 tests and unittest
+# still reports success (rc0, reproduced proof19), so "the suite
+# passed" must also prove the suite was there. Raise this in the
+# same commit that adds tests; never lower it to make a deletion
+# pass. packaging/test-packaging.py pins the same floor on the
+# direct `python3 tools/app-manifest/test_app_manifest.py` run.
+MIN_SELF_TESTS = 53
+
+
 def run_self_tests():
     """Run the seeded test_app_manifest.py suite beside this tool.
 
-    The suite existed since proof round 15b but no runner, workflow,
-    or test-packaging step invoked it, so its false-green regressions
-    could rot silently. This is the tool's own test entry; wiring it
-    into .github/workflows/packaging.yml / packaging/test-packaging.py
-    is release-lane work, owed and documented in
-    docs/APP_MANIFEST.md -- `check` does not run these tests.
+    Wired into .github/workflows/packaging.yml and
+    packaging/test-packaging.py (proof19); this is the same suite
+    via the tool's own entry. `check` does not run these tests.
+    A suite that shrank below MIN_SELF_TESTS, or that skipped /
+    expected-failed its way to green, is a failure, not a pass.
     """
     import importlib.util
     import unittest
@@ -1345,7 +1354,22 @@ def run_self_tests():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     suite = unittest.defaultTestLoader.loadTestsFromModule(module)
+    count = suite.countTestCases()
+    if count < MIN_SELF_TESTS:
+        print(f"test_app_manifest.py holds {count} tests, below "
+              f"the pinned floor of {MIN_SELF_TESTS} (suite "
+              "emptied or truncated?)", file=sys.stderr)
+        return 1
     result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if result.skipped or result.expectedFailures \
+            or result.unexpectedSuccesses:
+        print("seeded suite must not skip or expected-fail its "
+              f"way to green (skipped={len(result.skipped)}, "
+              f"expectedFailures={len(result.expectedFailures)}, "
+              "unexpectedSuccesses="
+              f"{len(result.unexpectedSuccesses)})",
+              file=sys.stderr)
+        return 1
     return 0 if result.wasSuccessful() else 1
 
 
