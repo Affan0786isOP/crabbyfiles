@@ -128,6 +128,11 @@ fn initiator_start(secret: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn initiator_finish(handle: i64, payload: &[u8]) -> Option<Vec<u8>> {
+    // Length first: a malformed payload must not consume the
+    // live state (the peer may retry with the real reply).
+    if payload.len() != 64 {
+        return None;
+    }
     let state = take_initiator(handle)?;
     let (psk, c_a) = state.finish(payload).ok()?;
     let mut out = psk.to_vec();
@@ -145,8 +150,8 @@ fn responder_start(secret: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn responder_verify(handle: i64, c_a: &[u8]) -> Option<Vec<u8>> {
-    let state = take_responder(handle)?;
     let c_a: [u8; 32] = c_a.try_into().ok()?;
+    let state = take_responder(handle)?;
     Some(state.verify(&c_a).ok()?.to_vec())
 }
 
@@ -565,5 +570,23 @@ mod tests {
         for h in handles {
             let _ = take(h);
         }
+    }
+
+    #[test]
+    fn proof67_bad_length_does_not_consume_state() {
+        let _serial = PROOF46_SERIAL.lock().unwrap();
+        let init = initiator_start(b"123456").unwrap();
+        let init_handle = handle_of(&init);
+        let resp = responder_start(b"123456", &init[8..]).unwrap();
+        let resp_handle = handle_of(&resp);
+        // Malformed lengths are refused without destroying live state.
+        assert!(initiator_finish(init_handle, &resp[8..40]).is_none());
+        assert!(responder_verify(resp_handle, &[0u8; 31]).is_none());
+        assert!(responder_verify(resp_handle, &[0u8; 33]).is_none());
+        let finished = initiator_finish(init_handle, &resp[8..])
+            .expect("initiator survived bad-length finish");
+        let psk = responder_verify(resp_handle, &finished[32..])
+            .expect("responder survived bad-length verify");
+        assert_eq!(psk, finished[..32]);
     }
 }
