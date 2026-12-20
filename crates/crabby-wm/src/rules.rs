@@ -37,8 +37,9 @@ use crate::placement::StackLayer;
 /// tag/blank spoofs): never legitimate in a rule name, pattern
 /// or workspace name, and a classic display-forgery vector in
 /// traces/logs. Same extended set the rest of the suite uses.
-fn is_format_char(c: char) -> bool {
-    // Canonical extended set (proof93/94/95 parity): the narrower
+pub(crate) fn is_format_char(c: char) -> bool {
+    // Canonical extended set (proof93/94/95 parity, proof105
+    // crate-wide): the narrower
     // list let Mongolian separators, Hangul fillers, deprecated
     // formats, tag chars and variation-selector supplement spoof
     // an identity past this check.
