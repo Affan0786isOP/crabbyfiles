@@ -683,23 +683,10 @@ impl VaultEntry {
             ("username", &self.username),
             ("url", &self.url),
         ] {
-            if value.chars().any(|c| {
-                c.is_control()
-                    || matches!(
-                        c,
-                        '\u{00ad}'
-                            | '\u{061c}'
-                            | '\u{180e}'
-                            | '\u{200b}'..='\u{200f}'
-                            | '\u{202a}'..='\u{202e}'
-                            | '\u{2060}'..='\u{206f}'
-                            | '\u{fe00}'..='\u{fe0f}'
-                            | '\u{feff}'
-                            | '\u{fff9}'..='\u{fffb}'
-                            | '\u{e0001}'
-                            | '\u{e0020}'..='\u{e007f}'
-                    )
-            }) {
+            if value
+                .chars()
+                .any(|c| c.is_control() || crate::is_invisible_format_char(c))
+            {
                 return Err(VaultError::Validation(format!(
                     "{name} contains control/format characters"
                 )));
@@ -755,13 +742,35 @@ impl VaultEntry {
             if authority.starts_with('[') && host.parse::<std::net::Ipv6Addr>().is_err() {
                 return Err(bad_authority("bracketed host is not an IPv6 literal"));
             }
+            // Canonical host only: ASCII labels (no underscore or
+            // unicode homoglyphs a browser would resolve
+            // differently from the displayed name), each label
+            // hyphen-clean, and numeric hosts must be canonical
+            // dotted-quad IPv4 — "127.1", "0177.0.0.1", "0x7f.1"
+            // and "2130706433" are loopback spellings browsers
+            // accept while the entry reads as a public site.
+            let labels: Vec<&str> = host.split('.').collect();
+            let numeric_host = host.chars().all(|c| c.is_ascii_digit() || c == '.');
+            let canonical_ipv4 = labels.len() == 4
+                && labels.iter().all(|label| {
+                    !label.is_empty()
+                        && label.bytes().all(|b| b.is_ascii_digit())
+                        && (label.len() == 1 || !label.starts_with('0'))
+                        && label.parse::<u32>().is_ok_and(|v| v <= 255)
+                });
             if host.is_empty()
-                || host.starts_with(['.', '-'])
-                || host.ends_with(['.', '-'])
-                || host.contains("..")
-                || !host
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '.' | ':' | '_'))
+                || (numeric_host && !canonical_ipv4)
+                || labels.iter().any(|label| {
+                    label.is_empty()
+                        || label.starts_with('-')
+                        || label.ends_with('-')
+                        || (label.len() > 2
+                            && label.as_bytes()[..2].eq_ignore_ascii_case(b"0x")
+                            && label.as_bytes()[2..].iter().all(|b| b.is_ascii_hexdigit()))
+                        || !label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b':')
+                })
             {
                 return Err(bad_authority("host is empty or malformed"));
             }
@@ -806,6 +815,14 @@ impl VaultEntry {
         if self.kind == EntryKind::PasskeyReference && !self.secret.is_empty() {
             return Err(VaultError::Validation(
                 "passkey references must not carry a secret; the private key stays on the authenticator".into(),
+            ));
+        }
+        // Kind coherence: a TOTP secret on a passkey reference or
+        // secure note is dead state the verifier would treat as
+        // an enrolled second factor for a non-login entry.
+        if self.kind != EntryKind::Login && self.totp_secret_base32.is_some() {
+            return Err(VaultError::Validation(
+                "only login entries may carry a TOTP secret".into(),
             ));
         }
         Ok(())
@@ -2991,7 +3008,24 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
         tokens.iter().any(|t| {
             matches!(
                 *t,
-                "totp" | "otp" | "2fa" | "mfa" | "authenticator" | "seed" | "passkey"
+                "totp"
+                    | "otp"
+                    | "2fa"
+                    | "mfa"
+                    | "authenticator"
+                    | "seed"
+                    | "passkey"
+                    | "api"
+                    | "token"
+                    | "ssh"
+                    | "credit"
+                    | "card"
+                    | "ssn"
+                    | "pin"
+                    | "key"
+                    | "certificate"
+                    | "cert"
+                    | "recovery"
             )
         }) || matches!(
             norm.as_str(),
@@ -4418,5 +4452,66 @@ mod tests {
         e.wipe_secrets();
         assert!(e.notes.is_empty());
         assert!(e.secret.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof87_tests {
+    use super::*;
+
+    #[test]
+    fn proof87_entry_extended_format_and_kind_coherence() {
+        for bad in [
+            "Ba\u{034f}nk",
+            "Bank\u{3164}",
+            "Bank\u{2800}",
+            "Bank\u{ffa0}",
+        ] {
+            let entry = VaultEntry::new_login(bad, "alice", "pw", 100);
+            assert!(entry.validate().is_err(), "{bad:?}");
+        }
+        // Passkey references carry no secret/TOTP/URL login state.
+        let mut passkey = VaultEntry::new_login("Bank", "alice", "", 100);
+        passkey.kind = EntryKind::PasskeyReference;
+        passkey.totp_secret_base32 = Some(crate::totp::base32_encode(b"12345678901234567890"));
+        assert!(passkey.validate().is_err());
+        // Secure notes are not login/TOTP carriers either.
+        let mut note = VaultEntry::new_login("Note", "", "body", 100);
+        note.kind = EntryKind::SecureNote;
+        note.totp_secret_base32 = Some(crate::totp::base32_encode(b"12345678901234567890"));
+        assert!(note.validate().is_err());
+    }
+
+    #[test]
+    fn proof87_url_host_spoof_shapes_refused() {
+        for url in [
+            "https://bank_example.com/",
+            "https://b\u{0430}nk.example/",
+            "https://0x7f.1/",
+            "https://0177.0.0.1/",
+            "https://127.1/",
+            "https://2130706433/",
+        ] {
+            let mut entry = VaultEntry::new_login("Bank", "alice", "pw", 100);
+            entry.url = url.into();
+            assert!(entry.validate().is_err(), "{url}");
+        }
+        let mut entry = VaultEntry::new_login("Bank", "alice", "pw", 100);
+        entry.url = "https://bank.example:8443/login".into();
+        assert!(entry.validate().is_ok());
+    }
+
+    #[test]
+    fn proof87_csv_credential_columns_not_silently_dropped() {
+        for header in [
+            "name,password,api_key",
+            "name,password,access_token",
+            "name,password,ssh_key",
+            "name,password,credit_card",
+            "name,password,private_notes_key",
+        ] {
+            let text = format!("{header}\nBank,pw,fixture-value\n");
+            assert!(import_csv(&text, 100).is_err(), "{header}");
+        }
     }
 }

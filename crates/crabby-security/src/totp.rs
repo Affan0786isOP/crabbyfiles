@@ -451,23 +451,9 @@ impl TotpAccount {
         validate_digits(digits)?;
         for (what, value) in [("issuer", issuer), ("account", account)] {
             if value.len() > 256
-                || value.chars().any(|c| {
-                    c.is_control()
-                        || matches!(
-                            c,
-                            '\u{00ad}'
-                                | '\u{061c}'
-                                | '\u{180e}'
-                                | '\u{200b}'..='\u{200f}'
-                                | '\u{202a}'..='\u{202e}'
-                                | '\u{2060}'..='\u{206f}'
-                                | '\u{fe00}'..='\u{fe0f}'
-                                | '\u{feff}'
-                                | '\u{fff9}'..='\u{fffb}'
-                                | '\u{e0001}'
-                                | '\u{e0020}'..='\u{e007f}'
-                        )
-                })
+                || value
+                    .chars()
+                    .any(|c| c.is_control() || crate::is_invisible_format_char(c))
             {
                 return Err(TotpError::Validation(format!(
                     "{what} is oversized or contains control/format characters"
@@ -1604,6 +1590,32 @@ mod tests {
             "\u{180e}Bank",
             "Bank\u{fe0f}",
             "Bank\u{e0020}",
+        ] {
+            assert!(
+                TotpAccount::new(bad, "alice", vec![7u8; 20], TotpAlgorithm::Sha1, 6, 30).is_err(),
+                "{bad:?}"
+            );
+            assert!(
+                TotpAccount::new("Bank", bad, vec![7u8; 20], TotpAlgorithm::Sha1, 6, 30).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof87_tests {
+    use super::*;
+
+    #[test]
+    fn proof87_extended_format_identity_refused() {
+        for bad in [
+            "Ba\u{034f}nk",
+            "Bank\u{17b4}",
+            "Bank\u{2800}",
+            "Bank\u{3164}",
+            "Bank\u{ffa0}",
+            "Bank\u{fffc}",
         ] {
             assert!(
                 TotpAccount::new(bad, "alice", vec![7u8; 20], TotpAlgorithm::Sha1, 6, 30).is_err(),
