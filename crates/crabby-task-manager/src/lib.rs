@@ -4888,16 +4888,17 @@ mod tests {
         // the walk, report is honestly partial. No real process
         // is signalled.
         let mut calls: Vec<(u32, KillSignal)> = Vec::new();
-        let report = end_process_tree_with(&rows, 10, 99, KillSignal::Term, &mut |identity, sig| {
-            let pid = identity.pid;
-            calls.push((pid, sig));
-            if pid == 11 {
-                Err("permission denied".into())
-            } else {
-                Ok(format!("Sent SIGTERM to pid {pid}"))
-            }
-        })
-        .unwrap();
+        let report =
+            end_process_tree_with(&rows, 10, 99, KillSignal::Term, &mut |identity, sig| {
+                let pid = identity.pid;
+                calls.push((pid, sig));
+                if pid == 11 {
+                    Err("permission denied".into())
+                } else {
+                    Ok(format!("Sent SIGTERM to pid {pid}"))
+                }
+            })
+            .unwrap();
         assert_eq!(
             calls,
             vec![

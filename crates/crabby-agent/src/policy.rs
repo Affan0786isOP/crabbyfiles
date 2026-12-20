@@ -327,10 +327,22 @@ fn grant_miss_reason(grants: &[String], desc: &ActionDescriptor) -> String {
     if grants.iter().any(|g| g == "readonly") && desc.mutates {
         return "mutating action: `readonly` never covers mutations".into();
     }
+    // Bound reflected grants: a hostile grant list must not
+    // flood the trace/audit with megabytes of patterns.
+    let shown: Vec<String> = grants
+        .iter()
+        .take(8)
+        .map(|g| g.chars().take(64).collect())
+        .collect();
+    let more = if grants.len() > 8 {
+        format!(", ...[{} more]", grants.len() - 8)
+    } else {
+        String::new()
+    };
     format!(
-        "no grant pattern matches {} (grants: {})",
+        "no grant pattern matches {} (grants: {}{more})",
         desc.id,
-        grants.join(", ")
+        shown.join(", ")
     )
 }
 
@@ -352,7 +364,7 @@ pub fn simulate_descriptor(
         let (mutates, requires_confirmation, sensitive, host_only, available) = match desc {
             Some(d) => (
                 Some(d.mutates),
-                Some(d.requires_confirmation),
+                Some(d.effective_requires_confirmation()),
                 Some(d.sensitive),
                 Some(d.host_confirmation_only),
                 Some(d.available),
@@ -513,7 +525,9 @@ pub fn simulate_descriptor(
                     format!(
                         "undo is gated on the original action {} (mutates={}, \
                          requires_confirmation={})",
-                        original.id, original.mutates, original.requires_confirmation
+                        original.id,
+                        original.mutates,
+                        original.effective_requires_confirmation()
                     ),
                 ));
                 original
@@ -672,7 +686,7 @@ pub fn simulate_descriptor(
         ));
     }
 
-    if !effective.requires_confirmation {
+    if !effective.effective_requires_confirmation() {
         checks.push(PolicyCheck::new(
             "confirmation",
             CheckStatus::Pass,
@@ -877,6 +891,16 @@ impl Registry {
         ctx: &SimulationContext,
     ) -> Simulation {
         let descriptors = self.descriptors();
+        self.simulate_with(&descriptors, action_id, arguments, ctx)
+    }
+
+    fn simulate_with(
+        &self,
+        descriptors: &[(ActionDescriptor, bool, String)],
+        action_id: &str,
+        arguments: &Json,
+        ctx: &SimulationContext,
+    ) -> Simulation {
         let desc = descriptors
             .iter()
             .find(|(d, _, _)| d.id == action_id)
@@ -925,15 +949,15 @@ impl Registry {
     /// the "what could an agent with these grants do?" table.
     /// Pure, like [`Registry::simulate`].
     pub fn simulate_all(&self, ctx: &SimulationContext) -> Vec<Simulation> {
-        self.descriptors()
+        // One descriptor snapshot for the whole table:
+        // rebuilding every app's descriptors per action made
+        // this quadratic in catalog size.
+        let descriptors = self.descriptors();
+        descriptors
             .iter()
             .map(|(desc, _, _)| {
-                let mut per_action = ctx.clone();
-                if desc.id == "bus.undo" && per_action.undo_original.is_none() {
-                    // No specific undo target: fail-closed row.
-                    per_action.undo_original = None;
-                }
-                self.simulate(&desc.id, &Json::obj(vec![]), &per_action)
+                let per_action = ctx.clone();
+                self.simulate_with(&descriptors, &desc.id, &Json::obj(vec![]), &per_action)
             })
             .collect()
     }

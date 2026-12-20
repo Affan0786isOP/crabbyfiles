@@ -1027,6 +1027,144 @@ pub fn channel_switch_report(
     }
 }
 
+// ------------------------------------------------- updates report (Leap-30)
+
+/// One row of the updates report: an evaluated offer in
+/// install order (security/revoked first, then ordinary
+/// offers, then held offers with their reason).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpdatesReportRow {
+    pub app_id: String,
+    pub installed: Version,
+    pub available: Version,
+    pub decision: OfferDecision,
+    /// Bytes actually downloaded if installed now (delta
+    /// when a signed delta applies, else full artifact).
+    pub download_bytes: u64,
+    pub full_bytes: u64,
+    pub delta_saving_bytes: u64,
+}
+
+impl UpdatesReportRow {
+    pub fn line(&self) -> String {
+        format!(
+            "{} v{} -> v{}: {} (download {} bytes{})",
+            self.app_id,
+            self.installed,
+            self.available,
+            self.decision.label(),
+            self.download_bytes,
+            if self.delta_saving_bytes > 0 {
+                format!(", delta saves {} bytes", self.delta_saving_bytes)
+            } else {
+                String::new()
+            }
+        )
+    }
+}
+
+/// Aggregated updates depth (Leap-30): every evaluated offer
+/// in one ordered report with totals. Pure planning over
+/// already-verified data; downloads and installs nothing,
+/// and held offers are named with reasons, never hidden.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UpdatesReport {
+    pub rows: Vec<UpdatesReportRow>,
+    pub security_count: usize,
+    pub offer_count: usize,
+    pub held_count: usize,
+    /// Totals over installable rows only (held rows are not
+    /// downloaded until policy lets them through).
+    pub total_download_bytes: u64,
+    pub total_full_bytes: u64,
+    pub total_delta_saving_bytes: u64,
+}
+
+impl UpdatesReport {
+    pub fn summary(&self) -> String {
+        format!(
+            "{} update(s): {} security/revoked, {} offered, {} held; download {} bytes (full {}, delta saves {})",
+            self.rows.len(),
+            self.security_count,
+            self.offer_count,
+            self.held_count,
+            self.total_download_bytes,
+            self.total_full_bytes,
+            self.total_delta_saving_bytes
+        )
+    }
+    pub fn report_lines(&self, max_rows: usize) -> Vec<String> {
+        let mut lines = vec![self.summary()];
+        if self.rows.is_empty() {
+            lines.push("no updates offered by the verified manifest".into());
+        }
+        for row in self.rows.iter().take(max_rows) {
+            lines.push(row.line());
+        }
+        if self.rows.len() > max_rows {
+            lines.push(format!(
+                "... and {} more update row(s)",
+                self.rows.len() - max_rows
+            ));
+        }
+        lines.push(
+            "plan only: nothing downloaded or installed; each update still verifies size and SHA-256 before install"
+                .into(),
+        );
+        lines
+    }
+    pub fn report_text(&self) -> String {
+        self.report_lines(usize::MAX).join("\n") + "\n"
+    }
+}
+
+fn decision_rank(decision: &OfferDecision) -> u8 {
+    match decision {
+        OfferDecision::SecurityUpdate { .. } | OfferDecision::RevokedInstalled { .. } => 0,
+        OfferDecision::Offer => 1,
+        _ => 2,
+    }
+}
+
+/// Build the report from evaluated offers (the same
+/// `evaluate_offers` output the GUI/CLI policy gate uses).
+pub fn build_updates_report(evaluated: &[(UpdateOffer, OfferDecision)]) -> UpdatesReport {
+    let mut rows: Vec<UpdatesReportRow> = evaluated
+        .iter()
+        .map(|(offer, decision)| UpdatesReportRow {
+            app_id: offer.app_id.clone(),
+            installed: offer.installed.clone(),
+            available: offer.available.clone(),
+            decision: decision.clone(),
+            download_bytes: offer.download_size_bytes(),
+            full_bytes: offer.size_bytes,
+            delta_saving_bytes: offer.size_bytes.saturating_sub(offer.download_size_bytes()),
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        decision_rank(&a.decision)
+            .cmp(&decision_rank(&b.decision))
+            .then_with(|| a.app_id.cmp(&b.app_id))
+    });
+    let mut report = UpdatesReport {
+        rows,
+        ..Default::default()
+    };
+    for row in &report.rows {
+        match decision_rank(&row.decision) {
+            0 => report.security_count += 1,
+            1 => report.offer_count += 1,
+            _ => report.held_count += 1,
+        }
+        if row.decision.is_offer() {
+            report.total_download_bytes += row.download_bytes;
+            report.total_full_bytes += row.full_bytes;
+            report.total_delta_saving_bytes += row.delta_saving_bytes;
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1442,5 +1580,40 @@ mod tests {
         assert_eq!(report.blockers.len(), 1);
         assert_eq!(report.unknown_target, 3);
         assert!(report.rows.iter().all(|r| r.target_latest.is_none()));
+    }
+    #[test]
+    fn updates_report_orders_security_first_and_totals() {
+        let offer = |app: &str, size: u64, delta: Option<u64>| UpdateOffer {
+            app_id: app.into(),
+            installed: v("1.0.0"),
+            available: v("1.1.0"),
+            size_bytes: size,
+            release_notes: String::new(),
+            delta_size_bytes: delta,
+            security_floor: None,
+            installed_revocation: None,
+        };
+        let evaluated = vec![
+            (
+                offer("held-app", 500, None),
+                OfferDecision::Held { until_unix: 9 },
+            ),
+            (offer("plain-app", 1000, Some(250)), OfferDecision::Offer),
+            (
+                offer("sec-app", 800, None),
+                OfferDecision::SecurityUpdate { floor: v("1.0.5") },
+            ),
+        ];
+        let report = build_updates_report(&evaluated);
+        assert_eq!(report.rows[0].app_id, "sec-app");
+        assert_eq!(report.rows[1].app_id, "plain-app");
+        assert_eq!(report.rows[2].app_id, "held-app");
+        assert_eq!(report.security_count, 1);
+        assert_eq!(report.held_count, 1);
+        // Held bytes are not in the download total.
+        assert_eq!(report.total_download_bytes, 800 + 250);
+        assert_eq!(report.total_delta_saving_bytes, 750);
+        assert!(report.report_text().contains("plan only"));
+        assert!(build_updates_report(&[]).summary().contains("0 update(s)"));
     }
 }
