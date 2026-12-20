@@ -192,6 +192,7 @@ pub mod mime;
 pub mod model;
 pub mod paste;
 pub mod persist;
+pub mod proof2;
 pub mod query;
 pub mod ranksearch;
 pub mod rich;

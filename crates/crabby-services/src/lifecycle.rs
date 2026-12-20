@@ -488,10 +488,17 @@ impl RestartPolicy {
 /// the default delay rather than guessing.
 pub fn parse_restart_policy(show_text: &str) -> RestartPolicy {
     let mut policy = RestartPolicy::default();
-    for line in show_text.lines() {
+    // First occurrence wins (even when malformed): a duplicated
+    // key later in hostile `show` text must not replace the real
+    // restart mode/delay with a spoofed one.
+    let mut seen: HashSet<&str> = HashSet::new();
+    for line in show_text.lines().take(4096) {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
+        if !seen.insert(key.trim()) {
+            continue;
+        }
         match key.trim() {
             "Restart" => {
                 if let Some(mode) = RestartMode::parse_systemd(value) {
@@ -499,7 +506,9 @@ pub fn parse_restart_policy(show_text: &str) -> RestartPolicy {
                 }
             }
             "RestartSec" => {
-                if let Some(secs) = parse_systemd_span_secs(value.trim()) {
+                // Clamped variant: a syntactically valid huge span
+                // must not collapse to the 1s default (rapid loop).
+                if let Some(secs) = parse_systemd_span_secs_clamped(value.trim()) {
                     policy.base_delay_secs = secs;
                     policy.max_delay_secs = policy.max_delay_secs.max(secs);
                 }
@@ -510,27 +519,82 @@ pub fn parse_restart_policy(show_text: &str) -> RestartPolicy {
     policy
 }
 
+/// Canonical unsigned spelling: digits only, no sign, no leading
+/// zeros (`+5`/`05` are not spellings systemd prints).
+fn parse_canonical_u64(s: &str) -> Option<u64> {
+    if s.is_empty()
+        || s.len() > 20
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
 fn parse_systemd_span_secs(s: &str) -> Option<u64> {
-    if let Ok(n) = s.parse::<u64>() {
-        return Some(n);
+    // Exact parser: an overflowing span is refused, not wrapped.
+    match parse_systemd_span_secs_inner(s) {
+        Some((secs, false)) => Some(secs),
+        _ => None,
+    }
+}
+
+fn parse_systemd_span_secs_clamped(s: &str) -> Option<u64> {
+    parse_systemd_span_secs_inner(s).map(|(secs, _)| secs)
+}
+
+/// (seconds clamped to the sanity cap, exceeded-the-cap)
+fn parse_systemd_span_secs_inner(s: &str) -> Option<(u64, bool)> {
+    // A span past the sanity cap clamps to the cap instead of
+    // failing: falling back to the 1s default would turn a huge
+    // configured delay into a rapid restart loop.
+    const MAX_SPAN_SECS: u64 = 366 * 86_400;
+    if let Some(n) = parse_canonical_u64(s) {
+        return Some((n.min(MAX_SPAN_SECS), n > MAX_SPAN_SECS));
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) && !s.is_empty() {
+        // All digits but non-canonical/overflowing: leading zeros
+        // are refused, a plain overflow clamps.
+        return if s.len() > 1 && s.starts_with('0') {
+            None
+        } else {
+            Some((MAX_SPAN_SECS, true))
+        };
     }
     let mut total = 0u64;
     let mut any = false;
+    let mut seen_units: HashSet<&str> = HashSet::new();
     for (i, part) in s.split_whitespace().enumerate() {
         if i >= 64 {
             return None;
         }
-        let (num, mult) = if let Some(n) = part.strip_suffix("min") {
-            (n, 60)
+        let (num, unit, mult) = if let Some(n) = part.strip_suffix("min") {
+            (n, "min", 60u64)
         } else if let Some(n) = part.strip_suffix('s') {
-            (n, 1)
+            (n, "s", 1)
         } else {
-            (part.strip_suffix('h')?, 3600)
+            (part.strip_suffix('h')?, "h", 3600)
         };
-        total = total.checked_add(num.parse::<u64>().ok()?.checked_mul(mult)?)?;
+        // `5s 5s` is not a span systemd prints; refuse rather
+        // than summing a spliced value.
+        if !seen_units.insert(unit) {
+            return None;
+        }
+        let n = match parse_canonical_u64(num) {
+            Some(n) => n,
+            None if !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+                && !num.starts_with('0') =>
+            {
+                return Some((MAX_SPAN_SECS, true));
+            }
+            None => return None,
+        };
+        total = total.saturating_add(n.saturating_mul(mult));
         any = true;
     }
-    any.then_some(total)
+    any.then_some((total.min(MAX_SPAN_SECS), total > MAX_SPAN_SECS))
 }
 
 #[cfg(test)]
@@ -729,5 +793,30 @@ mod tests {
             .unwrap();
         assert_eq!(stop.len(), n);
         assert_eq!(stop[0], "s0.service");
+    }
+    #[test]
+    fn proof16_restart_policy_first_wins_and_huge_span_not_default() {
+        // Duplicate keys: a later spoof must not replace the real policy.
+        let p = parse_restart_policy("Restart=no\nRestart=always\nRestartSec=30s\nRestartSec=1s\n");
+        assert_eq!(p.mode, RestartMode::Never);
+        assert_eq!(p.base_delay_secs, 30);
+        // Malformed first values also block later spoofs.
+        let p = parse_restart_policy(
+            "Restart=bogus\nRestart=always\nRestartSec=bogus\nRestartSec=1s\n",
+        );
+        assert_eq!(
+            p.mode,
+            RestartMode::OnFailure,
+            "default kept, spoof ignored"
+        );
+        assert_eq!(p.base_delay_secs, 1);
+        // An overflowing span must not collapse to the 1s default
+        // (rapid restart loop); it clamps to a large delay.
+        let p = parse_restart_policy("RestartSec=999999999999999999h\n");
+        assert!(p.base_delay_secs >= 86_400, "{p:?}");
+        // Non-canonical numbers are not systemd spans we guess at.
+        assert_eq!(parse_systemd_span_secs("+5s"), None);
+        assert_eq!(parse_systemd_span_secs("05s"), None);
+        assert_eq!(parse_systemd_span_secs("5s 5s"), None);
     }
 }

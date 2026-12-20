@@ -286,10 +286,15 @@ fn format_year(y: i64) -> String {
 }
 
 /// `Tuesday, 15 December 2026`. A hand-built `Civil` with an
-/// invalid date or weekday formats as `Invalid date` instead
-/// of panicking on the name tables.
+/// invalid date, or a weekday that does not match the date,
+/// formats as `Invalid date` instead of a plausible-looking
+/// wrong weekday (proof round 2: the old code printed the
+/// caller-supplied weekday unchecked, so 2026-12-15 with
+/// `weekday: 0` read "Sunday, 15 December 2026").
 pub fn format_date_long(c: &Civil) -> String {
-    if !is_valid_date(c.year, c.month, c.day) || c.weekday > 6 {
+    if !is_valid_date(c.year, c.month, c.day)
+        || c.weekday != weekday_from_days(days_from_civil(c.year, c.month, c.day))
+    {
         return "Invalid date".into();
     }
     format!(
@@ -308,7 +313,9 @@ pub fn format_date_long(c: &Civil) -> String {
 /// `Tue 15 Dec 2026` (see [`format_date_long`] for invalid
 /// input handling).
 pub fn format_date_short(c: &Civil) -> String {
-    if !is_valid_date(c.year, c.month, c.day) || c.weekday > 6 {
+    if !is_valid_date(c.year, c.month, c.day)
+        || c.weekday != weekday_from_days(days_from_civil(c.year, c.month, c.day))
+    {
         return "Invalid date".into();
     }
     format!(
@@ -936,11 +943,15 @@ mod tests {
             hour: 12,
             minute: 0,
             second: 0,
-            weekday: 3,
+            weekday: 5,
         };
-        assert_eq!(format_date_long(&bc), "Wednesday, 15 March 44 BC");
+        assert_eq!(format_date_long(&bc), "Friday, 15 March 44 BC");
         assert_eq!(
-            format_date_short(&Civil { year: 0, ..bc }),
+            format_date_short(&Civil {
+                year: 0,
+                weekday: 3,
+                ..bc
+            }),
             "Wed 15 Mar 1 BC"
         );
     }

@@ -101,7 +101,14 @@ impl TailWatcher {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            opts.custom_flags(0o4000); // O_NONBLOCK
+            // O_NONBLOCK raw value (no libc dep): Linux/Android
+            // 0o4000, macOS/BSD 0x0004. The Linux value is
+            // O_EXCL on macOS, so a FIFO would block the open.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let nonblock = 0o4000;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let nonblock = 0x0004;
+            opts.custom_flags(nonblock);
         }
         let mut f = opts
             .open(&self.path)
@@ -258,7 +265,8 @@ mod chunk3_tail_tests {
     use std::io::Write as _;
     #[test]
     fn partial_line_never_grows_across_polls() {
-        let p = std::env::temp_dir().join(format!("crabby-ev-tail-partial-{}.log", std::process::id()));
+        let p =
+            std::env::temp_dir().join(format!("crabby-ev-tail-partial-{}.log", std::process::id()));
         let _ = std::fs::remove_file(&p);
         std::fs::write(&p, "x".repeat(200_000)).unwrap();
         let mut w = TailWatcher::open(&p, "file:test", true).unwrap();

@@ -115,7 +115,128 @@ pub use entitlement::{
     EntitlementState, UpdateAccessBatch, UpdateAccessDecision, UpdateAccessInput, UpdateAccessPlan,
     MAX_AUDIT_ENTRIES, MAX_CHANNEL_OFFERS, MAX_ENTITLEMENT_BATCH,
 };
+pub mod download_queue;
 pub mod library;
+pub use download_queue::{
+    load_queue, queue_path, save_queue, DownloadQueue, IntegrityState, QueueEntry, QueueState,
+    MAX_QUEUE_ENTRIES,
+};
+pub mod reviews;
+pub use reviews::{
+    load_reviews, reviews_path, save_reviews, RatingSummary, Review, ReviewState, Reviews,
+    MAX_REVIEWS,
+};
+pub mod gift_redeem;
+pub use gift_redeem::{
+    code_from_payload, gift_path, load_gift_plans, save_gift_plans, validate_code, GiftPlans,
+    RedeemPlan, RedeemState,
+};
+pub mod storage_usage;
+pub use storage_usage::{
+    human_bytes, load_usage, parse_sizes, save_usage, usage_path, AppUsage, ClearCachePlan,
+    ClearTarget, StorageUsage, UsageCategory,
+};
+pub mod bundles;
+pub use bundles::{
+    bundles_path, load_bundles, money as bundle_money, save_bundles, Bundle,
+    BundleItem as AppBundleItem, BundlePlan, BundleQuote, Bundles,
+};
+pub mod compat;
+pub use compat::{
+    compat_path, load_compat, save_compat, AppRequirements, CompatBook, DeviceProfile,
+};
+pub mod addons;
+pub mod bundle_depth;
+pub mod dev_responses;
+pub mod editorial;
+pub mod preorder;
+pub mod region_pricing;
+pub mod sandbox_grants;
+pub mod search_facets;
+pub mod update_notes_diff;
+pub use editorial::{
+    editorial_path, load_editorial, save_editorial, Collection, CollectionState, EditorialBook,
+};
+pub mod parental;
+pub use addons::{
+    addons_path, load_addons, save_addons, Addon, AddonKind, AddonState, AddonsBook, Ownership,
+    OwnershipState,
+};
+pub use bundle_depth::{
+    bundle_depth_path, load_bundle_depth, save_bundle_depth, BundleDepthBook, BundleDepthEntry,
+};
+pub use dev_responses::{
+    dev_responses_path, load_dev_responses, save_dev_responses, DevResponse, DevResponsesBook,
+};
+pub use family_approvals::{
+    family_approvals_path, load_family_approvals, save_family_approvals, FamilyApproval,
+    FamilyApprovalsBook,
+};
+pub use parental::{
+    load_parental, parental_path, save_parental, AppRating, Approval, ApprovalState, FamilyProfile,
+    ParentalBook,
+};
+pub use preorder::{
+    load_preorder, preorder_path, save_preorder, Offer, OfferState, PreorderBook, Reservation,
+    ReservationState,
+};
+pub use region_pricing::{
+    load_region_pricing, region_pricing_path, save_region_pricing, RegionPrice, RegionPricingBook,
+};
+pub use sandbox_grants::{
+    load_sandbox_grants, sandbox_grants_path, save_sandbox_grants, GrantScope, GrantState,
+    Permission, SandboxGrant, SandboxGrantsBook,
+};
+pub use search_facets::{
+    load_search_facets, save_search_facets, search_facets_path, FacetEntry, FacetFilter,
+    SearchFacetsBook,
+};
+pub use subscriptions::{
+    load_subscriptions, save_subscriptions, subscriptions_path, Subscription, SubscriptionsBook,
+};
+pub use update_notes_diff::{
+    load_update_notes_diff, save_update_notes_diff, update_notes_diff_path, DiffNote, NoteCategory,
+    UpdateNotesDiffBook,
+};
+pub use update_scheduling::{
+    load_update_scheduling, save_update_scheduling, update_scheduling_path, UpdateSchedule,
+    UpdateSchedulingBook,
+};
+pub mod detail_media;
+pub use detail_media::{
+    app_detail_path, load_app_detail, save_app_detail, AppDetail, MediaItem, MediaKind,
+    PermissionDeclaration, PrivacyDeclaration, PrivacyUse,
+};
+pub mod price_history;
+pub use price_history::{
+    load_price_history, money as price_money, price_history_path, save_price_history, AlertState,
+    PriceHistory, PriceObservation, SaleAlert,
+};
+pub mod download_history;
+pub mod ratings_histogram;
+pub use download_history::{
+    download_history_path, load_download_history, save_download_history, DownloadHistoryBook,
+    DownloadRecord,
+};
+pub use ratings_histogram::{
+    load_ratings_histogram, ratings_histogram_path, save_ratings_histogram, RatingsHistogram,
+    RatingsHistogramBook,
+};
+pub mod developer_verification;
+pub use developer_verification::{
+    developer_verification_path, load_developer_verification, save_developer_verification,
+    DeveloperVerificationBook, VerificationCheck,
+};
+pub mod family_approvals;
+pub mod sharing;
+pub mod subscriptions;
+pub mod update_scheduling;
+pub use sharing::{load_sharing, save_sharing, sharing_path, ShareEntry, ShareState, Sharing};
+pub mod wishlist;
+pub use wishlist::{
+    load_wishlist, save_wishlist, valid_collection, wishlist_path, Wishlist, DEFAULT_COLLECTION,
+    MAX_WISHLIST_ENTRIES, WISHLIST_FILE,
+};
 pub mod offline_bundle;
 pub use offline_bundle::{
     plan_offline_bundle, plan_offline_bundle_ranged, verify_bundle_contents, BundleBlocker,
@@ -131,10 +252,12 @@ pub use rollout_plan::{
 };
 pub mod schedule;
 pub use schedule::{
-    backoff_secs, probe_host_conditions, probe_real_host_conditions, AutoUpdateMode,
+    backoff_secs, parse_ioreg_idle_active, parse_loginctl_idle_at, parse_loginctl_sessions,
+    parse_nmcli_metered, probe_from_pmset_batt, probe_from_windows_power_status,
+    probe_host_conditions, probe_real_host_conditions, user_active_from_idle_ms, AutoUpdateMode,
     AutoUpdatePolicy, DeferReason, DeviceConditions, HostProbe, MaintenanceWindow, PendingUpdate,
     QueuePlan, UpdateAction, UpdateDecision, BASE_BACKOFF_SECS, MAX_BACKOFF_SECS,
-    MAX_PENDING_UPDATES, MAX_WINDOWS,
+    MAX_PENDING_UPDATES, MAX_WINDOWS, USER_ACTIVE_IDLE_SECS,
 };
 pub mod state;
 pub use channels::{
@@ -168,12 +291,13 @@ pub use txn::{
     InstallTxn, RecoveryOutcome, RecoveryReport, TXN_FILE,
 };
 pub use update_plan::{
-    assess_migration, build_update_plan, channel_switch_report, compare_versions, downgrade_guard,
-    plan_rollback_detailed, retention_plan, rollout_wave, verify_rollback_confirmation,
-    verify_update_confirmation, ChannelSwitchReport, ChannelSwitchRow, DetailedRollbackPlan,
-    DetailedRollbackRefusal, DowngradeGuard, GuardedEntry, MigrationAssessment, MigrationFlags,
-    MigrationLevel, RetentionDecision, RetentionPlan, RetentionPolicy, RollbackRequest,
-    RolloutWave, UpdatePlan, UpdatePlanRow, UpdatePlanStep, VersionRelation, VersionStep,
+    assess_migration, build_update_plan, build_updates_report, channel_switch_report,
+    compare_versions, downgrade_guard, plan_rollback_detailed, retention_plan, rollout_wave,
+    verify_rollback_confirmation, verify_update_confirmation, ChannelSwitchReport,
+    ChannelSwitchRow, DetailedRollbackPlan, DetailedRollbackRefusal, DowngradeGuard, GuardedEntry,
+    MigrationAssessment, MigrationFlags, MigrationLevel, RetentionDecision, RetentionPlan,
+    RetentionPolicy, RollbackRequest, RolloutWave, UpdatePlan, UpdatePlanRow, UpdatePlanStep,
+    VersionRelation, VersionStep,
 };
 pub use version_range::{
     offered_from_manifest, plan_from_manifest, plan_optional, ranged_relations_from_manifest,

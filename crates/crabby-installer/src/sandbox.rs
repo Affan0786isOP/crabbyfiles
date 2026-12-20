@@ -715,6 +715,7 @@ mod tests {
 
     const GIB: u64 = 1024 * MIB;
 
+    #[cfg(unix)]
     #[test]
     fn image_only_success_is_deterministic() {
         let state = ready();
@@ -743,6 +744,7 @@ mod tests {
         std::fs::remove_dir_all(img.parent().unwrap()).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn digest_mismatch_refuses_and_writes_nothing() {
         let state = ready();
@@ -758,6 +760,7 @@ mod tests {
         std::fs::remove_dir_all(img.parent().unwrap()).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn device_and_virtual_paths_refuse() {
         let state = ready();
@@ -801,6 +804,7 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn system_directory_and_non_regular_and_missing_refuse() {
         let state = ready();
@@ -819,6 +823,7 @@ mod tests {
         assert!(!missing.exists(), "sandbox must never create the image");
     }
 
+    #[cfg(unix)]
     #[test]
     fn mounted_path_and_too_small_image_refuse() {
         let state = ready();
@@ -834,6 +839,7 @@ mod tests {
         std::fs::remove_dir_all(small.parent().unwrap()).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn mounted_space_containing_path_matches_after_octal_decode() {
         // /proc/mounts escapes the space as \040; the raw field
@@ -890,6 +896,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_erase_mode_and_boot_medium_refuse() {
         let mut state = ready();
@@ -923,6 +930,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn malformed_or_oversized_mount_table_refuses_and_writes_nothing() {
         let state = ready();

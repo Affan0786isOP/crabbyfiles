@@ -11,7 +11,12 @@
 /// copy. Trailing partial frames are dropped.
 pub fn downmix(interleaved: &[f32], channels: usize) -> Vec<f32> {
     if channels <= 1 {
-        return interleaved.to_vec();
+        // Mono passthrough still sanitizes: downstream
+        // waveform/spectrogram code assumes finite PCM.
+        return interleaved
+            .iter()
+            .map(|s| if s.is_finite() { *s } else { 0.0 })
+            .collect();
     }
     interleaved
         .chunks_exact(channels)
@@ -568,5 +573,18 @@ mod proof2_tests {
         };
         assert!((0.0..=1.0).contains(&forged.intensity(0, 0)));
         assert!(forged.band_hz(999).is_finite() && forged.band_hz(999) > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod proof15_tests {
+    use super::*;
+    #[test]
+    fn proof15_downmix_mono_sanitizes_nonfinite() {
+        assert_eq!(
+            downmix(&[f32::NAN, 0.5, f32::INFINITY], 1),
+            vec![0.0, 0.5, 0.0]
+        );
+        assert_eq!(downmix(&[f32::NAN, 0.5], 0), vec![0.0, 0.5]);
     }
 }

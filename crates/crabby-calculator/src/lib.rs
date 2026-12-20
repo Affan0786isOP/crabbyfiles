@@ -229,6 +229,8 @@ pub mod leap8;
 pub mod leap9;
 pub mod numeric;
 pub mod persist;
+#[cfg(test)]
+mod proof2;
 pub mod strings;
 pub use crabby_suite_ui::png;
 
