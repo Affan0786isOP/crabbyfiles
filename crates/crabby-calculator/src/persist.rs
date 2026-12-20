@@ -94,6 +94,22 @@ pub const MAX_GRAPH_EXPRESSION: usize = 120;
 pub const MIN_GRAPH_RANGE: f64 = 1.0;
 pub const MAX_GRAPH_RANGE: f64 = 1000.0;
 
+/// Length `sanitize` would produce without its internal
+/// truncation cap: every character maps to one ASCII byte
+/// except the named constants/root, which expand. Used to
+/// detect expansion past a record cap that truncation at
+/// exactly the cap would otherwise hide.
+fn sanitized_expanded_len(text: &str) -> usize {
+    text.chars()
+        .map(|c| match c {
+            'π' => 2,
+            'τ' | 'φ' => 3,
+            '√' => 4,
+            _ => 1,
+        })
+        .sum()
+}
+
 fn angle_key(mode: AngleMode) -> &'static str {
     match mode {
         AngleMode::Deg => "deg",
@@ -403,9 +419,11 @@ pub fn deserialize_full_into(
     match lines.next() {
         Some(h) if h.trim() == HEADER => {}
         Some(h) if h.trim().starts_with("crabby-calculator ") => {
+            // Echo only a bounded prefix: the first line can
+            // be up to the whole 256 KiB store cap.
+            let shown: String = h.trim().chars().take(64).collect();
             return Err(format!(
-                "unsupported crabby-calculator store version {:?} (expected {HEADER:?})",
-                h.trim()
+                "unsupported crabby-calculator store version {shown:?} (expected {HEADER:?})"
             ));
         }
         _ => return Err("not a crabby-calculator store file (bad header)".into()),
@@ -462,11 +480,21 @@ pub fn deserialize_full_into(
                 if expression.is_empty() || expression.len() > MAX_HISTORY_EXPRESSION {
                     return Err(bad("history expression"));
                 }
+                let expanded_len = sanitized_expanded_len(expression);
                 let expression = crate::calc::sanitize(expression);
-                if expression.is_empty() {
+                if expression.is_empty()
+                    || expression.len() > MAX_HISTORY_EXPRESSION
+                    || expanded_len > MAX_HISTORY_EXPRESSION
+                {
                     // Nothing the engine understands survived
-                    // sanitizing; keeping it would write back
-                    // as an unloadable empty-expression record.
+                    // sanitizing, or sanitize expansion
+                    // (tau -> "tau") pushed it past the cap
+                    // the raw byte length was checked against
+                    // (sanitize truncates at the same cap, so
+                    // the expanded length must be checked
+                    // separately); keeping it would write back
+                    // as an unloadable or silently truncated
+                    // record.
                     return Err(bad("history expression"));
                 }
                 history.push(HistoryEntry { expression, result });
@@ -488,8 +516,16 @@ pub fn deserialize_full_into(
                 {
                     return Err(bad("graph function"));
                 }
+                // Sanitize can expand (tau -> "tau") past the
+                // cap the raw length was checked against;
+                // re-serializing would silently truncate the
+                // function, so refuse instead.
+                let expression = crate::calc::sanitize(expression);
+                if expression.len() > MAX_GRAPH_EXPRESSION {
+                    return Err(bad("graph function"));
+                }
                 functions.push(GraphFunction {
-                    expr: crate::calc::sanitize(expression),
+                    expr: expression,
                     visible,
                 });
             }

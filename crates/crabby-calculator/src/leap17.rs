@@ -2033,15 +2033,24 @@ impl Counter<'_> {
             // Every completion of the free variables is a
             // model: add 2^free, saturating at the cap.
             let free = assignment.iter().filter(|v| v.is_none()).count();
-            let add = if free >= 64 { u64::MAX } else { 1u64 << free };
             let room = self.cap.saturating_sub(self.count);
-            if add >= room {
+            if free >= 64 {
+                // True addend 2^free exceeds u64::MAX >= room:
+                // saturating it at u64::MAX made it equal the
+                // room exactly and reported a false exact
+                // count.
                 self.count = self.cap;
-                if add > room {
-                    self.stopped = true;
-                }
+                self.stopped = true;
             } else {
-                self.count += add;
+                let add = 1u64 << free;
+                if add >= room {
+                    self.count = self.cap;
+                    if add > room {
+                        self.stopped = true;
+                    }
+                } else {
+                    self.count += add;
+                }
             }
             return;
         }

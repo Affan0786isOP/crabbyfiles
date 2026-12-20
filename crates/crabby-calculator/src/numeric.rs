@@ -675,8 +675,14 @@ impl Rational {
     /// the binary approximation. Input is length-capped and
     /// digit-capped; anything else returns `None`.
     pub fn parse(text: &str) -> Option<Rational> {
+        // Cap before trimming: whitespace padding must not
+        // bypass the bound (callers echo the literal into
+        // audit details).
+        if text.len() > MAX_RATIONAL_LITERAL_BYTES {
+            return None;
+        }
         let text = text.trim();
-        if text.is_empty() || text.len() > MAX_RATIONAL_LITERAL_BYTES {
+        if text.is_empty() {
             return None;
         }
         if let Some((p, q)) = text.split_once('/') {
@@ -753,6 +759,27 @@ impl Rational {
         // Add over the lcm of the denominators.
         let g = gcd_i128(self.den, other.den);
         let (d1, d2) = (self.den / g, other.den / g);
+        // Factor the numerators' gcd out first and cross-cancel
+        // it (and the inner sum) against the denominator
+        // before multiplying back: MAX/2 + MAX/2 = MAX
+        // exactly, but the direct numerator sum MAX + MAX
+        // overflowed before reduction could happen.
+        let gn = gcd_i128(self.num, other.num);
+        if gn > 1 {
+            let inner = (self.num / gn)
+                .checked_mul(d2)?
+                .checked_add((other.num / gn).checked_mul(d1)?)?;
+            let mut den = d1.checked_mul(other.den)?;
+            let mut gn = gn;
+            let mut inner = inner;
+            let cancel = gcd_i128(gn, den);
+            gn /= cancel;
+            den /= cancel;
+            let cancel = gcd_i128(inner, den);
+            inner /= cancel;
+            den /= cancel;
+            return Rational::new(gn.checked_mul(inner)?, den);
+        }
         let num = self
             .num
             .checked_mul(d2)?
@@ -1806,7 +1833,16 @@ pub fn bisect_root(expr: &str, lo: f64, hi: f64, tol: f64) -> Option<RootResult>
             b = mid;
         }
     }
+    // Iteration cap exhausted: only report the midpoint if
+    // the bracket actually shrank to tolerance. A huge
+    // bracket ([-1e308, 1e308]) needs ~1100 halvings, so 200
+    // iterations leave a ~1e248-wide bracket whose midpoint
+    // is not a root in any sense; refuse instead of dressing
+    // the unconverged iterate up as one.
     let mid = a / 2.0 + b / 2.0;
+    if (b - a) / 2.0 > tol.max(mid.abs() * f64::EPSILON * 4.0) {
+        return None;
+    }
     Some(RootResult {
         root: mid,
         residual: eval_expr(expr, mid)?,
@@ -1879,7 +1915,12 @@ pub fn illinois_root(expr: &str, lo: f64, hi: f64, tol: f64) -> Option<RootResul
             });
         }
     }
+    // Same honesty rule as bisect_root: an unconverged
+    // bracket at the iteration cap is a refusal, not a root.
     let mid = a / 2.0 + b / 2.0;
+    if (b - a) > tol.max(mid.abs() * f64::EPSILON * 4.0) {
+        return None;
+    }
     Some(RootResult {
         root: mid,
         residual: eval_expr(expr, mid)?,
@@ -1955,6 +1996,12 @@ pub fn newton_root_bracketed(expr: &str, lo: f64, hi: f64, tol: f64) -> Option<R
             a / 2.0 + b / 2.0
         };
         let _ = fhi;
+    }
+    // Same honesty rule as bisect_root: refuse an
+    // unconverged bracket instead of reporting the last
+    // iterate as a root.
+    if (b - a) > tol.max(x.abs() * f64::EPSILON * 4.0) {
+        return None;
     }
     Some(RootResult {
         root: x,

@@ -377,8 +377,8 @@ pub fn find_extrema(expr: &str, lo: f64, hi: f64) -> Vec<Extremum> {
 
 fn ternary(expr: &str, mut a: f64, mut b: f64, minimize: bool) -> f64 {
     for _ in 0..80 {
-        let m1 = a + (b - a) / 3.0;
-        let m2 = b - (b - a) / 3.0;
+        let m1 = a * (2.0 / 3.0) + b / 3.0;
+        let m2 = a / 3.0 + b * (2.0 / 3.0);
         let (Some(v1), Some(v2)) = (f(expr, m1), f(expr, m2)) else {
             break;
         };
@@ -388,7 +388,7 @@ fn ternary(expr: &str, mut a: f64, mut b: f64, minimize: bool) -> f64 {
             a = m1;
         }
     }
-    0.5 * (a + b)
+    a / 2.0 + b / 2.0
 }
 
 /// Numeric derivative at `x` (central difference, step scaled
@@ -404,6 +404,7 @@ pub fn derivative(expr: &str, x: f64) -> Option<f64> {
     }
     let fx = f(expr, x)?;
     let base = 1e-6 * x.abs().max(1.0);
+    let mut first_gap: Option<f64> = None;
     let mut last: Option<(f64, f64, f64)> = None; // (central, gap, slope scale)
     for shrink in [1.0, 0.1, 0.01, 0.001] {
         let h = base * shrink;
@@ -416,19 +417,30 @@ pub fn derivative(expr: &str, x: f64) -> Option<f64> {
         let gap = (right - left).abs();
         let scale = left.abs().max(right.abs());
         let central = (b - a) / (2.0 * h);
-        if gap <= 0.02 * scale + 1e-9 {
+        // Relative only, no absolute floor: a scaled kink
+        // (1e-12*abs(x) at 0, gap 2e-12) is still a kink
+        // however small its slopes.
+        if gap <= 0.02 * scale {
             return Some(central);
+        }
+        if first_gap.is_none() {
+            first_gap = Some(gap);
         }
         last = Some((central, gap, scale));
     }
     // One-sided slopes still disagree at the finest step. A
-    // very curved smooth extremum's gap shrinks with h and is
-    // by now negligible in absolute terms; a kink's or jump's
-    // gap is not. Accept only the former.
-    // Relative, not absolute: a scaled kink (0.0001*abs(x) at
-    // 0, gap 2e-4) is still a kink however small its slopes.
-    match last {
-        Some((central, gap, scale)) if gap <= 1e-7 * (1.0 + scale) => Some(central),
+    // smooth extremum's gap shrinks with h (x^2 at 0: gap
+    // 2h, a thousandfold over the shrink range); a kink's
+    // gap is constant and a jump's grows. Accept only a gap
+    // that is negligible relative to the slopes, or one that
+    // demonstrably shrank with h to negligible absolute size.
+    match (last, first_gap) {
+        (Some((central, gap, scale)), first_gap)
+            if gap <= 1e-7 * scale
+                || (gap <= 0.01 * first_gap.unwrap_or(gap) && gap <= 1e-7 * (1.0 + scale)) =>
+        {
+            Some(central)
+        }
         _ => None,
     }
 }
@@ -653,9 +665,14 @@ pub fn second_derivative(expr: &str, x: f64) -> Option<f64> {
         if let Some(p) = prev {
             // Agreement to 0.1% relative, with an absolute
             // floor so a genuinely zero second derivative
-            // (x^4 at 0, estimates ~h^2) is accepted as ~0
-            // while a kink's diverging estimates are not.
-            if (est - p).abs() <= 1e-3 * est.abs().max(p.abs()) + 1e-6 {
+            // (x^4 at 0, estimates ~h^2) is accepted as ~0.
+            // The floor only applies while estimates shrink:
+            // a kink's estimates grow like 1/h however small
+            // the kink is scaled (1e-12*abs(x) at 0), and an
+            // absolute floor alone accepted those.
+            if (est - p).abs() <= 1e-3 * est.abs().max(p.abs())
+                || ((est - p).abs() <= 1e-6 && est.abs() <= p.abs())
+            {
                 return Some(est);
             }
         }
@@ -1119,7 +1136,7 @@ impl GraphFunction {
     }
     /// Slot label, e.g. `y1` for index 0.
     pub fn label(index: usize) -> String {
-        format!("y{}", index + 1)
+        format!("y{}", index.saturating_add(1))
     }
 }
 
@@ -1313,7 +1330,7 @@ fn bisect_diff(a: &str, b: &str, mut lo: f64, mut hi: f64, dlo: f64, dhi: f64) -
     let initial_scale = dlo.abs().max(dhi.abs());
     let mut dlo = dlo;
     for _ in 0..80 {
-        let mid = 0.5 * (lo + hi);
+        let mid = lo / 2.0 + hi / 2.0;
         // Undefined inside the bracket: a pole / domain edge,
         // not a crossing we can honestly locate.
         let dm = diff(a, b, mid)?;
@@ -1337,7 +1354,7 @@ fn bisect_diff(a: &str, b: &str, mut lo: f64, mut hi: f64, dlo: f64, dhi: f64) -
             hi = mid;
         }
     }
-    let mid = 0.5 * (lo + hi);
+    let mid = lo / 2.0 + hi / 2.0;
     match diff(a, b, mid) {
         Some(dm)
             if dm.abs() <= (1e-7 * initial_scale).max(1e-7)
@@ -1367,8 +1384,8 @@ fn refine_tangent(
 ) -> Option<f64> {
     let (mut lo, mut hi) = (bracket_lo, bracket_hi);
     for _ in 0..70 {
-        let m1 = lo + (hi - lo) / 3.0;
-        let m2 = hi - (hi - lo) / 3.0;
+        let m1 = lo * (2.0 / 3.0) + hi / 3.0;
+        let m2 = lo / 3.0 + hi * (2.0 / 3.0);
         let v1 = diff(a, b, m1)?.abs();
         let v2 = diff(a, b, m2)?.abs();
         if v1 < v2 {
@@ -1377,7 +1394,7 @@ fn refine_tangent(
             lo = m1;
         }
     }
-    let mut x = 0.5 * (lo + hi);
+    let mut x = lo / 2.0 + hi / 2.0;
     // A smooth touch is a double root: |difference| is flat
     // there, so ternary search alone locates x only to about
     // sqrt(eps) (~1e-8). The derivative of the difference
@@ -1395,14 +1412,14 @@ fn refine_tangent(
         if dlo * sign < 0.0 && dhi * sign > 0.0 {
             let (mut lo, mut hi) = (bracket_lo, bracket_hi);
             for _ in 0..70 {
-                let mid = 0.5 * (lo + hi);
+                let mid = lo / 2.0 + hi / 2.0;
                 match deriv(mid) {
                     Some(dm) if dm * sign < 0.0 => lo = mid,
                     Some(_) => hi = mid,
                     None => break,
                 }
             }
-            let cand = 0.5 * (lo + hi);
+            let cand = lo / 2.0 + hi / 2.0;
             // Keep whichever point actually closes the gap
             // further; derivative bisection can wander on a
             // noisy difference.

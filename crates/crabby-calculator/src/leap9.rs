@@ -1986,6 +1986,15 @@ pub fn logistic_regression(
     if iterations == 0 || iterations > MAX_OPT_ITERATIONS {
         return None;
     }
+    // Work budget on the product, not just each factor: the
+    // individual caps (100k iterations x 8192 rows x 32
+    // features) multiply to ~26 billion multiply-adds.
+    let work = iterations
+        .checked_mul(x.len())
+        .and_then(|w| w.checked_mul(features + 1));
+    if work.is_none_or(|w| w > 64_000_000) {
+        return None;
+    }
     let n = x.len() as f64;
     let mut intercept = 0.0;
     let mut coef = vec![0.0; features];

@@ -887,8 +887,11 @@ impl Calculator {
     }
 
     /// Type a character (keyboard/paste path). Returns whether it
-    /// was accepted into the expression.
+    /// was accepted into the expression: inert keys (a stray
+    /// `)`/`+`/`%`/`,` on a fresh calculator, a digit at the
+    /// expression cap) report `false`, not success.
     pub fn type_char(&mut self, c: char) -> bool {
+        let before = (self.expr.clone(), self.just_evaluated, self.history.len());
         match c {
             '0'..='9' => self.press(Key::Digit(c as u8 - b'0')),
             '.' => self.press(Key::Dot),
@@ -949,7 +952,7 @@ impl Calculator {
             ' ' => {}
             _ => return false,
         }
-        true
+        before != (self.expr.clone(), self.just_evaluated, self.history.len())
     }
 }
 

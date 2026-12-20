@@ -1090,7 +1090,12 @@ pub fn frobenius_number(a: u64, b: u64) -> Option<i128> {
     if a == 0 || b == 0 || gcd_i128(a as i128, b as i128) != 1 {
         return None;
     }
-    Some(a as i128 * b as i128 - a as i128 - b as i128)
+    // Checked: a*b overflows i128 for coprime u64 extremes
+    // (panic in debug, wrapped negative in release).
+    (a as i128)
+        .checked_mul(b as i128)?
+        .checked_sub(a as i128)?
+        .checked_sub(b as i128)
 }
 
 fn valid_denominations(denoms: &[u64]) -> Option<Vec<u64>> {
@@ -1183,10 +1188,29 @@ pub fn coin_system_is_canonical(denoms: &[u64]) -> Option<bool> {
     if bound > MAX_COIN_AMOUNT {
         return None;
     }
+    // One DP table for every amount, not optimal_change
+    // recomputed per amount (quadratic: ~6e10 cells at the
+    // bound cap), and greedy counted by division.
+    let bound = bound as usize;
+    const INF: u32 = u32::MAX;
+    let mut optimal = vec![INF; bound + 1];
+    optimal[0] = 0;
     for amount in 1..=bound {
-        let greedy = greedy_change(&denoms, amount)?.len();
-        let optimal = optimal_change(&denoms, amount)?.0;
-        if greedy != optimal {
+        for &d in &denoms {
+            let d = d as usize;
+            if d <= amount && optimal[amount - d] != INF {
+                optimal[amount] = optimal[amount].min(optimal[amount - d] + 1);
+            }
+        }
+    }
+    for amount in 1..=bound {
+        let mut rest = amount as u64;
+        let mut greedy = 0u64;
+        for &d in denoms.iter().rev() {
+            greedy += rest / d;
+            rest %= d;
+        }
+        if greedy != optimal[amount] as u64 {
             return Some(false);
         }
     }

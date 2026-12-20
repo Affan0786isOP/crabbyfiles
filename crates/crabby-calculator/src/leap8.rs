@@ -922,6 +922,20 @@ pub fn segment_intersection(a: Point, b: Point, c: Point, d: Point) -> Option<Po
     if ![a, b, c, d].iter().all(|p| fin(p.x) && fin(p.y)) {
         return None;
     }
+    // Scale coordinates first: cross products overflowed at
+    // 1e200 scale although the crossing is the origin. t/u
+    // are scale-invariant; the point rescales at the end.
+    let scale = [a, b, c, d]
+        .iter()
+        .fold(0.0f64, |m, p| m.max(p.x.abs()).max(p.y.abs()));
+    if scale == 0.0 {
+        return None;
+    }
+    let scaled = |p: Point| Point {
+        x: p.x / scale,
+        y: p.y / scale,
+    };
+    let (a, b, c, d) = (scaled(a), scaled(b), scaled(c), scaled(d));
     let r = b.sub(a);
     let s = d.sub(c);
     let denom = r.cross(s);
@@ -932,7 +946,7 @@ pub fn segment_intersection(a: Point, b: Point, c: Point, d: Point) -> Option<Po
     let t = qp.cross(s) / denom;
     let u = qp.cross(r) / denom;
     if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
-        Point::new(a.x + t * r.x, a.y + t * r.y)
+        Point::new((a.x + t * r.x) * scale, (a.y + t * r.y) * scale)
     } else {
         None
     }
@@ -1408,7 +1422,9 @@ pub fn leb128_decode_u64(bytes: &[u8]) -> Option<(u64, usize)> {
 /// Zigzag map signed -> unsigned (small magnitudes stay
 /// small), the usual LEB128 companion.
 pub fn zigzag_encode(value: i64) -> u64 {
-    ((value << 1) ^ (value >> 63)) as u64
+    // Shift in u64: value << 1 overflowed i64 at both
+    // extremes (panic in debug).
+    ((value as u64) << 1) ^ ((value >> 63) as u64)
 }
 
 pub fn zigzag_decode(value: u64) -> i64 {

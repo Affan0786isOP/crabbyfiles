@@ -1598,16 +1598,16 @@ pub fn normal_inverse_cdf(p: f64) -> Option<f64> {
 pub const MAX_POISSON_LAMBDA: f64 = 100_000.0;
 
 pub fn poisson_pmf(lambda: f64, k: u32) -> Option<f64> {
-    if !lambda.is_finite() || lambda < 0.0 || lambda > MAX_POISSON_LAMBDA {
+    // Cap first: the ln-factorial sum used to run over
+    // 2..=k before this check, so k = u32::MAX burned
+    // billions of ln evaluations to return None.
+    if !lambda.is_finite() || lambda < 0.0 || lambda > MAX_POISSON_LAMBDA || k > MAX_BINOMIAL_N {
         return None;
     }
     if lambda == 0.0 {
         return Some(if k == 0 { 1.0 } else { 0.0 });
     }
-    let ln_fact: f64 = (2..=k).map(|i| (i as f64).ln()).sum();
-    if k > MAX_BINOMIAL_N {
-        return None;
-    }
+    let ln_fact = ln_gamma(k as f64 + 1.0)?;
     Some(
         (-lambda + k as f64 * lambda.ln() - ln_fact)
             .exp()
@@ -1631,12 +1631,20 @@ pub fn poisson_cdf(lambda: f64, k: u32) -> Option<f64> {
         }
         Some(total.clamp(0.0, 1.0))
     } else {
-        let mut term = poisson_pmf(lambda, k + 1)?;
+        // pmf(k + 1) by recurrence from pmf(k): k may sit at
+        // the PMF cap, where evaluating pmf(k + 1) directly
+        // would refuse the whole CDF.
+        let mut term = poisson_pmf(lambda, k)? * lambda / (k as f64 + 1.0);
         let mut tail = term;
         let mut i = k + 1;
-        // Tail terms shrink once i > lambda; bound the walk.
-        while term > 1e-18 && i < MAX_BINOMIAL_N {
+        // Tail terms shrink once i > lambda. Bound the walk
+        // by steps, not by the PMF cap: at lambda ~ k ~ cap
+        // half the mass lies past the cap index, and stopping
+        // there reported cdf(99999, 99999) ~= 0.999.
+        let mut steps = 0u32;
+        while term > 1e-18 && steps < 300_000 {
             i += 1;
+            steps += 1;
             term *= lambda / i as f64;
             tail += term;
         }
@@ -1887,14 +1895,27 @@ pub fn one_sample_t_test(values: &[f64], mu: f64) -> Option<TTest> {
     if values.len() < 2 || !mu.is_finite() {
         return None;
     }
-    let s = summarize(values)?;
+    // Scale by an exact power of two first: the statistic is
+    // scale-invariant, but the sample sd overflows at 1e200
+    // scale and underflows to zero at 1e-200.
+    let max_abs = values.iter().fold(mu.abs(), |m, v| m.max(v.abs()));
+    if !max_abs.is_finite() {
+        return None;
+    }
+    let exp = if max_abs > 0.0 {
+        exponent_of(max_abs)
+    } else {
+        0
+    };
+    let scaled: Vec<f64> = values.iter().map(|v| scalbn(*v, -exp)).collect();
+    let s = summarize(&scaled)?;
     let sd = s.stdev_sample?;
     if sd == 0.0 {
         return None;
     }
-    let diff = s.mean - mu;
+    let diff = s.mean - scalbn(mu, -exp);
     let t = diff / (sd / (values.len() as f64).sqrt());
-    t_test_result(t, (values.len() - 1) as f64, diff)
+    t_test_result(t, (values.len() - 1) as f64, scalbn(diff, exp))
 }
 
 /// Welch's two-sample t test (unequal variances), with the
@@ -1904,7 +1925,22 @@ pub fn welch_t_test(a: &[f64], b: &[f64]) -> Option<TTest> {
     if a.len() < 2 || b.len() < 2 {
         return None;
     }
-    let (sa, sb) = (summarize(a)?, summarize(b)?);
+    // Common exact power-of-two scale for both samples: the
+    // statistic/df are scale-invariant, but sample variances
+    // overflow at 1e200 scale and underflow to zero at
+    // 1e-200, refusing identical samples.
+    let max_abs = a.iter().chain(b.iter()).fold(0.0f64, |m, v| m.max(v.abs()));
+    if !max_abs.is_finite() {
+        return None;
+    }
+    let exp = if max_abs > 0.0 {
+        exponent_of(max_abs)
+    } else {
+        0
+    };
+    let scaled_a: Vec<f64> = a.iter().map(|v| scalbn(*v, -exp)).collect();
+    let scaled_b: Vec<f64> = b.iter().map(|v| scalbn(*v, -exp)).collect();
+    let (sa, sb) = (summarize(&scaled_a)?, summarize(&scaled_b)?);
     let (va, vb) = (sa.variance_sample?, sb.variance_sample?);
     if !va.is_finite() || !vb.is_finite() || (va == 0.0 && vb == 0.0) {
         return None;
@@ -1915,7 +1951,7 @@ pub fn welch_t_test(a: &[f64], b: &[f64]) -> Option<TTest> {
     let diff = sa.mean - sb.mean;
     let t = diff / se2.sqrt();
     let df = se2 * se2 / (qa * qa / (na - 1.0) + qb * qb / (nb - 1.0));
-    t_test_result(t, df, diff)
+    t_test_result(t, df, scalbn(diff, exp))
 }
 
 /// Chi-square goodness-of-fit: returns (statistic, df,
