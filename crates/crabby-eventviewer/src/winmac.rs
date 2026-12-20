@@ -296,7 +296,7 @@ pub fn parse_windows_event_xml(xml: &str, source_id: &str, id: u64) -> Option<Ev
         .unwrap_or(Level::Warn);
     let time_raw = xml_attr(xml, "TimeCreated", "SystemTime").unwrap_or_default();
     let epoch = parse_iso8601_epoch(&time_raw);
-    let pid = xml_attr(xml, "Execution", "ProcessID").and_then(|v| v.parse().ok());
+    let pid = xml_attr(xml, "Execution", "ProcessID").and_then(|v| crate::canonical_pid(&v));
     let channel = xml_tag_text(xml, "Channel").unwrap_or_default();
 
     // Message: RenderingInfo text if the publisher supplied it, else
@@ -391,7 +391,7 @@ pub fn parse_mac_log_ndjson(text: &str, source_id: &str) -> Vec<Event> {
             .filter(|s| !s.is_empty())
             .or_else(|| crate::json_string(line, "process"))
             .unwrap_or_else(|| "macOS".into());
-        let pid = crate::json_string(line, "processID").and_then(|v| v.parse().ok());
+        let pid = crate::json_string(line, "processID").and_then(|v| crate::canonical_pid(&v));
         let id = out.len() as u64;
         out.push(Event {
             id,
@@ -615,6 +615,28 @@ pub(crate) fn load_windows_channel(channel: &str, limit: usize) -> Result<Vec<Ev
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proof116_pid_canonical_spellings() {
+        for bad in ["+123", "0123", "123 "] {
+            let xml = format!(
+                "<Event><System><Provider Name=\"P\"/><EventID>1</EventID><Level>4</Level><Execution ProcessID=\"{bad}\"/></System></Event>"
+            );
+            assert_eq!(
+                parse_windows_event_xml(&xml, "s", 0).unwrap().pid,
+                None,
+                "{bad:?}"
+            );
+            let line = format!(
+                "{{\"eventMessage\":\"hi\",\"messageType\":\"Info\",\"processID\":\"{bad}\"}}"
+            );
+            assert_eq!(parse_mac_log_ndjson(&line, "s")[0].pid, None, "{bad:?}");
+        }
+        let xml = "<Event><System><Provider Name=\"P\"/><EventID>1</EventID><Level>4</Level><Execution ProcessID=\"123\"/></System></Event>";
+        assert_eq!(parse_windows_event_xml(xml, "s", 0).unwrap().pid, Some(123));
+        let line = "{\"eventMessage\":\"hi\",\"messageType\":\"Info\",\"processID\":123}";
+        assert_eq!(parse_mac_log_ndjson(line, "s")[0].pid, Some(123));
+    }
 
     #[test]
     fn iso8601_parsing() {

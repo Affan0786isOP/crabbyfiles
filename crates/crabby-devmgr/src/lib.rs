@@ -394,18 +394,27 @@ pub fn pci_class_info(class: u32) -> (Category, &'static str) {
 
 /// "0000:00:03.0" -> "PCI bus 0, device 3, function 0"
 pub fn pci_location(address: &str) -> String {
+    // Canonical sysfs form only: DDDD:BB:DD.F, hex, device <= 31,
+    // function <= 7. Junk fields must not mint a clean-looking
+    // "bus 0, device 0" location; they fall back to the raw text.
     let parts: Vec<&str> = address.split(|c| c == ':' || c == '.').collect();
+    let field = |s: &str, width: usize| -> Option<u32> {
+        if s.len() != width || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(s, 16).ok()
+    };
     if parts.len() == 4 {
-        let n = |s: &str| u32::from_str_radix(s, 16).unwrap_or(0);
-        format!(
-            "PCI bus {}, device {}, function {}",
-            n(parts[1]),
-            n(parts[2]),
-            n(parts[3])
-        )
-    } else {
-        format!("PCI {address}")
+        if let (Some(_domain), Some(bus), Some(device), Some(function)) = (
+            field(parts[0], 4),
+            field(parts[1], 2),
+            field(parts[2], 2).filter(|d| *d <= 31),
+            field(parts[3], 1).filter(|f| *f <= 7),
+        ) {
+            return format!("PCI bus {bus}, device {device}, function {function}");
+        }
     }
+    format!("PCI {address}")
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -2515,6 +2524,28 @@ mod tests {
         );
         assert_eq!(parse_hex_u32("0x8086"), Some(0x8086));
         assert_eq!(parse_hex_u32("zz"), None);
+    }
+
+    #[test]
+    fn proof116_pci_location_refuses_junk() {
+        // Junk fields must not mint a clean-looking bus/device 0.
+        for bad in [
+            "0000:00:zz.0",
+            "0000:00:20.0", // device 32 > 31
+            "0000:00:03.8", // function 8 > 7
+            "0:0:3.0",      // non-canonical widths
+            "+000:00:03.0",
+            "0000:000:03.0",
+            "0000:00:03.00",
+            "0000:00:03",
+            "0000:00:03.0.1",
+        ] {
+            assert_eq!(pci_location(bad), format!("PCI {bad}"), "{bad}");
+        }
+        assert_eq!(
+            pci_location("0000:ff:1f.7"),
+            "PCI bus 255, device 31, function 7"
+        );
     }
 
     #[test]

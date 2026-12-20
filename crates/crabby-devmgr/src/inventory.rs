@@ -576,10 +576,11 @@ pub fn problem_code_devices(devices: &[Device]) -> Vec<(String, u32, Option<Prob
     let mut out: Vec<(String, u32, Option<ProblemCode>)> = devices
         .iter()
         .filter_map(|d| {
-            let raw = d
-                .property("Problem code")
-                .or_else(|| d.property("problem_code"))?;
-            let code: u32 = raw.trim().parse().ok()?;
+            // One canonical parser: the loose trim+parse here used
+            // to accept signed/zero-padded codes the strict
+            // reported_problem_code refuses, and reject its
+            // "Code 28"/hex spellings.
+            let code = crate::problem::reported_problem_code(d)?;
             (code != 0).then(|| (d.id.clone(), code, problem_code(code)))
         })
         .collect();
@@ -787,6 +788,26 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].1, 43);
         assert!(found[0].2.is_some());
+    }
+
+    #[test]
+    fn proof116_problem_code_devices_canonical_parity() {
+        // Same spellings reported_problem_code accepts/refuses; a
+        // signed or zero-padded code is a different writer.
+        for (raw, want) in [
+            ("43", Some(43)),
+            ("Code 28", Some(28)),
+            ("0x1c", Some(28)),
+            ("+43", None),
+            ("043", None),
+            ("43 ", Some(43)),
+            ("0", None),
+        ] {
+            let mut d = dev("pci:1", "NIC", None, Status::Unknown);
+            d.properties = vec![("Problem code".into(), raw.into())];
+            let found = problem_code_devices(&[d]);
+            assert_eq!(found.first().map(|f| f.1), want, "{raw:?}");
+        }
     }
 
     #[test]

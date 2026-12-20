@@ -965,10 +965,18 @@ fn split_provider(rest: &str) -> (String, Option<u32>, String) {
         // A provider head is short and has no spaces.
         if !head.is_empty() && head.len() <= 64 && !head.contains(' ') {
             let (provider, pid) = match head.split_once('[') {
-                Some((name, pid_part)) => (
+                // Exactly "name[pid]": canonical pid spelling and a
+                // single closing bracket. "[+1934]"/"[01934]"/
+                // "[1934]]"/unclosed are not a pid, and an empty
+                // name is not a provider.
+                Some((name, pid_part)) if !name.is_empty() => (
                     name.to_string(),
-                    pid_part.trim_end_matches(']').parse().ok(),
+                    pid_part
+                        .strip_suffix(']')
+                        .filter(|p| !p.contains(']'))
+                        .and_then(canonical_pid),
                 ),
+                Some(_) => (String::new(), None),
                 None => (head.to_string(), None),
             };
             return (provider, pid, rest[colon + 2..].trim().to_string());
@@ -2613,6 +2621,23 @@ mod tests {
         assert_eq!(plain.level, Level::Error);
         assert_eq!(plain.message, "something failed badly");
         assert!(plain.provider.is_empty());
+    }
+
+    #[test]
+    fn proof116_syslog_pid_canonical() {
+        for bad in [
+            "Dec 15 21:33:33 myhost sshd[+1934]: Accepted",
+            "Dec 15 21:33:33 myhost sshd[01934]: Accepted",
+            "Dec 15 21:33:33 myhost sshd[1934]]: Accepted",
+            "Dec 15 21:33:33 myhost sshd[1934: Accepted",
+            "Dec 15 21:33:33 myhost [1934]: Accepted",
+        ] {
+            let e = parse_syslog_line(bad, "file:/x", 0);
+            assert_eq!(e.pid, None, "{bad}");
+        }
+        let ok = parse_syslog_line("Dec 15 21:33:33 myhost sshd[1934]: Accepted", "file:/x", 0);
+        assert_eq!(ok.pid, Some(1934));
+        assert_eq!(ok.provider, "sshd");
     }
 
     #[test]
