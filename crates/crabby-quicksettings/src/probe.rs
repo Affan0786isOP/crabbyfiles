@@ -120,6 +120,16 @@ fn canon_decimal(s: &str) -> Option<f32> {
 
 /// /sys/class/power_supply/BAT*/capacity + status (+ time hints).
 pub fn parse_battery(capacity: &str, status: &str, name: &str) -> Option<Battery> {
+    // The name becomes a displayed source path: a plain sysfs
+    // entry name only, never a path escape.
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
     // Parse wide and clamp: some drivers report >100 while
     // calibrating, and a negative or non-numeric value is no
     // readout at all rather than a wrapped percentage.
@@ -166,11 +176,30 @@ pub fn parse_brightness(actual: &str, max: &str) -> Option<u8> {
 
 /// /proc/loadavg: "0.52 0.58 0.59 2/123 4567".
 pub fn parse_loadavg(s: &str) -> Option<(f32, f32, f32)> {
-    let mut it = s.split_whitespace();
+    // Exact /proc shape: three loads, running/total, last pid.
+    // Missing/extra/garbage tail fields are not a readout.
+    let fields: Vec<&str> = s.split_whitespace().collect();
+    if fields.len() != 5 {
+        return None;
+    }
+    let canon_u32 = |v: &str| -> Option<u32> {
+        if v.is_empty()
+            || v.len() > 10
+            || !v.bytes().all(|b| b.is_ascii_digit())
+            || (v.len() > 1 && v.starts_with('0'))
+        {
+            return None;
+        }
+        v.parse().ok()
+    };
+    let (running, total) = fields[3].split_once('/')?;
+    canon_u32(running)?;
+    canon_u32(total)?;
+    canon_u32(fields[4])?;
     let values: (f32, f32, f32) = (
-        canon_decimal(it.next()?)?,
-        canon_decimal(it.next()?)?,
-        canon_decimal(it.next()?)?,
+        canon_decimal(fields[0])?,
+        canon_decimal(fields[1])?,
+        canon_decimal(fields[2])?,
     );
     // "nan"/"inf"/negative load averages parse as floats but are
     // not readouts; refuse them instead of displaying nonsense.
@@ -589,5 +618,15 @@ mod tests {
             crate::model::PowerProfile::Performance,
             "governor is a hint, not the profile"
         );
+    }
+    #[test]
+    fn proof62_loadavg_exact_shape_and_battery_name_safe() {
+        assert_eq!(parse_loadavg("0.52 0.58 0.59"), None);
+        assert_eq!(parse_loadavg("0.52 0.58 0.59 2/123 4567 extra"), None);
+        assert_eq!(parse_loadavg("0.52 0.58 0.59 garbage 4567"), None);
+        assert_eq!(parse_loadavg("0.52 0.58 0.59 2/123 +4567"), None);
+        assert!(parse_battery("50", "Charging", "../evil").is_none());
+        assert!(parse_battery("50", "Charging", "BAT 0").is_none());
+        assert!(parse_battery("50", "Charging", "").is_none());
     }
 }
