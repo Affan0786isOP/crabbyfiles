@@ -3321,10 +3321,21 @@ mod proof23_tests {
         std::fs::write(root.join("user.reg"), "WINE REGISTRY\n").unwrap();
         std::fs::create_dir_all(root.join("dosdevices")).unwrap();
         std::os::unix::fs::symlink("../drive_c", root.join("dosdevices/c:")).unwrap();
+        // Duplicate-case drive past the cap is the seeded
+        // hazard, but it is only constructible on a
+        // case-sensitive filesystem: default APFS is
+        // case-insensitive, so creating `C:` beside `c:`
+        // fails AlreadyExists there (and the duplicate
+        // cannot occur either), same as proof22. The
+        // truncation proof below does not depend on it.
+        #[cfg(not(target_os = "macos"))]
         std::os::unix::fs::symlink("/etc", root.join("dosdevices/C:")).unwrap();
-        // Junk entries push the listing past the scan cap; the
-        // duplicate may or may not be seen, but the listing is
-        // provably incomplete either way.
+        // Junk entries push the listing past the scan cap
+        // (4096 junk + c: alone exceeds it, with or without
+        // the duplicate); the duplicate may or may not be
+        // seen, but the listing is provably incomplete
+        // either way, so the truncation warning and the
+        // not-Initialized verdict must hold on macOS too.
         for n in 0..4096 {
             std::fs::write(root.join(format!("dosdevices/junk-{n:04}")), "").unwrap();
         }

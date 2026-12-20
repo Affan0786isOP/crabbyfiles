@@ -52,7 +52,6 @@ const DBUS_PATH: &str = "/org/freedesktop/DBus";
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// Registered-item strings / property dicts from a hostile app
 /// or watcher are capped before any allocation-heavy work.
-#[cfg(unix)]
 const MAX_REGISTERED: usize = 512;
 const MAX_PROPS: usize = 128;
 const MAX_MENU_DEPTH: u8 = 6;
