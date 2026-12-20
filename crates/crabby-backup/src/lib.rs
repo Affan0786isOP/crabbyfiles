@@ -1848,20 +1848,25 @@ pub(crate) fn has_invisible_format(s: &str) -> bool {
     // and musical format chars, tag characters and the
     // variation-selector supplement. The proof79 list missed
     // the last groups, spoofing identities past this check.
+    // Proof113 parity completion: Egyptian format controls,
+    // unassigned specials and plane noncharacters (the
+    // proof106-112 canonical additions) were still missing.
     s.chars().any(is_invisible_format_char)
 }
 
 /// Single-character form of [`has_invisible_format`] for
 /// sanitizers that walk char by char (proof100).
 pub(crate) fn is_invisible_format_char(c: char) -> bool {
-    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
             | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
             | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
             | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
             | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
             | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-            | '\u{e0100}'..='\u{e01ef}')
+            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}'
+            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
 }
 
 /// Add `O_NOFOLLOW` (where the value is known) so a symlink
@@ -11310,5 +11315,85 @@ mod proof100_tests {
         assert!(crate::backup_set::BackupSet::import_json(&json("S")).is_ok());
         assert!(crate::backup_set::BackupSet::import_json(&json("\\u0053")).is_ok());
         assert!(crate::backup_set::BackupSet::import_json(&json("\\u+053")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof113_tests {
+    use super::*;
+
+    const EXTRA: [char; 10] = [
+        '\u{13430}',
+        '\u{1343f}',
+        '\u{fdd0}',
+        '\u{fdef}',
+        '\u{fff0}',
+        '\u{fff8}',
+        '\u{fffe}',
+        '\u{ffff}',
+        '\u{1fffe}',
+        '\u{10ffff}',
+    ];
+
+    #[test]
+    fn proof113_canonical_parity_extra_format_set_central() {
+        // Parity with proof106-112 canonical set: Egyptian
+        // format controls, unassigned specials and plane
+        // noncharacters render as nothing/replacement and must
+        // not split backup identity/display judgement. The
+        // central helper missed all three groups, and every
+        // backup validator/sanitizer routes through it.
+        for c in EXTRA {
+            assert!(is_invisible_format_char(c), "{c:?} must be format-spoof");
+            assert!(has_invisible_format(&format!("a{c}b")), "{c:?}");
+        }
+        assert!(!is_invisible_format_char('a'));
+        assert!(!has_invisible_format("plain-name_1"));
+    }
+
+    #[test]
+    fn proof113_job_and_path_identities_refuse_extra_format() {
+        for c in EXTRA {
+            let mut job =
+                BackupJob::new("Docs", vec![PathBuf::from("/src")], PathBuf::from("/dst"));
+            job.name = format!("Do{c}cs");
+            assert!(job.validate().is_err(), "{c:?} job name");
+            assert!(
+                check_rel_path(&format!("dir/a{c}b.txt")).is_err(),
+                "{c:?} rel path"
+            );
+            assert!(
+                crate::excludes::parse_check_path(&format!("a{c}b.txt")).is_err(),
+                "{c:?} check path"
+            );
+        }
+        assert!(check_rel_path("dir/plain.txt").is_ok());
+    }
+
+    #[test]
+    fn proof113_sidecar_books_refuse_extra_format_labels() {
+        for c in EXTRA {
+            assert!(
+                crate::backup_set::SetJob::parse_spec(&format!(
+                    "job{c}|~/Documents|/media/x|daily|gfs|0"
+                ))
+                .is_err(),
+                "{c:?} set job"
+            );
+            assert!(
+                crate::job_health::JobHealthEntry::parse_spec(&format!("a{c}|10|0|0|0|0|0|90"))
+                    .is_err(),
+                "{c:?} job health"
+            );
+            assert!(
+                crate::notification_rules::NotificationRulesBook::parse_spec(
+                    &format!("nightly{c}"),
+                    "600",
+                    "Failure|failure|critical|desktop|0|0|0|yes"
+                )
+                .is_err(),
+                "{c:?} notification rules"
+            );
+        }
     }
 }
