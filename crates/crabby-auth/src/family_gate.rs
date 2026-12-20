@@ -548,6 +548,7 @@ impl std::error::Error for FamilyGateError {}
 
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
+        && name.trim() == name
         && name.len() <= MAX_GATE_NAME_BYTES
         && !name
             .chars()
@@ -560,6 +561,7 @@ fn valid_name(name: &str) -> bool {
 /// reserved `none` is handled by the caller, not here.
 fn valid_app(app: &str) -> bool {
     !app.is_empty()
+        && app.trim() == app
         && app.len() <= MAX_GATE_APP_BYTES
         && !app
             .chars()
@@ -695,7 +697,11 @@ pub fn parse_family_gate(text: &str) -> Result<FamilyGate, FamilyGateError> {
     let remaining_mins = if remaining == "none" {
         None
     } else {
-        Some(parse_canonical_u32(remaining).ok_or(FamilyGateError::BadRemainingMins)?)
+        Some(
+            parse_canonical_u32(remaining)
+                .filter(|n| *n <= 1440)
+                .ok_or(FamilyGateError::BadRemainingMins)?,
+        )
     };
     // A number only for `allowed` (where `none` means
     // unlimited); every other decision must say `none`.
@@ -1592,5 +1598,30 @@ mod tests {
             verdict.blocks_login(),
             "partial stamp must fail closed: {verdict:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_gate_names_and_remaining_are_writer_shaped() {
+        for (child, remaining, category) in [
+            (" roshan", "45", "none"),
+            ("roshan ", "45", "none"),
+            ("roshan\u{a0}", "45", "none"),
+            ("roshan\u{2800}", "45", "none"),
+            ("roshan", "1441", "none"),
+            ("roshan", "4294967295", "none"),
+            ("roshan", "45", " games"),
+        ] {
+            let text = format!("crabby-family-gate 1\nchild\t{child}\ndate\t2026-12-18\nhour\t21\ndecision\tallowed\nremaining-mins\t{remaining}\ncategory\t{category}\n");
+            assert!(
+                parse_family_gate(&text).is_err(),
+                "{child:?}/{remaining}/{category:?} must refuse"
+            );
+        }
+        let ok = "crabby-family-gate 1\nchild\troshan\ndate\t2026-12-18\nhour\t21\ndecision\tallowed\nremaining-mins\t1440\ncategory\tnone\n";
+        assert!(parse_family_gate(ok).is_ok());
     }
 }

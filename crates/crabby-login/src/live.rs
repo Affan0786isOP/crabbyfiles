@@ -120,7 +120,7 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
     }
     // Field-code stripping.
     let mut out: Vec<String> = Vec::new();
-    for arg in args {
+    for (index, arg) in args.into_iter().enumerate() {
         let mut cleaned = String::with_capacity(arg.len());
         let mut chars = arg.chars().peekable();
         while let Some(c) = chars.next() {
@@ -137,7 +137,13 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
                 cleaned.push(c);
             }
         }
-        if !cleaned.is_empty() {
+        if cleaned.is_empty() {
+            // An empty/field-code first token must not promote
+            // the next argument into the program position.
+            if index == 0 {
+                return Err("session Exec program is empty after field-code stripping".into());
+            }
+        } else {
             out.push(cleaned);
         }
     }
@@ -148,7 +154,20 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
         return Err("session Exec has too many arguments".into());
     }
     let program = &out[0];
-    let program_ok = !program.starts_with('-')
+    let program_ok = program
+        .rsplit('/')
+        .next()
+        .map(|base| {
+            base.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+                && base
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+        })
+        .unwrap_or(false)
+        && !program.starts_with('-')
         && program.rsplit('/').next() != Some("env")
         && !program.contains('=')
         && program.split('/').enumerate().all(|(i, part)| {
@@ -255,6 +274,16 @@ pub fn build_session_env(locale_code: &str, kind: SessionKind) -> Vec<String> {
     let mut env = Vec::new();
     if !locale_code.is_empty()
         && locale_code.len() <= 64
+        && locale_code
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        && locale_code
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && !locale_code.contains("..")
+        && locale_code.matches('@').count() <= 1
         && locale_code
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
@@ -1012,5 +1041,38 @@ mod tests {
                 "{program} must not be PATH-searched"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_exec_program_cannot_be_promoted() {
+        // Empty/field-code first token must not promote the next arg to program.
+        for bad in [
+            "\"\" evil",
+            "%f evil",
+            "%u /bin/sh",
+            "x\u{a0}--flag",
+            "+ --flag",
+            "... --flag",
+            "a. --flag",
+        ] {
+            assert!(parse_exec_argv(bad).is_err(), "{bad:?} must refuse");
+        }
+        assert_eq!(
+            parse_exec_argv("crabby-shell --flag").unwrap(),
+            ["crabby-shell", "--flag"]
+        );
+        // Locale must be locale-shaped, not punctuation soup.
+        assert!(build_session_env("..", SessionKind::Wayland)
+            .iter()
+            .all(|e| !e.starts_with("LANG=")));
+        assert!(build_session_env("-", SessionKind::Wayland)
+            .iter()
+            .all(|e| !e.starts_with("LANG=")));
+        assert!(build_session_env("en_US.UTF-8", SessionKind::Wayland)
+            .contains(&"LANG=en_US.UTF-8".to_string()));
     }
 }
