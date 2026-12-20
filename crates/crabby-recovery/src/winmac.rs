@@ -139,21 +139,43 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
     // GUID dedup set: scanning `points` per flush made a
     // hostile 65k-line listing quadratic in the point cap.
     let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Set-level evidence: the declared "Contained <n>" count
+    // must match the Shadow Copy ID lines in that set, or the
+    // set's creation time verifies none of its copies (a
+    // truncated or padded listing is inconsistent evidence).
+    let mut set_expected: Option<u32> = None;
+    let mut set_count_conflict = false;
+    let mut set_copies = 0usize;
+    let mut set_indices: Vec<usize> = Vec::new();
+    fn finalize_set(
+        points: &mut [RestorePoint],
+        indices: &[usize],
+        expected: Option<u32>,
+        copies: usize,
+        conflict: bool,
+    ) {
+        if conflict || expected.map(|e| e as usize != copies).unwrap_or(false) {
+            for &i in indices {
+                points[i].verified = false;
+            }
+        }
+    }
     let flush = |points: &mut Vec<RestorePoint>,
                  seen_ids: &mut std::collections::HashSet<String>,
                  creation: &Option<String>,
                  shadow_id: &Option<String>,
                  original_volume: &Option<String>,
-                 kind: SnapshotKind| {
+                 kind: SnapshotKind|
+     -> Option<usize> {
         // Garbage lines are not points: only a GUID-shaped
         // Shadow Copy ID counts, and verified additionally
         // needs a parseable, sane creation time.
         if points.len() >= MAX_PARSED_POINTS {
-            return;
+            return None;
         }
         if let Some(id) = shadow_id.as_ref().filter(|id| is_guid(id)) {
             if !seen_ids.insert(id.to_ascii_lowercase()) {
-                return;
+                return None;
             }
             let created_label: String =
                 sanitize_text(creation.as_deref().unwrap_or("unknown time"))
@@ -182,7 +204,9 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
                 verified,
                 tags: vec!["vss".into()],
             });
+            return Some(points.len() - 1);
         }
+        None
     };
     for line in text.lines().take(65_536) {
         let line = line.trim();
@@ -194,14 +218,23 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
         // creation line is missing inherits the previous
         // set's time and verifies with the wrong date.
         if line.starts_with("Contents of shadow copy set ID:") {
-            if shadow_id.is_some() {
-                flush(
+            if shadow_id.is_some() || set_copies > 0 {
+                if let Some(i) = flush(
                     &mut points,
                     &mut seen_ids,
                     &creation,
                     &shadow_id,
                     &original_volume,
                     kind,
+                ) {
+                    set_indices.push(i);
+                }
+                finalize_set(
+                    &mut points,
+                    &set_indices,
+                    set_expected,
+                    set_copies,
+                    set_count_conflict,
                 );
                 shadow_id = None;
                 original_volume = None;
@@ -211,6 +244,10 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
             }
             creation = None;
             creation_conflict = false;
+            set_expected = None;
+            set_count_conflict = false;
+            set_copies = 0;
+            set_indices.clear();
             continue;
         }
         let creation_rest = line
@@ -224,18 +261,27 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
                     && count.bytes().all(|b| b.is_ascii_digit())
                     && count.parse::<u32>().map(|n| n >= 1).unwrap_or(false)
             })
-            .map(|(_, rest)| rest);
-        if let Some(rest) = creation_rest {
+            .map(|(count, rest)| (count.parse::<u32>().unwrap_or(0), rest));
+        if let Some((declared, rest)) = creation_rest {
             // A new set's creation time arrives before its Shadow
             // Copy ID; flush the previous copy with ITS time first.
-            if shadow_id.is_some() {
-                flush(
+            if shadow_id.is_some() || set_copies > 0 {
+                if let Some(i) = flush(
                     &mut points,
                     &mut seen_ids,
                     &creation,
                     &shadow_id,
                     &original_volume,
                     kind,
+                ) {
+                    set_indices.push(i);
+                }
+                finalize_set(
+                    &mut points,
+                    &set_indices,
+                    set_expected,
+                    set_copies,
+                    set_count_conflict,
                 );
                 shadow_id = None;
                 original_volume = None;
@@ -244,6 +290,17 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
                 seen_type = false;
                 creation = None;
                 creation_conflict = false;
+                set_expected = None;
+                set_count_conflict = false;
+                set_copies = 0;
+                set_indices.clear();
+            }
+            // A repeated header declaring a different count is
+            // conflicting set evidence.
+            match set_expected {
+                None => set_expected = Some(declared),
+                Some(prev) if prev != declared => set_count_conflict = true,
+                _ => {}
             }
             let value = rest.trim().to_string();
             if creation_conflict {
@@ -258,14 +315,17 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
             }
         } else if let Some(rest) = line.strip_prefix("Shadow Copy ID:") {
             // A new shadow copy in the same set: flush the previous.
-            flush(
+            if let Some(i) = flush(
                 &mut points,
                 &mut seen_ids,
                 &creation,
                 &shadow_id,
                 &original_volume,
                 kind,
-            );
+            ) {
+                set_indices.push(i);
+            }
+            set_copies += 1;
             let raw = rest.trim();
             shadow_id = raw
                 .strip_prefix('{')
@@ -313,13 +373,22 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
             seen_type = true;
         }
     }
-    flush(
+    if let Some(i) = flush(
         &mut points,
         &mut seen_ids,
         &creation,
         &shadow_id,
         &original_volume,
         kind,
+    ) {
+        set_indices.push(i);
+    }
+    finalize_set(
+        &mut points,
+        &set_indices,
+        set_expected,
+        set_copies,
+        set_count_conflict,
     );
     points
 }
@@ -415,18 +484,46 @@ pub struct TmDestination {
 /// ```
 /// or "No destinations configured".
 pub fn parse_tmutil_destinationinfo(text: &str) -> TmDestination {
-    let mut dest = TmDestination::default();
-    let mut ambiguous = false;
+    // tmutil prints one banner-separated block per destination.
+    // Fields are never assembled across blocks: complementary
+    // partial blocks are not one destination. The first
+    // complete coherent block is reported whole.
+    let mut blocks: Vec<Vec<&str>> = vec![Vec::new()];
     for line in text.lines().take(4096) {
-        if line
-            .trim()
-            .eq_ignore_ascii_case("No destinations configured.")
-            || line
-                .trim()
-                .eq_ignore_ascii_case("No destinations configured")
+        let trimmed = line.trim();
+        if trimmed.eq_ignore_ascii_case("No destinations configured.")
+            || trimmed.eq_ignore_ascii_case("No destinations configured")
         {
             return TmDestination::default();
         }
+        if trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'=') {
+            blocks.push(Vec::new());
+        } else {
+            blocks.last_mut().unwrap().push(line);
+        }
+    }
+    let mut first: Option<TmDestination> = None;
+    for block in &blocks {
+        let dest = parse_tm_destination_block(block);
+        if dest.configured {
+            return dest;
+        }
+        if first.is_none()
+            && (dest.name.is_some()
+                || dest.kind.is_some()
+                || dest.mount_point.is_some()
+                || dest.id.is_some())
+        {
+            first = Some(dest);
+        }
+    }
+    first.unwrap_or_default()
+}
+
+fn parse_tm_destination_block(lines: &[&str]) -> TmDestination {
+    let mut dest = TmDestination::default();
+    let mut ambiguous = false;
+    for line in lines {
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
@@ -512,10 +609,12 @@ pub fn parse_tmutil_listbackups(text: &str) -> Vec<RestorePoint> {
         if !is_backup_leaf && !path.split('/').any(|part| part == "Backups.backupdb") {
             continue;
         }
-        // APFS/Time Machine volumes are case-insensitive by
-        // default: a case-variant spelling is the same backup,
-        // not a second verified point.
-        if seen_paths.contains(&path.to_lowercase()) {
+        // APFS/Time Machine volumes are case- and
+        // normalization-insensitive by default: a case- or
+        // accent-variant spelling is the same backup, not a
+        // second verified point.
+        let alias_key = crate::snapshot_plan::path_alias_key(path);
+        if seen_paths.contains(&alias_key) {
             continue;
         }
         let stamp = leaf.strip_suffix(".backup").unwrap_or(leaf);
@@ -550,7 +649,7 @@ pub fn parse_tmutil_listbackups(text: &str) -> Vec<RestorePoint> {
             continue;
         };
         let verified = sane_point_time(created, now_unix());
-        seen_paths.insert(path.to_lowercase());
+        seen_paths.insert(alias_key);
         points.push(RestorePoint {
             id: format!("time-machine:{path}"),
             provider_id: "time-machine".into(),
@@ -1094,5 +1193,70 @@ mod hostile_audit_tests {
         )
         .winre_location
         .is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_tm_destination_not_assembled_across_blocks() {
+        // Complementary partial blocks separated by the tmutil
+        // banner are two destinations, not one assembled identity.
+        let assembled = "====================================================\nName : Backup\nKind : Local\n====================================================\nMount Point : /Volumes/Backup\nID : 12345678-1234-1234-1234-1234567890AB\n";
+        assert!(!parse_tmutil_destinationinfo(assembled).configured);
+        // Two complete blocks: the first coherent destination is
+        // reported whole, never merged with the second.
+        let two = "====================================================\nName : First\nKind : Local\nMount Point : /Volumes/First\nID : 12345678-1234-1234-1234-1234567890AB\n====================================================\nName : Second\nKind : Network\nMount Point : /Volumes/Second\nID : 87654321-4321-4321-4321-BA0987654321\n";
+        let dest = parse_tmutil_destinationinfo(two);
+        assert!(dest.configured);
+        assert_eq!(dest.name.as_deref(), Some("First"));
+        assert_eq!(dest.mount_point.as_deref(), Some("/Volumes/First"));
+        // A partial block before a complete one does not poison it.
+        let partial_first = "====================================================\nName : Stray\n====================================================\nName : Real\nKind : Local\nMount Point : /Volumes/Real\nID : 12345678-1234-1234-1234-1234567890AB\n";
+        let dest = parse_tmutil_destinationinfo(partial_first);
+        assert!(dest.configured);
+        assert_eq!(dest.name.as_deref(), Some("Real"));
+    }
+
+    #[test]
+    fn proof49_vss_contained_count_must_match_copies() {
+        let id = |n: char| {
+            format!(
+                "{{{}-BBBB-CCCC-DDDD-EEEEEEEEEEEE}}",
+                n.to_string().repeat(8)
+            )
+        };
+        // Declared 1, two copies listed: set evidence is
+        // inconsistent, neither copy verifies on its time.
+        let extra = format!(
+            "Contents of shadow copy set ID: {{11111111-2222-3333-4444-555555555555}}\nContained 1 shadow copies at creation time: 12/15/2026 10:00:00 AM\nShadow Copy ID: {}\nType: ClientAccessible\nShadow Copy ID: {}\nType: ClientAccessible\n",
+            id('A'),
+            id('B')
+        );
+        let pts = parse_vssadmin_shadows(&extra);
+        assert_eq!(pts.len(), 2);
+        assert!(pts.iter().all(|p| !p.verified), "{pts:?}");
+        // Declared 2, only one copy before the next set: the
+        // truncated set verifies nothing; the complete next
+        // set still does.
+        let truncated = format!(
+            "Contents of shadow copy set ID: {{11111111-2222-3333-4444-555555555555}}\nContained 2 shadow copies at creation time: 12/15/2026 10:00:00 AM\nShadow Copy ID: {}\nType: ClientAccessible\nContents of shadow copy set ID: {{22222222-3333-4444-5555-666666666666}}\nContained 1 shadow copies at creation time: 12/15/2026 10:00:00 AM\nShadow Copy ID: {}\nType: ClientAccessible\n",
+            id('A'),
+            id('B')
+        );
+        let pts = parse_vssadmin_shadows(&truncated);
+        assert_eq!(pts.len(), 2);
+        assert!(!pts[0].verified, "{pts:?}");
+        assert!(pts[1].created_unix.is_some());
+    }
+
+    #[test]
+    fn proof49_tm_unicode_alias_is_one_backup() {
+        // APFS/Time Machine volumes are normalization-insensitive
+        // by default: NFC and NFD spellings are the same backup.
+        let text = "/Volumes/caf\u{e9}/2026-12-15-101500.backup\n/Volumes/cafe\u{301}/2026-12-15-101500.backup\n";
+        assert_eq!(parse_tmutil_listbackups(text).len(), 1);
     }
 }

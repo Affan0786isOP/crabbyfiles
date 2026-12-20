@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{format_bytes, sanitize_text, RestorePoint, SnapshotKind};
+use crate::{format_bytes, now_unix, sane_point_time, sanitize_text, RestorePoint, SnapshotKind};
 
 /// One file in a snapshot manifest. `sha256_hex` is `None` when the
 /// source provider did not record a checksum — verification then
@@ -142,7 +142,7 @@ pub fn valid_sha256_hex(h: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn path_alias_key(path: &str) -> String {
+pub(crate) fn path_alias_key(path: &str) -> String {
     // Fold spellings that collide on case-insensitive /
     // normalization-insensitive filesystems a restore may land
     // on: case, precomposed vs decomposed accents (Latin-1 and
@@ -539,14 +539,19 @@ pub fn plan_retention(
     // Every point sharing a duplicated id is kept: pruning the
     // first occurrence while keeping a later one would emit
     // keep+prune decisions for the same point_id.
-    let mut id_counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    // Ids collide case-insensitively on the tools/filesystems
+    // they name (VSS GUIDs, Time Machine paths): a case-variant
+    // spelling is the same identity, not a second point that
+    // can be pruned while its twin is kept.
+    let mut id_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
     for point in points {
-        *id_counts.entry(point.id.as_str()).or_default() += 1;
+        *id_counts.entry(point.id.to_lowercase()).or_default() += 1;
     }
     let duplicate_idx: std::collections::BTreeSet<usize> = points
         .iter()
         .enumerate()
-        .filter(|(_, p)| id_counts.get(p.id.as_str()).copied().unwrap_or(0) > 1)
+        .filter(|(_, p)| id_counts.get(&p.id.to_lowercase()).copied().unwrap_or(0) > 1)
         .map(|(i, _)| i)
         .collect();
     let newest_idx = dated
@@ -715,6 +720,12 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
     if target.snapshot_id.trim().is_empty() {
         blockers.push(
             "Snapshot manifest has an empty snapshot id; which snapshot this is cannot be verified"
+                .to_string(),
+        );
+    }
+    if !sane_point_time(target.created_unix, now_unix()) {
+        blockers.push(
+            "Snapshot manifest creation time is not sane (before 2000 or future-dated); which snapshot this is cannot be verified"
                 .to_string(),
         );
     }
@@ -1187,5 +1198,74 @@ mod hostile_audit_tests {
             "{:?}",
             plan.blockers
         );
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    fn point(id: &str, created: Option<i64>) -> RestorePoint {
+        RestorePoint {
+            id: id.into(),
+            provider_id: "timeshift".into(),
+            label: id.into(),
+            created_unix: created,
+            created_label: String::new(),
+            kind: SnapshotKind::Scheduled,
+            size_bytes: None,
+            description: String::new(),
+            verified: false,
+            tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn proof49_retention_case_variant_duplicate_ids_kept() {
+        // Provider ids collide case-insensitively on the
+        // filesystems/tools they name (VSS GUIDs, TM paths):
+        // pruning one spelling while keeping the other emits
+        // keep+prune for one identity.
+        let now = 1_800_000_000;
+        let day = 86_400;
+        let pts = vec![
+            point("timeshift:2025-01-01", Some(now - 400 * day)),
+            point("TIMESHIFT:2025-01-01", Some(now - 400 * day)),
+            point("newest", Some(now - day)),
+        ];
+        let policy = RetentionPolicy {
+            keep_last: 1,
+            keep_daily_days: 0,
+            keep_weekly_weeks: 0,
+        };
+        let d = plan_retention(&pts, &policy, now);
+        assert!(d[0].keep && d[1].keep, "{d:?}");
+        assert!(d[0].reason.contains("Duplicate"), "{d:?}");
+    }
+
+    #[test]
+    fn proof49_restore_plan_insane_creation_time_blocked() {
+        for created in [0, -1, i64::MAX / 2] {
+            let target = Manifest {
+                snapshot_id: "snap".into(),
+                created_unix: created,
+                entries: vec![ManifestEntry::from_contents("a", b"x", 1)],
+            };
+            let plan = plan_restore(&target, None);
+            assert!(
+                plan.blockers.iter().any(|b| b.contains("creation time")),
+                "{created}: {:?}",
+                plan.blockers
+            );
+        }
+        let sane = Manifest {
+            snapshot_id: "snap".into(),
+            created_unix: 1_700_000_000,
+            entries: vec![ManifestEntry::from_contents("a", b"x", 1)],
+        };
+        assert!(!plan_restore(&sane, None)
+            .blockers
+            .iter()
+            .any(|b| b.contains("creation time")));
     }
 }
