@@ -36,7 +36,7 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "job template {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("job template {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -130,10 +130,8 @@ impl JobTemplate {
             destination: parts[2].trim().to_string(),
             schedule: parts[3].trim().to_string(),
             retention: parts[4].trim().to_string(),
-            exclusions: parts[5]
-                .trim()
-                .parse()
-                .map_err(|_| format!("job template spec {spec:?} has a bad exclusion count"))?,
+            exclusions: crate::parse_canonical_u64(parts[5].trim())
+                .ok_or_else(|| format!("job template spec {spec:?} has a bad exclusion count"))?,
         };
         template.validate()?;
         Ok(template)

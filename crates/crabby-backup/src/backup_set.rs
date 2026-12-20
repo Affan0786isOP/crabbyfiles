@@ -54,7 +54,7 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "backup set {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("backup set {what} holds control characters"));
     }
     if let Some(marker) = secret_marker(text) {
@@ -145,10 +145,8 @@ impl SetJob {
             destination: parts[2].trim().to_string(),
             schedule: parts[3].trim().to_string(),
             retention: parts[4].trim().to_string(),
-            exclusions: parts[5]
-                .trim()
-                .parse()
-                .map_err(|_| format!("backup set job spec {spec:?} has a bad exclusion count"))?,
+            exclusions: crate::parse_canonical_u64(parts[5].trim())
+                .ok_or_else(|| format!("backup set job spec {spec:?} has a bad exclusion count"))?,
         };
         job.validate()?;
         Ok(job)
@@ -854,9 +852,14 @@ impl Json {
                     return Err("backup set import numbers want unsigned integers; refusing".into());
                 }
                 let text: String = chars[start..*pos].iter().collect();
-                text.parse::<u64>()
+                // Canonical only (proof98): leading zeros are
+                // neither JSON nor an exporter spelling.
+                crate::parse_canonical_u64(&text)
                     .map(Json::UInt)
-                    .map_err(|_| "backup set import number is too large; refusing".to_string())
+                    .ok_or_else(|| {
+                        "backup set import number is not canonical or is too large; refusing"
+                            .to_string()
+                    })
             }
             _ => Err(
                 "backup set import JSON wants objects, arrays, strings and unsigned integers only"

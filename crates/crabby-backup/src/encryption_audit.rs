@@ -34,7 +34,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
             "encryption audit {what} over {max} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("encryption audit {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -169,10 +169,9 @@ impl AuditEntry {
             return Err(format!("encryption audit spec {spec:?} wants job|algorithm|key_bits|key_age_days|coverage_pct|last_verified_day|enabled"));
         }
         let num = |i: usize, what: &str| {
-            parts[i]
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| format!("encryption audit {what} wants a number, got {:?}", parts[i]))
+            crate::parse_canonical_u64(parts[i].trim()).ok_or_else(|| {
+                format!("encryption audit {what} wants a number, got {:?}", parts[i])
+            })
         };
         let entry = AuditEntry {
             job: parts[0].trim().into(),

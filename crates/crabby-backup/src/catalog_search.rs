@@ -14,7 +14,7 @@ fn valid_text(t: &str, w: &str, m: usize) -> Result<(), String> {
     if t.chars().count() > m {
         return Err(format!("{w} over {m} chars; refusing"));
     }
-    if t.chars().any(|c| c.is_control() || c == '|' || c == ';') {
+    if t.chars().any(|c| c.is_control() || c == '|' || c == ';') || crate::has_invisible_format(t) {
         return Err(format!("{w} holds control or separator characters"));
     }
     let l = t.to_ascii_lowercase();

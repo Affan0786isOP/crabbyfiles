@@ -33,7 +33,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("hooks {what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("hooks {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -220,10 +220,8 @@ impl Hook {
             id: parts[0].trim().to_string(),
             phase: HookPhase::parse(parts[1])?,
             program: parts[2].trim().to_string(),
-            timeout_secs: parts[3]
-                .trim()
-                .parse()
-                .map_err(|_| format!("hook timeout wants seconds, got {:?}", parts[3]))?,
+            timeout_secs: crate::parse_canonical_u64(parts[3].trim())
+                .ok_or_else(|| format!("hook timeout wants seconds, got {:?}", parts[3]))?,
             on_failure: HookFailure::parse(parts[4])?,
             enabled: match parts[5].trim() {
                 "yes" => true,

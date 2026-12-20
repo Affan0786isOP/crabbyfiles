@@ -512,9 +512,8 @@ impl DrillPlan {
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.chars().count() <= MAX_ID_CHARS
-        && !id
-            .chars()
-            .any(|c| c.is_control() || c == '\u{202e}' || c == '\u{2066}')
+        && !id.chars().any(|c| c.is_control())
+        && !crate::has_invisible_format(id)
 }
 
 /// Merge duplicate ids keep-worst: verification failure and

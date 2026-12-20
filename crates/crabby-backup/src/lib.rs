@@ -1801,19 +1801,25 @@ pub(crate) fn parse_canonical<T: TryFrom<u64>>(s: &str) -> Option<T> {
 /// Invisible format characters (bidi controls, zero-width,
 /// word joiner, BOM) that spoof rendered identities.
 pub(crate) fn has_invisible_format(s: &str) -> bool {
-    // Extended set, parity with crabby-store/services (proof79):
-    // soft hyphen, combining grapheme joiner, Arabic letter mark,
-    // Hangul fillers, Khmer inherent, Mongolian vowel separator,
-    // line/paragraph separators, invisible operators incl. the
-    // unassigned U+2065, braille blank, Hangul filler, halfwidth
-    // filler, interlinear annotation, tag characters.
+    // Canonical extended set (proof93-96 parity, proof98):
+    // soft hyphen, combining grapheme joiner, Arabic letter
+    // mark, Hangul fillers, Khmer inherent, Mongolian
+    // separators, line/paragraph separators, bidi controls,
+    // invisible operators incl. unassigned U+2065, braille
+    // blank, Hangul/halfwidth fillers, variation selectors,
+    // interlinear annotation, object replacement, shorthand
+    // and musical format chars, tag characters and the
+    // variation-selector supplement. The proof79 list missed
+    // the last groups, spoofing identities past this check.
     s.chars().any(|c| {
-        matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-            | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
-            | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}'
-            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
-            | '\u{2800}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{fff9}'..='\u{fffb}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+        matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}')
     })
 }
 
@@ -10848,5 +10854,183 @@ mod hardlink_tests {
             assert!(SnapshotManifest::from_text(&bad).is_err(), "{bad:?}");
         }
         assert!(SnapshotManifest::from_text(&format!("{base}file\ta.txt\t1\t0\t{hash}\n")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof98_tests {
+    use super::*;
+
+    #[test]
+    fn proof98_canonical_extended_format_set_central() {
+        // Canonical set (proof93-96): the proof79 list missed
+        // Mongolian separators, variation selectors, object
+        // replacement, shorthand/music formats, unassigned tag
+        // range and the variation-selector supplement.
+        for c in [
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1bca3}',
+            '\u{1d173}',
+            '\u{1d17a}',
+            '\u{e0000}',
+            '\u{e0002}',
+            '\u{e001f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            assert!(
+                has_invisible_format(&format!("a{c}b")),
+                "{c:?} must be refused"
+            );
+        }
+        assert!(!has_invisible_format("plain-name_1"));
+    }
+
+    #[test]
+    fn proof98_sidecar_books_refuse_format_spoof_labels() {
+        // Sidecar-book valid_text/valid_label checked only
+        // is_control, so invisible-format identities were
+        // recorded and rendered as a second, spoofed name.
+        assert!(crate::backup_set::SetJob::parse_spec(
+            "job\u{e0100}|~/Documents|/media/x|daily|gfs|0"
+        )
+        .is_err());
+        assert!(crate::job_templates::JobTemplate::parse_spec(
+            "job\u{fe0f}|~/Documents|/media/x|daily|gfs|0"
+        )
+        .is_err());
+        assert!(crate::encryption_audit::AuditEntry::parse_spec(
+            "a\u{180b}|aes-256|256|10|100|990|yes"
+        )
+        .is_err());
+        assert!(crate::hooks::Hook::parse_spec("x|pre|/bin/tru\u{200b}e|10|abort|yes|").is_err());
+        assert!(crate::job_deps::JobNode::parse_spec("A\u{fffc}::g:1:yes").is_err());
+        assert!(crate::media_rotation::MediaItem::parse_spec(
+            "m1|lab\u{1d173}el|disk|100|available|1|1"
+        )
+        .is_err());
+        assert!(crate::target_health::parse_target_spec(
+            "t1|lab\u{e0000}el|local|/media/x|100|1|-|7"
+        )
+        .is_err());
+        assert!(crate::catalog_search::CatalogSearchBook::parse_spec(
+            "nightly\u{1bca0}",
+            "100",
+            "Invoices|files|invoice-2026|42|snap-1|saved"
+        )
+        .is_err());
+        assert!(
+            crate::job_health::JobHealthEntry::parse_spec("a\u{fe00}|10|0|0|0|0|0|90").is_err()
+        );
+        assert!(
+            crate::job_priority::JobPriorityBook::parse_spec("a\u{180c}|low|1|1|1|queued").is_err()
+        );
+        assert!(
+            crate::notification_rules::NotificationRulesBook::parse_spec(
+                "nightly\u{e01ef}",
+                "600",
+                "Failure|failure|critical|desktop|0|0|0|yes"
+            )
+            .is_err()
+        );
+        assert!(crate::restore_compare::RestoreCompareBook::parse_spec(
+            "Doc\u{2028}s",
+            "snap-a",
+            "snap-a|21000|4000|12000|0|0|0|-|yes"
+        )
+        .is_err());
+        assert!(crate::restore_tags::RestoreTagsBook::parse_spec("a\u{034f}|1|1|x|0|-").is_err());
+        assert!(crate::recovery_kit::RecoveryKitPlan::new(
+            "job\u{115f}",
+            "label",
+            "target",
+            "ab12 cd34:ef56-7890",
+            crate::recovery_kit::EscrowChoice::PrintOnly,
+            1,
+            1,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn proof98_sidecar_spec_numerics_canonical_only() {
+        // Raw .parse() in parse_spec accepted +1/001 spellings
+        // the sidecar writers never emit (decode already
+        // refused them), a second identity for one record.
+        for bad in [
+            "job|~/Documents|/media/x|daily|gfs|+1",
+            "job|~/Documents|/media/x|daily|gfs|001",
+        ] {
+            assert!(crate::backup_set::SetJob::parse_spec(bad).is_err(), "{bad}");
+            assert!(
+                crate::job_templates::JobTemplate::parse_spec(bad).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            crate::encryption_audit::AuditEntry::parse_spec("a|aes-256|+256|10|100|990|yes")
+                .is_err()
+        );
+        assert!(
+            crate::encryption_audit::AuditEntry::parse_spec("a|aes-256|256|010|100|990|yes")
+                .is_err()
+        );
+        assert!(crate::hooks::Hook::parse_spec("x|pre|/bin/true|+10|abort|yes|").is_err());
+        assert!(crate::hooks::Hook::parse_spec("x|pre|/bin/true|010|abort|yes|").is_err());
+        assert!(crate::job_deps::JobNode::parse_spec("A::g:+1:yes").is_err());
+        assert!(crate::job_deps::JobNode::parse_spec("A::g:01:yes").is_err());
+        assert!(
+            crate::media_rotation::MediaItem::parse_spec("m1|label|disk|+100|available|1|1")
+                .is_err()
+        );
+        assert!(
+            crate::media_rotation::MediaItem::parse_spec("m1|label|disk|100|available|01|1")
+                .is_err()
+        );
+        assert!(
+            crate::target_health::parse_target_spec("t1|label|local|/media/x|+100|1|-|7").is_err()
+        );
+        assert!(
+            crate::target_health::parse_target_spec("t1|label|local|/media/x|100|1|-|07").is_err()
+        );
+        for bad in [
+            "every:+7d",
+            "every:07d",
+            "every:7d:full-hash@1:00+60m",
+            "every:7d:full-hash@01:0+60m",
+            "every:7d:full-hash@+1:00+60m",
+            "every:7d:full-hash@01:00+060m",
+            "every:7d:full-hash@01:00++60m",
+        ] {
+            assert!(
+                crate::verify_schedule::VerifySchedule::parse(bad).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            crate::verify_schedule::VerifySchedule::parse("every:7d:full-hash@01:00+60m").is_ok()
+        );
+        // JSON import numbers: leading zeros are neither JSON
+        // nor a spelling the exporter emits.
+        let json = |version: &str, exclusions: &str| {
+            format!(
+                "{{\"format\":\"crabby-backup-set\",\"version\":{version},\"name\":\"S\",\"jobs\":[{{\"name\":\"j\",\"sources\":[\"~/Documents\"],\"destination\":\"/media/x\",\"schedule\":\"daily\",\"retention\":\"gfs\",\"exclusions\":{exclusions}}}]}}"
+            )
+        };
+        assert!(crate::backup_set::BackupSet::import_json(&json("1", "0")).is_ok());
+        assert!(crate::backup_set::BackupSet::import_json(&json("01", "0")).is_err());
+        assert!(crate::backup_set::BackupSet::import_json(&json("1", "001")).is_err());
     }
 }

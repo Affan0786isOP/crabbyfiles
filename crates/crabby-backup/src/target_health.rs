@@ -110,7 +110,7 @@ fn valid_label(text: &str, what: &str) -> Result<(), String> {
             "target health {what} over {MAX_LABEL_CHARS} chars; refusing"
         ));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("target health {what} holds control characters"));
     }
     Ok(())
@@ -489,14 +489,13 @@ pub fn parse_target_spec(spec: &str) -> Result<TargetHealth, String> {
         if s == "-" {
             Ok(None)
         } else {
-            s.parse()
+            crate::parse_canonical_u64(s)
                 .map(Some)
-                .map_err(|_| format!("target spec {what} {s:?} is not a number"))
+                .ok_or_else(|| format!("target spec {what} {s:?} is not a number"))
         }
     };
-    let stale_days: u64 = parts[7]
-        .parse()
-        .map_err(|_| format!("target spec stale-days {:?} is not a number", parts[7]))?;
+    let stale_days: u64 = crate::parse_canonical_u64(parts[7])
+        .ok_or_else(|| format!("target spec stale-days {:?} is not a number", parts[7]))?;
     let target = TargetHealth {
         id: parts[0].into(),
         label: parts[1].into(),

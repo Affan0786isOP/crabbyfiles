@@ -31,7 +31,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     if text.chars().count() > max {
         return Err(format!("media rotation {what} over {max} chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("media rotation {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -149,10 +149,8 @@ impl MediaItem {
             ));
         }
         let num = |i: usize, what: &str| -> Result<u64, String> {
-            parts[i]
-                .trim()
-                .parse()
-                .map_err(|_| format!("media {what} wants a whole number, got {:?}", parts[i]))
+            crate::parse_canonical_u64(parts[i].trim())
+                .ok_or_else(|| format!("media {what} wants a whole number, got {:?}", parts[i]))
         };
         let item = MediaItem {
             id: parts[0].trim().to_string(),

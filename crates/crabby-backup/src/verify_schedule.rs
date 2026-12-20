@@ -120,9 +120,8 @@ impl VerifySchedule {
                             "verify schedule {text:?} needs daily|weekly|monthly|off|every:<days>d[:tier][@HH:MM+<mins>m]"
                         )
                     })?;
-                schedule.interval_days = days
-                    .parse()
-                    .map_err(|_| format!("verify interval {days:?} is not a day count"))?;
+                schedule.interval_days = crate::parse_canonical(days)
+                    .ok_or_else(|| format!("verify interval {days:?} is not a day count"))?;
                 if let Some(tail) = tail {
                     let (tier_part, window) = match tail.split_once('@') {
                         Some((t, w)) => (Some(t), Some(w)),
@@ -138,20 +137,24 @@ impl VerifySchedule {
                         let (hh, mm) = start
                             .split_once(':')
                             .ok_or_else(|| "verify window start needs HH:MM".to_string())?;
-                        let hh: u32 = hh
-                            .parse()
-                            .map_err(|_| format!("window hour {hh:?} is not a number"))?;
-                        let mm: u32 = mm
-                            .parse()
-                            .map_err(|_| format!("window minute {mm:?} is not a number"))?;
+                        // Canonical HH:MM only, as the label
+                        // emits: `1:00`/`+1:00` are not clock
+                        // spellings and must not alias 01:00.
+                        let clock = |v: &str, what: &str| -> Result<u32, String> {
+                            if v.len() != 2 || !v.bytes().all(|b| b.is_ascii_digit()) {
+                                return Err(format!("window {what} {v:?} is not canonical HH:MM"));
+                            }
+                            Ok(v.parse().expect("two digits"))
+                        };
+                        let hh: u32 = clock(hh, "hour")?;
+                        let mm: u32 = clock(mm, "minute")?;
                         if hh > 23 || mm > 59 {
                             return Err("verify window start must be HH:MM within a day".into());
                         }
                         schedule.window_start_min = hh * 60 + mm;
                         let len = len.strip_suffix('m').unwrap_or(len);
-                        schedule.window_len_min = len
-                            .parse()
-                            .map_err(|_| format!("window length {len:?} is not minutes"))?;
+                        schedule.window_len_min = crate::parse_canonical(len)
+                            .ok_or_else(|| format!("window length {len:?} is not minutes"))?;
                     }
                 }
             }

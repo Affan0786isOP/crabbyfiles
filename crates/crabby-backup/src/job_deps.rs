@@ -29,7 +29,7 @@ fn valid_text(text: &str, what: &str) -> Result<(), String> {
     if text.chars().count() > 120 {
         return Err(format!("job deps {what} over 120 chars; refusing"));
     }
-    if text.chars().any(|c| c.is_control()) {
+    if text.chars().any(|c| c.is_control()) || crate::has_invisible_format(text) {
         return Err(format!("job deps {what} holds control characters"));
     }
     let lower = text.to_ascii_lowercase();
@@ -105,10 +105,8 @@ impl JobNode {
                 .filter(|s| !s.is_empty())
                 .collect(),
             group: parts[2].trim().to_string(),
-            est_minutes: parts[3]
-                .trim()
-                .parse()
-                .map_err(|_| format!("job node spec {spec:?} has a bad minute estimate"))?,
+            est_minutes: crate::parse_canonical_u64(parts[3].trim())
+                .ok_or_else(|| format!("job node spec {spec:?} has a bad minute estimate"))?,
             enabled: match parts[4].trim() {
                 "yes" | "on" => true,
                 "no" | "off" => false,
