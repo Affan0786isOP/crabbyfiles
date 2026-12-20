@@ -612,14 +612,32 @@ fn month_number(name: &str) -> Option<i64> {
 }
 
 fn hms_to_secs(hms: &str) -> Option<i64> {
-    let mut it = hms.split(':');
-    let h: i64 = it.next()?.parse().ok()?;
-    let m: i64 = it.next()?.parse().ok()?;
-    let s: i64 = it.next().unwrap_or("0").parse().unwrap_or(0);
-    if h > 23 || m > 59 || s > 60 {
+    // Exactly HH:MM:SS, zero-padded digits, real ranges. Junk
+    // seconds must not silently become :00.
+    let f: Vec<&str> = hms.split(':').collect();
+    if f.len() != 3
+        || f.iter()
+            .any(|x| x.len() != 2 || !x.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let h: i64 = f[0].parse().ok()?;
+    let m: i64 = f[1].parse().ok()?;
+    let s: i64 = f[2].parse().ok()?;
+    if h > 23 || m > 59 || s > 59 {
         return None;
     }
     Some(h * 3600 + m * 60 + s)
+}
+
+/// Canonical pid spelling as the exporter writes it: digits, no
+/// sign, no leading zeros (except "0" itself).
+pub(crate) fn canonical_pid(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
 }
 
 // ---------- parsers ----------
@@ -630,12 +648,19 @@ fn hms_to_secs(hms: &str) -> Option<i64> {
 /// MESSAGE fields as arrays of byte values).
 fn json_field<'a>(line: &'a str, key: &str) -> Option<JsonValue<'a>> {
     let needle = format!("\"{key}\"");
+    let mut found: Option<JsonValue<'a>> = None;
     let mut search = line;
     loop {
-        let at = search.find(&needle)?;
+        let Some(at) = search.find(&needle) else {
+            return found;
+        };
         let rest = search[at + needle.len()..].trim_start();
         if let Some(rest) = rest.strip_prefix(':') {
-            return Some(parse_json_value(rest.trim_start()));
+            if found.is_some() {
+                // Duplicate key: neither occurrence is trusted.
+                return None;
+            }
+            found = Some(parse_json_value(rest.trim_start()));
         }
         search = &search[at + needle.len()..];
     }
@@ -650,13 +675,36 @@ fn parse_json_value(s: &str) -> JsonValue<'_> {
     if let Some(rest) = s.strip_prefix('"') {
         JsonValue::Str(parse_json_string(rest).0)
     } else if s.starts_with('[') {
-        // Byte array -> lossy string.
+        // Byte array -> lossy string. Every entry must be a
+        // canonical byte; invalid entries are not silently
+        // dropped into a clean-looking message.
         let end = s.find(']').unwrap_or(s.len());
-        let bytes: Vec<u8> = s[1..end]
-            .split(',')
-            .filter_map(|v| v.trim().parse::<u8>().ok())
-            .collect();
-        JsonValue::Str(String::from_utf8_lossy(&bytes).into_owned())
+        let inner = s[1..end].trim();
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut valid = true;
+        if !inner.is_empty() {
+            for v in inner.split(',') {
+                let v = v.trim();
+                match v.parse::<u8>() {
+                    Ok(b)
+                        if !v.is_empty()
+                            && v.bytes().all(|c| c.is_ascii_digit())
+                            && !(v.len() > 1 && v.starts_with('0')) =>
+                    {
+                        bytes.push(b)
+                    }
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if valid {
+            JsonValue::Str(String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            JsonValue::Str("\u{fffd}".into())
+        }
     } else {
         let end = s
             .find(|c: char| c == ',' || c == '}' || c.is_whitespace())
@@ -822,7 +870,8 @@ pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
     {
         let date = &line[..10];
         let time = &line[11..19];
-        if let Some(secs) = hms_to_secs(time) {
+        let date_ok = crate::winmac::parse_iso8601_epoch(&format!("{date}T{time}Z")).is_some();
+        if let (true, Some(secs)) = (date_ok, hms_to_secs(time)) {
             let rest = line[19..].trim_start_matches(|c: char| {
                 c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | ':' | 'Z' | ' ')
             });
@@ -857,11 +906,21 @@ pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
         // Re-split properly to absorb the padded-day double space.
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() >= 5 {
-            if let (Some(month), Ok(day_n), Some(secs)) = (
-                month_number(fields[0]),
-                fields[1].parse::<i64>(),
-                hms_to_secs(fields[2]),
-            ) {
+            let day_ok = fields[1].parse::<i64>().ok().filter(|d| {
+                let dim = match month_number(fields[0]) {
+                    Some(1 | 3 | 5 | 7 | 8 | 10 | 12) => 31,
+                    Some(4 | 6 | 9 | 11) => 30,
+                    Some(2) => 29,
+                    _ => 0,
+                };
+                *d >= 1
+                    && *d <= dim
+                    && fields[1].bytes().all(|c| c.is_ascii_digit())
+                    && fields[1].len() <= 2
+            });
+            if let (Some(month), Some(day_n), Some(secs)) =
+                (month_number(fields[0]), day_ok, hms_to_secs(fields[2]))
+            {
                 // fields[3] is the hostname; the rest is unit + message.
                 // Scan past the first four whitespace-separated fields
                 // (absorbs the space-padded day: "Dec  5 ...").
@@ -941,7 +1000,14 @@ pub fn parse_dmesg(text: &str, source_id: &str) -> Vec<Event> {
             match rest.split_once(']') {
                 Some((stamp, msg)) => {
                     let stamp = stamp.trim();
-                    if let Ok(secs) = stamp.parse::<f64>() {
+                    let secs_ok = stamp.parse::<f64>().ok().filter(|v| {
+                        v.is_finite()
+                            && *v >= 0.0
+                            && *v < 9.0e15
+                            && stamp.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+                            && stamp.matches('.').count() <= 1
+                    });
+                    if let Some(secs) = secs_ok {
                         (
                             format!("+{secs:.1}s since boot"),
                             secs as i64,
@@ -2836,5 +2902,38 @@ mod chunk3_defect_tests {
         assert_eq!(e[0].pid, None);
         assert_eq!(e[0].time, "");
         assert_eq!(super::sanitize_untrusted("a\u{200b}b\u{2060}c", 99), "abc");
+    }
+}
+
+#[cfg(test)]
+mod proof55_tests {
+    use super::*;
+    #[test]
+    fn proof55_syslog_time_strict() {
+        // Invalid ISO date/time must fall back, not mint a sort key.
+        let e = parse_syslog_line("2026-99-99T21:33:33 host unit: boom error", "s", 7);
+        assert_eq!(e.sort_key, 7);
+        let e = parse_syslog_line("2026-12-15T-1:33:33 host unit: boom", "s", 7);
+        assert_eq!(e.sort_key, 7);
+        let e = parse_syslog_line("Dec 99 21:33:33 host unit: boom", "s", 7);
+        assert_eq!(e.sort_key, 7);
+        let e = parse_syslog_line("Feb 30 21:33:33 host unit: boom", "s", 7);
+        assert_eq!(e.sort_key, 7);
+    }
+    #[test]
+    fn proof55_dmesg_and_journal_strict() {
+        for bad in ["[NaN] boom", "[inf] boom", "[-5.0] boom", "[1e30] boom"] {
+            let ev = parse_dmesg(bad, "k");
+            assert_eq!(ev[0].sort_key, 0, "{bad}");
+            assert!(!ev[0].time.contains("since boot"), "{bad} {}", ev[0].time);
+        }
+        // Duplicate PRIORITY: first (spoofed low) must not win over real.
+        let line = "{\"MESSAGE\":\"m\",\"PRIORITY\":\"6\",\"PRIORITY\":\"0\"}";
+        let ev = parse_journal_json(line, "j");
+        assert_eq!(ev[0].level, Level::Info);
+        // Byte-array MESSAGE with invalid entries must not silently drop bytes into a clean message.
+        let line = "{\"MESSAGE\":[104,999,105],\"PRIORITY\":\"6\"}";
+        let ev = parse_journal_json(line, "j");
+        assert_ne!(ev[0].message, "hi");
     }
 }

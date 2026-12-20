@@ -13,12 +13,25 @@ pub enum Locale {
 }
 
 pub fn parse_locale(s: &str) -> Option<Locale> {
-    match s
-        .to_ascii_lowercase()
-        .split(['-', '_'])
-        .next()
-        .unwrap_or("")
-    {
+    // Shape-checked: `en-`, `en--US` and `-en` are not locales a
+    // system reports; accepting them let a truncated/garbled
+    // persisted value silently select a language. A suffix such
+    // as `_US.UTF-8` or `@euro` is a real locale spelling.
+    let (lang, rest) = match s.find(['-', '_']) {
+        Some(i) => (&s[..i], Some(&s[i + 1..])),
+        None => (s, None),
+    };
+    if let Some(rest) = rest {
+        if rest.is_empty()
+            || rest.starts_with(['-', '_'])
+            || !rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
+        {
+            return None;
+        }
+    }
+    match lang.to_ascii_lowercase().as_str() {
         "en" => Some(Locale::En),
         "fr" => Some(Locale::Fr),
         "de" => Some(Locale::De),
@@ -154,7 +167,14 @@ pub(crate) fn sanitize_text(s: &str, cap: usize) -> String {
     s.chars()
         .filter(|c| {
             !c.is_control()
-                && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+                && !matches!(
+                    c,
+                    '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
         })
         .take(cap)
         .collect()
@@ -172,7 +192,12 @@ pub fn serialize_prefs(p: &Prefs) -> String {
         filter_name(p.filter),
         p.locale.code(),
         sanitize_text(&p.query, 200),
-        &sanitize_text(p.selected.as_deref().unwrap_or(""), 255),
+        // A selected id that is not a valid service id (or would
+        // truncate into a different one) is dropped, not persisted.
+        p.selected
+            .as_deref()
+            .filter(|s| crate::validate_service_id(s).is_ok())
+            .unwrap_or(""),
     )
 }
 
@@ -202,9 +227,12 @@ pub fn parse_prefs(text: &str) -> Prefs {
             }
             "query" => p.query = sanitize_text(v.trim(), 200),
             "selected" if !v.trim().is_empty() => {
-                let s = sanitize_text(v.trim(), 255);
-                if !s.is_empty() {
-                    p.selected = Some(s);
+                // Exact valid id only: a path/flag-shaped or
+                // over-long value must not truncate into a
+                // different service selection.
+                let s = v.trim();
+                if crate::validate_service_id(s).is_ok() {
+                    p.selected = Some(s.to_string());
                 }
             }
             _ => {}
@@ -328,7 +356,14 @@ fn csv_field(s: &str) -> String {
         .filter(|c| {
             matches!(c, '\t' | '\r' | '\n')
                 || (!c.is_control()
-                    && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
+                    && !matches!(
+                        c,
+                        '\u{200b}'..='\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2060}'
+                            | '\u{2066}'..='\u{2069}'
+                            | '\u{feff}'
+                    ))
         })
         .take(4096)
         .collect();
@@ -339,7 +374,7 @@ fn csv_field(s: &str) -> String {
     // `"\t=cmd"` and `"\r=cmd"` are guarded like `"=cmd"`.
     // Detection also skips a leading BOM/zero-width char, which
     // some importers strip before evaluating a formula.
-    let probe = s.trim_start_matches(['\u{feff}', '\u{200b}', '\u{200e}', '\u{200f}']);
+    let probe = s.trim_start_matches(['\u{feff}', '\u{200b}', '\u{200e}', '\u{200f}', '\u{2060}']);
     let guarded = if probe.trim_start().starts_with(['=', '+', '-', '@', '|']) {
         format!("'{s}")
     } else {
@@ -518,5 +553,40 @@ mod tests {
             labels(Locale::Es).dependencies,
             labels(Locale::De).dependencies
         );
+    }
+}
+
+#[cfg(test)]
+mod proof49_tests {
+    use super::*;
+
+    #[test]
+    fn proof49_prefs_selected_and_locale_shape() {
+        assert_eq!(parse_prefs("selected=../../etc\n").selected, None);
+        assert_eq!(parse_prefs("selected=-evil.service\n").selected, None);
+        let long = format!("selected={}.service\n", "a".repeat(300));
+        assert_eq!(parse_prefs(&long).selected, None);
+        assert_eq!(
+            parse_prefs("selected=sshd.service\n").selected.as_deref(),
+            Some("sshd.service")
+        );
+        let p = Prefs {
+            selected: Some("../../etc".into()),
+            ..Prefs::default()
+        };
+        assert!(serialize_prefs(&p).contains("selected=\n"));
+        assert_eq!(parse_locale("en-"), None);
+        assert_eq!(parse_locale("en--US"), None);
+        assert_eq!(parse_locale("-en"), None);
+        assert_eq!(parse_locale("en_US.UTF-8"), Some(Locale::En));
+        assert_eq!(parse_locale("fr-FR"), Some(Locale::Fr));
+    }
+
+    #[test]
+    fn proof49_sanitize_format_chars_and_csv_formula() {
+        assert_eq!(sanitize_text("a\u{200b}b\u{2060}c\u{200e}d", 64), "abcd");
+        let mut svcs = crate::demo_services();
+        svcs[0].description = "\u{2060}=cmd".into();
+        assert!(export_csv(&svcs).contains("'=cmd"), "{}", export_csv(&svcs));
     }
 }

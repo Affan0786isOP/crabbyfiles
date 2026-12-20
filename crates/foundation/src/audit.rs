@@ -1542,6 +1542,41 @@ impl PersistentAuditLog {
     /// durable and anchored before this returns `Ok`. Any failure
     /// is returned and poisons the handle.
     pub fn append(&mut self, record: AuditRecord<'_>) -> AuditResult<StoredEntry> {
+        // Identity fields must name someone/something: an empty
+        // or whitespace-only actor/action/outcome, or a caller
+        // claiming the reserved rotation-genesis action, is a
+        // caller bug. Reject before touching the log and without
+        // poisoning the handle, so a fixed caller can retry.
+        for (field, value) in [
+            ("actor", record.actor),
+            ("action", record.action),
+            ("outcome", record.outcome),
+        ] {
+            if value.chars().all(|c| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(
+                        c,
+                        '\u{00ad}'
+                            | '\u{200b}'..='\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2060}'..='\u{2064}'
+                            | '\u{2066}'..='\u{206f}'
+                            | '\u{feff}'
+                    )
+            }) {
+                return Err(AuditError::Io {
+                    context: format!("audit record {field} must not be empty"),
+                    source: io::Error::new(io::ErrorKind::InvalidInput, "empty audit field"),
+                });
+            }
+        }
+        if record.action == ROTATE_ACTION {
+            return Err(AuditError::Io {
+                context: format!("audit action {ROTATE_ACTION} is reserved for rotation"),
+                source: io::Error::new(io::ErrorKind::InvalidInput, "reserved audit action"),
+            });
+        }
         if let Some(reason) = &self.poisoned {
             return Err(AuditError::Poisoned {
                 reason: reason.clone(),
@@ -2662,5 +2697,44 @@ mod tests {
         fs::remove_file(&anchor).unwrap();
         fs::write(&anchor, saved).unwrap();
         verify_file(&path, Some(&anchor)).unwrap();
+    }
+
+    #[test]
+    fn proof56_append_rejects_empty_identity_and_reserved_action() {
+        let dir = TempDir::new("proof56-identity");
+        let path = dir.log();
+        let mut log = open(&path);
+        // Empty/whitespace identity fields and the reserved
+        // rotation action are caller bugs, not trail entries;
+        // rejecting them must not poison the handle.
+        for bad in [
+            AuditRecord {
+                actor: "",
+                ..record("files.list", "x")
+            },
+            AuditRecord {
+                actor: "  ",
+                ..record("files.list", "x")
+            },
+            AuditRecord {
+                actor: "\u{200b}",
+                ..record("files.list", "x")
+            },
+            AuditRecord {
+                action: "",
+                ..record("", "x")
+            },
+            AuditRecord {
+                outcome: " ",
+                ..record("files.list", "x")
+            },
+            record(ROTATE_ACTION, "forged genesis"),
+        ] {
+            assert!(log.append(bad).is_err(), "{bad:?}");
+            assert!(log.poisoned_reason().is_none(), "{bad:?}");
+        }
+        assert_eq!(log.head().seq, 0);
+        assert_eq!(log.append(record("files.list", "ok")).unwrap().seq, 1);
+        log.verify().unwrap();
     }
 }

@@ -295,6 +295,16 @@ impl Config {
         let mut pending: Option<(usize, String, i32)> = None;
         for (idx, raw_line) in text.lines().enumerate() {
             let stripped = strip_comment(raw_line);
+            // Comments are discarded, but control/bidi bytes in
+            // one spoof the settings file a human reviews (and
+            // TOML comments allow only tab + non-control text).
+            let comment = &raw_line[stripped.len()..];
+            if comment.chars().skip(1).any(|c| {
+                (c.is_control() && c != '\t')
+                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            }) {
+                return Err(err(idx + 1, "control character in comment"));
+            }
             match &mut pending {
                 None => {
                     let d = bracket_depth(stripped);
@@ -464,8 +474,8 @@ impl Config {
             return;
         }
         let keys: Vec<String> = path.split('.').map(|s| s.to_string()).collect();
-        if keys.iter().any(|k| k.is_empty()) {
-            return; // empty segment would create an unreachable "" key
+        if keys.iter().any(|k| is_invisible_only_key(k)) {
+            return; // empty/invisible segment: unreachable ""-like key
         }
         if keys.len() > MAX_DEPTH || keys.len() + value.depth() > MAX_DEPTH {
             // Never silently set a truncated (wrong) key, nor a
@@ -569,6 +579,9 @@ impl Config {
     /// All leaf (non-table) entries as dotted keys, sorted.
     /// Used by settings export/import/reset to diff and redact
     /// whole documents without reaching into the table tree.
+    /// A literal `.` or `\` inside one key segment is escaped
+    /// (`a\.b`, `c\\d`) so a quoted dotted key never flattens
+    /// to the same path as a nested table.
     pub fn flatten(&self) -> Vec<(String, Value)> {
         fn walk(
             path: &str,
@@ -580,10 +593,11 @@ impl Config {
                 return;
             }
             for (key, value) in table {
+                let segment = key.replace('\\', "\\\\").replace('.', "\\.");
                 let full = if path.is_empty() {
-                    key.clone()
+                    segment
                 } else {
-                    format!("{path}.{key}")
+                    format!("{path}.{segment}")
                 };
                 match value {
                     Value::Table(inner) => walk(&full, inner, out, depth + 1),
@@ -822,6 +836,25 @@ fn bracket_depth(text: &str) -> i32 {
     depth
 }
 
+/// True when a key segment has no visible identity: empty, or
+/// only whitespace/control/format characters.
+fn is_invisible_only_key(key: &str) -> bool {
+    key.chars().all(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(
+                c,
+                '\u{00ad}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{206f}'
+                    | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{feff}'
+            )
+    })
+}
+
 fn parse_key_path(text: &str) -> Option<Vec<String>> {
     // Split on dots that are not inside a quoted key segment, so
     // `"my.plugin" = [...]` is one key (plugin ids may contain dots).
@@ -896,7 +929,9 @@ fn parse_key_path(text: &str) -> Option<Vec<String>> {
     // Empty quoted keys (""/'') parse in TOML but are
     // unreachable via get/set/remove and ambiguous in
     // flatten's dotted form; refuse them in this subset.
-    if keys.iter().any(|k| k.is_empty()) {
+    // Whitespace/invisible-only keys are the same hole with a
+    // disguise.
+    if keys.iter().any(|k| is_invisible_only_key(k)) {
         return None;
     }
     Some(keys)
@@ -1561,5 +1596,50 @@ mod tests {
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn proof56_invisible_only_keys_and_comment_controls() {
+        // Whitespace/invisible-only quoted keys are the empty-key
+        // hole with a disguise: unreachable in practice and
+        // ambiguous in flatten/serialization review.
+        for bad in [
+            "\" \" = 1",
+            "\"\\t\" = 1",
+            "\"\\u200b\" = 1",
+            "\"\\u202e\" = 1",
+            "a.\" \" = 1",
+            "[\" \"]\nx = 1",
+            "x = {\"\\u200b\" = 1}",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad:?}");
+        }
+        let mut c = Config::new();
+        c.set(" ", Value::Integer(1));
+        c.set("a.\u{200b}", Value::Integer(1));
+        assert!(c.is_empty());
+        // Control/bidi characters in comments are discarded by
+        // the parser but spoof the file a human reviews.
+        for bad in [
+            "x = 1 # \u{7}bell",
+            "x = 1 # \u{202e}spoof",
+            "# \u{1b}[31m\nx = 1",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(Config::parse("x = 1 # plain comment\twith tab").is_ok());
+        assert!(Config::parse("x = \"# not a comment \u{202e}\"").is_ok());
+    }
+
+    #[test]
+    fn proof56_flatten_disambiguates_dotted_keys() {
+        // A quoted dotted key and a nested table must not flatten
+        // to the same dotted path (export/diff false-ready).
+        let c = Config::parse("\"a.b\" = 1\na.b = 2\n\"c\\\\d\" = 3\n").unwrap();
+        let flat = c.flatten();
+        let keys: Vec<&str> = flat.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["a.b", "a\\.b", "c\\\\d"]);
+        assert_eq!(flat[0].1, Value::Integer(2));
+        assert_eq!(flat[1].1, Value::Integer(1));
     }
 }

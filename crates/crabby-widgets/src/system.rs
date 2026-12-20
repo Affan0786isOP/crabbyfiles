@@ -92,8 +92,15 @@ pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
 pub fn parse_cpu_count(stat: &str) -> usize {
     let mut seen: Vec<u64> = Vec::new();
     for line in stat.lines().take(8192) {
-        let name = line.split_whitespace().next().unwrap_or("");
+        let mut parts = line.split_whitespace();
+        let name = parts.next().unwrap_or("");
         if let Some(n) = name.strip_prefix("cpu").and_then(canonical_u64) {
+            // A bare `cpu0` with no counters is not a CPU line.
+            let counters: Vec<u64> = match parts.map(canonical_u64).collect::<Option<Vec<u64>>>() {
+                Some(c) if (8..=10).contains(&c.len()) => c,
+                _ => continue,
+            };
+            let _ = counters;
             if !seen.contains(&n) {
                 seen.push(n);
             }
@@ -110,8 +117,22 @@ pub fn cpu_busy_percent(prev: &CpuTimes, now: &CpuTimes) -> Option<f32> {
     if total_delta == 0 {
         return None;
     }
+    // Every counter is monotonic; one going backwards (or idle
+    // outgrowing total) is an inconsistent pair, not 0% busy.
+    for (p, n) in [
+        (prev.user, now.user),
+        (prev.nice, now.nice),
+        (prev.system, now.system),
+        (prev.idle, now.idle),
+        (prev.iowait, now.iowait),
+        (prev.irq, now.irq),
+        (prev.softirq, now.softirq),
+        (prev.steal, now.steal),
+    ] {
+        n.checked_sub(p)?;
+    }
     let idle_delta = now.idle_all().checked_sub(prev.idle_all())?;
-    let busy = total_delta.saturating_sub(idle_delta);
+    let busy = total_delta.checked_sub(idle_delta)?;
     Some((busy as f64 / total_delta as f64 * 100.0) as f32)
 }
 
@@ -207,9 +228,14 @@ pub fn parse_loadavg(text: &str) -> Option<(f32, f32, f32)> {
     // Remaining fields are running/total and last pid.
     let run_total = parts.next()?;
     let (run, total) = run_total.split_once('/')?;
-    canonical_u64(run)?;
-    canonical_u64(total)?;
-    canonical_u64(parts.next()?)?;
+    let run = canonical_u64(run)?;
+    let total = canonical_u64(total)?;
+    if total == 0 || run > total {
+        return None;
+    }
+    if canonical_u64(parts.next()?)? == 0 {
+        return None;
+    }
     if parts.next().is_some() {
         return None;
     }
@@ -246,10 +272,12 @@ pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
         };
         let name = name.trim();
         if name.is_empty()
+            || name == "."
+            || name == ".."
             || name.len() > 64
             || name.contains(['/', '\\'])
             || name.chars().any(|c| c.is_control() || c.is_whitespace()
-                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+                || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
             || out.iter().any(|i| i.name == name)
         {
             continue;
@@ -316,9 +344,16 @@ pub fn parse_battery(
 ) -> Option<BatteryInfo> {
     if type_text.trim() != "Battery"
         || name.is_empty()
+        || name == "."
+        || name == ".."
         || name.len() > 64
         || name.contains(['/', '\\'])
-        || name.chars().any(|c| c.is_control() || c.is_whitespace())
+        || name.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
     {
         return None;
     }
@@ -328,7 +363,8 @@ pub fn parse_battery(
     let status = status_text.trim();
     if status.is_empty() || status.len() > 64
         || status.chars().any(|c| c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
+            || (c.is_whitespace() && c != ' ')
+            || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'))
     {
         return None;
     }
@@ -537,7 +573,7 @@ mod proof39_tests {
         // Bad token must not shift fields.
         assert_eq!(parse_cpu_times("cpu 1 x 3 4 5 6 7 8\n"), None);
         assert_eq!(parse_cpu_times("cpu +1 2 3 4 5 6 7 8\n"), None);
-        assert_eq!(parse_cpu_count("cpu0 1\ncpu0 1\ncpu001 1\ncpu1 1\n"), 2);
+        assert_eq!(parse_cpu_count("cpu0 1 2 3 4 5 6 7 8\ncpu0 1 2 3 4 5 6 7 8\ncpu001 1 2 3 4 5 6 7 8\ncpu1 1 2 3 4 5 6 7 8\n"), 2);
         assert_eq!(
             parse_meminfo("MemTotal: 100 MB\nMemAvailable: 50 kB\n"),
             None
@@ -583,6 +619,62 @@ mod proof39_tests {
             tx_packets: 0,
         }];
         assert!(primary_interface(&ifaces).is_some());
+    }
+
+    #[test]
+    fn proof53_system_coherence() {
+        assert_eq!(parse_cpu_count("cpu0 1 2 3\ncpu1 1 2 3 4 5 6 7 8\n"), 1);
+        let prev = CpuTimes {
+            user: 100,
+            nice: 0,
+            system: 0,
+            idle: 100,
+            iowait: 0,
+            irq: 0,
+            softirq: 0,
+            steal: 0,
+        };
+        // Idle grew more than total: inconsistent counters, not 0%.
+        let now = CpuTimes {
+            user: 0,
+            nice: 0,
+            system: 0,
+            idle: 250,
+            iowait: 0,
+            irq: 0,
+            softirq: 0,
+            steal: 0,
+        };
+        assert_eq!(cpu_busy_percent(&prev, &now), None);
+        // A single counter going backwards is also inconsistent.
+        let now2 = CpuTimes {
+            user: 50,
+            nice: 0,
+            system: 0,
+            idle: 300,
+            iowait: 0,
+            irq: 0,
+            softirq: 0,
+            steal: 0,
+        };
+        assert_eq!(cpu_busy_percent(&prev, &now2), None);
+        for bad in [
+            "0.1 0.2 0.3 5/2 123",
+            "0.1 0.2 0.3 0/0 123",
+            "0.1 0.2 0.3 1/2 0",
+        ] {
+            assert_eq!(parse_loadavg(bad), None, "{bad}");
+        }
+        assert_eq!(parse_battery("BAT\u{200b}0", "Battery", "50", "Full"), None);
+        assert_eq!(
+            parse_battery("BAT0", "Battery", "50", "Not\u{a0}charging"),
+            None
+        );
+        let dev = ".: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n\
+                   eth0: 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n";
+        let ifaces = parse_net_dev(dev);
+        assert_eq!(ifaces.len(), 1);
+        assert_eq!(ifaces[0].name, "eth0");
     }
 }
 

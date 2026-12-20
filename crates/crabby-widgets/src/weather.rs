@@ -426,7 +426,7 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
     }
     let status: u16 = match parts.next().and_then(|s| {
         if s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()) {
-            s.parse().ok()
+            s.parse::<u16>().ok().filter(|v| (100..=599).contains(v))
         } else {
             None
         }
@@ -445,6 +445,11 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
         let Some((name, value)) = line.split_once(':') else {
             return invalid("malformed HTTP header line");
         };
+        // No whitespace before the colon (`Name : value` is a
+        // smuggling shape, not a header this client sent for).
+        if name != name.trim() {
+            return invalid("malformed HTTP header name");
+        }
         let name = name.trim();
         if name.is_empty()
             || !name
@@ -508,7 +513,14 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
         let mut len: Option<usize> = None;
         for v in &lengths {
             for piece in v.split(',') {
-                let parsed: usize = match piece.trim().parse() {
+                let piece = piece.trim();
+                if piece.is_empty()
+                    || !piece.bytes().all(|b| b.is_ascii_digit())
+                    || (piece.len() > 1 && piece.starts_with('0'))
+                {
+                    return invalid("malformed Content-Length");
+                }
+                let parsed: usize = match piece.parse() {
                     Ok(n) => n,
                     Err(_) => return invalid("malformed Content-Length"),
                 };
@@ -589,6 +601,9 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
         let line = std::str::from_utf8(&bytes[pos..pos + nl])
             .map_err(|_| "chunk-size line is not UTF-8".to_string())?
             .trim_end_matches('\r');
+        if line.chars().any(|c| c.is_control()) {
+            return Err("control character in chunk-size line".into());
+        }
         let size_text = line.split(';').next().unwrap_or("").trim();
         if size_text.is_empty()
             || size_text.len() > 8
@@ -611,6 +626,24 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
                 };
                 let trailer = &bytes[pos..pos + nl];
                 pos += nl + 1;
+                if trailer != b"\r" && !trailer.is_empty() {
+                    // Trailers are headers: same shape rules.
+                    let text = std::str::from_utf8(trailer)
+                        .map_err(|_| "chunked trailer is not UTF-8".to_string())?;
+                    let text = text.trim_end_matches('\r');
+                    let Some((tname, tvalue)) = text.split_once(':') else {
+                        return Err("malformed chunked trailer".into());
+                    };
+                    if tname.is_empty()
+                        || tname != tname.trim()
+                        || !tname
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+                        || tvalue.chars().any(|c| c.is_control())
+                    {
+                        return Err("malformed chunked trailer".into());
+                    }
+                }
                 if trailer == b"\r" || trailer.is_empty() {
                     if pos != bytes.len() {
                         return Err("trailing bytes after chunked body".into());
@@ -656,7 +689,13 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
 pub fn redirect_path(host: &str, location: &str) -> Result<String, String> {
     let location = location.trim();
     if location.is_empty()
-        || location.chars().any(|c| c.is_control() || c == ' ')
+        || location.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || c == '\\'
+                || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
         || location.len() > 2048
     {
         return Err("refusing malformed redirect".into());
@@ -1715,5 +1754,36 @@ mod tests {
         r.fetched_unix = i64::MAX;
         assert!(!r.is_stale(i64::MIN));
         assert_eq!(r.age_secs(i64::MIN), 0);
+    }
+
+    #[test]
+    fn proof53_http_and_redirect_strict() {
+        for bad in [
+            &b"HTTP/1.1 099 Weird\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 999 Weird\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length : 0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length: +0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 00\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\njunk-trailer\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;\x01x\r\na\r\n0\r\n\r\n"[..],
+        ] {
+            assert!(
+                parse_http_response(bad).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        assert!(parse_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nX-T: 1\r\n\r\n"
+        )
+        .is_ok());
+        for bad in [
+            "/\\evil.example/x",
+            "/v1/\u{200b}x",
+            "/v1/\u{a0}x",
+            "https://api.open-meteo.com/\\x",
+        ] {
+            assert!(redirect_path(FORECAST_HOST, bad).is_err(), "{bad:?}");
+        }
     }
 }

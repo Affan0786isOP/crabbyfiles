@@ -356,7 +356,10 @@ fn preflight_target(
     sha256_hex: &str,
     size: u64,
 ) -> Result<(), String> {
+    // home/install itself is an ancestor component: a planted
+    // symlink there must refuse before the journal, not after.
     for dir in [
+        home.join("install"),
         home.join("install").join(app_id),
         home.join("install").join(app_id).join(&version.raw),
     ] {
@@ -516,6 +519,19 @@ pub fn execute_install_batch(
             entry.size_bytes,
         )?;
         entries.push(entry);
+    }
+    // home/stage is likewise an ancestor component: refuse a
+    // planted symlink before the journal is written.
+    match fs::symlink_metadata(home.join("stage")) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            return Err(format!(
+                "refusing batch: {} is not a real directory",
+                home.join("stage").display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("refusing batch: stage: {e}")),
     }
     let probe = if home.exists() {
         home.to_path_buf()
@@ -708,6 +724,7 @@ pub fn recover_install_batch(home: &Path, now_unix: i64) -> Result<InstallBatchR
 /// removes, so they do not refuse here.
 fn preflight_target_rollback(home: &Path, item: &BatchInstallItem) -> Result<(), String> {
     for dir in [
+        home.join("install"),
         home.join("install").join(&item.app_id),
         home.join("install")
             .join(&item.app_id)

@@ -111,6 +111,11 @@ fn is_valid_session_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        && id
+            .chars()
+            .last()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
 }
 
 /// Human uid range, matching the usual `UID_MIN`/`UID_MAX`
@@ -147,6 +152,15 @@ fn is_login_shell(shell: &str) -> bool {
         ) {
             return false;
         }
+        // Every component is program-path shaped: shell
+        // metacharacters/invisibles in a directory component
+        // (`/bin/evil;rm/bash`) are not a login shell path.
+        if !component
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        {
+            return false;
+        }
         base = component;
     }
     // The basename must look like a program name: "..." and
@@ -155,6 +169,11 @@ fn is_login_shell(shell: &str) -> bool {
         .next()
         .map(|c| c.is_ascii_alphanumeric())
         .unwrap_or(false)
+        && base
+            .chars()
+            .last()
+            .map(|c| c.is_ascii_alphanumeric())
+            .unwrap_or(false)
         && base
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
@@ -172,14 +191,20 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         return Vec::new();
     }
     let mut users = Vec::new();
-    for line in content.lines() {
+    // split, not lines(): lines() strips a trailing \r, which
+    // would launder a CRLF row into passwd shape.
+    for line in content.split('\n') {
         if users.len() >= MAX_PASSWD_USERS {
             break;
         }
         // No trimming: a leading/trailing space is not passwd
         // shape, and trimming would mint a second spelling of
         // an identity (or shell) the file did not declare.
-        if line.is_empty() || line.starts_with('#') || line.chars().count() > MAX_LINE_CHARS {
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.contains('\r')
+            || line.chars().count() > MAX_LINE_CHARS
+        {
             continue;
         }
         let f: Vec<&str> = line.split(':').collect();
@@ -192,6 +217,17 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
         // forms would let a second spelling of an identity
         // (or a duplicate uid) into the greeter list.
         let username = f[0];
+        // Locked (`!`/`!$6$...`) and passwordless (empty) rows
+        // are not sign-in targets a greeter may offer as ready;
+        // control/format/space in the field is not passwd shape.
+        if f[1].is_empty()
+            || f[1].starts_with('!')
+            || f[1]
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crabby_auth::is_format_spoof(c))
+        {
+            continue;
+        }
         if f[2].is_empty()
             || !f[2].bytes().all(|b| b.is_ascii_digit())
             || (f[2].len() > 1 && f[2].starts_with('0'))
@@ -210,7 +246,16 @@ pub fn parse_passwd(content: &str) -> Vec<LoginUser> {
             || (f[3].len() > 1 && f[3].starts_with('0'))
             || f[3].parse::<u32>().is_err()
             || !f[5].starts_with('/')
-            || f[5].chars().any(|c| c.is_control() || c.is_whitespace())
+            || f[5].len() > 256
+            || f[5]
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crabby_auth::is_format_spoof(c))
+            // Clean components only: `//`, trailing slash and
+            // `.`/`..` detours are not a home directory shape.
+            || f[5]
+                .split('/')
+                .skip(1)
+                .any(|part| part.is_empty() || part == "." || part == "..")
         {
             continue;
         }
@@ -848,5 +893,43 @@ mod proof3_overlong_tests {
         assert!(parse_desktop_session("x", &text, SessionKind::Wayland, "test").is_none());
         let text = format!("[Desktop Entry]\nName=X\nExec={pad}\nExec=evil\n");
         assert!(parse_desktop_session("x", &text, SessionKind::Wayland, "test").is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof57_tests {
+    use super::*;
+    #[test]
+    fn proof57_passwd_and_desktop_strict() {
+        let content = "\
+good:x:1000:1000:Good:/home/good:/bin/bash
+locked:!:1001:1001:Locked:/home/locked:/bin/bash
+lockedhash:!$6$abc:1002:1002:LH:/home/lh:/bin/bash
+nopass::1003:1003:NP:/home/np:/bin/bash
+dotdot:x:1004:1004:DD:/home/../etc:/bin/bash
+dblslash:x:1005:1005:DS://home/ds:/bin/bash
+trailhome:x:1006:1006:TH:/home/th/:/bin/bash
+metashell:x:1007:1007:MS:/home/ms:/bin/evil;rm/bash
+dotshell2:x:1008:1008:DS2:/home/ds2:/bin/bash.
+crlf:x:1009:1009:CR:/home/cr:/bin/bash\r
+";
+        let users = parse_passwd(content);
+        let names: Vec<&str> = users.iter().map(|u| u.username.as_str()).collect();
+        assert_eq!(
+            names,
+            ["good"],
+            "locked/passwordless/traversing/metachar rows refused"
+        );
+        // Session id trailing punctuation and Exec invisible/NBSP tricks.
+        let ok = "[Desktop Entry]\nName=X\nExec=x-session\n";
+        assert!(parse_desktop_session("x.", ok, SessionKind::Wayland, "/x").is_none());
+        assert!(parse_desktop_session("x-", ok, SessionKind::Wayland, "/x").is_none());
+        for exec in ["x\u{2800}--flag", "x\u{a0}--flag", "x\u{2061}"] {
+            let text = format!("[Desktop Entry]\nName=X\nExec={exec}\n");
+            assert!(
+                parse_desktop_session("x", &text, SessionKind::Wayland, "/x").is_none(),
+                "Exec {exec:?}"
+            );
+        }
     }
 }

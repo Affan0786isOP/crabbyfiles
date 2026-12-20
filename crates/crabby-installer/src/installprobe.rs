@@ -60,10 +60,10 @@ fn open_nofollow(path: &Path, write: bool, create: bool) -> std::io::Result<fs::
 /// verifier rejects must not validate here either — the writer
 /// would mark a root the verifier then fails.
 fn os_release_is_crabby(text: &str) -> bool {
-    if text
-        .chars()
-        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
-    {
+    if text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\n' | '\t'))
+            || matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    }) {
         return false;
     }
     let mut seen = 0usize;
@@ -334,6 +334,15 @@ pub fn write_install_probe_token(target_root: &Path, token: &str) -> Result<Path
     if has_multiple_links(&file) {
         return Err("marker-not-a-regular-file".into());
     }
+    // Token marker is root-verifier data: a pre-planted
+    // world-writable marker must not stay tamperable after
+    // the write (0600 via the held handle, before truncate).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("write-marker:{e}"))?;
+    }
     file.set_len(0).map_err(|e| format!("write-marker:{e}"))?;
     file.write_all(format!("{token}\n").as_bytes())
         .map_err(|e| format!("write-marker:{e}"))?;
@@ -523,6 +532,31 @@ mod tests {
         );
         assert!(!root.join(MARKER_REL).exists());
         let _ = fs::remove_file(&host);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof50_marker_tightened_and_format_os_release_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = fixture_root("proof50perms");
+        let marker = write_install_probe_token(&root, "tok-1").unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o666)).unwrap();
+        write_install_probe_token(&root, "tok-2").unwrap();
+        assert_eq!(
+            fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::write(
+            root.join("etc/os-release"),
+            "NAME=Crabby\u{202e}\nID=crabby\n",
+        )
+        .unwrap();
+        assert_eq!(
+            write_install_probe_token(&root, "tok-3").unwrap_err(),
+            "target-root-not-crabby"
+        );
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "tok-2\n");
         let _ = fs::remove_dir_all(root);
     }
 }

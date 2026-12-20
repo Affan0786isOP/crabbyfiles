@@ -201,7 +201,18 @@ pub fn parse_scale_override(s: &str) -> Option<ScaleFactor> {
             .filter(|v| *v > 0.0 && v.is_finite())
             .map(ScaleFactor::from_dpi);
     }
-    let s = s.strip_suffix(['x', 'X']).map(str::trim).unwrap_or(s);
+    // One suffix only: peeling "x" off "150%x" would fabricate
+    // a percent override from stacked suffixes.
+    let s = match s.strip_suffix(['x', 'X']) {
+        Some(stripped) => {
+            let stripped = stripped.trim();
+            if stripped.ends_with('%') {
+                return None;
+            }
+            stripped
+        }
+        None => s,
+    };
     if let Some(pct) = s.strip_suffix('%') {
         return pct
             .trim()
@@ -366,5 +377,16 @@ mod tests {
         assert!((s.snap_length(1.0) - 2.0 / 1.5).abs() < 0.001);
         assert_eq!(s.font_px(f32::NAN), 0.0);
         assert_eq!(s.physical_size(u32::MAX, 1).0, u32::MAX);
+    }
+
+    #[test]
+    fn proof56_scale_suffixes_do_not_stack() {
+        // One suffix only: "150%x" must not parse as 150% by
+        // peeling suffixes until a number remains.
+        for bad in ["150%x", "150%X", "1.5xx", "144dpix", "150%%"] {
+            assert!(parse_scale_override(bad).is_none(), "{bad}");
+        }
+        assert_eq!(parse_scale_override("150%").unwrap().get(), 1.5);
+        assert_eq!(parse_scale_override("1.5x").unwrap().get(), 1.5);
     }
 }

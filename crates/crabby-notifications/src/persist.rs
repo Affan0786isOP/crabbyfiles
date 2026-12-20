@@ -416,6 +416,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 // later duplicate must not shadow the stored
                 // (possibly blocked) row for the same app.
                 if app_id.is_empty()
+                    || app_name.is_empty()
                     || permissions
                         .iter()
                         .any(|p: &AppPermission| p.app_id == app_id)
@@ -440,7 +441,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 })
             }
             Some("item") if f.len() == 15 && items.len() < DEFAULT_MAX_ITEMS => {
-                let actions = if f[9].is_empty() {
+                let mut actions = if f[9].is_empty() {
                     Vec::new()
                 } else {
                     split_escaped(f[9], ',')
@@ -458,6 +459,17 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                         .take(MAX_ACTIONS)
                         .collect()
                 };
+                // Duplicate action ids: first wins, a later
+                // same-id action must not shadow its label.
+                let mut seen_action_ids: Vec<String> = Vec::new();
+                actions.retain(|a: &NotificationAction| {
+                    if a.id.is_empty() || seen_action_ids.contains(&a.id) {
+                        false
+                    } else {
+                        seen_action_ids.push(a.id.clone());
+                        true
+                    }
+                });
                 if let Some(id) = parse_canon::<u64>(f[1]) {
                     if id == 0
                         || id > MAX_NOTIFICATION_ID
@@ -496,6 +508,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                         || app_name.is_empty()
                         || title.is_empty()
                         || (!f[11].is_empty() && parse_ts(f[11]).is_none())
+                        || parse_ts(f[11]).is_some_and(|exp| exp < created)
                         || (!f[13].is_empty() && parse_ts(f[13]).is_none())
                     {
                         continue;
@@ -1939,5 +1952,32 @@ mod tests {
         assert_eq!(c.items()[0].title, "A,B=C\\D");
         assert_eq!(c.history().len(), 1);
         assert_eq!(c.history()[0].id, 10);
+    }
+
+    #[test]
+    fn proof53_persist_coherence() {
+        // expires before created, duplicate action ids, empty
+        // app_name permission, duplicate schedule days.
+        let text = concat!(
+            "crabby-notifications 1\n",
+            "schedule\tWork\tfocus\tmon,mon\t540\t1020\t1\n",
+            "schedule\tNight\tdnd\tmon,tue\t1320\t420\t1\n",
+            "app\tmail\t\t1\t1\t0\t1\n",
+            "app\tchat\tChat\t1\t1\t0\t1\n",
+            "item\t1\tmail\tMail\tOld\tb\t1\t\t\topen=Open,open=Again\t1000\t900\t0\t\tlocal\n",
+            "item\t2\tmail\tMail\tLive\tb\t1\t\t\topen=Open,open=Again,close=Close\t1000\t2000\t0\t\tlocal\n",
+        );
+        let c = deserialize(text).unwrap();
+        assert_eq!(c.schedules.len(), 1, "duplicate-days row must be skipped");
+        assert_eq!(c.permissions.len(), 1, "empty app_name row skipped");
+        assert_eq!(
+            c.items().len(),
+            1,
+            "expires<created dropped: {:?}",
+            c.items()
+        );
+        assert_eq!(c.items()[0].id, 2);
+        assert_eq!(c.items()[0].actions.len(), 2, "duplicate action id dropped");
+        assert_eq!(c.items()[0].actions[0].label, "Open");
     }
 }
