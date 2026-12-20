@@ -182,7 +182,12 @@ impl Prefs {
         )
     }
     pub fn parse(text: &str) -> Prefs {
+        // First occurrence of each key wins: appended lines cannot
+        // rewrite earlier prefs. Invalid values are ignored, never
+        // coerced (junk problems_only must not flip the flag off, a
+        // bogus category must not widen to "all").
         let mut p = Prefs::default();
+        let mut seen: Vec<&str> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -191,7 +196,12 @@ impl Prefs {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            match (k.trim(), v.trim()) {
+            let (k, v) = (k.trim(), v.trim());
+            if seen.contains(&k) {
+                continue;
+            }
+            seen.push(k);
+            match (k, v) {
                 ("theme", v @ ("light" | "dark" | "glass")) => p.theme = v.into(),
                 ("locale", v) => {
                     if let Some(l) = Locale::parse(v) {
@@ -199,22 +209,37 @@ impl Prefs {
                     }
                 }
                 ("category", "all") => p.category = None,
-                ("category", v) => p.category = Category::parse(v),
-                ("problems_only", v) => p.problems_only = v == "true",
+                ("category", v) => {
+                    if let Some(c) = Category::parse(v) {
+                        p.category = Some(c);
+                    }
+                }
+                ("problems_only", "true") => p.problems_only = true,
+                ("problems_only", "false") => p.problems_only = false,
                 _ => {}
             }
         }
         p
     }
     pub fn path_from_env() -> Option<PathBuf> {
+        // Absolute paths only: a relative env/XDG/HOME would resolve
+        // against the cwd, where a planted prefs file could be read
+        // (and overwritten on save).
         if let Ok(p) = std::env::var("CRABBY_DEVMGR_PREFS") {
-            if !p.is_empty() {
-                return Some(PathBuf::from(p));
+            let p = PathBuf::from(p);
+            if p.is_absolute() {
+                return Some(p);
             }
         }
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|h| h.is_absolute())
+                    .map(|h| h.join(".config"))
+            })?;
         Some(base.join("crabby/devmgr.conf"))
     }
     pub fn load() -> Prefs {
@@ -493,5 +518,16 @@ mod tests {
         let tree = accessibility_tree(&ds, None, Some("pci:1"), Locale::En);
         assert!(tree.iter().any(|n| n.role == "listitem" && n.selected));
         assert!(announcement(&ds[0], Locale::En).contains("No driver"));
+    }
+    #[test]
+    fn proof38_prefs_first_wins_exact_values() {
+        let p = Prefs::parse("theme=dark\ntheme=light\nproblems_only=true\nproblems_only=junk\ncategory=usb\ncategory=bogus\nlocale=fr\nlocale=de\n");
+        assert_eq!(p.theme, "dark");
+        assert!(p.problems_only, "junk must not flip problems_only off");
+        assert_eq!(p.category, Some(Category::Usb));
+        assert_eq!(p.locale, Locale::Fr);
+        let p = Prefs::parse("problems_only=yes\ncategory=bogus\n");
+        assert!(!p.problems_only);
+        assert_eq!(p.category, None);
     }
 }

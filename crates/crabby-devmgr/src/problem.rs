@@ -1055,7 +1055,25 @@ impl DriverVersion {
             .strip_prefix('v')
             .or_else(|| original.strip_prefix('V'))
             .unwrap_or(original);
-        let body = body.split('+').next().unwrap_or(body).trim();
+        // No internal whitespace anywhere ("1 . 2", "v 1.2" are not
+        // versions), and +build metadata, when present, is a single
+        // non-empty [0-9A-Za-z.-] tail.
+        if original.chars().any(|c| c.is_whitespace()) {
+            return None;
+        }
+        let body = match body.split_once('+') {
+            Some((head, build)) => {
+                if build.is_empty()
+                    || !build
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+                {
+                    return None;
+                }
+                head
+            }
+            None => body,
+        };
         if body.is_empty() {
             return None;
         }
@@ -1065,7 +1083,7 @@ impl DriverVersion {
         }
         let mut parts = Vec::with_capacity(components.len());
         for (idx, comp) in components.iter().enumerate() {
-            let comp = comp.trim();
+            let comp = *comp;
             if comp.is_empty() {
                 return None;
             }
@@ -2597,5 +2615,20 @@ mod tests {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].kind, RemediationKind::EnableDevice);
         assert_eq!(plan.steps[0].source, AssessmentSource::Reported);
+    }
+    #[test]
+    fn proof38_driver_version_strict_shape() {
+        for bad in [
+            "1 . 2",
+            "1.2+",
+            "1.2+a+b",
+            "1.2+bad build",
+            "1.2 +build",
+            "v 1.2",
+            "1.2-3",
+        ] {
+            assert_eq!(DriverVersion::parse(bad), None, "{bad:?}");
+        }
+        assert!(DriverVersion::parse("1.2.3a+build.5").is_some());
     }
 }
