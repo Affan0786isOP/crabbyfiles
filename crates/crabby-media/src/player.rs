@@ -778,6 +778,13 @@ impl Player {
         recent: &mut RecentlyPlayed,
         now_secs: u64,
     ) -> bool {
+        // Nothing loaded (or the current id no longer
+        // resolves): there is no previous/restart to claim.
+        // The fallthrough seek(0) used to report success
+        // for an empty player.
+        if self.current(library).is_none() {
+            return false;
+        }
         if self.position_secs > 3.0 {
             self.seek(library, 0.0);
             if self.state == PlaybackState::Stopped {
