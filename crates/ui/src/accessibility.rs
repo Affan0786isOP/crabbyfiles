@@ -105,6 +105,35 @@ impl RangeValue {
         }
     }
 
+    /// Ordered, finite envelope safe to hand to AT bridges:
+    /// non-finite bounds collapse to the finite bound (or 0),
+    /// an inverted range is ordered, a bad step becomes 0.
+    pub fn sanitized(&self) -> RangeValue {
+        let (min, max) = if self.min.is_finite() && self.max.is_finite() {
+            if self.max >= self.min {
+                (self.min, self.max)
+            } else {
+                (self.max, self.min)
+            }
+        } else if self.min.is_finite() {
+            (self.min, self.min)
+        } else if self.max.is_finite() {
+            (self.max, self.max)
+        } else {
+            (0.0, 0.0)
+        };
+        RangeValue {
+            value: self.clamped_value(),
+            min,
+            max,
+            step: if self.step.is_finite() {
+                self.step.max(0.0)
+            } else {
+                0.0
+            },
+        }
+    }
+
     /// True when every field is finite, ordered, and the step is
     /// not negative — the shape bridges assume.
     pub fn is_sane(&self) -> bool {
@@ -204,6 +233,66 @@ pub enum LiveRegion {
     Assertive,
 }
 
+/// Invisible format / bidi-control characters that can make a
+/// name or identity display as something it is not. ZWJ/ZWNJ are
+/// kept in display text (legitimate in emoji and several scripts)
+/// but never in identities (see [`valid_action_id`]).
+pub(crate) fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// Strip display forgery from bridge-facing text: format/bidi
+/// chars are removed, control chars become a space (or are
+/// removed when `multiline` keeps `\n`/`\t`).
+pub(crate) fn clean_display_text(s: &str, multiline: bool) -> String {
+    s.chars()
+        .filter_map(|c| {
+            if is_format_char(c) {
+                None
+            } else if c.is_control() {
+                if multiline && (c == '\n' || c == '\t') {
+                    Some(c)
+                } else if multiline {
+                    None
+                } else {
+                    Some(' ')
+                }
+            } else {
+                Some(c)
+            }
+        })
+        .collect()
+}
+
+fn display_text_is_clean(s: &str, multiline: bool) -> bool {
+    s.chars()
+        .all(|c| !is_format_char(c) && (!c.is_control() || (multiline && (c == '\n' || c == '\t'))))
+}
+
+/// A stable AT identity: non-empty, no surrounding whitespace,
+/// no format/control/invisible chars, bounded length. Identities
+/// are never rewritten to fit; an invalid one is dropped.
+pub(crate) fn valid_action_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 512
+        && id.trim() == id
+        && id
+            .chars()
+            .all(|c| !c.is_control() && !is_format_char(c) && !matches!(c, '\u{200c}' | '\u{200d}'))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct A11yNode {
     pub id: u64,
@@ -277,13 +366,18 @@ impl A11yNode {
     /// True when AT can operate this node: it has a stable id and
     /// is not disabled. Bridges gate Action/Invoke advertisement
     /// on this (no silent advertising).
+    /// True when this node carries a usable AT identity (see
+    /// [`valid_action_id`]); bridges gate pattern/interface
+    /// advertisement on this, not on `action_id.is_some()`.
+    pub fn has_valid_action_id(&self) -> bool {
+        self.action_id.as_deref().is_some_and(valid_action_id)
+    }
+
     pub fn is_actionable(&self) -> bool {
-        // An empty/whitespace id is not a stable identity: every
-        // such node would collide on the same AT command target.
-        self.action_id
-            .as_deref()
-            .is_some_and(|id| !id.trim().is_empty())
-            && !self.state.disabled
+        // An empty/whitespace/invisible id is not a stable
+        // identity: every such node would collide on the same
+        // AT command target.
+        self.has_valid_action_id() && !self.state.disabled
     }
 
     // Traversals are iterative: tree shape comes from app code
@@ -354,9 +448,14 @@ impl A11yNode {
             if !ids.insert(node.id) {
                 issues.push("duplicate-node-id");
             }
+            if !display_text_is_clean(&node.name, false) {
+                issues.push("name-format-chars");
+            }
             if let Some(action_id) = &node.action_id {
                 if action_id.trim().is_empty() {
                     issues.push("empty-action-id");
+                } else if !valid_action_id(action_id) {
+                    issues.push("action-id-format-chars");
                 } else if !action_ids.insert(action_id.as_str()) {
                     issues.push("duplicate-action-id");
                 }
@@ -430,6 +529,7 @@ impl A11yNode {
     /// (lets `A11yShared::set` skip the clone on the hot path).
     pub fn is_sanitized(&self) -> bool {
         let mut count = 0usize;
+        let mut action_ids = std::collections::HashSet::new();
         let mut stack = vec![(self, 0usize)];
         while let Some((node, depth)) = stack.pop() {
             count += 1;
@@ -444,12 +544,21 @@ impl A11yNode {
                 && b.width() >= 0.0
                 && b.height() >= 0.0)
                 || node.name.len() > 1024
-                || node.value.as_deref().is_some_and(|v| v.len() > 4096)
-                || node.action_id.as_deref().is_some_and(|v| v.len() > 512)
+                || !display_text_is_clean(&node.name, false)
+                || node
+                    .value
+                    .as_deref()
+                    .is_some_and(|v| v.len() > 4096 || !display_text_is_clean(v, true))
+                || node
+                    .action_id
+                    .as_deref()
+                    .is_some_and(|v| !valid_action_id(v) || !action_ids.insert(v))
                 || node
                     .range
                     .is_some_and(|r| !r.is_sane() || r.value != r.clamped_value())
-                || node.text_selection.is_some_and(|(a, b)| a > b)
+                || node.text_selection.is_some_and(|(a, b)| {
+                    a > b || node.value.as_deref().is_some_and(|v| b > v.chars().count())
+                })
             {
                 return false;
             }
@@ -470,13 +579,18 @@ impl A11yNode {
             if s.len() <= max {
                 return s.to_string();
             }
-            let mut cut = max;
+            // Signal truncation with an ellipsis inside the cap:
+            // a silently cut name impersonates a shorter one.
+            let mut cut = max.saturating_sub('\u{2026}'.len_utf8());
             while cut > 0 && !s.is_char_boundary(cut) {
                 cut -= 1;
             }
-            s[..cut].to_string()
+            format!("{}\u{2026}", &s[..cut])
         }
-        fn clean(node: &A11yNode) -> A11yNode {
+        fn clean(
+            node: &A11yNode,
+            seen_action_ids: &mut std::collections::HashSet<String>,
+        ) -> A11yNode {
             let b = node.bounds;
             let bounds = if b.x().is_finite()
                 && b.y().is_finite()
@@ -487,39 +601,39 @@ impl A11yNode {
             } else {
                 Rect::ZERO
             };
-            let mut out = A11yNode::new(node.id, node.role, trunc(&node.name, 1024), bounds)
-                .state(node.state)
-                .live(node.live);
-            out.value = node.value.as_deref().map(|v| trunc(v, 4096));
-            out.action_id = node.action_id.as_deref().map(|v| trunc(v, 512));
-            out.range = node.range.map(|r| {
-                // Derive an ordered finite envelope first: a
-                // finite min with an infinite max must not
-                // sanitise into an inverted range.
-                let min = if r.min.is_finite() {
-                    r.min
-                } else if r.max.is_finite() {
-                    r.max.min(0.0)
+            let mut out = A11yNode::new(
+                node.id,
+                node.role,
+                trunc(&clean_display_text(&node.name, false), 1024),
+                bounds,
+            )
+            .state(node.state)
+            .live(node.live);
+            out.value = node
+                .value
+                .as_deref()
+                .map(|v| trunc(&clean_display_text(v, true), 4096));
+            // Identities are kept verbatim or dropped (invalid,
+            // over-long, or a duplicate of an earlier node):
+            // truncating/rewriting one creates collisions.
+            out.action_id = node.action_id.as_deref().and_then(|v| {
+                if valid_action_id(v) && seen_action_ids.insert(v.to_string()) {
+                    Some(v.to_string())
                 } else {
-                    0.0
-                };
-                let max = if r.max.is_finite() {
-                    r.max.max(min)
-                } else {
-                    min
-                };
-                RangeValue {
-                    value: r.clamped_value().clamp(min, max),
-                    min,
-                    max,
-                    step: if r.step.is_finite() {
-                        r.step.max(0.0)
-                    } else {
-                        0.0
-                    },
+                    None
                 }
             });
-            out.text_selection = node.text_selection.map(|(a, b)| (a.min(b), a.max(b)));
+            out.range = node.range.map(|r| r.sanitized());
+            out.text_selection = node.text_selection.map(|(a, b)| {
+                let (a, b) = (a.min(b), a.max(b));
+                match &out.value {
+                    Some(v) => {
+                        let n = v.chars().count();
+                        (a.min(n), b.min(n))
+                    }
+                    None => (a, b),
+                }
+            });
             out
         }
         // Build bottom-up via an explicit work stack of frames.
@@ -530,11 +644,13 @@ impl A11yNode {
             built: A11yNode,
         }
         let mut budget = MAX_NODES;
+        let mut seen_action_ids = std::collections::HashSet::new();
+        let root = clean(self, &mut seen_action_ids);
         let mut stack = vec![Frame {
             src: self,
             depth: 0,
             next_child: 0,
-            built: clean(self),
+            built: root,
         }];
         budget -= 1;
         loop {
@@ -545,11 +661,12 @@ impl A11yNode {
                 frame.next_child += 1;
                 budget -= 1;
                 let depth = frame.depth + 1;
+                let built = clean(child, &mut seen_action_ids);
                 stack.push(Frame {
                     src: child,
                     depth,
                     next_child: 0,
-                    built: clean(child),
+                    built,
                 });
             } else {
                 let done = stack.pop().unwrap().built;
@@ -927,5 +1044,47 @@ mod tests {
         assert!(r.is_sane() && r.min <= r.value && r.value <= r.max, "{r:?}");
         assert!(!A11yNode::new(1, Role::Button, "x".repeat(5000), Rect::ZERO).is_sanitized());
         assert!(A11yNode::new(1, Role::Button, "ok", Rect::ZERO).is_sanitized());
+    }
+
+    #[test]
+    fn proof43_sanitized_format_chars_and_identity_truncation() {
+        // Bidi/format chars are stripped from display text; an
+        // action id carrying them is dropped, never rewritten
+        // into a different identity.
+        let node = A11yNode::new(1, Role::Button, "Safe\u{202e}evil\u{200b}", Rect::ZERO)
+            .value("a\u{2066}b")
+            .action_id("nav\u{200b}.open");
+        assert!(!node.is_sanitized());
+        assert!(!node.is_actionable());
+        let clean = node.sanitized();
+        assert_eq!(clean.name, "Safeevil");
+        assert_eq!(clean.value.as_deref(), Some("ab"));
+        assert_eq!(clean.action_id, None);
+        // An id of only invisible chars is not an identity.
+        let ghost = A11yNode::new(2, Role::Button, "B", Rect::ZERO).action_id("\u{200b}\u{feff}");
+        assert!(!ghost.is_actionable());
+        // Over-long ids are dropped instead of truncated into a
+        // collision with a sibling sharing the prefix.
+        let long = format!("row:/{}", "a".repeat(600));
+        let node = A11yNode::new(3, Role::ListItem, "f", Rect::ZERO).action_id(long);
+        assert_eq!(node.sanitized().action_id, None);
+        // Duplicate action ids: only the first stays actionable.
+        let tree = A11yNode::new(4, Role::Window, "W", Rect::ZERO).children(vec![
+            A11yNode::new(5, Role::Button, "A", Rect::ZERO).action_id("dup"),
+            A11yNode::new(6, Role::Button, "B", Rect::ZERO).action_id("dup"),
+        ]);
+        let clean = tree.sanitized();
+        assert_eq!(clean.children[0].action_id.as_deref(), Some("dup"));
+        assert_eq!(clean.children[1].action_id, None);
+        // Truncated names signal truncation instead of silently
+        // impersonating a shorter name.
+        let node = A11yNode::new(7, Role::Label, "x".repeat(2000), Rect::ZERO).sanitized();
+        assert!(node.name.ends_with('\u{2026}'), "{}", node.name.len());
+        assert!(node.name.len() <= 1024);
+        // Selection is clamped to the value it indexes.
+        let field = A11yNode::new(8, Role::TextField, "F", Rect::ZERO)
+            .value("abc")
+            .text_selection(2, 999);
+        assert_eq!(field.sanitized().text_selection, Some((2, 3)));
     }
 }

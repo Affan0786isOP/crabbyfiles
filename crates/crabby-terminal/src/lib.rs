@@ -58,6 +58,8 @@ pub mod persistence;
 pub mod profile_import;
 pub mod profiles;
 pub mod prompt_theme;
+pub mod proof2;
+pub mod proof3;
 pub mod recording;
 pub mod redact;
 pub mod reflow_plan;

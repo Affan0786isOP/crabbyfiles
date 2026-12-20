@@ -248,8 +248,21 @@ impl IdtGate {
             | ((self.offset_high as u64) << 32)
     }
 
+    /// Present *and deliverable*: the fields are pub, so a
+    /// hand-built gate must satisfy the same rules
+    /// [`Self::interrupt`] encodes -- canonical non-zero
+    /// handler, kernel-code selector, in-range IST, an
+    /// interrupt-gate type_attr (DPL 0 or the syscall DPL 3),
+    /// zero reserved dword -- or its vector faults/misdelivers
+    /// instead of running a handler.
     pub fn is_present(&self) -> bool {
-        self.type_attr & 0x80 != 0
+        let handler = self.handler_addr();
+        handler != 0
+            && matches!(handler >> 47, 0 | 0x1_FFFF)
+            && self.selector == SEL_KERNEL_CODE
+            && self.ist <= 7
+            && matches!(self.type_attr, 0x8E | 0xEE)
+            && self.reserved == 0
     }
 }
 
@@ -333,6 +346,14 @@ pub struct PageFaultError {
     pub user: bool,
     pub reserved_write: bool,
     pub instruction_fetch: bool,
+    /// Bit 5: protection-key violation.
+    pub protection_key: bool,
+    /// Bit 6: shadow-stack access.
+    pub shadow_stack: bool,
+    /// Bit 7: HLAT paging.
+    pub hlat: bool,
+    /// Bit 15: SGX violation.
+    pub sgx: bool,
 }
 
 pub fn decode_page_fault_error(code: u64) -> PageFaultError {
@@ -342,6 +363,10 @@ pub fn decode_page_fault_error(code: u64) -> PageFaultError {
         user: code & 4 != 0,
         reserved_write: code & 8 != 0,
         instruction_fetch: code & 16 != 0,
+        protection_key: code & (1 << 5) != 0,
+        shadow_stack: code & (1 << 6) != 0,
+        hlat: code & (1 << 7) != 0,
+        sgx: code & (1 << 15) != 0,
     }
 }
 
@@ -554,5 +579,55 @@ mod proof3_tests {
         assert_eq!(tss.rsp0(), 0xFFFF_8000_0001_1000);
         tss.set_ist(IST_DOUBLE_FAULT, 0xFFFF_8000_0002_0004);
         assert_eq!(tss.ist(IST_DOUBLE_FAULT), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    #[test]
+    fn hand_built_gate_is_present_only_if_deliverable() {
+        // IdtGate fields are pub: is_present must not vouch for
+        // a gate interrupt() would have refused to encode --
+        // handler 0 / non-canonical, a non-kernel-code
+        // selector, an out-of-range IST, a reserved type_attr,
+        // or a nonzero reserved dword all fault or misdeliver
+        // on the vector instead of running a handler.
+        let good = IdtGate::interrupt(0x10_0000, SEL_KERNEL_CODE, 1);
+        assert!(good.is_present());
+        assert!(IdtGate::interrupt_user(0x10_0000, SEL_KERNEL_CODE, 0).is_present());
+        let mut g = good;
+        g.offset_low = 0;
+        g.offset_mid = 0;
+        g.offset_high = 0;
+        assert!(!g.is_present(), "handler 0");
+        let mut g = good;
+        g.offset_high = 0x0000_8000; // non-canonical handler
+        assert!(!g.is_present(), "non-canonical handler");
+        let mut g = good;
+        g.selector = SEL_USER_CODE;
+        assert!(!g.is_present(), "user selector");
+        let mut g = good;
+        g.ist = 9;
+        assert!(!g.is_present(), "IST out of range");
+        let mut g = good;
+        g.type_attr = 0x8F; // present trap gate, not interrupt
+        assert!(!g.is_present(), "trap gate type");
+        let mut g = good;
+        g.reserved = 1;
+        assert!(!g.is_present(), "reserved dword");
+    }
+}
+
+#[cfg(test)]
+mod proof30b_tests {
+    use super::*;
+    #[test]
+    fn proof30b_page_fault_error_high_bits_decoded() {
+        let e = decode_page_fault_error((1 << 5) | (1 << 6) | (1 << 7) | (1 << 15));
+        assert!(e.protection_key && e.shadow_stack && e.hlat && e.sgx);
+        let e = decode_page_fault_error(0);
+        assert!(!e.protection_key && !e.shadow_stack && !e.hlat && !e.sgx);
     }
 }

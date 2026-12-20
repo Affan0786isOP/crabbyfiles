@@ -745,6 +745,11 @@ impl VaultForm {
         if self.unlocked.is_none() {
             return None;
         }
+        // Future-dated activity (clock jumped, then corrected)
+        // fails closed instead of extending the deadline.
+        if last > now_unix {
+            return Some(0);
+        }
         Some(AUTO_LOCK_SECS.saturating_sub(now_unix.saturating_sub(last)))
     }
 
@@ -763,6 +768,8 @@ impl VaultForm {
             return None;
         }
         let idle = match self.last_activity_unix {
+            // Future stamp: fail closed (see auto_lock_remaining).
+            Some(last) if last > now_unix => AUTO_LOCK_SECS,
             Some(last) => now_unix.saturating_sub(last),
             // Unlocked with no activity stamp cannot happen
             // through the public API; fail closed if it does.
@@ -870,7 +877,11 @@ impl VaultForm {
     }
 
     pub fn is_revealed(&self, id: u64, now_unix: u64) -> bool {
-        matches!(self.revealed, Some((rid, until)) if rid == id && now_unix < until)
+        // Window is [until-REVEAL_SECS, until): a reveal stamped
+        // in the future is not yet (and must not become) visible
+        // for longer than REVEAL_SECS of real time.
+        matches!(self.revealed, Some((rid, until)) if rid == id
+            && until.saturating_sub(REVEAL_SECS) <= now_unix && now_unix < until)
     }
 
     /// The revealed secret, borrowed from the vault's own
@@ -880,7 +891,7 @@ impl VaultForm {
     /// never enter a log, audit entry, or summary.
     pub fn revealed_secret(&self, now_unix: u64) -> Option<&str> {
         let (id, until) = self.revealed?;
-        if now_unix >= until {
+        if now_unix >= until || now_unix < until.saturating_sub(REVEAL_SECS) {
             return None;
         }
         let secret = &self.unlocked.as_ref()?.get(id)?.secret;
@@ -2056,6 +2067,26 @@ mod tests {
         // A backwards clock neither locks nor extends.
         form.note_activity(lock_at - 1000);
         assert_eq!(form.auto_lock_remaining(lock_at), Some(AUTO_LOCK_SECS));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof26_future_activity_stamp_locks_instead_of_extending() {
+        let dir = temp_dir("future-lock");
+        let mut form = create_form(&dir);
+        let id = add_entry(&mut form, &dir, "Bank", ENTRY_SECRET);
+        // Clock jumps far forward for one event, then corrects:
+        // the reveal and the idle deadline must not ride the
+        // future stamp.
+        assert_eq!(
+            form.reveal_entry(id, NOW + 10 * AUTO_LOCK_SECS),
+            VaultFormMessage::Revealed(id)
+        );
+        assert_eq!(form.revealed_secret(NOW), None);
+        assert!(!form.is_revealed(id, NOW));
+        assert_eq!(form.auto_lock_remaining(NOW), Some(0));
+        assert_eq!(form.tick(NOW), Some(VaultFormMessage::AutoLocked));
+        assert!(!form.is_unlocked());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

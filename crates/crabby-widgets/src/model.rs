@@ -585,8 +585,11 @@ impl Board {
         let columns = columns.clamp(1, MAX_BOARD_COLUMNS);
         // Occupancy rows, grown on demand.
         let mut occupied: Vec<Vec<bool>> = Vec::new();
-        let mut out = Vec::with_capacity(self.widgets.len());
-        for w in &self.widgets {
+        // `widgets` is a public field: a directly-constructed
+        // over-cap board must not make layout pack unbounded
+        // widgets. The cap `add` enforces applies here too.
+        let mut out = Vec::with_capacity(self.widgets.len().min(MAX_WIDGETS));
+        for w in self.widgets.iter().take(MAX_WIDGETS) {
             let (cs, rs) = w.size.span();
             let cs = cs.min(columns);
             let placed: Option<(usize, usize)>;
@@ -769,7 +772,12 @@ impl RefreshState {
         match (self.interval_secs, self.last_refresh_unix) {
             (None, _) => false,
             (Some(_), None) => true,
-            (Some(interval), Some(last)) => now_unix.saturating_sub(last) >= interval as i64,
+            // A last-refresh far in the future must not
+            // suppress re-reads until the clock catches up.
+            (Some(interval), Some(last)) => {
+                last > now_unix.saturating_add(300)
+                    || now_unix.saturating_sub(last) >= interval as i64
+            }
         }
     }
 
@@ -795,7 +803,8 @@ impl RefreshState {
     pub fn is_stale(&self, now_unix: i64) -> bool {
         match (self.interval_secs, self.last_refresh_unix) {
             (Some(interval), Some(last)) => {
-                now_unix.saturating_sub(last) > (interval as i64).saturating_mul(2)
+                last > now_unix.saturating_add(300)
+                    || now_unix.saturating_sub(last) > (interval as i64).saturating_mul(2)
             }
             _ => false,
         }
@@ -807,6 +816,9 @@ impl RefreshState {
             (None, _) => "No provider connected".to_string(),
             (Some(_), None) => "Not read yet".to_string(),
             (Some(_), Some(last)) => {
+                if last > now_unix.saturating_add(300) {
+                    return "Stale \u{b7} timestamp in future".to_string();
+                }
                 let age = now_unix.saturating_sub(last).max(0);
                 if age <= 1 {
                     "Live".to_string()
@@ -999,5 +1011,34 @@ mod hardening_tests {
         // Extreme timestamps saturate instead of overflowing.
         state.mark_refreshed(i64::MAX - 1);
         assert_eq!(state.next_due_in(i64::MIN), Some(i64::MAX));
+    }
+    #[test]
+    fn proof63_refresh_future_timestamp_not_live() {
+        let mut state = RefreshState::for_kind(WidgetKind::Battery);
+        state.mark_refreshed(10_000);
+        assert!(state.is_stale(0), "future refresh is not fresh");
+        assert_ne!(state.staleness_label(0), "Live");
+        assert!(state.is_due(0), "future refresh must not suppress re-read");
+        state.mark_refreshed(100);
+        assert!(!state.is_stale(100));
+        assert_eq!(state.staleness_label(100), "Live");
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn layout_caps_directly_constructed_overfull_board() {
+        let mut board = Board::default();
+        for _ in 0..(MAX_WIDGETS + 40) {
+            let _ = board.add(WidgetKind::Clock);
+            // Bypass add()'s cap the way a direct field write can.
+            if let Some(w) = board.widgets.last().cloned() {
+                board.widgets.push(w);
+            }
+        }
+        assert!(board.widgets.len() > MAX_WIDGETS);
+        assert_eq!(board.layout(4).len(), MAX_WIDGETS);
     }
 }

@@ -106,6 +106,9 @@ pub struct SessionLockMachine {
     /// covering/removing tracked outputs cannot prove the
     /// untracked one is covered.
     overflow_untracked: bool,
+    /// Compositor sent `locked`: only then may a lock be claimed,
+    /// even if a failure moved us to FailedLocked before it.
+    compositor_confirmed: bool,
 }
 
 impl SessionLockMachine {
@@ -117,6 +120,7 @@ impl SessionLockMachine {
             covered: BTreeSet::new(),
             generation: 0,
             overflow_untracked: false,
+            compositor_confirmed: false,
         }
     }
 
@@ -128,10 +132,11 @@ impl SessionLockMachine {
     }
     /// True only once the compositor has confirmed the lock.
     pub fn is_locked_claimable(&self) -> bool {
-        matches!(
-            self.state,
-            LockState::Locked | LockState::Verifying | LockState::FailedLocked
-        )
+        self.compositor_confirmed
+            && matches!(
+                self.state,
+                LockState::Locked | LockState::Verifying | LockState::FailedLocked
+            )
     }
     /// The only state in which the caller may tell the
     /// compositor to unlock.
@@ -171,6 +176,7 @@ impl SessionLockMachine {
         self.outputs = collected;
         self.covered.clear();
         self.overflow_untracked = false;
+        self.compositor_confirmed = false;
         self.generation = self.generation.wrapping_add(1);
         self.state = LockState::Locking;
         true
@@ -178,10 +184,15 @@ impl SessionLockMachine {
 
     /// Compositor `ext_session_lock_v1.locked` event.
     pub fn on_compositor_locked(&mut self) -> bool {
-        if self.state != LockState::Locking {
+        if self.compositor_confirmed
+            || !matches!(self.state, LockState::Locking | LockState::FailedLocked)
+        {
             return false;
         }
-        self.state = LockState::Locked;
+        self.compositor_confirmed = true;
+        if self.state == LockState::Locking {
+            self.state = LockState::Locked;
+        }
         true
     }
 
@@ -194,6 +205,7 @@ impl SessionLockMachine {
         self.outputs.clear();
         self.covered.clear();
         self.overflow_untracked = false;
+        self.compositor_confirmed = false;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -211,7 +223,11 @@ impl SessionLockMachine {
             && !self.overflow_untracked
             && self.all_outputs_covered()
         {
-            self.state = LockState::Locked;
+            self.state = if self.compositor_confirmed {
+                LockState::Locked
+            } else {
+                LockState::Locking
+            };
         }
         true
     }
@@ -262,6 +278,10 @@ impl SessionLockMachine {
     pub fn on_output_removed(&mut self, output: u32) {
         let was_present = self.outputs.remove(&output);
         self.covered.remove(&output);
+        if was_present && self.state == LockState::Unlocking {
+            self.generation = self.generation.wrapping_add(1);
+            self.state = LockState::Locked;
+        }
         if was_present && self.state == LockState::Verifying {
             // Topology changed mid-verification: stale token.
             self.generation = self.generation.wrapping_add(1);
@@ -272,7 +292,11 @@ impl SessionLockMachine {
             && !self.overflow_untracked
             && self.all_outputs_covered()
         {
-            self.state = LockState::Locked;
+            self.state = if self.compositor_confirmed {
+                LockState::Locked
+            } else {
+                LockState::Locking
+            };
         }
     }
 
@@ -281,7 +305,7 @@ impl SessionLockMachine {
     pub fn on_surface_failure(&mut self) {
         if matches!(
             self.state,
-            LockState::Locking | LockState::Locked | LockState::Verifying
+            LockState::Locking | LockState::Locked | LockState::Verifying | LockState::Unlocking
         ) {
             self.generation = self.generation.wrapping_add(1);
             self.state = LockState::FailedLocked;
@@ -332,6 +356,7 @@ impl SessionLockMachine {
             self.outputs.clear();
             self.covered.clear();
             self.overflow_untracked = false;
+            self.compositor_confirmed = false;
             self.generation = self.generation.wrapping_add(1);
         }
     }
@@ -496,5 +521,35 @@ mod tests {
         let mut m = SessionLockMachine::new(LockBackend::ExtSessionLock);
         assert!(!m.request_lock([]));
         assert_eq!(m.state(), LockState::Unlocked);
+    }
+
+    #[test]
+    fn proof5_failure_before_confirmation_never_claims_or_unlocks() {
+        let mut m = SessionLockMachine::new(LockBackend::ExtSessionLock);
+        assert!(m.request_lock([1, 2]));
+        m.on_surface_failure();
+        assert!(!m.is_locked_claimable(), "compositor never confirmed");
+        assert!(m.mark_output_covered(1));
+        assert!(m.mark_output_covered(2));
+        assert_ne!(m.state(), LockState::Locked);
+        assert!(m.begin_verify().is_none());
+        assert!(!m.may_unlock());
+        assert!(m.on_compositor_locked(), "confirmation still accepted");
+        assert!(m.is_locked_claimable());
+        assert!(m.begin_verify().is_some());
+    }
+
+    #[test]
+    fn proof5_unlocking_revoked_by_failure_and_output_removal() {
+        let mut m = locked_machine();
+        let token = m.begin_verify().unwrap();
+        assert!(m.on_verify_result(token, AuthOutcome::Accepted));
+        m.on_surface_failure();
+        assert!(!m.may_unlock(), "surface failure revokes unlock");
+        let mut m = locked_machine();
+        let token = m.begin_verify().unwrap();
+        assert!(m.on_verify_result(token, AuthOutcome::Accepted));
+        m.on_output_removed(2);
+        assert!(!m.may_unlock(), "topology change revokes unlock");
     }
 }

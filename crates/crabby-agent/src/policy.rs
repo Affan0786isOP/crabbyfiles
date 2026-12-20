@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 
 use crate::bus::{grant_pattern_matches, is_valid_grant_pattern, ActionDescriptor, Registry};
 use crate::host::RESERVED_ARGUMENT_KEYS;
-use crate::json::Json;
+use crate::json::{sanitized_reflection, Json};
 
 /// The predicted gate outcome for one action in one context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,10 +327,22 @@ fn grant_miss_reason(grants: &[String], desc: &ActionDescriptor) -> String {
     if grants.iter().any(|g| g == "readonly") && desc.mutates {
         return "mutating action: `readonly` never covers mutations".into();
     }
+    // Bound reflected grants: a hostile grant list must not
+    // flood the trace/audit with megabytes of patterns.
+    let shown: Vec<String> = grants
+        .iter()
+        .take(8)
+        .map(|g| sanitized_reflection(g, 48))
+        .collect();
+    let more = if grants.len() > 8 {
+        format!(", ...[{} more]", grants.len() - 8)
+    } else {
+        String::new()
+    };
     format!(
-        "no grant pattern matches {} (grants: {})",
+        "no grant pattern matches {} (grants: {}{more})",
         desc.id,
-        grants.join(", ")
+        shown.join(", ")
     )
 }
 
@@ -347,12 +359,17 @@ pub fn simulate_descriptor(
     registry_grants: &[String],
     ctx: &SimulationContext,
 ) -> Simulation {
+    // Reflected only: bound/sanitize the id once so every
+    // reason/trace below is forgery-free and bounded. Lookup
+    // already happened in the caller with the exact id.
+    let action_id_owned = sanitized_reflection(action_id, 160);
+    let action_id = action_id_owned.as_str();
     let mut checks: Vec<PolicyCheck> = Vec::new();
     let finish = |decision: PolicyDecision, reason: String, checks: Vec<PolicyCheck>| {
         let (mutates, requires_confirmation, sensitive, host_only, available) = match desc {
             Some(d) => (
                 Some(d.mutates),
-                Some(d.requires_confirmation),
+                Some(d.effective_requires_confirmation()),
                 Some(d.sensitive),
                 Some(d.host_confirmation_only),
                 Some(d.available),
@@ -360,7 +377,7 @@ pub fn simulate_descriptor(
             None => (None, None, None, None, None),
         };
         Simulation {
-            action_id: action_id.to_string(),
+            action_id: sanitized_reflection(action_id, 160),
             decision,
             reason,
             checks,
@@ -513,7 +530,9 @@ pub fn simulate_descriptor(
                     format!(
                         "undo is gated on the original action {} (mutates={}, \
                          requires_confirmation={})",
-                        original.id, original.mutates, original.requires_confirmation
+                        original.id,
+                        original.mutates,
+                        original.effective_requires_confirmation()
                     ),
                 ));
                 original
@@ -672,7 +691,7 @@ pub fn simulate_descriptor(
         ));
     }
 
-    if !effective.requires_confirmation {
+    if !effective.effective_requires_confirmation() {
         checks.push(PolicyCheck::new(
             "confirmation",
             CheckStatus::Pass,
@@ -877,6 +896,16 @@ impl Registry {
         ctx: &SimulationContext,
     ) -> Simulation {
         let descriptors = self.descriptors();
+        self.simulate_with(&descriptors, action_id, arguments, ctx)
+    }
+
+    fn simulate_with(
+        &self,
+        descriptors: &[(ActionDescriptor, bool, String)],
+        action_id: &str,
+        arguments: &Json,
+        ctx: &SimulationContext,
+    ) -> Simulation {
         let desc = descriptors
             .iter()
             .find(|(d, _, _)| d.id == action_id)
@@ -925,15 +954,15 @@ impl Registry {
     /// the "what could an agent with these grants do?" table.
     /// Pure, like [`Registry::simulate`].
     pub fn simulate_all(&self, ctx: &SimulationContext) -> Vec<Simulation> {
-        self.descriptors()
+        // One descriptor snapshot for the whole table:
+        // rebuilding every app's descriptors per action made
+        // this quadratic in catalog size.
+        let descriptors = self.descriptors();
+        descriptors
             .iter()
             .map(|(desc, _, _)| {
-                let mut per_action = ctx.clone();
-                if desc.id == "bus.undo" && per_action.undo_original.is_none() {
-                    // No specific undo target: fail-closed row.
-                    per_action.undo_original = None;
-                }
-                self.simulate(&desc.id, &Json::obj(vec![]), &per_action)
+                let per_action = ctx.clone();
+                self.simulate_with(&descriptors, &desc.id, &Json::obj(vec![]), &per_action)
             })
             .collect()
     }
@@ -1142,6 +1171,29 @@ mod tests {
         fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, crate::bus::BusError> {
             Ok(Json::obj(vec![]))
         }
+    }
+
+    #[test]
+    fn proof69_reflected_grants_and_action_id_are_sanitized_bounded() {
+        let d = desc("files.list", "files", "list");
+        let grants = vec!["files.\u{202e}list".to_string(), "x".repeat(500)];
+        let reason = grant_miss_reason(&grants, &d);
+        assert!(!reason.contains('\u{202e}'), "{reason}");
+        assert!(reason.chars().count() < 220, "{reason}");
+        let sim = simulate_descriptor(
+            &"a".repeat(500),
+            None,
+            None,
+            &Json::obj(vec![]),
+            &[],
+            &SimulationContext::default(),
+        );
+        assert!(
+            sim.action_id.chars().count() <= 160,
+            "{}",
+            sim.action_id.len()
+        );
+        assert!(!sim.reason.contains(&"a".repeat(200)));
     }
 
     #[test]
