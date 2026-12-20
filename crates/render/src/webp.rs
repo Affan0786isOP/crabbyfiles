@@ -77,13 +77,32 @@ fn read24(data: &[u8]) -> u32 {
 }
 
 /// Decode one still image from its sub-chunks (ALPH + VP8 / VP8L).
-fn decode_still(parts: &[([u8; 4], &[u8])], canvas: Option<(u32, u32)>) -> Result<Image> {
+/// `alpha_flag`: the VP8X alpha bit (`None` when there is no
+/// VP8X, where an ALPH chunk is not permitted at all).
+/// `require_alpha`: a still lossy image whose flag claims
+/// alpha must actually carry ALPH (animation frames may omit
+/// it individually).
+fn decode_still(
+    parts: &[([u8; 4], &[u8])],
+    canvas: Option<(u32, u32)>,
+    alpha_flag: Option<bool>,
+    require_alpha: bool,
+) -> Result<Image> {
     let mut alpha: Option<&[u8]> = None;
     let mut image: Option<Image> = None;
     let mut lossless = false;
     for (kind, chunk) in parts {
         match kind {
             b"ALPH" => {
+                // ALPH modifies the image chunk after it and is
+                // only present when the VP8X alpha flag claims
+                // it; otherwise readers disagree on transparency.
+                if image.is_some() {
+                    return Err(corrupt("ALPH chunk after image chunk"));
+                }
+                if alpha_flag != Some(true) {
+                    return Err(corrupt("ALPH chunk without VP8X alpha flag"));
+                }
                 if alpha.replace(chunk).is_some() {
                     return Err(corrupt("duplicate ALPH chunk"));
                 }
@@ -101,6 +120,9 @@ fn decode_still(parts: &[([u8; 4], &[u8])], canvas: Option<(u32, u32)>) -> Resul
             }
             _ => {}
         }
+    }
+    if require_alpha && alpha_flag == Some(true) && !lossless && alpha.is_none() {
+        return Err(corrupt("VP8X alpha flag without ALPH chunk"));
     }
     if alpha.is_some() && lossless {
         // VP8L carries alpha in-band; an ALPH chunk beside it is
@@ -220,6 +242,7 @@ pub fn decode_webp_animation(data: &[u8]) -> Result<WebpAnimation> {
         _ => return Err(corrupt("WebP first chunk is not VP8/VP8L/VP8X")),
     }
     let mut canvas: Option<(u32, u32)> = None;
+    let mut vp8x_flags: Option<u8> = None;
     let mut animated = false;
     let mut background = 0u32;
     let mut loop_count: Option<u32> = Some(1);
@@ -237,6 +260,7 @@ pub fn decode_webp_animation(data: &[u8]) -> Result<WebpAnimation> {
                 if chunk[0] & 0xC1 != 0 || chunk[1..4] != [0, 0, 0] {
                     return Err(corrupt("VP8X reserved bits/bytes set"));
                 }
+                vp8x_flags = Some(chunk[0]);
                 if chunk[0] & 0x02 != 0 {
                     animated = true;
                 }
@@ -272,7 +296,7 @@ pub fn decode_webp_animation(data: &[u8]) -> Result<WebpAnimation> {
         return Err(corrupt("animation chunks without VP8X animation flag"));
     }
     if !animated {
-        let image = decode_still(&parts, canvas)?;
+        let image = decode_still(&parts, canvas, vp8x_flags.map(|f| f & 0x10 != 0), true)?;
         return Ok(WebpAnimation {
             width: image.width,
             height: image.height,
@@ -290,9 +314,22 @@ pub fn decode_webp_animation(data: &[u8]) -> Result<WebpAnimation> {
     // background color after the frame is shown.
     let mut canvas_pixels = vec![0u32; width as usize * height as usize];
     let mut frames = Vec::new();
+    // Frame-count and total composited-pixel caps, mirroring
+    // GIF: every frame is a full-canvas clone, so an unbounded
+    // ANMF chain is a memory amplification.
+    const MAX_FRAMES: usize = 10_000;
+    const MAX_COMPOSITED_PIXELS: u64 = 128 * 1024 * 1024;
+    let canvas_pixel_count = width as u64 * height as u64;
     for (kind, chunk) in &parts {
         if kind != b"ANMF" {
             continue;
+        }
+        if frames.len() >= MAX_FRAMES
+            || canvas_pixel_count * (frames.len() as u64 + 1) > MAX_COMPOSITED_PIXELS
+        {
+            return Err(ImageError::Unsupported(
+                "WebP exceeds frame/composited-pixel cap",
+            ));
         }
         if chunk.len() < 16 {
             return Err(corrupt("short ANMF chunk"));
@@ -312,7 +349,12 @@ pub fn decode_webp_animation(data: &[u8]) -> Result<WebpAnimation> {
         let dispose = flags & 0x01 != 0;
         let no_blend = flags & 0x02 != 0;
         let sub = chunks(&chunk[16..])?;
-        let frame = decode_still(&sub, Some((frame_w, frame_h)))?;
+        let frame = decode_still(
+            &sub,
+            Some((frame_w, frame_h)),
+            vp8x_flags.map(|f| f & 0x10 != 0),
+            false,
+        )?;
         for y in 0..frame_h {
             let cy = frame_y + y;
             if cy >= height {
@@ -2552,7 +2594,7 @@ mod tests {
         // Duplicate ALPH / ALPH paired with VP8L (alpha already in-band).
         let payload = vp8l_payload();
         let alph: &[u8] = &[0, 200];
-        assert!(decode_still(&[(*b"ALPH", alph), (*b"VP8L", &payload)], None).is_err());
+        assert!(decode_still(&[(*b"ALPH", alph), (*b"VP8L", &payload)], None, None, true).is_err());
     }
     #[test]
     fn proof44_animation_strictness() {
@@ -2595,6 +2637,65 @@ mod tests {
         assert!(
             decode_webp_animation(&build(&anim, &frame(0, 0x04))).is_err(),
             "ANMF reserved flags"
+        );
+    }
+
+    #[test]
+    fn proof77_webp_alpha_coherence_and_frame_cap() {
+        // Lossy 64x48 VP8 payload from the fixture.
+        let lossy = fixture(include_str!("webp_fixture_lossy.hex"));
+        let vp8_size = u32::from_le_bytes(lossy[16..20].try_into().unwrap()) as usize;
+        let vp8 = &lossy[20..20 + vp8_size];
+        let vp8x64 = |flags: u8| chunk(b"VP8X", &[flags, 0, 0, 0, 63, 0, 0, 47, 0, 0]);
+        let alph = chunk(b"ALPH", &{
+            let mut a = vec![0u8];
+            a.extend_from_slice(&vec![200u8; 64 * 48]);
+            a
+        });
+        // Canonical: alpha flag set, ALPH before VP8.
+        let mut parts = vp8x64(0x10);
+        parts.extend(alph.clone());
+        parts.extend(chunk(b"VP8 ", vp8));
+        assert!(decode_webp(&riff(&parts)).is_ok(), "alpha canonical");
+        // ALPH present but the VP8X alpha flag is clear: readers
+        // disagree on whether the image is transparent.
+        let mut parts = vp8x64(0);
+        parts.extend(alph.clone());
+        parts.extend(chunk(b"VP8 ", vp8));
+        assert!(
+            decode_webp(&riff(&parts)).is_err(),
+            "ALPH without alpha flag"
+        );
+        // Alpha flag set but no ALPH chunk follows.
+        let mut parts = vp8x64(0x10);
+        parts.extend(chunk(b"VP8 ", vp8));
+        assert!(
+            decode_webp(&riff(&parts)).is_err(),
+            "alpha flag without ALPH"
+        );
+        // ALPH after the image chunk it modifies.
+        let mut parts = vp8x64(0x10);
+        parts.extend(chunk(b"VP8 ", vp8));
+        parts.extend(alph);
+        assert!(decode_webp(&riff(&parts)).is_err(), "ALPH after VP8");
+
+        // Animated frame count is capped like GIF: each frame is
+        // a full-canvas clone, so an unbounded ANMF chain is a
+        // memory amplification.
+        let frame = {
+            let mut hdr = vec![0u8; 16];
+            hdr[12] = 100;
+            hdr.extend(chunk(b"VP8L", &vp8l_payload()));
+            chunk(b"ANMF", &hdr)
+        };
+        let mut parts = vp8x(0x02);
+        parts.extend(chunk(b"ANIM", &[0, 0, 0, 255, 0, 0]));
+        for _ in 0..10_001 {
+            parts.extend(frame.clone());
+        }
+        assert!(
+            decode_webp_animation(&riff(&parts)).is_err(),
+            "animation frame flood"
         );
     }
 }

@@ -70,7 +70,11 @@ impl Image {
 
     /// True when storage exactly matches geometry and is in cap.
     pub fn is_consistent(&self) -> bool {
-        u64::from(self.width) * u64::from(self.height) == self.pixels.len() as u64
+        // Exactly one zero dimension is incoherent geometry,
+        // not an empty image: 0 * N == 0 storage must not
+        // false-ready it. Only 0x0 (or both positive) counts.
+        (self.width == 0) == (self.height == 0)
+            && u64::from(self.width) * u64::from(self.height) == self.pixels.len() as u64
             && (self.pixels.len() as u64) <= MAX_PIXELS
     }
 
@@ -316,10 +320,16 @@ impl<'a> BitReader<'a> {
         self.bit_len -= count;
         Ok(value)
     }
-    fn align_byte(&mut self) {
+    fn align_byte(&mut self) -> Result<()> {
         let drop = self.bit_len % 8;
+        // Padding bits to the byte boundary must be zero; nonzero
+        // bits are a hidden payload, not alignment.
+        if drop > 0 && self.bit_buf & ((1u32 << drop) - 1) != 0 {
+            return Err(ImageError::Corrupt("deflate nonzero padding bits"));
+        }
         self.bit_buf >>= drop;
         self.bit_len -= drop;
+        Ok(())
     }
 }
 
@@ -331,6 +341,13 @@ struct Huffman {
 
 impl Huffman {
     fn new(lengths: &[u8]) -> Result<Huffman> {
+        Self::new_inner(lengths, false)
+    }
+
+    /// Fixed distance table (30 codes of 5 bits) is incomplete
+    /// by construction in RFC 1951; only that table may pass
+    /// `allow_incomplete`.
+    fn new_inner(lengths: &[u8], allow_incomplete: bool) -> Result<Huffman> {
         let mut counts = [0u16; 16];
         for &len in lengths {
             if len > 15 {
@@ -346,6 +363,15 @@ impl Huffman {
             left -= counts[len] as i32;
             if left < 0 {
                 return Err(ImageError::Corrupt("over-subscribed huffman code"));
+            }
+        }
+        if left > 0 && !allow_incomplete {
+            // Incomplete codes refuse, except the two forms
+            // RFC 1951 permits: no codes at all (all-literal
+            // data, distance table only) and a single 1-bit code.
+            let total: u32 = counts[1..].iter().map(|&c| u32::from(c)).sum();
+            if total != 0 && !(total == 1 && counts[1] == 1) {
+                return Err(ImageError::Corrupt("incomplete huffman code"));
             }
         }
         let mut offsets = [0u16; 16];
@@ -403,6 +429,7 @@ fn inflate_block(
     dist: &Huffman,
     out: &mut Vec<u8>,
     max_out: usize,
+    window: usize,
 ) -> Result<()> {
     loop {
         let symbol = lit.decode(reader)?;
@@ -423,6 +450,11 @@ fn inflate_block(
                 }
                 let distance = DIST_BASE[dist_symbol] as usize
                     + reader.bits(DIST_EXTRA[dist_symbol])? as usize;
+                if distance > window {
+                    return Err(ImageError::Corrupt(
+                        "deflate distance beyond declared window",
+                    ));
+                }
                 if distance > out.len() {
                     return Err(ImageError::Corrupt("distance too far back"));
                 }
@@ -474,6 +506,7 @@ fn inflate_zlib_inner(data: &[u8], max_out: usize, strict_adler: bool) -> Result
     if flg & 0x20 != 0 {
         return Err(ImageError::Unsupported("preset dictionary"));
     }
+    let window = 1usize << (u32::from(cmf >> 4) + 8);
     let mut reader = BitReader::new(&data[2..]);
     let mut out = Vec::new();
     loop {
@@ -481,7 +514,7 @@ fn inflate_zlib_inner(data: &[u8], max_out: usize, strict_adler: bool) -> Result
         let block_type = reader.bits(2)?;
         match block_type {
             0 => {
-                reader.align_byte();
+                reader.align_byte()?;
                 // Stored: LEN/NLEN then raw bytes. bit_buf may hold bytes.
                 let mut bytes = Vec::new();
                 while reader.bit_len >= 8 {
@@ -520,8 +553,8 @@ fn inflate_zlib_inner(data: &[u8], max_out: usize, strict_adler: bool) -> Result
                 lit_lengths[256..280].fill(7);
                 lit_lengths[280..].fill(8);
                 let lit = Huffman::new(&lit_lengths)?;
-                let dist = Huffman::new(&[5u8; 30])?;
-                inflate_block(&mut reader, &lit, &dist, &mut out, max_out)?;
+                let dist = Huffman::new_inner(&[5u8; 30], true)?;
+                inflate_block(&mut reader, &lit, &dist, &mut out, max_out, window)?;
             }
             2 => {
                 let hlit = reader.bits(5)? as usize + 257;
@@ -576,12 +609,22 @@ fn inflate_zlib_inner(data: &[u8], max_out: usize, strict_adler: bool) -> Result
                         _ => return Err(ImageError::Corrupt("bad code length symbol")),
                     }
                 }
+                // Literal symbols 286-287 and distance symbols
+                // 30-31 do not exist; nonzero lengths for them
+                // refuse even when never used.
+                if lengths[286.min(hlit)..hlit].iter().any(|&l| l != 0)
+                    || lengths[hlit + 30.min(hdist)..].iter().any(|&l| l != 0)
+                {
+                    return Err(ImageError::Corrupt(
+                        "deflate invalid symbol in code lengths",
+                    ));
+                }
                 if lengths[256] == 0 {
                     return Err(ImageError::Corrupt("missing end-of-block code"));
                 }
                 let lit = Huffman::new(&lengths[..hlit])?;
                 let dist = Huffman::new(&lengths[hlit..])?;
-                inflate_block(&mut reader, &lit, &dist, &mut out, max_out)?;
+                inflate_block(&mut reader, &lit, &dist, &mut out, max_out, window)?;
             }
             _ => return Err(ImageError::Corrupt("reserved deflate block type")),
         }
@@ -595,6 +638,12 @@ fn inflate_zlib_inner(data: &[u8], max_out: usize, strict_adler: bool) -> Result
     // a zlib header to a bare stream); PNG passes strict_adler
     // and requires the trailer. A present-but-wrong Adler, or
     // any other trailing junk, is corruption, not a preview.
+    // Padding bits in the final partially-used byte must be
+    // zero, same as before a stored block.
+    let pad = reader.bit_len % 8;
+    if pad > 0 && reader.bit_buf & ((1u32 << pad) - 1) != 0 {
+        return Err(ImageError::Corrupt("deflate nonzero padding bits"));
+    }
     let consumed = 2 + reader.pos - (reader.bit_len / 8) as usize;
     let rest = &data[consumed.min(data.len())..];
     if rest.len() == 4 {
@@ -734,9 +783,19 @@ pub fn decode_png(data: &[u8]) -> Result<Image> {
                 }
                 // Exact lengths per color type; alpha types (4/6)
                 // must not carry tRNS at all.
+                // Sample values must fit the bit depth: an
+                // out-of-range tRNS value can never match a
+                // pixel and is a forged transparency claim.
+                let max_sample = (1u32 << bit_depth.min(16)) - 1;
+                let sample = |i: usize| u32::from(u16::from_be_bytes([chunk[i], chunk[i + 1]]));
                 let ok = match color_type {
-                    0 => len == 2,
-                    2 => len == 6,
+                    0 => len == 2 && sample(0) <= max_sample,
+                    2 => {
+                        len == 6
+                            && sample(0) <= max_sample
+                            && sample(2) <= max_sample
+                            && sample(4) <= max_sample
+                    }
                     3 => seen_plte && len >= 1 && len <= palette.len(),
                     _ => false,
                 };
@@ -880,6 +939,14 @@ pub fn decode_png(data: &[u8]) -> Result<Image> {
                     _ => return Err(ImageError::Corrupt("bad PNG row filter")),
                 };
             }
+            // Unused bits in the last packed byte must be zero.
+            let used_bits = pass_w as usize * bits_per_pixel;
+            if used_bits % 8 != 0 {
+                let mask = (1u8 << (8 - used_bits % 8)) - 1;
+                if cur[row_bytes - 1] & mask != 0 {
+                    return Err(ImageError::Corrupt("PNG packed row nonzero padding"));
+                }
+            }
             for col in 0..pass_w {
                 let samples = read_samples(&cur, col as usize, channels, bit_depth);
                 let pixel =
@@ -1015,6 +1082,21 @@ pub fn decode_bmp(data: &[u8]) -> Result<Image> {
     if header_size < 40 {
         return Err(ImageError::Unsupported("old BMP header"));
     }
+    // Only the defined DIB header sizes; an in-between size is
+    // a forged header whose fields readers place differently.
+    if !matches!(header_size, 40 | 52 | 56 | 108 | 124) {
+        return Err(ImageError::Corrupt("unknown BMP header size"));
+    }
+    if data[6..10] != [0, 0, 0, 0] {
+        return Err(ImageError::Corrupt("BMP reserved bytes nonzero"));
+    }
+    // Declared file size must describe this file (zero is the
+    // streaming-writer placeholder and stays tolerated, as
+    // with WebP RIFF size).
+    let file_size = u32::from_le_bytes(data[2..6].try_into().unwrap()) as usize;
+    if file_size != 0 && file_size != data.len() {
+        return Err(ImageError::Corrupt("BMP file size mismatch"));
+    }
     let width_i = i32::from_le_bytes(data[18..22].try_into().unwrap());
     let height_i = i32::from_le_bytes(data[22..26].try_into().unwrap());
     let planes = u16::from_le_bytes(data[26..28].try_into().unwrap());
@@ -1064,8 +1146,19 @@ pub fn decode_bmp(data: &[u8]) -> Result<Image> {
         }
         pal
     } else {
+        // Colors-used names palette entries; on a direct-color
+        // BMP a nonzero value is a forged header field.
+        if u32::from_le_bytes(data[46..50].try_into().unwrap()) != 0 {
+            return Err(ImageError::Corrupt("BMP colors-used on direct-color image"));
+        }
         Vec::new()
     };
+    // No hidden gap between header/palette and pixel data
+    // (V4/V5 headers may carry profile data, so they keep the
+    // at-or-after rule enforced above).
+    if header_size <= 56 && data_offset != 14 + header_size + palette.len() * 4 {
+        return Err(ImageError::Corrupt("BMP data offset gap"));
+    }
 
     if !matches!(bpp, 8 | 24 | 32) {
         return Err(ImageError::Unsupported("BMP bit depth"));
@@ -1079,6 +1172,14 @@ pub fn decode_bmp(data: &[u8]) -> Result<Image> {
         .ok_or(ImageError::Corrupt("BMP dimensions overflow"))?;
     if needed > data.len() as u64 {
         return Err(ImageError::Corrupt("BMP pixel data truncated"));
+    }
+    if needed < data.len() as u64 {
+        return Err(ImageError::Corrupt("BMP trailing data after pixels"));
+    }
+    // Image-size field, when set, must agree with the geometry.
+    let image_size = u32::from_le_bytes(data[34..38].try_into().unwrap()) as u64;
+    if image_size != 0 && image_size != height as u64 * row_stride as u64 {
+        return Err(ImageError::Corrupt("BMP image size mismatch"));
     }
     let mut pixels = vec![0u32; pixel_count];
     for row in 0..height {
@@ -1146,6 +1247,13 @@ pub fn decode_ppm(data: &[u8]) -> Result<Image> {
     if binary {
         // Single whitespace byte after maxval. Data-length
         // pre-check (u64 math) before allocating samples.
+        // The byte after maxval must be the single whitespace
+        // separator; a glued comment would shift the raster.
+        if tokens.pos >= data.len() || !data[tokens.pos].is_ascii_whitespace() {
+            return Err(ImageError::Corrupt(
+                "PPM binary separator is not whitespace",
+            ));
+        }
         let start = tokens.pos + 1;
         let bytes_per = if maxval > 255 { 2u64 } else { 1 };
         if start as u64 + count as u64 * bytes_per != data.len() as u64 {
@@ -1666,5 +1774,250 @@ mod tests {
         bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
         bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
         assert!(decode_bmp(&bmp).is_err(), "bmp overlap");
+    }
+
+    #[test]
+    fn proof77_image_inflate_bmp_ppm_png_strict() {
+        // Incoherent zero-dimension geometry is not "consistent"
+        // (0 * N == 0 storage must not false-ready a hand-built
+        // image); only the true 0x0 empty image is.
+        assert!(!Image {
+            width: 0,
+            height: 5,
+            pixels: vec![]
+        }
+        .is_consistent());
+        assert!(!Image {
+            width: 5,
+            height: 0,
+            pixels: vec![]
+        }
+        .is_consistent());
+        assert!(Image {
+            width: 0,
+            height: 0,
+            pixels: vec![]
+        }
+        .is_consistent());
+
+        // PNG tRNS sample values must be in range for the bit
+        // depth, and unused padding bits in a packed row must be
+        // zero (hidden bits are a second payload).
+        assert!(
+            decode_png(&make_png_stored(
+                1,
+                1,
+                1,
+                0,
+                &[(b"tRNS", vec![0, 2])],
+                &[0, 0x80]
+            ))
+            .is_err(),
+            "gray tRNS above depth"
+        );
+        assert!(
+            decode_png(&make_png_stored(
+                1,
+                1,
+                8,
+                0,
+                &[(b"tRNS", vec![1, 0])],
+                &[0, 0x80]
+            ))
+            .is_err(),
+            "gray8 tRNS 256"
+        );
+        assert!(
+            decode_png(&make_png_stored(
+                1,
+                1,
+                8,
+                2,
+                &[(b"tRNS", vec![1, 0, 0, 0, 0, 0])],
+                &[0, 1, 2, 3]
+            ))
+            .is_err(),
+            "rgb8 tRNS 256"
+        );
+        assert!(
+            decode_png(&make_png_stored(4, 1, 1, 0, &[], &[0, 0b1010_1111])).is_err(),
+            "packed row nonzero padding"
+        );
+        assert!(decode_png(&make_png_stored(4, 1, 1, 0, &[], &[0, 0b1010_0000])).is_ok());
+
+        // BMP canonical container: exact file size, zero reserved,
+        // known header size, no gap/trailing payload, colors-used
+        // only for palette depths, image-size agreeing when set.
+        let bmp1 = || {
+            let mut bmp = vec![0u8; 58];
+            bmp[0..2].copy_from_slice(b"BM");
+            bmp[2..6].copy_from_slice(&58u32.to_le_bytes());
+            bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+            bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+            bmp[18..22].copy_from_slice(&1i32.to_le_bytes());
+            bmp[22..26].copy_from_slice(&1i32.to_le_bytes());
+            bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+            bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+            bmp[34..38].copy_from_slice(&4u32.to_le_bytes());
+            bmp[54..57].copy_from_slice(&[0, 0, 255]);
+            bmp
+        };
+        assert!(decode_bmp(&bmp1()).is_ok(), "bmp canonical");
+        let mut trailing = bmp1();
+        trailing.push(0);
+        assert!(decode_bmp(&trailing).is_err(), "bmp trailing");
+        let mut reserved = bmp1();
+        reserved[6] = 1;
+        assert!(decode_bmp(&reserved).is_err(), "bmp reserved");
+        let mut size_lie = bmp1();
+        size_lie[2..6].copy_from_slice(&999u32.to_le_bytes());
+        assert!(decode_bmp(&size_lie).is_err(), "bmp file size lie");
+        let mut gap = bmp1();
+        gap[2..6].copy_from_slice(&62u32.to_le_bytes());
+        gap[10..14].copy_from_slice(&58u32.to_le_bytes());
+        gap.splice(54..54, [9, 9, 9, 9]);
+        assert!(decode_bmp(&gap).is_err(), "bmp gap payload");
+        let mut colors = bmp1();
+        colors[46..50].copy_from_slice(&1u32.to_le_bytes());
+        assert!(decode_bmp(&colors).is_err(), "bmp colors-used on 24bpp");
+        let mut image_size = bmp1();
+        image_size[34..38].copy_from_slice(&999u32.to_le_bytes());
+        assert!(decode_bmp(&image_size).is_err(), "bmp image size lie");
+        let mut header41 = bmp1();
+        header41[2..6].copy_from_slice(&59u32.to_le_bytes());
+        header41[10..14].copy_from_slice(&55u32.to_le_bytes());
+        header41[14..18].copy_from_slice(&41u32.to_le_bytes());
+        header41.splice(54..54, [0]);
+        assert!(decode_bmp(&header41).is_err(), "bmp unknown header size");
+
+        // PPM binary raster must start after exactly one
+        // whitespace byte: a comment glued to maxval must not be
+        // reinterpreted as the separator (pixels would shift).
+        assert!(
+            decode_ppm(b"P6 1 1 255#abc").is_err(),
+            "ppm comment separator"
+        );
+        assert!(decode_ppm(b"P6 1 1 255\nabc").is_ok(), "ppm canonical");
+
+        // DEFLATE: incomplete Huffman codes refuse (single
+        // 1-bit code and the empty distance code stay legal).
+        assert!(Huffman::new(&[2, 2, 0]).is_err(), "incomplete huffman");
+        assert!(Huffman::new(&[2, 2, 2]).is_err(), "incomplete huffman 3/4");
+        assert!(Huffman::new(&[2]).is_err(), "single 2-bit code");
+        assert!(Huffman::new(&[1, 1]).is_ok(), "complete huffman");
+        assert!(Huffman::new(&[1]).is_ok(), "single 1-bit code");
+        assert!(Huffman::new(&[0, 0]).is_ok(), "empty distance code");
+
+        // Nonzero padding bits: before a stored block and after
+        // the final block.
+        let mut stored = vec![0x78, 0x01, 0xf9, 1, 0, 0xfe, 0xff, b'A'];
+        stored.extend_from_slice(&adler32(b"A").to_be_bytes());
+        assert!(inflate_zlib(&stored).is_err(), "stored nonzero padding");
+        let mut stored_ok = stored.clone();
+        stored_ok[2] = 0x01;
+        assert_eq!(inflate_zlib(&stored_ok).unwrap(), b"A");
+        let mut final_pad = vec![0x78, 0x01, 0x03, 0x04];
+        final_pad.extend_from_slice(&adler32(b"").to_be_bytes());
+        assert!(inflate_zlib(&final_pad).is_err(), "final nonzero padding");
+
+        // Bit-stream builder for the dynamic/window cases.
+        fn pack(bits: &[bool]) -> Vec<u8> {
+            let mut out = vec![0u8; bits.len().div_ceil(8)];
+            for (i, &b) in bits.iter().enumerate() {
+                if b {
+                    out[i / 8] |= 1 << (i % 8);
+                }
+            }
+            out
+        }
+        fn lsb(bits: &mut Vec<bool>, value: u32, count: u32) {
+            for i in 0..count {
+                bits.push(value >> i & 1 == 1);
+            }
+        }
+        fn code(bits: &mut Vec<bool>, value: u32, count: u32) {
+            for i in (0..count).rev() {
+                bits.push(value >> i & 1 == 1);
+            }
+        }
+        // Dynamic block whose lit lengths name invalid symbol 286
+        // (and, separately, distance symbol 30): unused invalid
+        // codes in the header still refuse.
+        let dynamic = |hlit: u32, hdist: u32, lengths: &[u8]| {
+            let mut bits = Vec::new();
+            lsb(&mut bits, 1, 1);
+            lsb(&mut bits, 2, 2);
+            lsb(&mut bits, hlit, 5);
+            lsb(&mut bits, hdist, 5);
+            lsb(&mut bits, 14, 4); // HCLEN: 18 entries
+            let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1];
+            let mut cl = [0u32; 19];
+            cl[0] = 2;
+            cl[1] = 2;
+            cl[18] = 1;
+            for sym in order {
+                lsb(&mut bits, cl[sym], 3);
+            }
+            // Code-length codes: 18 -> 0, 0 -> 10, 1 -> 11.
+            let mut i = 0;
+            while i < lengths.len() {
+                if lengths[i] == 1 {
+                    code(&mut bits, 0b11, 2);
+                    i += 1;
+                } else {
+                    let run = lengths[i..].iter().take_while(|&&l| l == 0).count();
+                    let mut left = run;
+                    while left >= 11 {
+                        let chunk = left.min(138);
+                        code(&mut bits, 0, 1);
+                        lsb(&mut bits, (chunk - 11) as u32, 7);
+                        left -= chunk;
+                    }
+                    for _ in 0..left {
+                        code(&mut bits, 0b10, 2);
+                    }
+                    i += run;
+                }
+            }
+            code(&mut bits, 0, 1); // end-of-block symbol 256, code 0
+            let mut stream = vec![0x78, 0x01];
+            stream.extend(pack(&bits));
+            stream.extend_from_slice(&adler32(b"").to_be_bytes());
+            stream
+        };
+        let mut lit286 = vec![0u8; 288 + 1];
+        lit286[256] = 1;
+        lit286[286] = 1;
+        lit286[288] = 1; // single distance code
+        assert!(
+            inflate_zlib(&dynamic(29, 0, &lit286)).is_err(),
+            "lit symbol 286"
+        );
+        let mut dist30 = vec![0u8; 257 + 32];
+        dist30[256] = 1;
+        dist30[257] = 1;
+        dist30[257 + 30] = 1;
+        assert!(
+            inflate_zlib(&dynamic(0, 31, &dist30)).is_err(),
+            "dist symbol 30"
+        );
+
+        // A distance beyond the window the zlib header declares
+        // (CINFO=0 -> 256 bytes) refuses even though the output
+        // so far could satisfy it.
+        let mut bits = Vec::new();
+        lsb(&mut bits, 1, 1);
+        lsb(&mut bits, 1, 2); // fixed Huffman
+        for _ in 0..300 {
+            code(&mut bits, 0x30 + 65, 8); // literal 'A'
+        }
+        code(&mut bits, 1, 7); // length symbol 257 (3 bytes)
+        code(&mut bits, 16, 5); // distance symbol 16: base 257
+        lsb(&mut bits, 43, 7); // distance 300 > 256 window
+        code(&mut bits, 0, 7); // end of block
+        let mut stream = vec![0x08, 0x1d]; // CMF CINFO=0, FCHECK ok
+        stream.extend(pack(&bits));
+        stream.extend_from_slice(&adler32(&vec![b'A'; 303]).to_be_bytes());
+        assert!(inflate_zlib(&stream).is_err(), "distance beyond window");
     }
 }

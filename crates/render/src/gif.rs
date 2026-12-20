@@ -89,6 +89,11 @@ impl<'a> Reader<'a> {
             if n == 0 {
                 return Ok(out);
             }
+            // Per-block allocations must not amplify a chain of
+            // 1-byte blocks without bound.
+            if out.len() >= 8192 {
+                return Err(corrupt("GIF extension sub-block count cap"));
+            }
             out.push(self.bytes(n)?.to_vec());
         }
     }
@@ -129,6 +134,7 @@ fn lzw_decode(data: &[u8], min_code_size: u8, expected: usize) -> Result<Vec<u8>
     let mut code_size = min_code_size as u32 + 1;
     let mut prev: Option<Vec<u8>> = None;
     let mut saw_eoi = false;
+    let mut first = true;
     let mut out: Vec<u8> = Vec::with_capacity(expected);
     let mut bit_pos = 0usize;
     let total_bits = data.len() * 8;
@@ -147,18 +153,24 @@ fn lzw_decode(data: &[u8], min_code_size: u8, expected: usize) -> Result<Vec<u8>
         }
         let code = ((v >> shift) & ((1u32 << code_size) - 1)) as u16;
         bit_pos += code_size as usize;
-        if code == clear {
-            reset(&mut table);
-            code_size = min_code_size as u32 + 1;
-            prev = None;
-            continue;
+        if first && code != clear {
+            // The encoder must open with a clear code; a stream
+            // starting mid-dictionary is forged/truncated.
+            return Err(corrupt("GIF LZW missing leading clear code"));
         }
+        first = false;
         if code == eoi {
             saw_eoi = true;
             break;
         }
         if out.len() == expected {
             return Err(corrupt("GIF LZW data after complete image"));
+        }
+        if code == clear {
+            reset(&mut table);
+            code_size = min_code_size as u32 + 1;
+            prev = None;
+            continue;
         }
         let entry: Vec<u8> = if (code as usize) < table.len() && !table[code as usize].is_empty() {
             table[code as usize].clone()
@@ -237,6 +249,11 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
         return Err(ImageError::Unsupported("GIF exceeds the 100M-pixel cap"));
     }
     let packed = r.u8()?;
+    // Sort flag and table-size bits name the global table;
+    // set without one they are forged header fields.
+    if packed & 0x80 == 0 && packed & 0x0f != 0 {
+        return Err(corrupt("GIF logical screen table fields without table"));
+    }
     let bg_index = r.u8()?;
     let _aspect = r.u8()?;
     let global_table = if packed & 0x80 != 0 {
@@ -299,7 +316,7 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
                         }
                         let block = &blocks[0];
                         let p = block[0];
-                        if p & 0xE0 != 0 || (p >> 2) & 0x07 > 3 {
+                        if p & 0xE0 != 0 || (p >> 2) & 0x07 > 3 || (p & 1 == 0 && block[3] != 0) {
                             return Err(corrupt("GIF bad graphic control flags"));
                         }
                         gce = GraphicControl {
@@ -334,9 +351,27 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
                     0x01 => {
                         // Plain text: first block is the exact
                         // 12-byte text-grid header, then text.
+                        // The grid must fit the canvas, cells must
+                        // be nonzero, and fg/bg must name global
+                        // table entries.
                         let blocks = r.sub_block_list()?;
                         if blocks.is_empty() || blocks[0].len() != 12 {
                             return Err(corrupt("GIF bad plain text extension"));
+                        }
+                        let h = &blocks[0];
+                        let field = |i: usize| u16::from_le_bytes([h[i], h[i + 1]]) as u32;
+                        let (left, top, gw, gh) = (field(0), field(2), field(4), field(6));
+                        let table_len = global_table.as_ref().map_or(0, |t| t.len());
+                        if gw == 0
+                            || gh == 0
+                            || left + gw > width
+                            || top + gh > height
+                            || h[8] == 0
+                            || h[9] == 0
+                            || h[10] as usize >= table_len
+                            || h[11] as usize >= table_len
+                        {
+                            return Err(corrupt("GIF plain text grid out of range"));
                         }
                     }
                     _ => return Err(corrupt("GIF unknown extension label")),
@@ -356,7 +391,7 @@ pub fn decode_gif_animation(data: &[u8]) -> Result<GifAnimation> {
                 let w = r.u16le()? as u32;
                 let h = r.u16le()? as u32;
                 let ipacked = r.u8()?;
-                if ipacked & 0x18 != 0 {
+                if ipacked & 0x18 != 0 || (ipacked & 0x80 == 0 && ipacked & 0x27 != 0) {
                     return Err(corrupt("GIF image descriptor reserved bits"));
                 }
                 if w == 0 || h == 0 || left + w > width || top + h > height {
@@ -814,5 +849,111 @@ mod tests {
             0x3b,
         ]);
         assert!(decode_gif(&d).is_err(), "bg index without gct");
+    }
+
+    #[test]
+    fn proof77_gif_canonical_fields_and_lzw() {
+        // 1x1, global table of 2, one pixel index 0.
+        let build = |packed: u8, mid: &[u8], img_packed: u8, lzw: &[u8]| -> Vec<u8> {
+            let mut d = b"GIF89a".to_vec();
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&1u16.to_le_bytes());
+            d.extend_from_slice(&[packed, 0, 0]);
+            if packed & 0x80 != 0 {
+                d.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+            }
+            d.extend_from_slice(mid);
+            d.extend_from_slice(&[0x2c, 0, 0, 0, 0, 1, 0, 1, 0, img_packed]);
+            if img_packed & 0x80 != 0 {
+                d.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+            }
+            d.push(2); // LZW minimum code size
+            d.push(lzw.len() as u8);
+            d.extend_from_slice(lzw);
+            d.extend_from_slice(&[0, 0x3b]);
+            d
+        };
+        // clear(4),0,eoi(5) at 3 bits.
+        let good_lzw: &[u8] = &[0b0100_0100, 0b0000_0001];
+        assert!(
+            decode_gif(&build(0x80, &[], 0, good_lzw)).is_ok(),
+            "canonical"
+        );
+        // Sort flag / table-size bits set while the matching
+        // color table flag is clear: forged header fields.
+        assert!(
+            decode_gif(&build(0x08, &[], 0x80, good_lzw)).is_err(),
+            "lsd sort without gct"
+        );
+        assert!(
+            decode_gif(&build(0x01, &[], 0x80, good_lzw)).is_err(),
+            "lsd size without gct"
+        );
+        assert!(
+            decode_gif(&build(0x80, &[], 0x20, good_lzw)).is_err(),
+            "descriptor sort without lct"
+        );
+        assert!(
+            decode_gif(&build(0x80, &[], 0x01, good_lzw)).is_err(),
+            "descriptor size without lct"
+        );
+        // Graphic control: transparent index byte must be zero
+        // when the transparency flag is clear.
+        assert!(
+            decode_gif(&build(0x80, &[0x21, 0xf9, 4, 0, 0, 0, 1, 0], 0, good_lzw)).is_err(),
+            "gce transparent index without flag"
+        );
+        // Plain text grid must fit the canvas, have nonzero cell
+        // size, and name real color-table entries.
+        let plain = |hdr: [u8; 12]| {
+            let mut mid = vec![0x21, 0x01, 12];
+            mid.extend_from_slice(&hdr);
+            mid.extend_from_slice(&[1, b'x', 0]);
+            build(0x80, &mid, 0, good_lzw)
+        };
+        assert!(
+            decode_gif(&plain([0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 1])).is_ok(),
+            "plain text canonical"
+        );
+        assert!(
+            decode_gif(&plain([0, 0, 0, 0, 2, 0, 1, 0, 1, 1, 0, 1])).is_err(),
+            "plain text grid escapes canvas"
+        );
+        assert!(
+            decode_gif(&plain([0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0, 1])).is_err(),
+            "plain text zero cell width"
+        );
+        assert!(
+            decode_gif(&plain([0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 7, 1])).is_err(),
+            "plain text fg index out of range"
+        );
+        assert!(
+            decode_gif(&plain([0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 7])).is_err(),
+            "plain text bg index out of range"
+        );
+        // LZW stream must open with a clear code, and no code
+        // (not even clear) may follow the completed image
+        // before the end code.
+        assert!(
+            decode_gif(&build(0x80, &[], 0, &[0b0010_1000])).is_err(),
+            "lzw without leading clear"
+        );
+        assert!(
+            decode_gif(&build(0x80, &[], 0, &[0x04, 0x0b])).is_err(),
+            "lzw clear after complete image"
+        );
+        // Extension sub-block chains are capped: thousands of
+        // 1-byte blocks must not amplify into per-block
+        // allocations without bound.
+        let mut mid = vec![0x21, 0xff, 11];
+        mid.extend_from_slice(b"UNKNOWNAPP!");
+        for _ in 0..9000 {
+            mid.extend_from_slice(&[1, b'x']);
+        }
+        mid.push(0);
+        assert!(
+            decode_gif(&build(0x80, &mid, 0, good_lzw)).is_err(),
+            "extension sub-block flood"
+        );
     }
 }

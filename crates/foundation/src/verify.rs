@@ -173,6 +173,10 @@ impl BigUint {
         b
     }
     pub fn shl_bits(&self, shift: usize) -> Self {
+        assert!(
+            shift <= 1 << 20,
+            "BigUint shift exceeds the supported bound"
+        );
         if self.is_zero() {
             return Self::zero();
         }
@@ -220,7 +224,10 @@ impl BigUint {
     }
     /// Division with remainder (Knuth Algorithm D, TAOCP vol. 2 §4.3.1).
     pub fn divmod(&self, divisor: &Self) -> (Self, Self) {
-        if divisor.is_zero() || self < divisor {
+        // Division by zero has no quotient/remainder pair; the
+        // old (0, self) return read as a successful result.
+        assert!(!divisor.is_zero(), "BigUint division by zero");
+        if self < divisor {
             return (Self::zero(), self.clone());
         }
         if divisor.limbs.len() == 1 {
@@ -304,6 +311,7 @@ impl BigUint {
         self.mul(other).rem(modulus)
     }
     pub fn modpow(&self, exponent: &Self, modulus: &Self) -> Self {
+        assert!(!modulus.is_zero(), "BigUint modpow with zero modulus");
         if modulus == &Self::one() {
             return Self::zero();
         }
@@ -447,7 +455,18 @@ impl RsaPublicKey {
     /// signature is not a valid representative (wrong length or >= n).
     fn public_op(&self, signature: &[u8]) -> Option<Vec<u8>> {
         let k = self.key_bytes();
-        if signature.len() != k || self.modulus.is_even() || self.modulus.bit_len() < 512 {
+        // Exponent sanity is load-bearing: e=1 makes the
+        // signature itself the encoded message (forgeable by
+        // anyone), even e has no inverse, and absurd modulus /
+        // exponent sizes are a verification DoS.
+        if signature.len() != k
+            || self.modulus.is_even()
+            || !(512..=8192).contains(&self.modulus.bit_len())
+            || self.exponent.bit_len() < 2
+            || self.exponent.bit_len() > 256
+            || self.exponent.is_even()
+            || self.exponent >= self.modulus
+        {
             return None;
         }
         let s = BigUint::from_be_bytes(signature);
@@ -506,7 +525,7 @@ impl RsaPublicKey {
         let (masked_db, rest) = em.split_at(em_len - h_len - 1);
         let h = &rest[..h_len];
         let top_bits = 8 * em_len - em_bits;
-        if masked_db[0] >> (8 - top_bits) != 0 {
+        if top_bits > 0 && masked_db[0] >> (8 - top_bits) != 0 {
             return false;
         }
         let mask = mgf1(mgf_hash, h, em_len - h_len - 1);
@@ -536,6 +555,7 @@ impl RsaPublicKey {
 
 /// MGF1 mask generation (RFC 8017 §B.2.1).
 pub fn mgf1(hash: HashAlg, seed: &[u8], len: usize) -> Vec<u8> {
+    assert!(len <= 1 << 20, "MGF1 output exceeds the supported bound");
     let mut out = Vec::with_capacity(len);
     let mut counter = 0u32;
     while out.len() < len {
@@ -735,6 +755,11 @@ impl P256PublicKey {
     /// as in TLS 1.3 CertificateVerify... which is DER too; raw is the
     /// JOSE form).
     pub fn verify(&self, hash: HashAlg, message: &[u8], signature: &[u8]) -> bool {
+        // Public fields: a directly-constructed off-curve point
+        // must never reach the group arithmetic.
+        if !self.on_curve() {
+            return false;
+        }
         let Some((r, s)) = parse_ecdsa_signature(signature) else {
             return false;
         };
@@ -789,9 +814,15 @@ fn parse_ecdsa_signature(signature: &[u8]) -> Option<(BigUint, BigUint)> {
     if r.0 != 0x02 || s.0 != 0x02 || inner != seq.1.len() {
         return None;
     }
-    // INTEGERs are non-negative here; a leading 0x00 is the sign pad.
+    // INTEGERs are canonical non-negative DER: a leading 0x00
+    // only as the sign pad for a high-bit next byte, at most
+    // 33 bytes for a P-256 scalar.
     let strip = |b: &[u8]| -> Option<BigUint> {
-        if b.is_empty() || b[0] & 0x80 != 0 {
+        if b.is_empty()
+            || b.len() > 33
+            || b[0] & 0x80 != 0
+            || (b.len() > 1 && b[0] == 0 && b[1] & 0x80 == 0)
+        {
             return None;
         }
         Some(BigUint::from_be_bytes(b))
@@ -1205,7 +1236,7 @@ pub fn parse_spki(der: &[u8]) -> Option<Spki> {
     let mut inner = 0;
     let (alg_tag, alg) = der_read(seq, &mut inner)?;
     let (key_tag, key) = der_read(seq, &mut inner)?;
-    if alg_tag != 0x30 || key_tag != 0x03 || inner != seq.len() || key.is_empty() || key[0] != 0 {
+    if alg_tag != 0x30 || key_tag != 0x03 || inner != seq.len() || key.len() < 2 || key[0] != 0 {
         return None;
     }
     let mut alg_pos = 0;
@@ -1758,5 +1789,27 @@ mod tests {
         let rsa = parse_certificate(&unhex(RSA_CERT_DER)).unwrap();
         let ec = parse_certificate(&unhex(EC_CERT_DER)).unwrap();
         assert!(!verify_certificate_signature(&ec, &rsa));
+    }
+
+    #[test]
+    fn proof77_ecdsa_der_canonical_and_point_checked() {
+        let spki = parse_spki(&unhex(EC_SPKI_DER)).unwrap();
+        let key = spki.p256_key().unwrap();
+        let sig = unhex(ECDSA_SHA256_SIG);
+        assert!(key.verify(HashAlg::Sha256, MSG, &sig));
+        // Non-minimal INTEGER (extra leading zero on r) is not DER.
+        assert_eq!(sig[0], 0x30);
+        let r_len = sig[3] as usize;
+        let mut bad = vec![0x30, sig[1] + 1, 0x02, sig[3] + 1, 0];
+        bad.extend_from_slice(&sig[4..]);
+        assert_eq!(bad.len(), sig.len() + 1);
+        let _ = r_len;
+        assert!(!key.verify(HashAlg::Sha256, MSG, &bad));
+        // A directly-constructed off-curve key never verifies.
+        let off = P256PublicKey {
+            x: BigUint::zero(),
+            y: BigUint::zero(),
+        };
+        assert!(!off.verify(HashAlg::Sha256, MSG, &sig));
     }
 }

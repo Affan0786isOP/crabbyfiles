@@ -256,6 +256,9 @@ pub struct Record {
 
 /// Serialize one TLSPlaintext / TLSCiphertext record.
 pub fn encode_record(content_type: u8, fragment: &[u8]) -> Result<Vec<u8>> {
+    if !matches!(content_type, 20..=23) {
+        return Err(TlsError::Malformed("unknown record content type"));
+    }
     if fragment.len() > MAX_CIPHERTEXT_FRAGMENT {
         return Err(TlsError::Malformed("record fragment too large"));
     }
@@ -275,7 +278,17 @@ pub fn decode_record(input: &[u8]) -> Result<(Record, usize)> {
         return Err(TlsError::Truncated);
     }
     let content_type = input[0];
+    if !matches!(content_type, 20..=23) {
+        return Err(TlsError::Malformed("unknown record content type"));
+    }
     let legacy_version = u16::from_be_bytes([input[1], input[2]]);
+    // RFC 8446: legacy_record_version is 0x0303, except an initial
+    // ClientHello may use 0x0301; 0x0302 is the TLS 1.1 spelling a
+    // middlebox-compat peer may still emit. Anything else (incl.
+    // the real version 0x0304) is not a TLS 1.3 record header.
+    if !matches!(legacy_version, 0x0301..=0x0303) {
+        return Err(TlsError::Malformed("record legacy version"));
+    }
     let len = u16::from_be_bytes([input[3], input[4]]) as usize;
     if len > MAX_CIPHERTEXT_FRAGMENT {
         return Err(TlsError::Malformed("record length exceeds limit"));
@@ -297,6 +310,10 @@ pub fn decode_record(input: &[u8]) -> Result<(Record, usize)> {
 
 /// Frame a handshake message: type(1) || length(3) || body.
 pub fn encode_handshake(msg_type: u8, body: &[u8]) -> Vec<u8> {
+    assert!(
+        body.len() <= 0x00ff_ffff,
+        "handshake body exceeds the 24-bit length field"
+    );
     let mut out = Vec::with_capacity(4 + body.len());
     out.push(msg_type);
     out.push((body.len() >> 16) as u8);
@@ -417,6 +434,42 @@ fn push_extension(out: &mut Vec<u8>, ext_type: u16, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
+/// One DNS label sequence (SNI / SAN dNSName): LDH labels of
+/// 1..=63 bytes, total <= 253, no empty/leading/trailing-hyphen
+/// labels, ASCII only. A leading `*.` wildcard label is allowed
+/// only when `allow_wildcard` and must cover at least two
+/// remaining labels (never a bare public suffix like `*.com`).
+fn valid_dns_name(name: &str, allow_wildcard: bool) -> bool {
+    let name = match name.strip_prefix("*.") {
+        Some(rest) if allow_wildcard => {
+            if rest.matches('.').count() < 1 {
+                return false;
+            }
+            rest
+        }
+        _ => name,
+    };
+    !name.is_empty()
+        && name.len() <= 253
+        && !name.contains('*')
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn no_duplicates<T: PartialEq>(items: &[T]) -> bool {
+    items
+        .iter()
+        .enumerate()
+        .all(|(i, item)| !items[..i].contains(item))
+}
+
 pub fn build_client_hello(params: &ClientHelloParams) -> Result<ClientHello> {
     if params.session_id.len() > 32 {
         return Err(TlsError::Malformed("session id longer than 32 bytes"));
@@ -427,11 +480,60 @@ pub fn build_client_hello(params: &ClientHelloParams) -> Result<ClientHello> {
     if params.supported_groups.is_empty() {
         return Err(TlsError::Malformed("no supported groups offered"));
     }
+    // Identity/ambiguity checks: duplicates make the offer
+    // ambiguous, and every length below is cast to u16 on the
+    // wire, so oversized lists must refuse instead of truncating
+    // into a different ClientHello than the caller asked for.
+    if !no_duplicates(&params.cipher_suites)
+        || !no_duplicates(&params.supported_groups)
+        || !no_duplicates(&params.alpn)
+        || params.supported_groups.contains(&0)
+        || params.cipher_suites.len() > 32
+        || params.supported_groups.len() > 64
+        || params.alpn.len() > 64
+        || params.key_shares.len() > 64
+    {
+        return Err(TlsError::Malformed(
+            "duplicate or oversized ClientHello offer",
+        ));
+    }
+    if let Some(cookie) = &params.cookie {
+        if cookie.is_empty() || cookie.len() > u16::MAX as usize - 2 {
+            return Err(TlsError::Malformed("invalid HelloRetryRequest cookie"));
+        }
+    }
+    {
+        let mut share_groups: Vec<u16> = Vec::new();
+        for (group, share) in &params.key_shares {
+            if share_groups.contains(group) || !params.supported_groups.contains(group) {
+                return Err(TlsError::Malformed(
+                    "key share for unoffered/duplicate group",
+                ));
+            }
+            share_groups.push(*group);
+            let share_ok = match *group {
+                GROUP_X25519 => share.len() == 32,
+                GROUP_SECP256R1 => share.len() == 65 && share[0] == 0x04,
+                _ => !share.is_empty() && share.len() <= 1024,
+            };
+            if !share_ok {
+                return Err(TlsError::Malformed("key share length for group"));
+            }
+        }
+    }
 
     let mut extensions = Vec::new();
     // server_name (0): ServerNameList with one host_name entry.
     if let Some(name) = &params.server_name {
-        if name.is_empty() || name.len() > u16::MAX as usize - 5 {
+        // SNI is a DNS name, never an IP literal or a spoofable
+        // spelling (empty labels, underscores, format chars).
+        if !valid_dns_name(name, false)
+            || name.parse::<std::net::IpAddr>().is_ok()
+            || name
+                .rsplit('.')
+                .next()
+                .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+        {
             return Err(TlsError::Malformed("invalid server name"));
         }
         let mut list = Vec::new();
@@ -475,7 +577,10 @@ pub fn build_client_hello(params: &ClientHelloParams) -> Result<ClientHello> {
     if !params.alpn.is_empty() {
         let mut list = Vec::new();
         for proto in &params.alpn {
-            if proto.is_empty() || proto.len() > 255 {
+            if proto.is_empty()
+                || proto.len() > 255
+                || !proto.bytes().all(|b| (0x21..=0x7e).contains(&b))
+            {
                 return Err(TlsError::Malformed("invalid ALPN protocol id"));
             }
             list.push(proto.len() as u8);
@@ -520,6 +625,9 @@ pub fn build_client_hello(params: &ClientHelloParams) -> Result<ClientHello> {
     for suite in &params.cipher_suites {
         body.extend_from_slice(&suite.to_u16().to_be_bytes());
     }
+    if extensions.len() > u16::MAX as usize {
+        return Err(TlsError::Malformed("ClientHello extensions too large"));
+    }
     body.push(1); // legacy_compression_methods length
     body.push(0); // null compression
     body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
@@ -551,12 +659,17 @@ pub struct ServerHello {
 /// Parse a ServerHello body (without the 4-byte handshake header).
 pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello> {
     let mut c = Cursor::new(body);
-    let _legacy_version = c.u16()?;
+    if c.u16()? != LEGACY_VERSION {
+        return Err(TlsError::Malformed("ServerHello legacy version"));
+    }
     let random: [u8; 32] = c
         .take(32)?
         .try_into()
         .map_err(|_| TlsError::Malformed("server random"))?;
     let session_id_echo = c.vec_u8()?.to_vec();
+    if session_id_echo.len() > 32 {
+        return Err(TlsError::Malformed("session id echo too long"));
+    }
     let cipher_suite = c.u16()?;
     let compression = c.u8()?;
     if compression != 0 {
@@ -567,36 +680,59 @@ pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello> {
     let mut supported_version = None;
     let mut key_share = None;
     let mut cookie = None;
-    if c.remaining() > 0 {
-        let ext_bytes = c.vec_u16()?;
-        let mut e = Cursor::new(ext_bytes);
-        while e.remaining() > 0 {
-            let ext_type = e.u16()?;
-            let ext_body = e.vec_u16()?.to_vec();
-            match ext_type {
-                43 => {
-                    if ext_body.len() != 2 {
-                        return Err(TlsError::Malformed("supported_versions length"));
-                    }
-                    supported_version = Some(u16::from_be_bytes([ext_body[0], ext_body[1]]));
-                }
-                51 => {
-                    let mut k = Cursor::new(&ext_body);
-                    let group = k.u16()?;
-                    if is_hello_retry_request {
-                        key_share = Some((group, Vec::new()));
-                    } else {
-                        key_share = Some((group, k.vec_u16()?.to_vec()));
-                    }
-                }
-                44 => {
-                    let mut k = Cursor::new(&ext_body);
-                    cookie = Some(k.vec_u16()?.to_vec());
-                }
-                _ => {}
-            }
-            extensions.push((ext_type, ext_body));
+    // Extensions are mandatory in TLS 1.3 (supported_versions at
+    // minimum) and must consume the body exactly: trailing bytes
+    // or a duplicate extension (last-wins) are malformed.
+    let ext_bytes = c.vec_u16()?;
+    if c.remaining() != 0 {
+        return Err(TlsError::Malformed(
+            "trailing bytes after ServerHello extensions",
+        ));
+    }
+    let mut e = Cursor::new(ext_bytes);
+    while e.remaining() > 0 {
+        let ext_type = e.u16()?;
+        let ext_body = e.vec_u16()?.to_vec();
+        if extensions.iter().any(|(t, _)| *t == ext_type) {
+            return Err(TlsError::Malformed("duplicate ServerHello extension"));
         }
+        match ext_type {
+            43 => {
+                if ext_body.len() != 2 {
+                    return Err(TlsError::Malformed("supported_versions length"));
+                }
+                supported_version = Some(u16::from_be_bytes([ext_body[0], ext_body[1]]));
+            }
+            51 => {
+                let mut k = Cursor::new(&ext_body);
+                let group = k.u16()?;
+                if is_hello_retry_request {
+                    if k.remaining() != 0 {
+                        return Err(TlsError::Malformed("HelloRetryRequest key_share body"));
+                    }
+                    key_share = Some((group, Vec::new()));
+                } else {
+                    let share = k.vec_u16()?.to_vec();
+                    if share.is_empty() || k.remaining() != 0 {
+                        return Err(TlsError::Malformed("key_share body"));
+                    }
+                    key_share = Some((group, share));
+                }
+            }
+            44 => {
+                if !is_hello_retry_request {
+                    return Err(TlsError::Malformed("cookie outside HelloRetryRequest"));
+                }
+                let mut k = Cursor::new(&ext_body);
+                let value = k.vec_u16()?.to_vec();
+                if value.is_empty() || k.remaining() != 0 {
+                    return Err(TlsError::Malformed("cookie body"));
+                }
+                cookie = Some(value);
+            }
+            _ => {}
+        }
+        extensions.push((ext_type, ext_body));
     }
     Ok(ServerHello {
         random,
@@ -623,6 +759,10 @@ pub fn hkdf_extract(suite: CipherSuite, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
 
 /// HKDF-Expand (RFC 5869) from an existing PRK.
 pub fn hkdf_expand(suite: CipherSuite, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+    assert!(
+        len <= 255 * suite.hash_len(),
+        "HKDF output length exceeds the RFC 5869 limit (255 * hash length)"
+    );
     let mut okm = Vec::with_capacity(len);
     let mut t: Vec<u8> = Vec::new();
     let mut counter = 1u8;
@@ -646,6 +786,10 @@ pub fn hkdf_expand_label(
     context: &[u8],
     len: usize,
 ) -> Vec<u8> {
+    assert!(
+        len <= u16::MAX as usize && label.len() <= 249 && context.len() <= u8::MAX as usize,
+        "HKDF-Expand-Label length/label/context exceeds the TLS 1.3 encoding"
+    );
     let full_label = format!("tls13 {label}");
     let mut info = Vec::with_capacity(2 + 1 + full_label.len() + 1 + context.len());
     info.extend_from_slice(&(len as u16).to_be_bytes());
@@ -908,10 +1052,21 @@ impl RecordProtector {
         plaintext: &[u8],
         padding_zeros: usize,
     ) -> Result<Vec<u8>> {
+        if !matches!(inner_content_type, 21..=23) {
+            return Err(TlsError::Malformed("inner content type"));
+        }
+        if self.keys.key.len() != self.keys.suite.key_len() {
+            return Err(TlsError::Malformed("traffic key length for suite"));
+        }
         if self.sequence >= self.keys.suite.confidentiality_limit() {
             return Err(TlsError::KeyUpdateRequired);
         }
-        if plaintext.len() + 1 + padding_zeros > MAX_RECORD_FRAGMENT {
+        if plaintext
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_add(padding_zeros))
+            .is_none_or(|n| n > MAX_RECORD_FRAGMENT)
+        {
             return Err(TlsError::Malformed("plaintext record too large"));
         }
         let mut inner = Vec::with_capacity(plaintext.len() + 1 + padding_zeros);
@@ -985,6 +1140,23 @@ impl RecordUnprotector {
         if record.content_type != content_type::APPLICATION_DATA {
             return Err(TlsError::Malformed("encrypted record outer type"));
         }
+        if self.keys.key.len() != self.keys.suite.key_len() {
+            return Err(TlsError::Malformed("traffic key length for suite"));
+        }
+        // The header is the AEAD additional data: it must be the
+        // exact 5-byte header describing this record, not an
+        // arbitrary byte string a caller spliced in.
+        if header.len() != 5
+            || header[0] != record.content_type
+            || u16::from_be_bytes([header[1], header[2]]) != record.legacy_version
+            || record.legacy_version != LEGACY_VERSION
+            || u16::from_be_bytes([header[3], header[4]]) as usize != record.fragment.len()
+            || record.fragment.len() > MAX_CIPHERTEXT_FRAGMENT
+        {
+            return Err(TlsError::Malformed(
+                "record header does not describe record",
+            ));
+        }
         let inner = self
             .keys
             .suite
@@ -1007,6 +1179,9 @@ impl RecordUnprotector {
         if end == 0 {
             return Err(TlsError::Malformed("empty inner plaintext"));
         }
+        if !matches!(inner[end - 1], 21..=23) {
+            return Err(TlsError::Malformed("inner content type"));
+        }
         Ok((inner[end - 1], inner[..end - 1].to_vec()))
     }
 }
@@ -1025,21 +1200,33 @@ pub fn parse_certificate_message(body: &[u8]) -> Result<(Vec<u8>, Vec<Certificat
     let mut c = Cursor::new(body);
     let context = c.vec_u8()?.to_vec();
     let list = c.vec_u24()?;
+    if c.remaining() != 0 {
+        return Err(TlsError::Malformed("trailing bytes after Certificate list"));
+    }
     let mut l = Cursor::new(list);
     let mut entries = Vec::new();
     while l.remaining() > 0 {
         let cert_data = l.vec_u24()?.to_vec();
+        if cert_data.is_empty() {
+            return Err(TlsError::Malformed("empty certificate entry"));
+        }
         let ext_bytes = l.vec_u16()?;
         let mut e = Cursor::new(ext_bytes);
         let mut extensions = Vec::new();
         while e.remaining() > 0 {
             let ext_type = e.u16()?;
+            if extensions.iter().any(|(t, _)| *t == ext_type) {
+                return Err(TlsError::Malformed("duplicate certificate extension"));
+            }
             extensions.push((ext_type, e.vec_u16()?.to_vec()));
         }
         entries.push(CertificateEntry {
             cert_data,
             extensions,
         });
+    }
+    if entries.is_empty() {
+        return Err(TlsError::Malformed("empty certificate list"));
     }
     Ok((context, entries))
 }
@@ -1050,6 +1237,9 @@ pub fn parse_certificate_verify(body: &[u8]) -> Result<(u16, Vec<u8>)> {
     let mut c = Cursor::new(body);
     let scheme = c.u16()?;
     let signature = c.vec_u16()?.to_vec();
+    if signature.is_empty() || c.remaining() != 0 {
+        return Err(TlsError::Malformed("CertificateVerify body"));
+    }
     Ok((scheme, signature))
 }
 
@@ -1280,7 +1470,25 @@ impl TlsClient {
         if message.msg_type != handshake_type::SERVER_HELLO {
             return Err(TlsError::Malformed("expected ServerHello"));
         }
+        if self.first_client_hello.is_none() || self.negotiated_group.is_some() {
+            return Err(TlsError::Malformed(
+                "ServerHello out of sequence (before ClientHello or after establishment)",
+            ));
+        }
         let hello = parse_server_hello(&message.body)?;
+        // We send an empty legacy_session_id; the echo must match.
+        if !hello.session_id_echo.is_empty() {
+            return Err(TlsError::Malformed("session id echo mismatch"));
+        }
+        // Only extensions we offered may come back: supported_
+        // versions, key_share, and (HRR only) cookie.
+        if hello
+            .extensions
+            .iter()
+            .any(|(t, _)| !matches!(t, 43 | 51 | 44))
+        {
+            return Err(TlsError::Malformed("unoffered ServerHello extension"));
+        }
         if hello.supported_version != Some(TLS13) {
             return Err(TlsError::Unsupported("server did not select TLS 1.3"));
         }
@@ -1365,6 +1573,9 @@ impl TlsClient {
                 "HelloRetryRequest for group already sent",
             ));
         }
+        // Build CH2 first: if it fails (unsupported group), the
+        // transcript/state must not already have been replaced.
+        let hello2 = self.build_hello(&[group], hello.cookie.clone())?;
         // Transcript becomes message_hash(ClientHello1) || HRR || CH2.
         let mut transcript = Transcript::new();
         transcript.update(&first_hello);
@@ -1372,10 +1583,8 @@ impl TlsClient {
         let mut transcript = Transcript::new();
         transcript.update(&message_hash);
         transcript.update(raw);
+        transcript.update(&hello2.handshake);
         self.transcript = transcript;
-
-        let hello2 = self.build_hello(&[group], hello.cookie.clone())?;
-        self.transcript.update(&hello2.handshake);
         self.sent_share_groups = vec![group];
         self.retry = Some((suite, group));
         Ok(ServerHelloOutcome::Retry {
@@ -1420,9 +1629,17 @@ fn der_read<'a>(input: &'a [u8], pos: &mut usize) -> Result<Der<'a>> {
         if n > 4 || *pos + n > input.len() {
             return Err(TlsError::Malformed("DER length too large"));
         }
+        // DER lengths are minimal: no leading zero length byte,
+        // long form only for lengths >= 128.
+        if input[*pos] == 0 {
+            return Err(TlsError::Malformed("non-minimal DER length"));
+        }
         let mut value = 0usize;
         for i in 0..n {
             value = (value << 8) | input[*pos + i] as usize;
+        }
+        if value < 128 {
+            return Err(TlsError::Malformed("non-minimal DER length"));
         }
         *pos += n;
         value
@@ -1466,30 +1683,41 @@ fn oid_to_string(content: &[u8]) -> Result<String> {
     if content.is_empty() {
         return Err(TlsError::Malformed("empty OID"));
     }
-    let first = content[0] as u32;
-    let mut parts = vec![
-        (first / 40).min(2),
-        if first >= 80 { first - 80 } else { first % 40 },
-    ];
-    let mut value: u64 = 0;
-    let mut in_arc = false;
-    for &byte in &content[1..] {
-        value = (value << 7) | (byte & 0x7f) as u64;
-        in_arc = true;
-        if byte & 0x80 == 0 {
-            parts.push(value as u32);
-            value = 0;
-            in_arc = false;
+    // Base-128 subidentifiers, DER-minimal (no leading 0x80) and
+    // overflow-checked: a wrapping arc could alias a trusted OID.
+    let mut subids: Vec<u64> = Vec::new();
+    let mut i = 0;
+    while i < content.len() {
+        if content[i] == 0x80 {
+            return Err(TlsError::Malformed("non-minimal OID arc"));
         }
+        let mut value = 0u64;
+        loop {
+            let byte = *content
+                .get(i)
+                .ok_or(TlsError::Malformed("truncated OID arc"))?;
+            i += 1;
+            if value > (u64::MAX >> 7) {
+                return Err(TlsError::Malformed("OID arc too large"));
+            }
+            value = (value << 7) | (byte & 0x7f) as u64;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        subids.push(value);
     }
-    if in_arc {
-        return Err(TlsError::Malformed("truncated OID arc"));
-    }
-    Ok(parts
-        .iter()
-        .map(|p| p.to_string())
-        .collect::<Vec<_>>()
-        .join("."))
+    let first = subids[0];
+    let (arc0, arc1) = if first < 40 {
+        (0, first)
+    } else if first < 80 {
+        (1, first - 40)
+    } else {
+        (2, first - 80)
+    };
+    let mut parts = vec![arc0.to_string(), arc1.to_string()];
+    parts.extend(subids[1..].iter().map(|v| v.to_string()));
+    Ok(parts.join("."))
 }
 
 /// Friendly name for OIDs this parser surfaces; dotted form otherwise.
@@ -1516,23 +1744,65 @@ pub fn oid_name(oid: &str) -> &str {
     }
 }
 
-fn der_string(der: &Der) -> String {
-    match der.tag {
-        // UTF8String, PrintableString, IA5String, VisibleString
-        0x0c | 0x13 | 0x16 | 0x1a => String::from_utf8_lossy(der.content).into_owned(),
-        // TeletexString: approximate as Latin-1.
-        0x14 => der.content.iter().map(|&b| b as char).collect(),
-        // BMPString: UTF-16BE.
+fn der_string(der: &Der) -> Result<String> {
+    // Strict per-tag decoding: lossy replacement would let two
+    // different names display (and compare) as one.
+    let text = match der.tag {
+        0x0c => std::str::from_utf8(der.content)
+            .map_err(|_| TlsError::Malformed("UTF8String not UTF-8"))?
+            .to_string(),
+        // PrintableString charset (RFC 5280).
+        0x13 => {
+            if !der.content.iter().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b' ' | b'\''
+                            | b'('
+                            | b')'
+                            | b'+'
+                            | b','
+                            | b'-'
+                            | b'.'
+                            | b'/'
+                            | b':'
+                            | b'='
+                            | b'?'
+                    )
+            }) {
+                return Err(TlsError::Malformed("PrintableString charset"));
+            }
+            String::from_utf8_lossy(der.content).into_owned()
+        }
+        // IA5String / VisibleString: ASCII, no controls.
+        0x16 | 0x1a => {
+            if !der.content.iter().all(|b| (0x20..=0x7e).contains(b)) {
+                return Err(TlsError::Malformed("IA5/VisibleString charset"));
+            }
+            String::from_utf8_lossy(der.content).into_owned()
+        }
+        // TeletexString: approximate as Latin-1, minus controls.
+        0x14 => {
+            if der.content.iter().any(|b| *b < 0x20 || *b == 0x7f) {
+                return Err(TlsError::Malformed("TeletexString control"));
+            }
+            der.content.iter().map(|&b| b as char).collect()
+        }
+        // BMPString: UTF-16BE, even length, valid surrogates.
         0x1e => {
+            if der.content.len() % 2 != 0 {
+                return Err(TlsError::Malformed("BMPString odd length"));
+            }
             let units: Vec<u16> = der
                 .content
                 .chunks_exact(2)
                 .map(|c| u16::from_be_bytes([c[0], c[1]]))
                 .collect();
-            String::from_utf16_lossy(&units)
+            String::from_utf16(&units).map_err(|_| TlsError::Malformed("BMPString surrogates"))?
         }
-        _ => String::from_utf8_lossy(der.content).into_owned(),
-    }
+        _ => return Err(TlsError::Malformed("unsupported name string tag")),
+    };
+    Ok(text)
 }
 
 /// An X.501 Name as (OID, value) pairs in certificate order.
@@ -1550,14 +1820,45 @@ impl Name {
     }
     /// "CN=example.com, O=Unify Test, C=US" style rendering.
     pub fn display(&self) -> String {
+        // Escape separators and format/control characters so a
+        // value cannot spoof extra attributes ("x, O=Fake") or
+        // reorder the rendered name with bidi controls.
+        fn esc(value: &str) -> String {
+            let mut out = String::new();
+            for c in value.chars() {
+                match c {
+                    ',' | '=' | '\\' => {
+                        out.push('\\');
+                        out.push(c);
+                    }
+                    c if c.is_control()
+                        || matches!(
+                            c,
+                            '\u{00ad}'
+                                | '\u{061c}'
+                                | '\u{180e}'
+                                | '\u{200b}'..='\u{200f}'
+                                | '\u{202a}'..='\u{202e}'
+                                | '\u{2060}'..='\u{206f}'
+                                | '\u{fe00}'..='\u{fe0f}'
+                                | '\u{feff}'
+                        ) =>
+                    {
+                        out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+                    }
+                    c => out.push(c),
+                }
+            }
+            out
+        }
         self.attributes
             .iter()
             .map(|(oid, value)| {
                 let name = oid_name(oid);
                 if name.is_empty() {
-                    format!("{oid}={value}")
+                    format!("{oid}={}", esc(value))
                 } else {
-                    format!("{name}={value}")
+                    format!("{name}={}", esc(value))
                 }
             })
             .collect::<Vec<_>>()
@@ -1568,15 +1869,18 @@ impl Name {
 fn parse_name(content: &[u8]) -> Result<Name> {
     let mut attributes = Vec::new();
     for rdn in der_children(content)? {
-        if rdn.tag != 0x31 {
-            return Err(TlsError::Malformed("RDN is not a SET"));
+        if rdn.tag != 0x31 || rdn.content.is_empty() {
+            return Err(TlsError::Malformed("RDN is not a non-empty SET"));
         }
         for atv in der_children(rdn.content)? {
+            if atv.tag != 0x30 {
+                return Err(TlsError::Malformed("attribute is not a SEQUENCE"));
+            }
             let parts = der_children(atv.content)?;
             if parts.len() != 2 || parts[0].tag != 0x06 {
                 return Err(TlsError::Malformed("attribute type/value"));
             }
-            attributes.push((oid_to_string(parts[0].content)?, der_string(&parts[1])));
+            attributes.push((oid_to_string(parts[0].content)?, der_string(&parts[1])?));
         }
     }
     Ok(Name { attributes })
@@ -1605,46 +1909,64 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 }
 
 fn parse_cert_time(der: &Der) -> Result<CertTime> {
+    // RFC 5280: UTCTime YYMMDDHHMMSSZ, GeneralizedTime
+    // YYYYMMDDHHMMSSZ -- seconds and Zulu are required, every
+    // field is digits, and ranges (incl. leap-day) are real.
+    // (The old parser read the seconds only when the byte after
+    // them was a digit, so Zulu times always reported :00.)
     let text = std::str::from_utf8(der.content)
         .map_err(|_| TlsError::Malformed("certificate time not ASCII"))?;
-    let digits = |s: &str| -> Result<i64> {
-        s.parse::<i64>()
-            .map_err(|_| TlsError::Malformed("certificate time digits"))
-    };
+    if !text
+        .bytes()
+        .take_while(|b| *b != b'Z')
+        .all(|b| b.is_ascii_digit())
+    {
+        return Err(TlsError::Malformed("certificate time digits"));
+    }
     let (year, rest) = match der.tag {
         0x17 => {
-            // UTCTime YYMMDDHHMMSSZ; 00-49 = 20xx, 50-99 = 19xx.
-            if text.len() < 11 {
-                return Err(TlsError::Malformed("UTCTime too short"));
+            if text.len() != 13 {
+                return Err(TlsError::Malformed("UTCTime length"));
             }
-            let yy = digits(&text[0..2])?;
+            let yy = text[0..2]
+                .parse::<i64>()
+                .map_err(|_| TlsError::Malformed("certificate time digits"))?;
             (if yy < 50 { 2000 + yy } else { 1900 + yy }, &text[2..])
         }
         0x18 => {
-            // GeneralizedTime YYYYMMDDHHMMSSZ.
-            if text.len() < 13 {
-                return Err(TlsError::Malformed("GeneralizedTime too short"));
+            if text.len() != 15 {
+                return Err(TlsError::Malformed("GeneralizedTime length"));
             }
-            (digits(&text[0..4])?, &text[4..])
+            (
+                text[0..4]
+                    .parse::<i64>()
+                    .map_err(|_| TlsError::Malformed("certificate time digits"))?,
+                &text[4..],
+            )
         }
         _ => return Err(TlsError::Malformed("validity time tag")),
     };
-    if rest.len() < 10 {
-        return Err(TlsError::Malformed("certificate time too short"));
+    if !rest.ends_with('Z') || !rest[..10].bytes().all(|b| b.is_ascii_digit()) {
+        return Err(TlsError::Malformed("certificate time format"));
     }
-    let month = digits(&rest[0..2])? as u32;
-    let day = digits(&rest[2..4])? as u32;
-    let hour = digits(&rest[4..6])? as u32;
-    let minute = digits(&rest[6..8])? as u32;
-    let second = if rest.len() >= 12 && rest.as_bytes()[10].is_ascii_digit() {
-        digits(&rest[8..10])? as u32
-    } else {
-        0
+    let field = |a: usize, b: usize| rest[a..b].parse::<u32>().unwrap_or(u32::MAX);
+    let (month, day, hour, minute, second) = (
+        field(0, 2),
+        field(2, 4),
+        field(4, 6),
+        field(6, 8),
+        field(8, 10),
+    );
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(TlsError::Malformed("certificate time month")),
     };
-    // Only Zulu (and a bare end) is accepted; offsets are rare in certs.
-    let tail = &rest[10..];
-    if !(tail.is_empty() || tail == "Z" || tail.starts_with('Z')) {
-        return Err(TlsError::Unsupported("certificate time offset"));
+    if day == 0 || day > days || hour > 23 || minute > 59 || second > 59 {
+        return Err(TlsError::Malformed("certificate time range"));
     }
     let unix_seconds = days_from_civil(year, month, day) * 86_400
         + hour as i64 * 3600
@@ -1695,7 +2017,9 @@ pub struct Certificate {
 
 impl Certificate {
     pub fn is_valid_at(&self, unix_seconds: i64) -> bool {
-        unix_seconds >= self.not_before.unix_seconds && unix_seconds <= self.not_after.unix_seconds
+        self.not_before.unix_seconds <= self.not_after.unix_seconds
+            && unix_seconds >= self.not_before.unix_seconds
+            && unix_seconds <= self.not_after.unix_seconds
     }
     pub fn verify_hostname(&self, hostname: &str) -> bool {
         verify_hostname(self, hostname)
@@ -1704,7 +2028,7 @@ impl Certificate {
 
 fn parse_algorithm_oid(content: &[u8]) -> Result<String> {
     let parts = der_children(content)?;
-    if parts.is_empty() || parts[0].tag != 0x06 {
+    if parts.is_empty() || parts.len() > 2 || parts[0].tag != 0x06 {
         return Err(TlsError::Malformed("algorithm identifier"));
     }
     oid_to_string(parts[0].content)
@@ -1713,30 +2037,29 @@ fn parse_algorithm_oid(content: &[u8]) -> Result<String> {
 fn parse_san(value: &[u8], cert: &mut Certificate) -> Result<()> {
     let mut pos = 0;
     let seq = der_expect(value, &mut pos, 0x30, "subjectAltName sequence")?;
+    if pos != value.len() || seq.content.is_empty() {
+        return Err(TlsError::Malformed("subjectAltName trailing/empty"));
+    }
     for name in der_children(seq.content)? {
         match name.tag {
             // [2] dNSName IA5String (implicit, primitive context).
-            0x82 => cert
-                .san_dns_names
-                .push(String::from_utf8_lossy(name.content).into_owned()),
-            // [7] iPAddress OCTET STRING.
+            0x82 => {
+                let dns = std::str::from_utf8(name.content)
+                    .map_err(|_| TlsError::Malformed("dNSName not ASCII"))?;
+                if !valid_dns_name(dns, true) {
+                    return Err(TlsError::Malformed("dNSName not a DNS name"));
+                }
+                cert.san_dns_names.push(dns.to_string());
+            }
+            // [7] iPAddress OCTET STRING: exactly 4 or 16 bytes
+            // in a SAN (8/32 is the name-constraints form).
             0x87 => {
                 let ip = match name.content.len() {
-                    4 => format!(
-                        "{}.{}.{}.{}",
-                        name.content[0], name.content[1], name.content[2], name.content[3]
-                    ),
-                    16 => {
-                        let groups: Vec<String> = name
-                            .content
-                            .chunks_exact(2)
-                            .map(|c| format!("{:x}", u16::from_be_bytes([c[0], c[1]])))
-                            .collect();
-                        groups.join(":")
-                    }
-                    _ => continue,
+                    4 => std::net::IpAddr::from(<[u8; 4]>::try_from(name.content).unwrap()),
+                    16 => std::net::IpAddr::from(<[u8; 16]>::try_from(name.content).unwrap()),
+                    _ => return Err(TlsError::Malformed("iPAddress SAN length")),
                 };
-                cert.san_ip_addresses.push(ip);
+                cert.san_ip_addresses.push(ip.to_string());
             }
             _ => {}
         }
@@ -1744,16 +2067,44 @@ fn parse_san(value: &[u8], cert: &mut Certificate) -> Result<()> {
     Ok(())
 }
 
-fn parse_basic_constraints(value: &[u8]) -> Option<bool> {
+fn parse_basic_constraints(value: &[u8]) -> Result<bool> {
     let mut pos = 0;
-    let seq = der_expect(value, &mut pos, 0x30, "basicConstraints").ok()?;
-    let children = der_children(seq.content).ok()?;
+    let seq = der_expect(value, &mut pos, 0x30, "basicConstraints")?;
+    if pos != value.len() {
+        return Err(TlsError::Malformed("basicConstraints trailing"));
+    }
+    let children = der_children(seq.content)?;
+    let mut is_ca = false;
+    let mut seen_bool = false;
+    let mut seen_path_len = false;
     for child in children {
-        if child.tag == 0x01 {
-            return Some(child.content.iter().any(|&b| b != 0));
+        match child.tag {
+            0x01 if !seen_bool && !seen_path_len => {
+                // DER BOOLEAN is one byte, 0x00 or 0xff.
+                if child.content.len() != 1 || !matches!(child.content[0], 0x00 | 0xff) {
+                    return Err(TlsError::Malformed("basicConstraints cA boolean"));
+                }
+                is_ca = child.content[0] == 0xff;
+                seen_bool = true;
+            }
+            0x02 if !seen_path_len => {
+                // pathLenConstraint: canonical non-negative, and
+                // only meaningful for a CA.
+                if child.content.is_empty()
+                    || child.content[0] & 0x80 != 0
+                    || (child.content.len() > 1
+                        && child.content[0] == 0
+                        && child.content[1] & 0x80 == 0)
+                    || !is_ca
+                {
+                    return Err(TlsError::Malformed("basicConstraints pathLen"));
+                }
+                seen_path_len = true;
+            }
+            _ => return Err(TlsError::Malformed("basicConstraints structure")),
         }
     }
-    Some(false)
+    Ok(is_ca)
 }
 
 /// Parse one DER-encoded X.509 certificate.
@@ -1768,6 +2119,9 @@ pub fn parse_certificate(der_bytes: &[u8]) -> Result<Certificate> {
         return Err(TlsError::Malformed("certificate must have 3 parts"));
     }
     let tbs = &parts[0];
+    if tbs.tag != 0x30 || parts[1].tag != 0x30 {
+        return Err(TlsError::Malformed("certificate part tags"));
+    }
     let signature_algorithm = parse_algorithm_oid(parts[1].content)?;
     let signature_params = {
         let alg_parts = der_children(parts[1].content)?;
@@ -1777,7 +2131,7 @@ pub fn parse_certificate(der_bytes: &[u8]) -> Result<Certificate> {
             None
         }
     };
-    if parts[2].tag != 0x03 || parts[2].content.is_empty() || parts[2].content[0] != 0 {
+    if parts[2].tag != 0x03 || parts[2].content.len() < 2 || parts[2].content[0] != 0 {
         return Err(TlsError::Malformed("signature BIT STRING"));
     }
     let signature = parts[2].content[1..].to_vec();
@@ -1791,6 +2145,9 @@ pub fn parse_certificate(der_bytes: &[u8]) -> Result<Certificate> {
         if inner.len() != 1 || inner[0].tag != 0x02 || inner[0].content.len() != 1 {
             return Err(TlsError::Malformed("certificate version"));
         }
+        if inner[0].content[0] > 2 {
+            return Err(TlsError::Malformed("certificate version"));
+        }
         version = inner[0].content[0] + 1;
         i += 1;
     }
@@ -1799,12 +2156,36 @@ pub fn parse_certificate(der_bytes: &[u8]) -> Result<Certificate> {
             .get(i)
             .ok_or(TlsError::Malformed("TBSCertificate field missing"))
     };
-    let serial = need(i)?.content.to_vec();
+    let serial_field = need(i)?;
+    // Serial: canonical non-negative INTEGER, 1..=20 octets
+    // (serial 0 exists in real roots, e.g. GoDaddy G2)
+    // (RFC 5280), no sign-pad-only/non-minimal spellings.
+    if serial_field.tag != 0x02
+        || serial_field.content.is_empty()
+        || serial_field.content.len() > 20
+        || serial_field.content[0] & 0x80 != 0
+        || (serial_field.content.len() > 1
+            && serial_field.content[0] == 0
+            && serial_field.content[1] & 0x80 == 0)
+    {
+        return Err(TlsError::Malformed("certificate serial"));
+    }
+    let serial = serial_field.content.to_vec();
     i += 1;
-    let _tbs_signature = parse_algorithm_oid(need(i)?.content)?;
+    // The TBS signature algorithm must be byte-identical to the
+    // outer one; a mismatch is an incoherent certificate.
+    if need(i)?.tag != 0x30 || need(i)?.raw != parts[1].raw {
+        return Err(TlsError::Malformed("signature algorithm mismatch"));
+    }
     i += 1;
+    if need(i)?.tag != 0x30 {
+        return Err(TlsError::Malformed("issuer name tag"));
+    }
     let issuer = parse_name(need(i)?.content)?;
     i += 1;
+    if need(i)?.tag != 0x30 {
+        return Err(TlsError::Malformed("validity tag"));
+    }
     let validity = der_children(need(i)?.content)?;
     if validity.len() != 2 {
         return Err(TlsError::Malformed("validity sequence"));
@@ -1812,12 +2193,23 @@ pub fn parse_certificate(der_bytes: &[u8]) -> Result<Certificate> {
     let not_before = parse_cert_time(&validity[0])?;
     let not_after = parse_cert_time(&validity[1])?;
     i += 1;
+    if need(i)?.tag != 0x30 {
+        return Err(TlsError::Malformed("subject name tag"));
+    }
     let subject = parse_name(need(i)?.content)?;
     i += 1;
     let spki = need(i)?;
+    if spki.tag != 0x30 {
+        return Err(TlsError::Malformed("subjectPublicKeyInfo tag"));
+    }
     let spki_raw = spki.raw.to_vec();
     let spki_parts = der_children(spki.content)?;
-    if spki_parts.len() != 2 || spki_parts[1].tag != 0x03 || spki_parts[1].content.is_empty() {
+    if spki_parts.len() != 2
+        || spki_parts[0].tag != 0x30
+        || spki_parts[1].tag != 0x03
+        || spki_parts[1].content.len() < 2
+        || spki_parts[1].content[0] != 0
+    {
         return Err(TlsError::Malformed("subjectPublicKeyInfo"));
     }
     let spki_algorithm = parse_algorithm_oid(spki_parts[0].content)?;
@@ -1845,31 +2237,61 @@ pub fn parse_certificate(der_bytes: &[u8]) -> Result<Certificate> {
         extensions: Vec::new(),
     };
 
-    // Optional [1] issuerUniqueID, [2] subjectUniqueID, [3] extensions.
+    // Optional [1] issuerUniqueID, [2] subjectUniqueID,
+    // [3] extensions: in order, each at most once, extensions
+    // only in v3. Unknown optional fields refuse.
+    let mut last_optional = 0u8;
     while i < fields.len() {
         let field = &fields[i];
+        let which = match field.tag {
+            0x81 => 1,
+            0x82 => 2,
+            0xa3 => 3,
+            _ => return Err(TlsError::Malformed("unknown TBSCertificate field")),
+        };
+        if which <= last_optional || version == 1 {
+            return Err(TlsError::Malformed(
+                "TBSCertificate optional field order/version",
+            ));
+        }
+        last_optional = which;
         if field.tag == 0xa3 {
+            if version != 3 {
+                return Err(TlsError::Malformed("extensions require v3"));
+            }
             let inner = der_children(field.content)?;
-            if inner.len() != 1 || inner[0].tag != 0x30 {
+            if inner.len() != 1 || inner[0].tag != 0x30 || inner[0].content.is_empty() {
                 return Err(TlsError::Malformed("extensions wrapper"));
             }
             for ext in der_children(inner[0].content)? {
+                if ext.tag != 0x30 {
+                    return Err(TlsError::Malformed("extension structure"));
+                }
                 let ext_parts = der_children(ext.content)?;
-                if ext_parts.len() < 2 || ext_parts[0].tag != 0x06 {
+                if !(2..=3).contains(&ext_parts.len()) || ext_parts[0].tag != 0x06 {
                     return Err(TlsError::Malformed("extension structure"));
                 }
                 let oid = oid_to_string(ext_parts[0].content)?;
-                let (critical, value) = if ext_parts.len() == 3 {
-                    (
-                        ext_parts[1].content.iter().any(|&b| b != 0),
-                        ext_parts[2].content.to_vec(),
-                    )
+                if cert.extensions.iter().any(|(o, _, _)| *o == oid) {
+                    return Err(TlsError::Malformed("duplicate certificate extension"));
+                }
+                let (critical, value_part) = if ext_parts.len() == 3 {
+                    // critical is a DER BOOLEAN TRUE (0xff); a
+                    // false value must be omitted, not spelled.
+                    if ext_parts[1].tag != 0x01 || ext_parts[1].content != [0xff] {
+                        return Err(TlsError::Malformed("extension critical flag"));
+                    }
+                    (true, &ext_parts[2])
                 } else {
-                    (false, ext_parts[1].content.to_vec())
+                    (false, &ext_parts[1])
                 };
+                if value_part.tag != 0x04 {
+                    return Err(TlsError::Malformed("extension value tag"));
+                }
+                let value = value_part.content.to_vec();
                 match oid.as_str() {
                     "2.5.29.17" => parse_san(&value, &mut cert)?,
-                    "2.5.29.19" => cert.is_ca = parse_basic_constraints(&value),
+                    "2.5.29.19" => cert.is_ca = Some(parse_basic_constraints(&value)?),
                     _ => {}
                 }
                 cert.extensions.push((oid, critical, value));
@@ -1941,29 +2363,22 @@ pub fn verify_certificate_signature(issuer: &Certificate, cert: &Certificate) ->
 /// `hostname`? Wildcards cover exactly one left-most label, matching is
 /// case-insensitive, and a trailing dot on the hostname is ignored.
 pub fn hostname_matches(pattern: &str, hostname: &str) -> bool {
-    let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
-    let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
-    if pattern.is_empty() || hostname.is_empty() {
+    // One trailing dot on the hostname is the root label; the
+    // pattern (a SAN) must already be a strict DNS name.
+    let hostname = hostname.strip_suffix('.').unwrap_or(hostname);
+    if !valid_dns_name(pattern, true) || !valid_dns_name(hostname, false) {
         return false;
     }
+    let pattern = pattern.to_ascii_lowercase();
+    let hostname = hostname.to_ascii_lowercase();
     if let Some(suffix) = pattern.strip_prefix("*.") {
-        if suffix.is_empty() || suffix.contains('*') {
-            return false;
-        }
         // Hostname must be <one-label>.<suffix>.
         let Some((label, rest)) = hostname.split_once('.') else {
             return false;
         };
-        return !label.is_empty() && !label.contains('.') && rest == suffix;
-    }
-    if pattern.contains('*') {
-        return false;
+        return !label.is_empty() && rest == suffix;
     }
     pattern == hostname
-}
-
-fn looks_like_ip(hostname: &str) -> bool {
-    hostname.parse::<std::net::IpAddr>().is_ok()
 }
 
 /// Verify a hostname against the certificate's SANs (RFC 6125 style):
@@ -1971,12 +2386,14 @@ fn looks_like_ip(hostname: &str) -> bool {
 /// match a dNSName SAN. The subject CN is deliberately not consulted —
 /// modern validators require SANs.
 pub fn verify_hostname(cert: &Certificate, hostname: &str) -> bool {
-    let hostname = hostname.trim_end_matches('.');
-    if looks_like_ip(hostname) {
+    let hostname = hostname.strip_suffix('.').unwrap_or(hostname);
+    if let Ok(ip) = hostname.parse::<std::net::IpAddr>() {
+        // Compare parsed addresses so compressed/expanded IPv6
+        // spellings of one address match each other.
         return cert
             .san_ip_addresses
             .iter()
-            .any(|ip| ip.eq_ignore_ascii_case(hostname));
+            .any(|san| san.parse::<std::net::IpAddr>() == Ok(ip));
     }
     cert.san_dns_names
         .iter()
