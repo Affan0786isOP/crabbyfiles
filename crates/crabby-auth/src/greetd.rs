@@ -370,9 +370,16 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
         // the greeter: setting PATH/HOME/USER/SHELL or the
         // session-bus/display addresses would let the greeter
         // redirect the authenticated session it starts.
+        // Interpreter/loader search paths and option vars are
+        // code execution by another name (PYTHONPATH,
+        // NODE_OPTIONS, JAVA_TOOL_OPTIONS, askpass helpers,
+        // git config injection); XDG base dirs redirect where
+        // the session loads config/autostart from, like HOME.
         let loader_var = key.starts_with("LD_")
             || key.starts_with("DYLD_")
             || key.starts_with("PAM_")
+            || key.starts_with("GIT_CONFIG_")
+            || key.starts_with("MALLOC_")
             || matches!(
                 key,
                 "IFS"
@@ -387,10 +394,42 @@ fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
                     | "GREETD_SOCK"
                     | "DISPLAY"
                     | "WAYLAND_DISPLAY"
+                    | "WAYLAND_SOCKET"
                     | "DBUS_SESSION_BUS_ADDRESS"
+                    | "DBUS_SYSTEM_BUS_ADDRESS"
+                    | "AT_SPI_BUS_ADDRESS"
                     | "XDG_RUNTIME_DIR"
+                    | "XDG_CONFIG_HOME"
+                    | "XDG_DATA_HOME"
+                    | "XDG_CACHE_HOME"
+                    | "XDG_STATE_HOME"
+                    | "XDG_CONFIG_DIRS"
+                    | "XDG_DATA_DIRS"
                     | "SSH_AUTH_SOCK"
                     | "SESSION_MANAGER"
+                    | "PYTHONPATH"
+                    | "PYTHONSTARTUP"
+                    | "PYTHONHOME"
+                    | "NODE_OPTIONS"
+                    | "NODE_PATH"
+                    | "RUBYLIB"
+                    | "RUBYOPT"
+                    | "PERL5LIB"
+                    | "PERL5OPT"
+                    | "LUA_PATH"
+                    | "LUA_CPATH"
+                    | "JAVA_TOOL_OPTIONS"
+                    | "_JAVA_OPTIONS"
+                    | "JDK_JAVA_OPTIONS"
+                    | "GIT_SSH"
+                    | "GIT_SSH_COMMAND"
+                    | "GIT_ASKPASS"
+                    | "SSH_ASKPASS"
+                    | "SUDO_ASKPASS"
+                    | "GLIBC_TUNABLES"
+                    | "GCONV_PATH"
+                    | "LOCPATH"
+                    | "NLSPATH"
             );
         if !key_ok
             || loader_var
@@ -1614,5 +1653,67 @@ mod tests {
                 &["LANG=en_US.UTF-8".into(), "XDG_SESSION_TYPE=wayland".into()]
             )
             .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof119_tests {
+    use super::*;
+
+    #[test]
+    fn proof119_session_env_loader_and_redirect_vars_refused() {
+        let cmd = vec!["/usr/bin/crabby-shell".to_string()];
+        for env in [
+            "PYTHONPATH=/tmp/evil",
+            "PYTHONSTARTUP=/tmp/evil.py",
+            "PYTHONHOME=/tmp/evil",
+            "NODE_OPTIONS=--require=/tmp/evil.js",
+            "NODE_PATH=/tmp/evil",
+            "RUBYLIB=/tmp/evil",
+            "RUBYOPT=-r/tmp/evil",
+            "PERL5LIB=/tmp/evil",
+            "PERL5OPT=-Mevil",
+            "LUA_PATH=/tmp/?.lua",
+            "LUA_CPATH=/tmp/?.so",
+            "JAVA_TOOL_OPTIONS=-javaagent:/tmp/evil.jar",
+            "_JAVA_OPTIONS=-javaagent:/tmp/evil.jar",
+            "JDK_JAVA_OPTIONS=-javaagent:/tmp/evil.jar",
+            "GIT_SSH_COMMAND=/tmp/evil",
+            "GIT_ASKPASS=/tmp/evil",
+            "SSH_ASKPASS=/tmp/evil",
+            "SUDO_ASKPASS=/tmp/evil",
+            "GIT_CONFIG_COUNT=1",
+            "GIT_CONFIG_KEY_0=core.sshCommand",
+            "XDG_CONFIG_HOME=/tmp/evil",
+            "XDG_DATA_HOME=/tmp/evil",
+            "XDG_CACHE_HOME=/tmp/evil",
+            "XDG_STATE_HOME=/tmp/evil",
+            "XDG_CONFIG_DIRS=/tmp/evil",
+            "XDG_DATA_DIRS=/tmp/evil",
+            "DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/evil",
+            "AT_SPI_BUS_ADDRESS=unix:path=/tmp/evil",
+            "WAYLAND_SOCKET=3",
+            "GLIBC_TUNABLES=glibc.malloc.check=1",
+            "GCONV_PATH=/tmp/evil",
+            "LOCPATH=/tmp/evil",
+            "NLSPATH=/tmp/evil/%N",
+            "MALLOC_TRACE=/tmp/evil",
+        ] {
+            assert!(
+                validate_start(&cmd, &[env.to_string()]).is_err(),
+                "env {env} refused"
+            );
+        }
+        // Benign session env stays allowed (pins).
+        for env in [
+            "LANG=en_US.UTF-8",
+            "XDG_SESSION_TYPE=wayland",
+            "TERM=xterm-256color",
+        ] {
+            assert!(
+                validate_start(&cmd, &[env.to_string()]).is_ok(),
+                "env {env} allowed"
+            );
+        }
     }
 }
