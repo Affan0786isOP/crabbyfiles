@@ -43,49 +43,195 @@ impl LaunchPlan {
     }
 }
 
-fn quote(s: &str) -> String {
-    if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c == '"') {
-        format!("\"{}\"", s.replace('"', "\\\""))
-    } else {
-        s.to_string()
+/// Display quoting that cannot spoof a second line or hide a
+/// trailing backslash: control and bidi-format characters are
+/// escaped, never emitted raw. Display only, never re-parsed.
+pub(crate) fn quote(s: &str) -> String {
+    let needs = s.is_empty()
+        || s.chars().any(|c| {
+            c.is_whitespace()
+                || c == '"'
+                || c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        });
+    if !needs {
+        return s.to_string();
     }
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}' | '\u{feff}') =>
+            {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
-/// Programs that are shells. A discovered entry pointing at a
-/// shell with a `-c` style payload is refused: the launcher
-/// spawns apps, it does not evaluate command strings. (A plain
-/// interactive shell entry without command payload is fine, for
-/// example a terminal profile.)
-fn is_shell_program(program: &str) -> bool {
+/// Normalised program basename for shell detection: Windows
+/// strips trailing spaces and dots from a path component, so
+/// `cmd.exe. ` is still cmd and must be recognised as one.
+fn shell_basename(program: &str) -> String {
     let base = program
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(program)
+        .trim()
+        .trim_end_matches(['.', ' '])
         .to_ascii_lowercase();
-    let base = base.strip_suffix(".exe").unwrap_or(&base);
-    matches!(
-        base,
-        "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "cmd" | "powershell" | "pwsh"
-    )
+    base.strip_suffix(".exe")
+        .unwrap_or(&base)
+        .trim_end_matches(['.', ' '])
+        .to_string()
 }
 
-fn has_shell_payload(args: &[String]) -> bool {
-    args.iter().any(|a| {
-        matches!(
-            a.to_ascii_lowercase().as_str(),
-            "-c" | "/c" | "-command" | "--command" | "-encodedcommand"
-        )
-    })
+const SHELLS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "ksh",
+    "mksh",
+    "ash",
+    "csh",
+    "tcsh",
+    "cmd",
+    "command",
+    "powershell",
+    "pwsh",
+];
+
+fn is_shell_program(program: &str) -> bool {
+    SHELLS.contains(&shell_basename(program).as_str())
 }
+
+/// True when `args` carry a command-string payload for the
+/// shell named by `program`, including combined short flags
+/// (`bash -lc`), `cmd /k`, and PowerShell's abbreviated
+/// `-Command` / `-EncodedCommand` parameter forms.
+fn has_shell_payload(program: &str, args: &[String]) -> bool {
+    let shell = shell_basename(program);
+    for arg in args {
+        if arg == "--" {
+            break; // everything after is a positional operand
+        }
+        let a = arg.to_ascii_lowercase();
+        let hit = match shell.as_str() {
+            "cmd" | "command" => {
+                a == "/c" || a == "/k" || a.starts_with("/c:") || a.starts_with("/k:")
+            }
+            "powershell" | "pwsh" => {
+                let name = a.trim_start_matches(['-', '/']);
+                !name.is_empty()
+                    && a.starts_with('-')
+                    && ("command".starts_with(name)
+                        || "encodedcommand".starts_with(name)
+                        || name.starts_with("command")
+                        || name.starts_with("encodedcommand"))
+            }
+            "fish" => a == "-c" || a == "-C" || a == "--command" || a.starts_with("--command="),
+            _ => {
+                // POSIX-style combined short flags: -lc, -ic, -cl.
+                a.len() >= 2
+                    && a.starts_with('-')
+                    && !a.starts_with("--")
+                    && a[1..].chars().all(|c| c.is_ascii_alphabetic())
+                    && a[1..].contains('c')
+            }
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+/// Wrapper programs that run another program named in their
+/// arguments (`env sh -c ...`, `busybox sh -c ...`). A shell
+/// payload smuggled through one is still a shell payload, and
+/// `env -S` parses a command string outright.
+fn wrapper_shell_payload(program: &str, args: &[String]) -> bool {
+    let base = shell_basename(program);
+    if !matches!(
+        base.as_str(),
+        "env" | "busybox" | "xargs" | "nice" | "nohup" | "timeout" | "stdbuf" | "setsid"
+    ) {
+        return false;
+    }
+    if base == "env"
+        && args
+            .iter()
+            .any(|a| a == "-S" || a.starts_with("--split-string"))
+    {
+        return true;
+    }
+    for (i, arg) in args.iter().enumerate() {
+        if is_shell_program(arg) && has_shell_payload(arg, &args[i + 1..]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_windows_drive_absolute(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+fn has_scheme(s: &str) -> bool {
+    if is_windows_drive_absolute(s) {
+        return false;
+    }
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    for c in chars {
+        if c == ':' {
+            return true;
+        }
+        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+            return false;
+        }
+    }
+    false
+}
+
+fn is_unc(s: &str) -> bool {
+    s.starts_with("\\\\") || s.starts_with("//")
+}
+
+/// Largest argv a plan will carry; a discovered entry or agent
+/// caller asking for more is refused, not spawned unboundedly.
+pub const MAX_PLAN_ARGS: usize = 256;
+pub const MAX_PLAN_ARG_CHARS: usize = 32_768;
 
 /// Build a launch plan for an entry, appending `extra_args`.
 /// Refuses, with a human-readable reason:
 /// - entries marked not launchable (unparsed `.lnk`, a parsed
 ///   `.lnk` whose target needs the OS handler / elevation, URL
 ///   shortcuts),
-/// - empty argv / empty program,
-/// - URL-looking programs (those belong to the OS URL handler),
-/// - shell programs carrying a command payload.
+/// - empty argv / empty, control-bearing or padded program,
+/// - URL/scheme, network (UNC) and relative-path programs
+///   (a bare program name is a PATH lookup; `./evil` or
+///   `sub/evil` would depend on the launcher's cwd),
+/// - NUL-bearing arguments and oversize argv,
+/// - shell programs (or wrappers around one) carrying a
+///   command payload,
+/// - relative, network or control-bearing working directories.
 pub fn plan_for(app: &AppEntry, extra_args: &[String]) -> Result<LaunchPlan, String> {
     if !app.launchable {
         return Err(if app.note.is_empty() {
@@ -97,25 +243,59 @@ pub fn plan_for(app: &AppEntry, extra_args: &[String]) -> Result<LaunchPlan, Str
     let Some(program) = app.argv.first() else {
         return Err(format!("{} has no program to launch", app.name));
     };
-    if program.trim().is_empty() {
-        return Err(format!("{} has an empty program", app.name));
+    if program.trim().is_empty()
+        || program.trim() != program.as_str()
+        || program.chars().any(|c| c.is_control())
+    {
+        return Err(format!("{} has an invalid program", app.name));
     }
-    if program.contains("://") {
+    if is_unc(program) {
         return Err(format!(
-            "{} is a web shortcut; it opens through the OS URL handler",
+            "{} is on a network share; the launcher does not spawn network programs",
+            app.name
+        ));
+    }
+    if has_scheme(program) {
+        return Err(format!(
+            "{} is a protocol/URL target; it opens through the OS handler",
+            app.name
+        ));
+    }
+    if program.contains(['/', '\\'])
+        && !program.starts_with('/')
+        && !is_windows_drive_absolute(program)
+    {
+        return Err(format!(
+            "{} has a relative program path; only absolute paths and bare program names launch",
             app.name
         ));
     }
     let mut args: Vec<String> = app.argv[1..].to_vec();
     args.extend(extra_args.iter().cloned());
-    if is_shell_program(program) && has_shell_payload(&args) {
+    if args.len() > MAX_PLAN_ARGS
+        || args
+            .iter()
+            .any(|a| a.contains('\0') || a.chars().count() > MAX_PLAN_ARG_CHARS)
+    {
+        return Err(format!("{} has invalid or oversize arguments", app.name));
+    }
+    if (is_shell_program(program) && has_shell_payload(program, &args))
+        || wrapper_shell_payload(program, &args)
+    {
         return Err(format!(
             "refusing to launch {}: shell command payloads are not spawned by the launcher",
             app.name
         ));
     }
     let working_dir = match &app.working_dir {
-        Some(dir) if dir.trim().is_empty() || dir.contains('\0') => {
+        Some(dir)
+            if dir.trim().is_empty()
+                || dir.trim() != dir.as_str()
+                || dir.chars().any(|c| c.is_control())
+                || is_unc(dir)
+                || has_scheme(dir)
+                || !(dir.starts_with('/') || is_windows_drive_absolute(dir)) =>
+        {
             return Err(format!("{} has an invalid working directory", app.name));
         }
         other => other.clone(),
@@ -202,12 +382,15 @@ pub fn running_ids_from_process_names<'a>(
     entries: impl IntoIterator<Item = &'a AppEntry>,
     process_names: &[String],
 ) -> std::collections::HashSet<String> {
-    let names: std::collections::HashSet<String> =
-        process_names.iter().map(|n| program_basename(n)).collect();
+    let names: std::collections::HashSet<String> = process_names
+        .iter()
+        .map(|n| program_basename(n))
+        .filter(|n| !n.is_empty())
+        .collect();
     entries
         .into_iter()
         .filter(|e| match e.program() {
-            Some(prog) if !prog.contains("://") => {
+            Some(prog) if !prog.contains("://") && !program_basename(prog).is_empty() => {
                 let base = program_basename(prog);
                 // Linux comm truncates to 15 *bytes*; slice on a
                 // char boundary so a multibyte basename cannot
@@ -354,5 +537,86 @@ mod tests {
             &["-c".to_string(), "id".to_string()]
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof61_tests {
+    use super::*;
+    use crate::registry::{AppSource, Category, IconGlyph};
+
+    fn entry(argv: Vec<&str>) -> AppEntry {
+        AppEntry {
+            id: "desktop:test".into(),
+            name: "Test App".into(),
+            description: String::new(),
+            category: Category::Other,
+            keywords: String::new(),
+            argv: argv.into_iter().map(str::to_string).collect(),
+            working_dir: None,
+            icon: IconGlyph::Generic,
+            icon_name: String::new(),
+            source: AppSource::DesktopFile,
+            terminal: false,
+            launchable: true,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn proof61_shell_bypasses_and_false_ready_plans_refused() {
+        for argv in [
+            vec!["/bin/bash", "-lc", "id"],
+            vec!["/bin/sh", "-ic", "id"],
+            vec!["cmd.exe", "/k", "dir"],
+            vec!["powershell.exe", "-enc", "aQBlAHgA"],
+            vec!["pwsh", "-e", "aQBlAHgA"],
+            vec!["C:\\Windows\\System32\\cmd.exe. ", "/c", "dir"],
+            vec!["./evil"],
+            vec!["sub/evil"],
+            vec!["\\\\server\\share\\evil.exe"],
+            vec!["file:///tmp/evil"],
+            vec!["javascript:alert(1)"],
+            vec!["C:evil.exe"],
+            vec!["prog\0name"],
+            vec!["env", "sh", "-c", "id"],
+            vec!["busybox", "sh", "-c", "id"],
+            vec!["env", "-S", "sh -c id"],
+        ] {
+            assert!(plan_for(&entry(argv.clone()), &[]).is_err(), "{argv:?}");
+        }
+        assert!(plan_for(&entry(vec!["bash"]), &["-lc".into(), "id".into()]).is_err());
+        assert!(plan_for(&entry(vec!["prog"]), &["a\0b".into()]).is_err());
+        let mut rel_wd = entry(vec!["/usr/bin/prog"]);
+        rel_wd.working_dir = Some("relative/dir".into());
+        assert!(plan_for(&rel_wd, &[]).is_err());
+        let mut unc_wd = entry(vec!["/usr/bin/prog"]);
+        unc_wd.working_dir = Some("\\\\server\\share".into());
+        assert!(plan_for(&unc_wd, &[]).is_err());
+        // Legitimate forms still plan.
+        for argv in [
+            vec!["/bin/bash", "-l"],
+            vec!["powershell.exe", "-File", "script.ps1"],
+            vec!["/usr/bin/prog", "--flag"],
+            vec!["C:\\Apps\\tool.exe"],
+            vec!["bare-prog"],
+        ] {
+            assert!(plan_for(&entry(argv.clone()), &[]).is_ok(), "{argv:?}");
+        }
+        // Display cannot be spoofed by a newline or trailing
+        // backslash in an argument shown for confirmation.
+        let plan = plan_for(
+            &entry(vec!["prog"]),
+            &["a\nFAKE".into(), "my folder\\".into()],
+        )
+        .unwrap();
+        let shown = plan.display();
+        assert!(!shown.contains('\n'), "{shown:?}");
+        assert!(shown.contains("\\n"), "{shown:?}");
+        assert!(shown.contains("\"my folder\\\\\""), "{shown:?}");
+        // Empty basename never counts as a running process.
+        let root = entry(vec!["/"]);
+        let names = vec![String::new(), ".exe".into(), "/".into()];
+        assert!(running_ids_from_process_names([&root], &names).is_empty());
     }
 }
