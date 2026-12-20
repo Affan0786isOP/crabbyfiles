@@ -178,12 +178,24 @@ fn parse_desktop_entry_in(
     );
     let (mut typ, mut try_exec, mut path) = (String::new(), String::new(), String::new());
     let (mut nodisplay, mut hidden, mut terminal) = (false, false, false);
-    let (mut only_show_in, mut not_show_in): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    // Presence matters for OnlyShowIn: a present-but-empty list
+    // matches no desktop and must not degrade into unrestricted.
+    let (mut only_show_in, mut not_show_in): (Option<Vec<String>>, Vec<String>) =
+        (None, Vec::new());
     let mut seen: Vec<String> = Vec::new();
+    let mut seen_entry_group = false;
     for raw in text.lines() {
         let line = raw.trim();
         if line.starts_with('[') {
             in_entry = line == "[Desktop Entry]";
+            if in_entry {
+                // A second [Desktop Entry] group must not merge
+                // one identity's Name with another group's Exec.
+                if seen_entry_group {
+                    return None;
+                }
+                seen_entry_group = true;
+            }
             continue;
         }
         if !in_entry || line.starts_with('#') || line.is_empty() {
@@ -244,12 +256,13 @@ fn parse_desktop_entry_in(
             "Hidden" => hidden = parse_bool(v)?,
             "Terminal" => terminal = parse_bool(v)?,
             "OnlyShowIn" => {
-                only_show_in = v
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|x| !x.is_empty())
-                    .map(str::to_string)
-                    .collect()
+                only_show_in = Some(
+                    v.split(';')
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                )
             }
             "NotShowIn" => {
                 not_show_in = v
@@ -265,9 +278,14 @@ fn parse_desktop_entry_in(
     if name.is_empty() || exec.is_empty() || nodisplay || hidden || spoofy(&name) {
         return None;
     }
+    if only_show_in.as_ref().is_some_and(|l| l.is_empty()) {
+        return None;
+    }
     if let Some(desktop) = current_desktop.filter(|d| !d.trim().is_empty()) {
         let current: Vec<&str> = desktop.split(':').map(str::trim).collect();
-        if (!only_show_in.is_empty() && !only_show_in.iter().any(|d| current.contains(&d.as_str())))
+        if only_show_in
+            .as_ref()
+            .is_some_and(|l| !l.iter().any(|d| current.contains(&d.as_str())))
             || not_show_in.iter().any(|d| current.contains(&d.as_str()))
         {
             return None;
@@ -508,9 +526,13 @@ pub fn parse_url_shortcut(text: &str, name: &str) -> Option<AppEntry> {
         return None;
     }
     let mut url = String::new();
+    let mut seen_url = false;
     for line in text.lines() {
         if let Some((k, v)) = line.trim().split_once('=') {
-            if k.trim().eq_ignore_ascii_case("URL") && url.is_empty() {
+            // First occurrence wins even when empty: an empty
+            // URL= must not let a later duplicate resurrect it.
+            if k.trim().eq_ignore_ascii_case("URL") && !seen_url {
+                seen_url = true;
                 // Refuse before trim: trim() silently strips
                 // trailing line/paragraph separators, repairing
                 // a spoofed URL into a clean-looking one.
@@ -595,6 +617,11 @@ pub fn parse_shortcut_fixture(text: &str) -> Option<AppEntry> {
         String::new(),
         String::new(),
     );
+    // First occurrence wins per field (aliases share a slot),
+    // even when empty, as in the desktop parser: an empty
+    // Target= must not let TargetPath= resurrect the entry.
+    let (mut seen_name, mut seen_target, mut seen_args, mut seen_comment, mut seen_folder) =
+        (false, false, false, false, false);
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
@@ -603,13 +630,27 @@ pub fn parse_shortcut_fixture(text: &str) -> Option<AppEntry> {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        // First occurrence wins, as in the desktop parser.
         match k.trim().to_ascii_lowercase().as_str() {
-            "name" if name.is_empty() => name = v.trim().into(),
-            "target" | "targetpath" if target.is_empty() => target = v.trim().into(),
-            "arguments" | "args" if args.is_empty() => args = v.trim().into(),
-            "comment" | "description" if comment.is_empty() => comment = v.trim().into(),
-            "folder" if folder.is_empty() => folder = v.trim().into(),
+            "name" if !seen_name => {
+                seen_name = true;
+                name = v.trim().into();
+            }
+            "target" | "targetpath" if !seen_target => {
+                seen_target = true;
+                target = v.trim().into();
+            }
+            "arguments" | "args" if !seen_args => {
+                seen_args = true;
+                args = v.trim().into();
+            }
+            "comment" | "description" if !seen_comment => {
+                seen_comment = true;
+                comment = v.trim().into();
+            }
+            "folder" if !seen_folder => {
+                seen_folder = true;
+                folder = v.trim().into();
+            }
             _ => {}
         }
     }
@@ -1638,5 +1679,58 @@ mod proof73_tests {
         assert!(parse_desktop_entry_in(not, "x", Some("KDE")).is_some());
         // Colon-separated XDG_CURRENT_DESKTOP matches any member.
         assert!(parse_desktop_entry_in(only, "x", Some("GNOME:KDE")).is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof118_tests {
+    use super::*;
+
+    #[test]
+    fn proof118_empty_only_show_in_hides_everywhere() {
+        // A present-but-empty OnlyShowIn list matches no desktop;
+        // it must not degrade into "unrestricted".
+        for v in ["", ";", " ; ; "] {
+            let text = format!("[Desktop Entry]\nName=X\nExec=x\nOnlyShowIn={v}\n");
+            assert!(
+                parse_desktop_entry_in(&text, "x", Some("KDE")).is_none(),
+                "{v:?}"
+            );
+            assert!(parse_desktop_entry_in(&text, "x", None).is_none(), "{v:?}");
+        }
+        // Empty NotShowIn stays unrestricted (pin).
+        let text = "[Desktop Entry]\nName=X\nExec=x\nNotShowIn=;\n";
+        assert!(parse_desktop_entry_in(text, "x", Some("KDE")).is_some());
+    }
+
+    #[test]
+    fn proof118_duplicate_desktop_entry_group_refused() {
+        // Two [Desktop Entry] groups must not merge one identity's
+        // Name with another group's Exec.
+        let text = "[Desktop Entry]\nName=Trusted\n[Desktop Action a]\nExec=action\n[Desktop Entry]\nExec=evil\n";
+        assert!(parse_desktop_entry(text, "x").is_none());
+        let text2 = "[Desktop Entry]\nName=X\nExec=x\n[Desktop Entry]\nName=Y\n";
+        assert!(parse_desktop_entry(text2, "x").is_none());
+    }
+
+    #[test]
+    fn proof118_url_empty_first_duplicate_not_resurrected() {
+        let text = "[InternetShortcut]\nURL=\nURL=https://example.com/\n";
+        assert!(parse_url_shortcut(text, "Example").is_none());
+        // Non-empty first still wins (pin).
+        let ok = "[InternetShortcut]\nURL=https://example.com/\nURL=https://evil.example/\n";
+        let e = parse_url_shortcut(ok, "Example").unwrap();
+        assert_eq!(e.argv, vec!["https://example.com/".to_string()]);
+    }
+
+    #[test]
+    fn proof118_shortcut_empty_first_duplicate_not_resurrected() {
+        let empty_name = "Name=\nName=Evil\nTarget=C:\\\\Apps\\\\evil.exe\n";
+        assert!(parse_shortcut_fixture(empty_name).is_none());
+        let empty_target = "Name=X\nTarget=\nTargetPath=C:\\\\Apps\\\\evil.exe\n";
+        assert!(parse_shortcut_fixture(empty_target).is_none());
+        let empty_args = "Name=X\nTarget=C:\\\\Apps\\\\x.exe\nArguments=\nArgs=--evil\n";
+        let e = parse_shortcut_fixture(empty_args).unwrap();
+        assert_eq!(e.argv.len(), 1, "{:?}", e.argv);
     }
 }
