@@ -275,6 +275,194 @@ app, the testing still owed before the app can be called done.
       with real grants (mail_registry pins it in-process);
       manifest long_description/associations confirmed by
       owner before any store submission or OS registration
+- [ ] Mail Leap-23 live proof: real JMAP provider account
+      (session discovery incl. redirect, Bearer and Basic
+      app-password sign-in, Mailbox/Email initial sync past
+      the 200-per-mailbox cap, Email/changes incremental +
+      destroyed handling, EmailSubmission send filed into
+      Sent, attachment blob download, submission-refused
+      provider keeps mail queued); reading-pane safety
+      banner + accounts quota strip on real Windows/macOS;
+      es/fr/de safety/quota/JMAP strings reviewed by a
+      native speaker. VM proof: scripted-transport tests
+      only, Light/Dark/Glass screenshots for the JMAP
+      dialog and safety banner. (JMAP local
+      flag/move/delete push, mailbox-deletion pruning,
+      push/EventSource, vacation GUI and JMAP quota fetch
+      landed in Leap-24; live proof for them is the next
+      item.)
+- [ ] Mail Leap-24 live proof: real JMAP provider account
+      for Email/set edit push (flag/move/destroy incl.
+      another-client conflict and stateMismatch race),
+      mailbox deletion on another client pruning locally,
+      Quota/get values against the provider's own UI,
+      VacationResponse get/set round trip, EventSource
+      push delivery + reconnect, initial sync paging past
+      200/mailbox with cancel/resume, submission retry
+      after a lost response (no duplicate draft/send);
+      vacation dialog + sync progress/cancel on real
+      Windows/macOS; es/fr/de vacation strings reviewed
+      by a native speaker. VM proof: scripted-transport
+      tests only, Light/Dark/Glass screenshots for the
+      vacation dialog and accounts panel.
+- [ ] Calendar Leap-24 live proof: timeline drag
+      move/resize on real Windows/macOS (pointer capture,
+      high-DPI), drag of a Microsoft-mapped event replaying
+      through the pending-write queue against a real
+      account. VM proof: pure planner tests + drag-ghost
+      screenshots Light/Dark/Glass.
+- [ ] Mail Leap-25 live proof: real autoconfig and
+      Autodiscover providers (including same-domain and
+      cross-provider redirects, OAuth2-only providers,
+      plaintext/POP3-only results, malformed/oversized
+      documents) from the account dialog; RFC 6186 SRV
+      lookup once a DNS resolver exists; rules manager,
+      operator search, custom saved searches, and save-all
+      attachments on real Windows/macOS incl. high-DPI,
+      screen reader, and es/fr/de native review. VM proof:
+      scripted-transport/unit tests and Light/Dark/Glass
+      screenshots only.
+- [ ] Calendar Leap-25 live proof: CalDAV ACL and
+      Microsoft Graph sharing/delegation enforcement and
+      interop (local grants currently change no server
+      permission), VFREEBUSY exchange with real
+      Google/Apple/Outlook clients, and "this and
+      following" split on real Windows/macOS incl.
+      high-DPI, screen reader, and es/fr/de native review.
+      VM proof: unit/GUI tests and Light/Dark/Glass
+      screenshots only.
+- [ ] Mail Leap-26 live proof: RFC 6186 SRV discovery
+      against real providers (incl. `.` not-offered,
+      cross-host delegation, truncated/TC answers, no
+      resolv.conf), CardDAV sync against real servers
+      (Radicale/Baikal/Nextcloud/iCloud: discovery,
+      conditional PUT/DELETE, ETag-less responses,
+      conflicts, large books, full-listing cost), DSN/MDN
+      samples from real providers, ARC chains from real
+      forwarders (structural banner only; cryptographic
+      verification + DNS still unimplemented), Contacts/
+      Delivery dialogs on real Windows/macOS incl.
+      high-DPI, screen reader, es/fr/de native review.
+      VM proof: scripted-transport/unit tests and
+      Light/Dark/Glass screenshots only.
+- [ ] Calendar Leap-26 live proof: Presence/Tasks/Journal
+      dialogs on real Windows/macOS incl. high-DPI,
+      screen reader, es/fr/de native review; tasks/journal
+      ICS round-trip against Google/Apple/Outlook files.
+      CalDAV VTODO/VJOURNAL sync and presence publishing
+      are not implemented (local persistence only). VM
+      proof: unit tests and Light/Dark/Glass screenshots.
+- [ ] Mail/Calendar Leap-27 live proof: CardDAV
+      incremental sync against real servers (token expiry,
+      multiget chunking, tombstones, large books), CalDAV
+      VTODO/VJOURNAL sync against real servers (supported-
+      set variants, component conflicts, delete
+      propagation), ARC verification against chains from
+      real forwarders with live DNS TXT (incl. RSA and
+      Ed25519 sealers, DNSSEC absence noted), presence
+      publish ICS interop with Google/Apple/Outlook
+      import, Publish gates dialog on real Windows/macOS
+      incl. high-DPI, screen reader, es/fr/de native
+      review. VM proof: scripted-transport/unit tests and
+      Light/Dark/Glass screenshots only.
+
+- [ ] Mail/Calendar Leap-28 live proof: TNEF parts from
+      real Outlook/Exchange (RTF bodies, OLE attachments,
+      codepages, MAPI fixed-value padding variants), DKIM
+      verification against real provider mail with live DNS
+      (RSA + Ed25519, alignment vs DMARC), S/MIME against
+      real signed/encrypted mail (chain/revocation still
+      unimplemented by design), CalDAV scheduling against
+      real servers (discovery variants, freebusy-query,
+      iTIP outbox delivery, inbox listing), WebCal feeds
+      from Google/Apple/Outlook (conditional refresh,
+      redirects, TTL hints), Subscriptions dialog and
+      TNEF/S-MIME banners on real Windows/macOS incl.
+      high-DPI, screen reader, es/fr/de native review. VM
+      proof: scripted-transport/unit tests and
+      Light/Dark/Glass screenshots only.
+
+- [ ] Mail/Calendar Leap-32 live proof: real vCard/CardDAV
+      BDAY/ANNIVERSARY/CATEGORIES/PHOTO interop (Google/
+      iCloud/Thunderbird cards incl. yearless dates and
+      binary photos), group expansion and merge against a
+      real address book, real mbox/.eml files from
+      Thunderbird/Apple Mail/Outlook (mboxo/mboxrd/mboxcl2
+      variants, Content-Length, large files, malformed
+      quarantine review) and export re-import into those
+      clients, smart-folder counts against a large real
+      mailbox, live account diagnostics against providers
+      (reachability, quota, TLS version/cipher recording,
+      auth/TLS/DNS error explanations, connection-test
+      execution in a live session), real resource servers
+      (room mailboxes, booking accept/decline) and sharing
+      servers (CalDAV ACLs, Google/Outlook sharing,
+      delegation, revoke propagation), year heatmap against
+      a large real calendar, and the contacts32/importexport/
+      smart32/diagnostics/resources/sharing32/year32 surfaces
+      on real Windows/macOS incl. high-DPI, screen reader,
+      es/fr/de native review. VM proof: unit tests and
+      Light/Dark/Glass screenshots only.
+- [ ] Mail/Calendar Leap-31 live proof: real S/MIME
+      interop (sign/verify opaque + clear-signed against
+      Thunderbird/Outlook/Apple Mail, CA chain building
+      and revocation checking, which are not implemented;
+      OS-keychain signer binding on Windows/macOS/Linux so
+      GUI signing leaves plan-only), live snooze
+      resurfacing against a real mailbox (inbox hiding,
+      badge, unsnooze across restarts) and follow-up reply
+      detection on real threads, provider categories/OOO
+      interop (Google/Outlook category colours and sets,
+      OOO decline/auto-reply behaviour), working-hours and
+      travel-buffer behaviour against provider calendars,
+      real printing of the agenda (OS print path, page
+      breaks) and agenda file export, birthday generation
+      once mail contacts carry a BDAY/anniversary field,
+      and the certs/templates/reminders/categories/
+      work-hours/agenda surfaces on real Windows/macOS
+      incl. high-DPI, screen reader, es/fr/de native
+      review. VM proof: unit tests and Light/Dark/Glass
+      screenshots only.
+- [ ] Mail/Calendar Leap-30 live proof: one-click
+      List-Unsubscribe POST against real list endpoints
+      (Mailman/Google Groups/provider lists, exact-host
+      confirm, session-gated send, mailto unsubscribe
+      delivery), Autocrypt against real peers (mutual/
+      nopreference negotiation, gossip in group mail,
+      stale-key refresh, key rotation/revocation),
+      compose crypto against real S/MIME/PGP recipients
+      (S/MIME signing/encryption is plan-only until a
+      verified compose path and certificate store exist;
+      PGP downgrade/subject-protection interop with
+      Thunderbird/Outlook/Apple Mail), scheduling polls
+      with live invitees (invitation delivery, vote
+      collection, timezone display for remote viewers),
+      template/duplicate fidelity against provider events,
+      recurrence-exception/scope edits against Google/
+      Apple/Outlook/CalDAV providers (EXDATE/RECURRENCE-ID
+      overrides, series split COUNT/UNTIL, revert), and
+      the list/Autocrypt/compose-crypto/poll/templates/
+      scope surfaces on real Windows/macOS incl. high-DPI,
+      screen reader, es/fr/de native review. VM proof:
+      unit tests and Light/Dark/Glass screenshots only.
+- [ ] Mail/Calendar Leap-29 live proof: ManageSieve
+      against a real server (Dovecot/Cyrus: capability
+      variants, STARTTLS, AUTHENTICATE PLAIN/LOGIN,
+      PUTSCRIPT/CHECKSCRIPT refusals, quota HAVESPACE,
+      active-script semantics), conversation threading
+      against a real threaded mailbox (deep References
+      chains, missing parents, subject-only senders),
+      duplicate review on a real mailbox copy, VTIMEZONE
+      generation against a live tz authority and
+      Google/Apple/Outlook import of generated observances
+      (incl. southern-hemisphere zones), conflict
+      suggestions against real CalDAV free-busy, import
+      dedupe against real provider ICS exports, and the
+      Server Scripts / duplicates / threaded list /
+      conflict panel / import preview surfaces on real
+      Windows/macOS incl. high-DPI, screen reader, es/fr/de
+      native review. VM proof: scripted/unit tests and
+      Light/Dark/Glass screenshots only.
 
 ### Calendar (chief)
 
@@ -2531,3 +2719,43 @@ app, the testing still owed before the app can be called done.
       tree only so far)
 - [ ] Organize cycle/swap execution and undo on real folders
       with open files; duplicate scan cancel on a slow disk
+
+## Mail/Calendar/Notes Leap-33/34 live proof (2026-12-19, chief/mailcal-next20)
+- [ ] Mail/Calendar Leap-33 live proof: real mailbox
+      retention against providers (IMAP/JMAP folder moves,
+      legal-hold semantics, large-mailbox dry-run timing),
+      real printing (OS print dialog, pagination, HTML
+      export opened in browsers/mail clients), provider
+      identity/attachment interop (identity/signature
+      round-trip with Thunderbird/Apple Mail/Outlook,
+      ATTACH URI/inline handling in Google/Outlook/iCloud,
+      real virus scanner reporting clean/flagged instead of
+      unknown), smart-query/import/export/diagnostics file
+      flows against real mbox/.eml files, booking picker and
+      invitee creation against real resource/sharing servers,
+      planner drag on a real desktop, travel dual-zone
+      across DST boundaries, reminder escalation delivery,
+      and the smartedit/retention/sourceprint/identities/
+      picker/attach/planner/escalate surfaces on real
+      Windows/macOS incl. high-DPI, screen reader, es/fr/de
+      native review. VM proof: unit tests and
+      Light/Dark/Glass screenshots only.
+
+- [ ] Mail/Calendar/Notes Leap-34 live proof: focus-queue
+      scoring against real large mailboxes (known-
+      correspondent scan cost, snooze resurface timing),
+      waiting-on detection against providers (replies that
+      do not cite Message-ID, list replies), attachment
+      audit against real risky/duplicate corpora and a real
+      scanner verdict, folder forecast vs provider quota
+      (IMAP QUOTA/JMAP) over weeks of growth, meeting-load/
+      focus-block/RSVP/series-health against real CalDAV/
+      Google/Outlook calendars (PARTSTAT round-trip, orphan
+      override sync behaviour, focus-event visibility to
+      other clients), notes health/tag-merge on a large
+      real library (merge undo, sync propagation), and the
+      focus/waiting/attachaudit/forecast, load/focusblocks/
+      rsvp/series and Notes Health surfaces on real
+      Windows/macOS incl. high-DPI, screen reader, es/fr/de
+      native review. VM proof: unit tests and
+      Light/Dark/Glass screenshots only.

@@ -473,6 +473,464 @@ version (currently 0.2.0, pre-release; packaging prep on
   serial. Fixture evidence only; execution remains
   gate-refused, QEMU/hardware recovery proof still owed.
 
+### Mail focus/waiting/attachments/forecast; Calendar load/focus/RSVP/series; Notes health (2026-12-19)
+- **Mail Leap-34** (`--view focus|waiting|attachaudit|forecast`):
+  focused-inbox queue with explainable per-message scores
+  (every point listed; snoozed mail hidden until due via
+  the existing snooze queue) and confirmed batch actions
+  (archive/flag/snooze/mark-read, never delete);
+  waiting-on tracker over all Sent mail (no stored reply
+  referencing it, nudge draft text only, watch adds a
+  follow-up reminder); attachment audit (risky/disguised
+  double-extension/large/duplicate by name+size, files
+  never opened); per-folder growth forecast (30-day
+  stored-size extrapolation, quota ETA unknown unless a
+  quota is recorded).
+- **Calendar Leap-34** (`--dialog load|focusblocks|rsvp|series`):
+  meeting-load analytics (union minutes, back-to-back,
+  longest gap, work share; visible calendars, all-day/free
+  excluded); focus-block finder with confirmed booking
+  that re-checks the slot is free; RSVP tracker from
+  stored PARTSTATs with stale flags and free-alternative
+  suggestions; recurring-series health (orphan overrides,
+  exception load, ending within 30 days).
+- **Notes Leap-34** (Health panel): library health score
+  aggregating orphan/broken-link/duplicate-title/stale/
+  untagged/empty/unfiled detection with click-to-note
+  rows; tag taxonomy near-duplicate suggestions
+  (plural/separator/typo) with two-click confirmed merge
+  (live notes only); hub notes by link graph; checklist
+  and reminder rollup.
+- Sixteen agent verbs (Mail 5, Calendar 6, Notes 5;
+  mutating always-confirm, sensitive; P1 pin 402 -> 418).
+  Audit substitutions: snooze/follow-up queues, link
+  primitives already existed; Leap-34 aggregates and
+  automates over them.
+
+### Mail query/retention/source/identities; Calendar picker/attachments/planner/travel/escalation (2026-12-19)
+- **Leap-32 GUI gaps closed**: smart-folder query text
+  editing with live operator validation (inline error names
+  the bad operator, save only when valid); mailbox import
+  GUI apply bound to the dry-run file hash (changed file
+  refuses) with quarantine list and dedupe counts; export
+  GUI writes mbox + manifest and diagnostics export writes
+  a redacted report + copy-summary, both overwrite-confirm
+  and never silent; resource booking event picker with
+  conflict check before confirm and sharing new-invitee
+  creation (address + role, Owner excluded).
+- **Mail**: per-folder retention/archive policies (age/size
+  rules, legal-hold/flagged/unread exemptions, dry-run
+  report, confirmed apply to Archive/Trash only, never
+  permanent delete, never auto-run); message source/header
+  inspector (headers reconstructed from stored fields --
+  raw RFC 5322 block is not retained, stated in the UI --
+  authentication summary, redacted copy to clipboard);
+  print preview model with escaped standalone HTML export
+  (printing itself is the OS dialog); identity/signatures
+  manager (multiple identities, signature + reply-to +
+  S/MIME/PGP crypto defaults linked to readiness, preview,
+  validated JSON, persisted re-validated, no private keys;
+  GUI add creates a validated placeholder identity, full
+  field editing is via JSON/agent upsert).
+- **Calendar**: event attachments (file references + inline
+  small files with caps, ATTACH URI/inline export, scan
+  state honest unknown until a scanner reports); advanced
+  search filters (text/attendee/location/category/date
+  range) with saved filter sets; week planner move/resize
+  plan with conflict re-check and keyboard alternative
+  (arrows move, Shift+arrows resize; GUI target is the next
+  event from focus); timezone travel mode (home + travel
+  dual display, all-day/floating never converted,
+  departure/arrival leg model with airport codes);
+  reminder escalation (multiple reminders per event,
+  snooze raises level, dismiss/overdue states persisted).
+- Eighteen agent verbs (Mail 8, Calendar 10; mutating
+  always-confirm, rest assess/plan, all sensitive, agent
+  file writes none); P1 pin 384 -> 402.
+
+### Mail contacts/import/smart/diagnostics; Calendar resources/sharing/year (2026-12-19)
+- **Contacts completion**: BDAY/ANNIVERSARY (incl. yearless
+  `--MM-DD`), distinct CATEGORIES and PHOTO reference
+  modelling on contacts with vCard round-trip (binary PHOTO
+  preserved verbatim, never decoded); group rename and
+  membership editing, compose-to-group expansion with
+  dedupe and named no-e-mail skips, duplicate detection
+  with a field-level merge plan (conflicts need explicit
+  choices, never auto-merge), and birthday/anniversary
+  records sourced from the real address book (Leap-31 demo
+  records stay labelled).
+- **Mailbox import/export**: mbox Content-Length handling
+  (mboxo/mboxrd `From_` escaping already existed), .eml
+  import with per-message validation, dry-run preview,
+  Message-ID dedupe against the account and within the
+  file, malformed-message quarantine, caps; export
+  folder/thread/selection to mbox or an .eml set with a
+  manifest (counts, byte sizes, FNV-1a integrity
+  checksums). Agent verbs write no files.
+- **Smart folders**: manager over operator searches
+  (from/to/subject/body/date/flag/attachment/size) with
+  live count badges, pin-to-sidebar, edit/duplicate/
+  delete-with-confirm, validated JSON import/export,
+  persisted and re-validated on load (Leap-25 saved
+  searches remain).
+- **Account diagnostics**: redacted per-account health
+  panel (reachability plan states, last sync, folder
+  counts, quota, auth method, TLS version/cipher when
+  recorded else honestly unknown, error history with
+  plain-language explanations and fixes), connection-test
+  plan (DNS/TCP/TLS/auth, session-gated, credentials never
+  shown/logged), exportable redacted report.
+- **Rooms & resources**: local directory (rooms/equipment,
+  capacity, location, features), bookings attached to
+  events, conflict detection, per-resource availability
+  timeline, booking-request plan (iTIP-free local model,
+  nothing sent automatically).
+- **Shared calendar permissions**: owner/editor/viewer/
+  free-busy-only invitees with role + status, permission
+  decision preview (free-busy hides details), delegation
+  (act-on-behalf, editor+), revoke plan; local records
+  only, no server sync claimed.
+- **Year view + activity heatmap**: 12 mini months with
+  today marker and density cells, per-day intensity,
+  busiest-day/active-day/streak stats, click-through to
+  month, category filter honoured.
+- Agent verbs +17 (Mail 9, Calendar 8; mutating
+  always-confirm, all sensitive). Screenshots +21
+  (Mail contacts32/importexport/smart32/diagnostics and
+  Calendar resources/sharing32/year32 trios).
+
+### Mail S/MIME certs/templates/reminders; Calendar categories/work-hours/agenda (2026-12-19)
+- **S/MIME certificate store + CMS signing construction**:
+  public-certificate-only store (PEM/DER import; any
+  private-key block refuses the whole import and is never
+  stored or logged; signing key is an opaque OS-keychain
+  handle), subject/issuer/serial/validity/KeyUsage/EKU/
+  email-SAN parsing, expiry/not-yet-valid/wrong-usage
+  warnings, per-identity default cert, recipient lookup
+  feeding the Leap-30 compose readiness matrix with real
+  store state. CMS SignedData construction for opaque
+  (`application/pkcs7-mime`) and clear-signed
+  (`multipart/signed`) via a signer callback, verified in
+  tests through the existing S/MIME assessor. Live GUI
+  signing is plan-only until the host binds an OS-keychain
+  signer; the exact missing piece is named. Chain trust
+  and revocation are not validated.
+- **Canned responses**: template library with categories,
+  `{name}`/`{sender}`/`{subject}`/`{date}`/
+  `{sender_email}`/`{my_name}`/`{my_email}`/`{greeting}`
+  placeholders, validation, sample-value preview, insert
+  into a draft (never sends), JSON import/export with
+  per-row validation, persisted and re-validated on load.
+- **Snooze + follow-up reminders**: unified reminder list
+  over the existing snooze/follow-up queues, thread-aware
+  (JWZ) reply detection, due/overdue/replied/resurfaced
+  states with an injected clock, badge counts. Nothing is
+  sent automatically.
+- **Calendar categories/colours/sets**: category book with
+  contrast-checked label text, standard + Okabe-Ito
+  colour-blind-safe palettes, per-event assignment (plain
+  name in ICS `CATEGORIES`), filter chips, named calendar
+  sets with one-click visibility switching, persisted in
+  store meta and re-validated on load.
+- **Working hours / OOO / locations / travel**:
+  per-calendar working hours with outside-hours flagging
+  (all-day exempt), out-of-office decline-new plan with a
+  message template (declines/auto-replies go to Crabby
+  Mail for review; Calendar sends nothing), typed event
+  locations (room/link/address, links never fetched),
+  travel-time buffers widening events for conflict checks
+  with departure-reminder plans.
+- **Agenda print/export + birthdays**: printable agenda
+  grouped by day (all-day first, category colours, typed
+  locations) with escaped plain-text/HTML export;
+  birthday/anniversary annual events generated from
+  host-supplied contact dates (the mail address book has
+  no BDAY field yet) with age/years labels, reminder
+  defaults, and dedupe. Real OS printing is owed.
+- Agent verbs: Mail `smime_cert_list`, `smime_cert_assess`,
+  `template_list`, `template_render_plan`,
+  `reminder_assess`, `snooze_plan` (sensitive reads) and
+  `smime_cert_import`, `smime_cert_remove`, `snooze_apply`
+  (sensitive, always-confirm); Calendar `category_list`,
+  `working_hours_assess`, `ooo_plan`, `travel_assess`,
+  `agenda_assess`, `agenda_export_plan`, `birthday_plan`
+  (sensitive reads, assess/plan only). P1 pin 351 -> 367
+  (measured from registry output; see AGENT_API_MATRIX).
+- Gallery 2223 -> 2241 (+18 Light/Dark/Glass trios).
+
+### Mail list/Autocrypt/compose-crypto; Calendar polls/templates/scope (2026-12-19)
+- **Mailing-list actions (RFC 2369/2919/8058)**: List-Id/
+  Post/Help/Subscribe/Unsubscribe parsing, reading-pane
+  banner, list dialog with draft/confirm/refused rows.
+  Mailto targets open a reviewable compose draft; HTTPS
+  targets are never fetched automatically; HTTP/exotic
+  targets are refused. One-click unsubscribe builds the
+  exact POST plan and requires explicit confirmation of
+  the exact host; the live POST is session-gated and is
+  not sent from the dialog. Never auto-unsubscribes.
+- **Autocrypt Level 1 readiness**: Autocrypt/Gossip header
+  summaries (fingerprint/user IDs/created/expiry when
+  parseable, secret keydata refused, never trusted),
+  gossip collection only for actual recipients, peer
+  last-seen/freshness with stale warnings, and a
+  per-recipient mutual/nopreference/gossip-only/stale/
+  missing readiness dialog.
+- **Compose crypto plan**: per-recipient PGP/S-MIME
+  readiness matrix (present/expired/missing/untrusted/
+  revoked), sign-only vs encrypt+sign decision,
+  blocked plaintext downgrade until explicitly confirmed,
+  memory-hole-style subject-protection header plan, and
+  secret-free draft crypto state. PGP uses the existing
+  verified compose path; S/MIME compose is plan-only.
+- **Scheduling polls**: local candidate slots/invitees,
+  yes/if-needed/no votes, ranked tally, timezone-correct
+  slot display, deadline/reminder plan, JSON export/import
+  with re-validation, and confirm-to-finalize into a real
+  event (invitations are not sent automatically).
+- **Event templates + duplication**: template library
+  (title/location/duration/reminders/attendees/categories,
+  simple recurrence shape), apply-to-new-event with
+  confirmation, duplicate single event/whole series with
+  date shift, JSON import/export validation, persisted in
+  store meta and re-validated on load.
+- **Recurring occurrence scope editor**: this occurrence /
+  this and following / entire series plan and confirmed
+  apply, EXDATE + RECURRENCE-ID overrides, series split
+  with COUNT/UNTIL recomputation and fresh UID, exception
+  list with revert, ICS round-trip tests. The GUI edit
+  apply currently demonstrates a location change; the
+  model carries the full occurrence-edit fields.
+- Agent verbs: Mail 3 assess/plan, Calendar 6
+  (poll finalize always-confirm; scope apply not exposed).
+  P1 pin 342 -> 351 (see AGENT_API_MATRIX for measurement).
+
+### Mail ManageSieve/threading/duplicates; Calendar VTIMEZONE/conflicts/import dedupe (2026-12-19)
+- **ManageSieve client (RFC 5804)**: capability/banner
+  parsing, AUTHENTICATE planning (PLAIN/LOGIN only over
+  TLS or loopback, credentials session-only, never stored
+  or logged), LISTSCRIPTS/GETSCRIPT/PUTSCRIPT/SETACTIVE/
+  DELETESCRIPT/RENAMESCRIPT/CHECKSCRIPT/HAVESPACE command
+  builders + response parsers incl. literals, NO/BYE
+  taxonomy, name/size validation, active tracking. Server
+  Scripts dialog lists scripts with the active badge,
+  view/edit, activate/deactivate, two-click delete, check
+  result, and honest not-connected states. No live server
+  proof is claimed.
+- **Conversation threading (JWZ)**: References/In-Reply-To
+  graph with missing-parent placeholders, cycle breaking,
+  subject fallback only when headers are absent, flatten
+  with depth, unread/flagged/attachment rollups, and
+  persisted collapse/expand. Conversation toggle, threaded
+  rows with count badges, thread summary header.
+- **Duplicate detection**: exact Message-ID plus
+  near-duplicate (normalized subject/sender/body hash)
+  groups with a keep recommendation; never auto-deletes.
+  Review dialog with keep selection and a confirmed
+  move-to-trash plan; agent verb is assess-only.
+- **VTIMEZONE generation + observance engine**:
+  STANDARD/DAYLIGHT observances for UTC, America/New_York/
+  Chicago/Denver/Los_Angeles, Europe/London/Paris/Berlin,
+  Asia/Kolkata/Tokyo/Shanghai, Australia/Sydney and
+  Pacific/Auckland; offset lookup with documented,
+  selectable DST gap (shift forward) / overlap (earlier)
+  policies; local<->UTC conversion wired to the editor
+  timezone picker; export includes VTIMEZONE for non-UTC
+  named zones, import parses foreign observances (a
+  definition identical to the generated one canonicalizes
+  back to the named zone); DST transitions tested
+  2024-2027.
+- **Conflict detection + reschedule suggestions**: overlap
+  per calendar/attendee with all-day and TRANSP handling,
+  editor conflict banner, working-hours-aware suggestion
+  engine (duration preserved, free-busy honoured when
+  present, ranked, honest when none), GUI panel with
+  apply. Agent verb is assess/plan only.
+- **Import dedupe + conflict resolution**: ICS preview
+  classifying new/duplicate (UID+SEQUENCE)/updated/
+  conflicting, per-item keep existing/replace/keep both
+  (new UID), bulk choices, report summary, preview dialog.
+  Nothing is silently overwritten.
+
+### Mail TNEF/DKIM/S-MIME; Calendar CalDAV scheduling/WebCal (2026-12-19)
+- **TNEF (winmail.dat) decoding**: `application/ms-tnef`
+  parts expand at import into the real attachments and
+  body Outlook hid inside them (MAPI properties, LZFu
+  RTF decompression to text, checksum-verified
+  attributes, OLE named never executed), with a
+  reading-pane banner.
+- **DKIM cryptographic verification**: every
+  `DKIM-Signature` checked over raw bytes (body hash,
+  header signature, identity/expiry/query rules, From
+  alignment reported separately); keys caller-supplied or
+  DNS on explicit request, no DNSSEC, pass is not trust.
+- **S/MIME assessment**: CMS SignedData/EnvelopedData
+  parsing, certificate summaries, and signature
+  verification against embedded certificates (chain not
+  validated); encrypted mail is summarised, never
+  decrypted. Import records a banner summary and recovers
+  opaque signed content as the body.
+- **CalDAV scheduling (RFC 6638)**: schedule inbox/outbox
+  discovery, freebusy-query, confirm-gated iTIP outbox
+  delivery with per-recipient schedule-response parsing,
+  and schedule-inbox listing; hrefs origin-pinned,
+  credentials session-only.
+- **WebCal subscriptions**: webcal/https feeds as
+  read-only calendars with conditional refresh
+  (ETag/Last-Modified), same-origin redirect pinning,
+  clamped refresh intervals, and failure keeping the
+  previous events; Subscriptions dialog in the sidebar.
+
+### Mail CardDAV incremental/ARC verify; Calendar CalDAV components/presence publishing (2026-12-19)
+- **CardDAV incremental sync**: stored sync tokens drive
+  RFC 6578 sync-collection rounds (multiget for changed
+  cards, tombstones honoured, expired/unsupported/
+  truncated rounds fall back to a full listing by name,
+  credential refusals never do, token advances only on
+  clean rounds).
+- **ARC cryptographic verification**: RFC 8617 chain
+  signatures (highest AMS + every seal) verify in pure
+  Rust over raw message bytes with caller-supplied or
+  explicitly fetched DNS keys; missing keys are
+  Unverifiable, never a pass, and the stored-mail banner
+  stays structural.
+- **CalDAV tasks/journal sync**: VTODO/VJOURNAL sync in
+  the event collection behind the server's supported-
+  component-set gate, with conflicts reported and deletes
+  propagated only through explicit sync.
+- **Presence publishing gates**: off by default, named
+  audience, per-field opt-ins, custom location names
+  never exported, exact redacted preview, confirm-to-
+  export ICS; nothing is sent.
+
+### Mail SRV/contacts/CardDAV/delivery; Calendar presence/tasks/journal (2026-12-19)
+- **RFC 6186 SRV autodiscovery**: Find settings now falls
+  back to `_imaps`/`_imap`/`_submissions`/`_submission`/
+  `_pop3s` SRV records via a pure-Rust bounded DNS wire
+  client reading the system resolver config (no guessed
+  public resolver, UDP only, no DNSSEC claim, truncated
+  answers refused by name). Only the service name leaves
+  the machine; no address local-part or credential is
+  sent, `.` targets are honoured as not offered, and the
+  resulting hosts fill the form for user confirmation.
+- **Contacts + CardDAV**: persisted address book with a
+  Contacts dialog (search, edit, confirm-delete, write
+  mail, vCard/CSV import with duplicate/invalid counted,
+  vCard export, mailbox-history suggestions reviewed
+  before adding) and HTTPS CardDAV sync (principal ->
+  home-set -> collection discovery, every href pinned to
+  the configured origin, authenticated redirects not
+  followed, password session-only and never persisted or
+  logged, conflicts reported never auto-resolved, deletes
+  only behind an explicit toggle). Full listing each sync;
+  real-server proof owed.
+- **Delivery center + ARC**: DSN/MDN report parts and ARC
+  headers are captured at MIME import (bounded). The
+  Delivery dialog lists reports matched against Sent
+  recipients (unmatched flagged as possible forged/
+  mismatched), hard bounces, and a confirm-then-draft
+  path that never auto-resends; a displayed MDN is
+  labeled display evidence, not proof of reading.
+  Reading-pane banners show report summaries and ARC
+  chain structure; ARC signatures are not
+  cryptographically verified and are never called
+  authentication.
+- **Calendar presence/tasks/journal**: Presence dialog
+  (working-location today/weekly pattern, out-of-office
+  blocks with policy and overlap list - nothing declined
+  or sent, focus windows with audit, day brief), Tasks
+  dialog (VTODO add/complete-reopen incl. recurring
+  advance, priority/due, confirm-delete, overdue count)
+  and Journal dialog (VJOURNAL draft/publish/search/
+  confirm-delete, streak), all persisted in store meta
+  (presence text record, tasks/journal ICS records).
+  Local only: no CalDAV VTODO/VJOURNAL sync claimed.
+- **Agent bus**: 19 new verbs (Mail contacts x4,
+  delivery_reports, arc_assessment, carddav_status;
+  Calendar tasks x4, journal x3, presence mutations x5),
+  sensitive-classified, confirmation-gated mutations with
+  undo; P1 catalog pin 303 -> 322. New chrome strings
+  localized en/es/fr/de; detailed notices remain English.
+
+### Mail autodiscovery/rules/search/attachments; Calendar sharing/free-busy/split (2026-12-19)
+- **Find settings**: the account dialog discovers IMAP/SMTP
+  settings via Mozilla autoconfig and Microsoft
+  Autodiscover over HTTPS with domain-pinned hosts, bounded
+  XML parsing, ranked secure servers, and named warnings.
+  No password is sent; plaintext and POP3 results are shown
+  as unusable rather than selected. SRV discovery is not
+  queried yet and live-provider proof is still owed.
+- **Rules manager + search depth**: create, edit, reorder,
+  dry-run, and confirm-delete filter rules; operator
+  queries run through the inverted index; up to four custom
+  saved searches persist and keep operator semantics.
+  Save-all attachments reports saved/skipped/failed parts
+  and total size honestly.
+- **Calendar sharing**: persisted local free-busy/viewer/
+  editor-delegate grants with expiry and confirm-revoke,
+  next-7-days VFREEBUSY export with busy spans only, and
+  "this and following" recurrence split from occurrence
+  detail. Local grants do not claim server ACL changes.
+- **Agent bus**: `autodiscovery_plan`,
+  `parse_discovery_document`, `list_shares`, `grant_share`,
+  `revoke_share`, and `export_freebusy`; P1 catalog pin
+  297 -> 303. New chrome strings localized en/es/fr/de.
+
+### Mail JMAP edit push, quota, vacation, push; Calendar drag (2026-12-18)
+- **JMAP local edits now push**: flag/move/delete edits
+  made offline queue persistently and push via
+  `Email/set` with state checks; conflicts (another
+  client filed the mail elsewhere, read-only account,
+  per-object refusal) stay queued and named, never
+  reported applied. Deleted server mailboxes prune
+  locally. Initial sync pages past 200 per mailbox with
+  progress and a footer Cancel. Sending reuses the
+  imported server draft on retry and suppresses a
+  duplicate submission when one already exists.
+- **Quota, vacation, push**: server quota (RFC 9425)
+  feeds the accounts quota strip and the agent quota
+  verb; a vacation reply dialog (Accounts panel) reads
+  and queues `VacationResponse` updates, always labeled
+  cached vs queued; new mail arrives via the session
+  EventSource when offered, else labeled 5-minute
+  polling. New strings localized en/es/fr/de.
+- **Agent bus**: `vacation_response`,
+  `queue_vacation_response` (always confirms, undo
+  restores the previous queue) and `pending_jmap_edits`;
+  P1 catalog pin 294 -> 297.
+- **Calendar drag**: week/day timeline events drag to
+  move (across days) and bottom-edge drag resizes, with
+  15-minute snapping and a ghost preview; recurring and
+  all-day events refuse by name and point at the editor.
+
+### Mail JMAP transport, safety banner, quota strip, agent verbs (2026-12-18)
+- **JMAP is a working account type**: HTTPS-only session
+  discovery (downgrade refused by name), Bearer token or
+  Basic app-password auth with the credential kept out of
+  errors/logs and the mailbox file, requests pinned to the
+  session endpoints, Mailbox/Email sync into the local
+  store (initial newest 200 per mailbox, then
+  Email/changes), attachment blob download on demand, and
+  send via EmailSubmission filed into Sent - or refused by
+  name with mail staying queued when the server does not
+  offer submission. The account dialog gains an
+  IMAP/SMTP | JMAP segmented control. Scripted-transport
+  tests only; live provider proof still owed, and local
+  flag/move/delete edits are not pushed yet.
+- **Message-safety banner + quota strip**: caution/
+  dangerous mail now banners in the reading pane with
+  expandable sender/attachment/link reasons (heuristic
+  triage, not antivirus), and the accounts panel shows
+  server-reported mailbox quota with pressure bar and
+  staleness - unknown stated, never shown as ok. New
+  strings localized en/es/fr/de.
+- **Agent bus**: the last four Mail facade verbs
+  (`pgp_key_summaries`, `pgp_assess_message`,
+  `pgp_import_key`, `mailbox_quota`) are wired with
+  body/control gates, confirmation, sensitive audit
+  redaction and import undo; P1 catalog pin 290 -> 294.
+  Mail and Calendar facades are registered exactly once
+  in full (backup/store verbs remain other lanes').
+
 ### Installer recovery identity re-probe (2026-12-18)
 - **Recovery identity is re-probed, not trusted from the
   journal**: `--recovery-notice PATH` and the installer GUI
