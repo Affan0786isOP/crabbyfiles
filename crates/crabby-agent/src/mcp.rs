@@ -34,7 +34,10 @@
 use std::io::{BufRead, Write};
 
 use crate::host::{Host, SessionId};
-use crate::json::{read_frame_line, Json};
+use crate::json::{
+    is_canonical_confirmation_token, is_display_forgery, read_frame_line, sanitized_reflection,
+    Json,
+};
 
 pub const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 pub const DEFAULT_PROTOCOL: &str = "2025-03-26";
@@ -122,14 +125,14 @@ pub fn handle_message(
     // it named the request. String ids are length-bounded.
     let id_ok = match &id {
         Json::Null => true,
-        Json::Str(s) => s.len() <= 256,
+        Json::Str(s) => s.len() <= 256 && !s.chars().any(is_display_forgery),
         Json::Num(_) => id.as_i64().is_some(),
         _ => false,
     };
     let method = msg.get("method").and_then(Json::as_str);
     if !id_ok
         || msg.get("jsonrpc").and_then(Json::as_str) != Some("2.0")
-        || method.is_none_or(|m| m.is_empty() || m.len() > 128)
+        || method.is_none_or(|m| m.is_empty() || m.len() > 128 || m.chars().any(is_display_forgery))
     {
         return Some(Json::obj(vec![
             ("jsonrpc", Json::s("2.0")),
@@ -154,9 +157,18 @@ pub fn handle_message(
                 || params
                     .get("capabilities")
                     .is_some_and(|v| !matches!(v, Json::Obj(_)))
-                || params
-                    .get("clientInfo")
-                    .is_some_and(|v| !matches!(v, Json::Obj(_)))
+                || params.get("clientInfo").is_some_and(|v| {
+                    !matches!(v, Json::Obj(_))
+                        || ["name", "version"].iter().any(|key| {
+                            v.get(key).is_some_and(|field| {
+                                field.as_str().is_none_or(|s| {
+                                    s.is_empty()
+                                        || s.len() > 128
+                                        || s.chars().any(is_display_forgery)
+                                })
+                            })
+                        })
+                })
             {
                 return Some(Json::obj(vec![
                     ("jsonrpc", Json::s("2.0")),
@@ -237,10 +249,7 @@ pub fn handle_message(
         // Do not reflect an unbounded hostile method string.
         other => Err((
             -32601,
-            format!(
-                "method not found: {}",
-                other.chars().take(64).collect::<String>()
-            ),
+            format!("method not found: {}", sanitized_reflection(other, 64)),
         )),
     };
     Some(match result {
@@ -400,7 +409,7 @@ fn tools_call(host: &mut Host, session: &SessionId, params: &Json, now_unix: i64
         match map.remove("_confirmation_token") {
             None => {}
             Some(value) => match value.as_str() {
-                Some(token) if !token.is_empty() && token.len() <= 128 => {
+                Some(token) if is_canonical_confirmation_token(token) => {
                     confirmation_token = Some(token.to_string())
                 }
                 _ => {
@@ -610,6 +619,36 @@ mod tests {
             let reply = handle_message(&mut host, &session, &msg, 100).unwrap();
             assert!(is_error(&reply), "{frame}: {reply:?}");
         }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn proof69_forgery_id_method_clientinfo_and_token_refused() {
+        let (mut host, session, calls) = host();
+        for frame in [
+            "{\"jsonrpc\":\"2.0\",\"id\":\"x\\u202ey\",\"method\":\"ping\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"a\\u200bb\",\"version\":\"1\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":42}}}",
+        ] {
+            let msg = Json::parse(frame).unwrap();
+            let reply = handle_message(&mut host, &session, &msg, 100).unwrap();
+            assert!(is_error(&reply), "{frame}: {reply:?}");
+            assert!(!reply.to_string_compact().contains('\u{202e}'));
+        }
+        // Unknown method with format chars is not reflected raw.
+        let msg = Json::parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x\\u202ey\"}").unwrap();
+        let reply = handle_message(&mut host, &session, &msg, 100).unwrap();
+        assert!(is_error(&reply));
+        assert!(!reply.to_string_compact().contains('\u{202e}'), "{reply:?}");
+        // Non-canonical confirmation token: invalid, no execution.
+        let reply = handle_message(
+            &mut host,
+            &session,
+            &call_msg(r#"{"_confirmation_token":"ct_x"}"#),
+            100,
+        )
+        .unwrap();
+        assert!(is_error(&reply), "{reply:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 

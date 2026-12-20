@@ -65,7 +65,7 @@ pub struct AuditFilter {
 
 impl AuditFilter {
     pub fn matches(&self, entry: &AuditEntry) -> bool {
-        let needle = self.query.to_ascii_lowercase();
+        let needle = self.query.to_lowercase();
         self.matches_with_needle(entry, &needle)
     }
 
@@ -109,7 +109,7 @@ impl AuditFilter {
                 entry.outcome.label(),
                 entry.detail
             )
-            .to_ascii_lowercase();
+            .to_lowercase();
             if !haystack.contains(needle) {
                 return false;
             }
@@ -119,7 +119,7 @@ impl AuditFilter {
 
     pub fn apply<'a>(&self, entries: &'a [AuditEntry]) -> Vec<&'a AuditEntry> {
         // Lowercase the needle once, not per entry.
-        let needle = self.query.to_ascii_lowercase();
+        let needle = self.query.to_lowercase();
         entries
             .iter()
             .filter(|e| self.matches_with_needle(e, &needle))
@@ -945,7 +945,15 @@ fn csv_cell(raw: &str) -> String {
     // = + - @ (or tab/CR before them) executes as a formula
     // in Excel/Sheets. Audit detail is agent-influenced, so
     // neutralise with a leading apostrophe.
-    let trimmed = raw.trim_start_matches(['\t', '\r', ' ', '\u{0b}', '\u{0c}']);
+    // Unicode spaces/BOM/zero-width before a formula char are
+    // stripped by some spreadsheet importers too.
+    let trimmed = raw.trim_start_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'
+            )
+    });
     let guarded = if trimmed.starts_with(['=', '+', '-', '@', '|', '%']) {
         format!("'{raw}")
     } else {
@@ -1359,6 +1367,34 @@ mod tests {
 
     fn redacted(text: &str) -> String {
         redact_text(text, &ExportOptions::default())
+    }
+
+    #[test]
+    fn proof69_csv_unicode_ws_formula_and_unicode_filter() {
+        for cell in [
+            "\u{feff}=2+2",
+            "\u{00a0}=2+2",
+            "\u{200b}@SUM(A1)",
+            "\u{2028}+2+2",
+        ] {
+            let out = csv_cell(cell);
+            assert!(out.starts_with('\''), "{cell:?} -> {out:?}");
+        }
+        let entry = AuditEntry {
+            seq: 1,
+            unix_time: 1,
+            actor: "\u{00c4}gent".into(),
+            action_id: "files.list".into(),
+            outcome: AuditOutcome::Completed,
+            detail: "ok".into(),
+            undo_id: None,
+            hash: None,
+        };
+        let filter = AuditFilter {
+            query: "\u{00e4}gent".into(),
+            ..Default::default()
+        };
+        assert!(filter.matches(&entry), "unicode case-insensitive query");
     }
 
     #[test]
