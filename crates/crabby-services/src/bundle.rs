@@ -169,18 +169,19 @@ pub fn parse_filter(s: &str) -> Option<StateFilter> {
 /// annotation and tag characters. None render as themselves, so
 /// keeping them only lets hostile text spoof a clean identity.
 pub(crate) fn is_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-                        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
-                        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                        | '\u{2060}'..='\u{206f}'
-                        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
-                        | '\u{ffa0}' | '\u{feff}' | '\u{fff9}'..='\u{fffc}'
-                        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-                        | '\u{e0000}'..='\u{e007f}'
-                        | '\u{e0100}'..='\u{e01ef}'
-    )
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+                            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                            | '\u{2060}'..='\u{206f}'
+                            | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                            | '\u{ffa0}' | '\u{feff}' | '\u{fff9}'..='\u{fffc}'
+                            | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                            | '\u{e0000}'..='\u{e007f}'
+                            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+        )
 }
 
 pub(crate) fn sanitize_text(s: &str, cap: usize) -> String {
@@ -640,5 +641,32 @@ mod proof81_tests {
         assert_eq!(sanitize_text(s, 64), "abcdefghij");
         let p = parse_prefs(&format!("query={s}\n"));
         assert_eq!(p.query, "abcdefghij");
+    }
+}
+
+#[cfg(test)]
+mod proof106_tests {
+    use super::*;
+    #[test]
+    fn proof106_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters render as nothing/replacement and must not
+        // split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_format_char(c), "{c:?} must be format-spoof");
+        }
+        assert!(!(is_format_char('a')));
     }
 }

@@ -519,6 +519,7 @@ pub fn sanitize_text(s: &str, max: usize, allow_newlines: bool) -> String {
         .filter_map(|c| match c {
             '\n' | '\t' if allow_newlines => Some(c),
             c if c.is_control() => Some(' '),
+            c if (c as u32 & 0xffff) >= 0xfffe => None,
             '\u{200e}'
             | '\u{200f}'
             | '\u{202a}'..='\u{202e}'
@@ -545,7 +546,7 @@ pub fn sanitize_text(s: &str, max: usize, allow_newlines: bool) -> String {
             | '\u{1bca0}'..='\u{1bca3}'
             | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e007f}'
-            | '\u{e0100}'..='\u{e01ef}' => None,
+            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}' => None,
             c => Some(c),
         })
         .collect();
@@ -2217,5 +2218,34 @@ mod tests {
             enabled: true,
         };
         assert!(!bad.is_active(3 * 60), "hand-built end wraps");
+    }
+}
+
+#[cfg(test)]
+mod proof108_tests {
+    use super::*;
+    #[test]
+    fn proof108_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters must not split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert_eq!(
+                sanitize_text(&format!("a{c}b"), 80, false),
+                "ab",
+                "{c:?} kept"
+            );
+        }
     }
 }

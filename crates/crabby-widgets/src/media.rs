@@ -46,12 +46,13 @@ const MAX_TRACK_MICROS: i64 = 7 * 86_400 * 1_000_000;
 /// reorder displayed metadata without changing its look.
 pub(crate) fn is_format_spoof(c: char) -> bool {
     c.is_control()
+        || (c as u32 & 0xffff) >= 0xfffe
         || matches!(
             c,
             '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
                 | '\u{2060}'..='\u{2069}' | '\u{00ad}' | '\u{034f}'
                 | '\u{180e}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
-                | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
                 | '\u{e0000}'..='\u{e007f}' | '\u{fffc}'
                 | '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'
                 | '\u{17b4}' | '\u{17b5}' | '\u{2028}' | '\u{2029}'
@@ -2047,5 +2048,32 @@ mod proof2_tests {
     #[test]
     fn proof93_media_format_spoof_e0000() {
         assert_eq!(sanitize_media_text("So\u{e0000}ng", 200), "Song");
+    }
+}
+
+#[cfg(test)]
+mod proof106_tests {
+    use super::*;
+    #[test]
+    fn proof106_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters render as nothing/replacement and must not
+        // split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_format_spoof(c), "{c:?} must be format-spoof");
+        }
+        assert!(!(is_format_spoof('a')));
     }
 }

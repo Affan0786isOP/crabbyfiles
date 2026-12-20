@@ -54,7 +54,8 @@ pub mod time;
 /// zero-width, BOM) never belong in names, credentials or prompts
 /// shown on a login/lock surface.
 pub fn is_format_spoof(c: char) -> bool {
-    matches!(c,
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
         '\u{00a0}' | '\u{00ad}' | '\u{034f}' | '\u{061c}'
         | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
         | '\u{180b}'..='\u{180f}' | '\u{2000}'..='\u{200f}'
@@ -65,7 +66,7 @@ pub fn is_format_spoof(c: char) -> bool {
         | '\u{fff9}'..='\u{fffc}' | '\u{ffa0}'
         | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
         | '\u{e0000}'..='\u{e007f}'
-        | '\u{e0100}'..='\u{e01ef}')
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
 }
 
 pub fn initials_for(display_name: &str, fallback: &str) -> String {
@@ -663,5 +664,32 @@ mod proof57_tests {
             let mut e = CredentialEntry::new(CredentialKind::Password);
             assert!(!e.push(c), "{c:?} accepted as password char");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof106_tests {
+    use super::*;
+    #[test]
+    fn proof106_canonical_parity_extra_format_set() {
+        // Parity with agent-types/agent-host/office canonical set:
+        // Egyptian format controls, unassigned specials and plane
+        // noncharacters render as nothing/replacement and must not
+        // split identity/display judgement.
+        for c in [
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_format_spoof(c), "{c:?} must be format-spoof");
+        }
+        assert!(!(is_format_spoof('a')));
     }
 }
