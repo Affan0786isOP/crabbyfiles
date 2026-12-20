@@ -26,6 +26,14 @@ version (currently 0.2.0, pre-release; packaging prep on
 - Fix: `VersionRange::parse` refuses non-ASCII input; Unicode whitespace
   was trimmed or split on, so `"\u{3000}*"` silently became `*`.
 
+### PDF ToUnicode CMap mutation sweep (#756)
+- `parse_cmap` tests: every prefix truncation of three valid CMaps,
+  600 seeded byte-flips with bounded entries/codespaces/decode
+  output, declared-count and 2^32 range bombs, unterminated
+  sections and strings.
+- Fix: an array `bfrange` ending at `<FFFFFFFF>` no longer lets
+  extra array elements overwrite the range's last code.
+
 ### Explorer file-operations safety (2026-12-20, chief lane1)
 - Parallel copy/move now routes files through the partial-file +
   rename-over path (never writes through a destination symlink,
