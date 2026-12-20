@@ -187,9 +187,18 @@ fn near_match(a: &PhotoFacts, b: &PhotoFacts, max_distance: u32) -> bool {
             .map(|i| (a.mean_rgb[i] - b.mean_rgb[i]).powi(2))
             .sum::<f32>()
             .sqrt();
-        if dist > 24.0 {
+        // NaN mean colour: `dist > 24.0` is false for NaN,
+        // which grouped black and white flat frames.
+        if !dist.is_finite() || dist > 24.0 {
             return false;
         }
+    }
+    if !a.sharpness.is_finite()
+        || !b.sharpness.is_finite()
+        || !a.entropy_bits.is_finite()
+        || !b.entropy_bits.is_finite()
+    {
+        return false;
     }
     true
 }
@@ -200,6 +209,15 @@ pub fn find_duplicate_groups(facts: &[PhotoFacts], max_distance: u32) -> Vec<Dup
     // Pairwise grouping is O(n^2); bound it at the tool cap even
     // for direct callers (scan_paths already caps its input).
     let facts = &facts[..facts.len().min(MAX_TOOL_PHOTOS)];
+    // A repeated gallery index is one photo, not a group
+    // with itself double-counting reclaimable bytes.
+    let mut seen_index = std::collections::HashSet::new();
+    let deduped: Vec<PhotoFacts> = facts
+        .iter()
+        .filter(|f| seen_index.insert(f.index))
+        .cloned()
+        .collect();
+    let facts = &deduped[..];
     let n = facts.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut i: usize) -> usize {
@@ -260,7 +278,7 @@ pub fn find_duplicate_groups(facts: &[PhotoFacts], max_distance: u32) -> Vec<Dup
                 .iter()
                 .filter(|&&i| i != keeper_pos)
                 .map(|&i| facts[i].bytes)
-                .sum();
+                .fold(0u64, u64::saturating_add);
             DuplicateGroup {
                 members: members.iter().map(|&i| facts[i].index).collect(),
                 keeper: facts[keeper_pos].index,
@@ -284,7 +302,17 @@ pub fn find_duplicate_groups(facts: &[PhotoFacts], max_distance: u32) -> Vec<Dup
 pub fn group_signature(names: &[String]) -> String {
     let mut sorted: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
     sorted.sort_unstable();
-    format!("{:016x}", fnv1a64(sorted.join("\n").as_bytes()))
+    // Length-framed: joining with "\n" made ["a\nb","c"]
+    // and ["a","b\nc"] the same group, so dismissing one
+    // dismissed the other. (Signatures change vs the old
+    // framing: prior dismissals simply stop matching, the
+    // safe direction.)
+    let mut framed = Vec::new();
+    for name in sorted {
+        framed.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        framed.extend_from_slice(name.as_bytes());
+    }
+    format!("{:016x}", fnv1a64(&framed))
 }
 
 /// Groups the user marked "not duplicates", persisted in
@@ -373,14 +401,25 @@ impl DismissedGroups {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        safeio::write_sidecar_atomic(path, &self.to_text())
+        // Public-field signatures could serialize into a
+        // sidecar the strict loader rejects (newline
+        // injection, over-cap count): refuse instead of
+        // reporting a save that will not load.
+        let text = self.to_text();
+        Self::from_text_checked(&text)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        safeio::write_sidecar_atomic(path, &text)
     }
 
-    pub fn dismiss(&mut self, names: &[String]) {
-        // Bounded so the serialized sidecar stays loadable; at
-        // the cap new dismissals simply do not persist.
+    /// Record a dismissal; false when the cap is reached
+    /// and the dismissal did not persist (callers must not
+    /// report it saved).
+    pub fn dismiss(&mut self, names: &[String]) -> bool {
         if self.signatures.len() < MAX_DISMISSED_GROUPS {
             self.signatures.insert(group_signature(names));
+            true
+        } else {
+            self.is_dismissed(names)
         }
     }
 
@@ -510,9 +549,16 @@ pub fn load_for_export(path: &Path) -> Result<Image, String> {
         Some(o) if o != 1 => apply_orientation(img, o),
         _ => img,
     };
-    let sidecar = format!("{}.crabbyedit", path.display());
+    // OsString append, not display(): a non-UTF8 filename
+    // lossy-mangled to a different sidecar path, silently
+    // exporting unedited (or with another file's edit).
+    let sidecar = {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".crabbyedit");
+        PathBuf::from(os)
+    };
     match safeio::read_text_bounded_nofollow(
-        Path::new(&sidecar),
+        &sidecar,
         safeio::MAX_EDIT_SIDECAR_BYTES,
         "edit sidecar",
     ) {
@@ -525,7 +571,7 @@ pub fn load_for_export(path: &Path) -> Result<Image, String> {
             })?;
             let filter = match text
                 .lines()
-                .find_map(|l| l.strip_prefix("filter "))
+                .find_map(|l| l.trim().strip_prefix("filter "))
                 .map(|label| label.trim())
             {
                 None => Filter::None,
@@ -581,7 +627,10 @@ pub struct DuplicateScan {
 
 impl DuplicateScan {
     pub fn reclaimable_bytes(&self) -> u64 {
-        self.groups.iter().map(|g| g.reclaimable_bytes).sum()
+        self.groups
+            .iter()
+            .map(|g| g.reclaimable_bytes)
+            .fold(0u64, u64::saturating_add)
     }
     /// Gallery indices that are non-keeper duplicate members.
     pub fn non_keepers(&self) -> BTreeSet<usize> {
@@ -686,7 +735,17 @@ fn sanitize_stem(name: &str) -> String {
     if cleaned.is_empty() {
         "photo".into()
     } else {
-        cleaned.chars().take(80).collect()
+        // Byte cap, not char cap: 80 four-byte chars plus
+        // suffix/extension exceeded the 255-byte component
+        // limit and the export failed ENAMETOOLONG.
+        let mut out = String::new();
+        for c in cleaned.chars() {
+            if out.len() + c.len_utf8() > 180 {
+                break;
+            }
+            out.push(c);
+        }
+        out
     }
 }
 
@@ -700,7 +759,7 @@ pub fn export_batch(
     settings: &BatchSettings,
 ) -> BatchReport {
     let mut written_total = 0u64;
-    export_batch_budgeted(entries, out_dir, settings, &mut written_total)
+    export_batch_budgeted(entries, out_dir, settings, &mut written_total).0
 }
 
 fn export_batch_budgeted(
@@ -708,7 +767,8 @@ fn export_batch_budgeted(
     out_dir: &Path,
     settings: &BatchSettings,
     written_total: &mut u64,
-) -> BatchReport {
+) -> (BatchReport, bool) {
+    let mut budget_exceeded = false;
     let settings = settings.clamped();
     let mut report = BatchReport::default();
     if entries.len() > MAX_TOOL_PHOTOS {
@@ -736,11 +796,20 @@ fn export_batch_budgeted(
         let bytes = settings
             .format
             .encode_with_quality(&resized, settings.jpeg_quality);
+        if bytes.is_empty() {
+            // Empty encode (mismatched/empty image) used to
+            // write a 0-byte file counted as written.
+            report.failures.push(format!(
+                "{name}: could not encode (empty or inconsistent image)"
+            ));
+            continue;
+        }
         if written_total.saturating_add(bytes.len() as u64) > MAX_EXPORT_TOTAL_BYTES {
             report.failures.push(format!(
                 "{name}: export budget exceeded (aggregate {} GiB cap); remaining photos skipped",
                 MAX_EXPORT_TOTAL_BYTES / (1024 * 1024 * 1024)
             ));
+            budget_exceeded = true;
             break;
         }
         let desired = out_dir.join(format!(
@@ -756,7 +825,7 @@ fn export_batch_budgeted(
             Err(e) => report.failures.push(format!("{name}: {e}")),
         }
     }
-    report
+    (report, budget_exceeded)
 }
 
 /// Batch-export files by path (edits/orientation applied).
@@ -783,10 +852,17 @@ pub fn export_batch_paths(
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let mut one =
+                let (mut one, budget_exceeded) =
                     export_batch_budgeted(&[(name, img)], out_dir, settings, &mut written_total);
                 report.written.append(&mut one.written);
                 report.failures.append(&mut one.failures);
+                if budget_exceeded {
+                    // Stop: the old loop kept decoding and
+                    // encoding every remaining photo after
+                    // the budget message claimed they were
+                    // skipped.
+                    break;
+                }
             }
             Err(e) => report.failures.push(e),
         }
