@@ -79,14 +79,26 @@ pub fn ioapic_version(reg: u32) -> (u8, u8) {
     ((reg & 0xFF) as u8, ((reg >> 16) & 0xFF) as u8)
 }
 
+/// Vectors this kernel assigns to non-IRQ handlers (see
+/// `crate::x86`): the ring-3 syscall gate, the APIC error
+/// vector, and the spurious vector. A timer/IOAPIC/MSI entry
+/// delivering one aliases that handler instead of an IRQ.
+pub(crate) fn is_reserved_vector(vector: u8) -> bool {
+    vector < 32
+        || matches!(
+            vector,
+            crate::x86::VEC_SYSCALL | crate::x86::VEC_APIC_ERROR | crate::x86::VEC_SPURIOUS
+        )
+}
+
 pub fn lvt_timer_value(vector: u8, periodic: bool, masked: bool) -> u32 {
     let mut v = vector as u32;
     if periodic {
         v |= LVT_TIMER_PERIODIC;
     }
-    // An exception vector must never be delivered as a timer
-    // IRQ; mask it rather than alias the exception handler.
-    if masked || vector < 32 {
+    // An exception/reserved vector must never be delivered as
+    // a timer IRQ; mask it rather than alias that handler.
+    if masked || is_reserved_vector(vector) {
         v |= LVT_MASKED;
     }
     v
@@ -125,6 +137,14 @@ pub fn timer_initial_for_hz(ticks: u32, calibration_us: u64, hz: u64) -> Option<
     // ticks_per_second = ticks * 1e6 / calibration_us; initial =
     // ticks_per_second / hz. u64 math, checked at the end.
     let per_second = (ticks as u64).checked_mul(1_000_000)? / calibration_us;
+    // The LAPIC timer runs off the bus/crystal clock (tens to
+    // hundreds of MHz in practice), never the multi-GHz core
+    // clock: a faster claimed rate is a broken calibration
+    // read (e.g. ticks counted over a window far shorter than
+    // claimed), not a timer to program.
+    if per_second > 2_000_000_000 {
+        return None;
+    }
     let initial = per_second / hz;
     if initial < 100 || initial > u32::MAX as u64 {
         return None;
@@ -160,8 +180,10 @@ pub fn ioapic_redir_entry(
     if trigger == Trigger::Level {
         low |= 1 << 15;
     }
-    // Exception vectors (0..32) are masked, never delivered.
-    if masked || vector < 32 {
+    // Exception/reserved vectors are masked, never delivered;
+    // destination 0xFF is the xAPIC broadcast id, not one
+    // LAPIC an IRQ may be routed to.
+    if masked || is_reserved_vector(vector) || dest_lapic_id == 0xFF {
         low |= 1 << 16;
     }
     let high = (dest_lapic_id as u32) << 24;
@@ -258,10 +280,16 @@ impl MadtInfo {
 
     /// Total enabled processors across LAPIC + x2APIC entries.
     pub fn enabled_cpu_count(&self) -> usize {
-        // Clamp forged counts to the inventory capacity: pub
-        // fields must not overflow or invent CPUs.
-        self.lapic_enabled_count.min(self.lapic_ids.len())
-            + self.x2apic_enabled_count.min(self.x2apic_ids.len())
+        // Clamp forged counts to the inventoried processor
+        // counts (and capacity): pub fields must not overflow
+        // or invent CPUs that were never listed.
+        self.lapic_enabled_count
+            .min(self.lapic_count)
+            .min(self.lapic_ids.len())
+            + self
+                .x2apic_enabled_count
+                .min(self.x2apic_count)
+                .min(self.x2apic_ids.len())
     }
 
     /// Resolve a legacy ISA IRQ to (GSI, polarity, trigger). Default
@@ -424,7 +452,12 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
                     // both false-complete CPU inventories: reject
                     // the table rather than silently drop a CPU
                     // or count one APIC id twice.
+                    // 0xFF is the broadcast/reserved xAPIC id and
+                    // the LAPIC-NMI all-processors UID sentinel:
+                    // neither names one schedulable processor.
                     if eflags & !0b11 != 0
+                        || apic_id == 0xFF
+                        || e[2] == 0xFF
                         || info.lapic_count >= info.lapic_ids.len()
                         || info.lapic_ids[..info.lapic_count].contains(&apic_id)
                         || info.x2apic_ids[..info.x2apic_count].contains(&(apic_id as u32))
@@ -536,6 +569,10 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
                 if e[2] != 0
                     || e[3] != 0
                     || eflags & !0b11 != 0
+                    // 0xFFFF_FFFF is the x2APIC broadcast id and
+                    // the x2APIC-NMI all-processors UID sentinel.
+                    || apic_id == 0xFFFF_FFFF
+                    || uid == 0xFFFF_FFFF
                     || info.x2apic_count >= info.x2apic_ids.len()
                     || info.x2apic_ids[..info.x2apic_count].contains(&apic_id)
                     || (apic_id <= u8::MAX as u32
@@ -1318,7 +1355,9 @@ mod proof2_tests {
         let mut info = MadtInfo::new();
         info.lapic_enabled_count = usize::MAX;
         info.x2apic_enabled_count = usize::MAX;
-        assert_eq!(info.enabled_cpu_count(), 64);
+        // Enabled counts clamp to the inventoried counts (both
+        // zero here), not merely to capacity: proof28.
+        assert_eq!(info.enabled_cpu_count(), 0);
     }
 }
 
@@ -1748,5 +1787,128 @@ mod proof22_tests {
         );
         let n = x2_nmi(7);
         assert!(parse_madt(&build(&[&x, &xoff, &io, &n])).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    extern crate std;
+    use super::*;
+    use std::vec::Vec;
+
+    fn build(entries: &[&[u8]]) -> Vec<u8> {
+        let total = 44 + entries.iter().map(|e| e.len()).sum::<usize>();
+        let mut b = std::vec![0u8; total];
+        b[0..4].copy_from_slice(b"APIC");
+        b[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        b[8] = 5;
+        b[10..16].copy_from_slice(b"CRABBY");
+        b[36..40].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
+        let mut off = 44;
+        for e in entries {
+            b[off..off + e.len()].copy_from_slice(e);
+            off += e.len();
+        }
+        let s: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(s);
+        b
+    }
+    fn lapic(uid: u8, id: u8) -> [u8; 8] {
+        let mut e = [0u8; 8];
+        e[1] = 8;
+        e[2] = uid;
+        e[3] = id;
+        e[4..8].copy_from_slice(&1u32.to_le_bytes());
+        e
+    }
+    fn x2apic(id: u32, uid: u32) -> [u8; 16] {
+        let mut e = [0u8; 16];
+        e[0] = 9;
+        e[1] = 16;
+        e[4..8].copy_from_slice(&id.to_le_bytes());
+        e[8..12].copy_from_slice(&1u32.to_le_bytes());
+        e[12..16].copy_from_slice(&uid.to_le_bytes());
+        e
+    }
+    fn ioapic() -> [u8; 12] {
+        let mut e = [0u8; 12];
+        e[0] = 1;
+        e[1] = 12;
+        e[2] = 2;
+        e[4..8].copy_from_slice(&0xFEC0_0000u32.to_le_bytes());
+        e
+    }
+
+    #[test]
+    fn proof28_sentinel_processor_ids_and_uids_rejected() {
+        let io = ioapic();
+        // 0xFF is the xAPIC broadcast/reserved id and the LAPIC
+        // NMI all-processors UID sentinel: neither can name one
+        // schedulable processor.
+        assert_eq!(
+            parse_madt(&build(&[&lapic(0, 0xFF), &io])),
+            Err(MadtError::BadEntry),
+            "lapic id 0xFF"
+        );
+        assert_eq!(
+            parse_madt(&build(&[&lapic(0xFF, 0), &io])),
+            Err(MadtError::BadEntry),
+            "lapic uid 0xFF"
+        );
+        // Same for the x2APIC form's 0xFFFF_FFFF sentinel.
+        assert_eq!(
+            parse_madt(&build(&[&x2apic(0xFFFF_FFFF, 7), &io])),
+            Err(MadtError::BadEntry),
+            "x2apic id sentinel"
+        );
+        assert_eq!(
+            parse_madt(&build(&[&x2apic(300, 0xFFFF_FFFF), &io])),
+            Err(MadtError::BadEntry),
+            "x2apic uid sentinel"
+        );
+        assert!(parse_madt(&build(&[&lapic(0, 0), &io])).is_ok());
+        assert!(parse_madt(&build(&[&x2apic(300, 7), &io])).is_ok());
+    }
+
+    #[test]
+    fn proof28_enabled_cpu_count_cannot_exceed_inventory() {
+        // Pub fields: enabled counts past the inventoried
+        // processor counts invent CPUs that were never listed.
+        let mut info = MadtInfo::new();
+        info.lapic_count = 1;
+        info.lapic_enabled_count = 32;
+        info.x2apic_count = 0;
+        info.x2apic_enabled_count = 32;
+        assert_eq!(info.enabled_cpu_count(), 1);
+    }
+
+    #[test]
+    fn proof28_timer_calibration_rate_must_be_plausible() {
+        // 10,000 LAPIC ticks in one microsecond is a 10 GHz
+        // timer clock: a broken calibration read, not a rate to
+        // program a periodic timer from.
+        assert_eq!(timer_initial_for_hz(10_000, 1, 100), None);
+        assert_eq!(timer_initial_for_hz(625_000, 10_000, 100), Some(625_000));
+    }
+
+    #[test]
+    fn proof28_reserved_vectors_and_broadcast_dest_masked() {
+        // 0x80 is the ring-3 syscall gate, 0xFE the APIC error
+        // vector, 0xFF the spurious vector: a timer/IOAPIC entry
+        // delivering one aliases that handler.
+        for v in [0x80u8, 0xFE, 0xFF] {
+            assert!(
+                lvt_timer_value(v, true, false) & LVT_MASKED != 0,
+                "lvt {v:#x}"
+            );
+            let (low, _) = ioapic_redir_entry(v, 0, Polarity::ActiveHigh, Trigger::Edge, false);
+            assert!(low & (1 << 16) != 0, "redir {v:#x}");
+        }
+        // Destination 0xFF is broadcast, not one LAPIC.
+        let (low, _) = ioapic_redir_entry(0x21, 0xFF, Polarity::ActiveHigh, Trigger::Edge, false);
+        assert!(low & (1 << 16) != 0, "broadcast dest");
+        assert!(lvt_timer_value(0x20, true, false) & LVT_MASKED == 0);
+        let (low, _) = ioapic_redir_entry(0x21, 0, Polarity::ActiveHigh, Trigger::Edge, false);
+        assert!(low & (1 << 16) == 0);
     }
 }

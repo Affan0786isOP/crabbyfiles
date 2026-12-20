@@ -68,9 +68,18 @@ impl ScancodeDecoder {
     pub fn feed(&mut self, byte: u8) -> Option<KeyEvent> {
         // Pause sends E1 1D 45 E1 9D C5; without swallowing it,
         // the inner bytes decode as phantom Ctrl/NumLock keys.
+        // Swallow only the exact continuation: a byte that is
+        // not the expected next Pause byte means the sequence
+        // was truncated/forged, so resync and process that byte
+        // normally instead of eating real keys (or the error
+        // byte that resets held modifiers).
         if self.pause_remaining > 0 {
-            self.pause_remaining -= 1;
-            return None;
+            const PAUSE_TAIL: [u8; 5] = [0x1D, 0x45, 0xE1, 0x9D, 0xC5];
+            if byte == PAUSE_TAIL[5 - self.pause_remaining as usize] {
+                self.pause_remaining -= 1;
+                return None;
+            }
+            self.pause_remaining = 0;
         }
         if byte == 0xE1 {
             self.pause_remaining = 5;
@@ -610,5 +619,34 @@ mod proof14_tests {
         assert_eq!(d.feed(0x47).unwrap().ascii, Some(b'7'));
         d.feed(0x2A); // Shift inverts: navigation, no ASCII
         assert_eq!(d.feed(0x47).unwrap().ascii, None);
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    #[test]
+    fn proof28_pause_sequence_resyncs_on_mismatch() {
+        // Legit Pause sequence is swallowed whole.
+        let mut d = ScancodeDecoder::new();
+        for b in [0xE1u8, 0x1D, 0x45, 0xE1, 0x9D, 0xC5] {
+            assert_eq!(d.feed(b), None);
+        }
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
+        // A truncated/forged Pause prefix must not swallow the
+        // next real keys: a byte that is not the expected Pause
+        // continuation resyncs and is processed normally.
+        let mut d = ScancodeDecoder::new();
+        assert_eq!(d.feed(0xE1), None);
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
+        assert_eq!(d.feed(0x30).unwrap().ascii, Some(b'b'));
+        // An error byte inside the sequence still resets held
+        // modifiers instead of being swallowed as Pause payload.
+        let mut d = ScancodeDecoder::new();
+        d.feed(0x2A); // shift make
+        assert_eq!(d.feed(0xE1), None);
+        assert_eq!(d.feed(0xFF), None);
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
     }
 }

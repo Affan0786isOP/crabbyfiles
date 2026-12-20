@@ -145,7 +145,10 @@ impl BootInfo {
             let need = (fb.stride_pixels as u64)
                 .checked_mul(fb.height as u64)
                 .and_then(|px| px.checked_mul(4));
-            let ok = fb.base != 0
+            let ok = fb.base >= 0x10_0000
+                // GOP framebuffers are device MMIO, never the
+                // low 1 MiB (IVT/BDA/legacy ROM): a base there
+                // has the console writing over low memory.
                 // Pixel writes are u32: a misaligned base or a
                 // base+size wrapping past 2^64 turns the console
                 // slice construction into wild memory.
@@ -589,6 +592,35 @@ mod proof14_tests {
         let mut b = valid();
         b.runtime_services_addr = 0x7F00_0000;
         b.memory_map_addr = 0x7F00_0000 + 136;
+        assert_eq!(b.validate(), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    #[test]
+    fn proof28_framebuffer_must_not_alias_low_memory() {
+        // GOP framebuffers are device MMIO, never the low 1 MiB:
+        // a base there has the console writing over the IVT/BDA
+        // and legacy ROM area instead of a display.
+        let mut b = BootInfo::new();
+        b.memory_map_addr = 0x10_0000;
+        b.memory_map_size = 40 * 16;
+        b.memory_descriptor_size = 40;
+        b.memory_descriptor_version = 1;
+        b.framebuffer_present = 1;
+        b.framebuffer = FramebufferInfo {
+            base: 0x1000,
+            size_bytes: 4096,
+            width: 1,
+            height: 1,
+            stride_pixels: 1,
+            pixel_format: 1,
+        };
+        assert_eq!(b.validate(), Err(BootInfoError::BadFramebuffer));
+        b.framebuffer.base = 0x8000_0000;
         assert_eq!(b.validate(), Ok(()));
     }
 }
