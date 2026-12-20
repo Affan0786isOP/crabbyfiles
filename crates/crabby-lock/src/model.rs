@@ -156,6 +156,64 @@ fn fold_for_sensitivity(text: &str) -> String {
     };
     let mut out = String::new();
     for c in head.chars().chain(std::iter::once(' ')).chain(tail.chars()) {
+        // Non-ASCII decimal digits fold to ASCII: a code in
+        // Arabic-Indic (or any other decimal-digit block) is
+        // still a code on the lock screen. Fullwidth digits
+        // are covered by the fullwidth arm below. Values are
+        // block-relative, so leet folding sees the real digit.
+        let c = {
+            const DIGIT_ZEROS: &[u32] = &[
+                0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66,
+                0xde6, 0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80,
+                0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0,
+                0xaa50, 0xabf0,
+            ];
+            match DIGIT_ZEROS
+                .iter()
+                .find(|&&zero| (zero..zero + 10).contains(&(c as u32)))
+            {
+                Some(&zero) => char::from_digit(c as u32 - zero, 10).unwrap_or(c),
+                None => c,
+            }
+        };
+        let c = match c {
+            '\u{660}'..='\u{669}'
+            | '\u{6f0}'..='\u{6f9}'
+            | '\u{7c0}'..='\u{7c9}'
+            | '\u{966}'..='\u{96f}'
+            | '\u{9e6}'..='\u{9ef}'
+            | '\u{a66}'..='\u{a6f}'
+            | '\u{ae6}'..='\u{aef}'
+            | '\u{b66}'..='\u{b6f}'
+            | '\u{be6}'..='\u{bef}'
+            | '\u{c66}'..='\u{c6f}'
+            | '\u{ce6}'..='\u{cef}'
+            | '\u{d66}'..='\u{d6f}'
+            | '\u{de6}'..='\u{def}'
+            | '\u{e50}'..='\u{e59}'
+            | '\u{ed0}'..='\u{ed9}'
+            | '\u{f20}'..='\u{f29}'
+            | '\u{1040}'..='\u{1049}'
+            | '\u{1090}'..='\u{1099}'
+            | '\u{17e0}'..='\u{17e9}'
+            | '\u{1810}'..='\u{1819}'
+            | '\u{1946}'..='\u{194f}'
+            | '\u{19d0}'..='\u{19d9}'
+            | '\u{1a80}'..='\u{1a89}'
+            | '\u{1a90}'..='\u{1a99}'
+            | '\u{1b50}'..='\u{1b59}'
+            | '\u{1bb0}'..='\u{1bb9}'
+            | '\u{1c40}'..='\u{1c49}'
+            | '\u{1c50}'..='\u{1c59}'
+            | '\u{a620}'..='\u{a629}'
+            | '\u{a8d0}'..='\u{a8d9}'
+            | '\u{a900}'..='\u{a909}'
+            | '\u{a9d0}'..='\u{a9d9}'
+            | '\u{a9f0}'..='\u{a9f9}'
+            | '\u{aa50}'..='\u{aa59}'
+            | '\u{abf0}'..='\u{abf9}' => char::from_digit((c as u32) % 10, 10).unwrap_or(c),
+            _ => c,
+        };
         let c = match c {
             // Fullwidth ASCII.
             '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
@@ -296,10 +354,14 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
     if SQUASHED_TERMS.iter().any(|t| squashed.contains(t)) {
         return true;
     }
-    // Digit-code heuristic: a run of 6-8 digits (optionally
-    // space/hyphen separated) is a code even with no keyword;
-    // 4-5 digits count with a keyword above already handled,
-    // so bare years/prices do not hide ordinary notifications.
+    // Digit-code heuristic: a run of 6 or more digits
+    // (optionally separated by space/hyphen/dot/slash, so
+    // "1.2.3.4.5.6" and "12/34/56" count too) is a code even
+    // with no keyword; there is no upper length bound, since
+    // a 9-digit run is not safer than an 8-digit one. 4-5
+    // digits count with a keyword above already handled, so
+    // bare years/prices/short versions ("1.2.3") do not hide
+    // ordinary notifications.
     let digits: Vec<char> = folded.chars().collect();
     let mut run = 0usize;
     let mut i = 0usize;
@@ -307,20 +369,20 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         if digits[i].is_ascii_digit() {
             run += 1;
             i += 1;
-        } else if (digits[i] == ' ' || digits[i] == '-')
+        } else if matches!(digits[i], ' ' | '-' | '.' | '/')
             && run > 0
             && digits.get(i + 1).is_some_and(|c| c.is_ascii_digit())
         {
             i += 1; // separator inside a digit run
         } else {
-            if (6..=8).contains(&run) {
+            if run >= 6 {
                 return true;
             }
             run = 0;
             i += 1;
         }
     }
-    (6..=8).contains(&run)
+    run >= 6
 }
 
 pub fn preview_notification(
@@ -2551,5 +2613,37 @@ mod proof4_tests {
         assert_eq!(show.body, None, "sanitised body would reveal the code");
         let hide = preview_notification(&n, NotificationPrivacy::HideBody);
         assert_eq!(hide.title, None, "sanitised title would reveal the code");
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_digit_code_separator_length_and_unicode_forms() {
+        for body in [
+            "1.2.3.4.5.6",
+            "123456789",
+            "\u{661}\u{662}\u{663}\u{664}\u{665}\u{666}",
+            "12/34/56",
+        ] {
+            assert!(
+                notification_is_sensitive("Chat", "Hi", body, ""),
+                "code form {body:?} must be sensitive"
+            );
+        }
+        // Ordinary numbers stay visible.
+        assert!(!notification_is_sensitive(
+            "Chat",
+            "Hi",
+            "meet at 12345",
+            ""
+        ));
+        assert!(!notification_is_sensitive(
+            "Chat",
+            "Hi",
+            "version 1.2.3",
+            ""
+        ));
     }
 }

@@ -229,6 +229,14 @@ struct Parser<'a> {
 /// stack through `[[[[...`.
 const MAX_DEPTH: usize = 64;
 
+/// Keys per object cap. A board object has at most a handful
+/// of known keys (root 4, widget 4, config 7, to-do 2);
+/// unknown keys stay tolerated for forward compatibility,
+/// but an object flooded with hundreds of them is not a
+/// board. The cap also bounds the duplicate-key scan, which
+/// is quadratic in the key count.
+const MAX_OBJECT_KEYS: usize = 128;
+
 impl<'a> Parser<'a> {
     fn error(&self, what: &str) -> String {
         format!("invalid JSON at byte {}: {what}", self.pos)
@@ -431,6 +439,9 @@ impl<'a> Parser<'a> {
                     return Ok(Json::Obj(pairs));
                 }
                 loop {
+                    if pairs.len() >= MAX_OBJECT_KEYS {
+                        return Err(self.error("too many keys in one object"));
+                    }
                     let key = self.string()?;
                     self.expect(b':')?;
                     let value = self.value(depth + 1)?;
@@ -659,6 +670,34 @@ fn refuse_symlink(path: &Path, what: &str) -> Result<(), String> {
     }
 }
 
+/// Unpredictable suffix for a save temp file: OS randomness
+/// where available, mixed with pid, a process counter and
+/// the clock (splitmix64) so retries and concurrent saves
+/// still diverge when `/dev/urandom` is unavailable. A
+/// predictable name would let a planted file at the guessed
+/// path be deleted by save cleanup.
+fn unpredictable_temp_suffix(counter: u64) -> u64 {
+    let mut seed = [0u8; 8];
+    #[cfg(unix)]
+    let random = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut seed))
+        .map(|_| u64::from_le_bytes(seed))
+        .unwrap_or(0);
+    #[cfg(not(unix))]
+    let random = 0u64;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut z = random
+        ^ nanos
+        ^ (std::process::id() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ counter.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 pub fn save_board(board: &Board, path: &Path) -> Result<(), String> {
     // Never write a store our own loader would reject.
     board.validate()?;
@@ -684,17 +723,26 @@ pub fn save_board(board: &Board, path: &Path) -> Result<(), String> {
             }
         }
     }
-    // Unique temp name in the same directory: two boards (or
-    // a board and a stray .tmp) can never collide, and the
-    // rename stays on one filesystem.
+    // Unique, unpredictable temp name in the same directory:
+    // two boards can never collide, the rename stays on one
+    // filesystem, and a pre-planted file at a guessed temp
+    // name is neither written through nor deleted — on
+    // collision we retry under a fresh name, and cleanup
+    // only ever removes a temp file this call created.
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let file_name = path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_else(|| "widgets-board.json".into());
-    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}-{n}", std::process::id()));
-    let write_tmp = |tmp: &Path| -> Result<(), String> {
+    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    let mut last_collision = String::new();
+    for _attempt in 0..100 {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(
+            ".{file_name}.tmp-{}-{:016x}",
+            std::process::id(),
+            unpredictable_temp_suffix(n)
+        ));
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -702,16 +750,34 @@ pub fn save_board(board: &Board, path: &Path) -> Result<(), String> {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts
-            .open(tmp)
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        f.write_all(serialize_board(board).as_bytes())
-            .and_then(|_| f.sync_all())
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))
+        match opts.open(&tmp) {
+            Ok(f) => {
+                created = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Not our file: leave it exactly as found and
+                // try another name.
+                last_collision = format!("cannot write {}: {e}", tmp.display());
+                continue;
+            }
+            Err(e) => return Err(format!("cannot write {}: {e}", tmp.display())),
+        }
+    }
+    let Some((tmp, mut f)) = created else {
+        return Err(format!(
+            "cannot create a unique temp file beside {}: {last_collision}",
+            path.display()
+        ));
     };
-    if let Err(e) = write_tmp(&tmp) {
+    let write_result = f
+        .write_all(serialize_board(board).as_bytes())
+        .and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = write_result {
+        // Our own temp file: safe to clean up.
         let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+        return Err(format!("cannot write {}: {e}", tmp.display()));
     }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
@@ -1123,5 +1189,85 @@ mod tests {
         assert!(!path.exists(), "nothing written for an invalid board");
         assert!(save_board(&Board::starter(), Path::new("..")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "crabby-widgets-proof5-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    #[test]
+    fn proof5_empty_board_next_id_out_of_range_refused() {
+        let board = Board {
+            widgets: Vec::new(),
+            next_id: crate::model::MAX_WIDGET_ID + 2,
+        };
+        assert!(board.validate().is_err());
+        let d = dir("nextid");
+        assert!(save_board(&board, &d.join("board.json")).is_err());
+        assert!(!d.join("board.json").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn proof5_oversized_config_not_saved_as_loader_would_change_it() {
+        let mut board = Board::starter();
+        board.widgets[0].config.title = "x".repeat(10_000);
+        board.widgets[0].config.note = "y".repeat(100_000);
+        assert!(
+            board.validate().is_err(),
+            "unsanitised config must not validate"
+        );
+        let d = dir("config");
+        assert!(save_board(&board, &d.join("board.json")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn proof5_preplanted_temp_file_is_not_deleted() {
+        let d = dir("temp");
+        let path = d.join("board.json");
+        // Predictable temp names for this process (the counter
+        // is process-global, so plant a range it must hit).
+        for n in 0..2000 {
+            std::fs::write(
+                d.join(format!(".board.json.tmp-{}-{n}", std::process::id())),
+                "keep me",
+            )
+            .unwrap();
+        }
+        save_board(&Board::starter(), &path).unwrap();
+        for n in 0..2000 {
+            let tmp = d.join(format!(".board.json.tmp-{}-{n}", std::process::id()));
+            assert_eq!(
+                std::fs::read_to_string(&tmp).unwrap(),
+                "keep me",
+                "save must not delete a temp file it did not create"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn proof5_object_key_flood_rejected_not_quadratic() {
+        let mut text = String::from(
+            "{\"format\":\"crabby-widgets-board\",\"version\":1,\"widgets\":[],\"junk\":{",
+        );
+        for i in 0..600 {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push_str(&format!("\"k{i}\":0"));
+        }
+        text.push_str("}}");
+        assert!(
+            deserialize_board(&text).is_err(),
+            "600 unknown keys in one object must be refused by a cap"
+        );
     }
 }

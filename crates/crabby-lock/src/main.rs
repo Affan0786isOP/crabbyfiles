@@ -723,22 +723,15 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
-        let prefs_relevant = matches!(
-            id,
-            "privacy-cycle"
-                | "idle-prev"
-                | "idle-next"
-                | "toggle-suspend"
-                | "toggle-lid"
-                | "grace-cycle"
-                | "toggle-media"
-                | "toggle-switching"
-        ) || id.starts_with("a11y-");
-        if prefs_relevant {
-            self.prefs_dirty = true;
-        }
+        // Persist only when the click actually changed the
+        // persisted state. A refused policy click while
+        // locked (or an unknown a11y id) changes nothing, and
+        // rewriting the prefs file then would clobber an
+        // external change with stale in-memory state.
+        let before = (self.policy, self.a11y);
         self.activate_inner(id);
-        if prefs_relevant {
+        if (self.policy, self.a11y) != before {
+            self.prefs_dirty = true;
             self.persist_prefs();
         }
     }
@@ -2807,5 +2800,47 @@ mod proof5_policy_tests {
         assert_eq!(app.policy.lock_on_lid_close, before.lock_on_lid_close);
         assert_eq!(app.policy.grace_secs, before.grace_secs);
         assert_eq!(app.policy.allow_user_switching, before.allow_user_switching);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    #[test]
+    fn proof5_refused_policy_click_does_not_rewrite_prefs() {
+        use super::{App, SeedState, DEMO_NOW_UNIX};
+        use crabby_lock::persist::LockPrefs;
+        use crabby_lock::time::OffsetSource;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-lock-proof5-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock-prefs.txt");
+        LockPrefs::default().save_to(&path).unwrap();
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            false,
+            false,
+            0,
+            OffsetSource::Explicit,
+            Some(DEMO_NOW_UNIX),
+            SeedState::Locked,
+            Some(path.clone()),
+        );
+        // External change after startup; a refused click while
+        // locked must not overwrite it with stale in-memory prefs.
+        let mut external = LockPrefs::default();
+        external.policy.idle_minutes = Some(7);
+        external.save_to(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        app.activate("privacy-cycle");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "refused click rewrote prefs"
+        );
+        // An unknown a11y id is likewise not a prefs change.
+        app.activate("a11y-bogus");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

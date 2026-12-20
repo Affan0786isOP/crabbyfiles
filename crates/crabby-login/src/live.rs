@@ -717,21 +717,51 @@ pub fn verify_xkb_readback(code: &str, output: &str) -> Result<String, String> {
         "es" => ("es", None),
         _ => return Err(format!("no setxkbmap mapping for keyboard {code}")),
     };
-    let layout = parse_xkb_query(output)
-        .ok_or_else(|| "setxkbmap -query output had no layout".to_string())?;
+    // Ambiguous output is not proof: exactly one layout line
+    // and at most one variant line, each a single value. A
+    // multi-layout list ("us,de") means the requested layout
+    // is not the sole active one, duplicate lines make
+    // first-vs-last-wins a guess, and a comma variant list
+    // is likewise not the single requested variant. The
+    // whole output is scanned (bounded), so a duplicate
+    // cannot hide past a line cap either.
+    if output.len() > 16_384 {
+        return Err("setxkbmap -query output is oversized".into());
+    }
+    let mut layout: Option<String> = None;
     let mut variant: Option<String> = None;
-    for line in output.lines().take(64) {
-        if let Some(rest) = line.trim().strip_prefix("variant:") {
-            let v = rest.trim().split(',').next().unwrap_or("").trim();
+    let mut seen_variant = false;
+    for line in output.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("layout:") {
+            if layout.is_some() {
+                return Err("setxkbmap -query output has duplicate layout lines".into());
+            }
+            layout = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("variant:") {
+            if seen_variant {
+                return Err("setxkbmap -query output has duplicate variant lines".into());
+            }
+            seen_variant = true;
+            let v = rest.trim();
             if !v.is_empty() {
                 variant = Some(v.to_string());
             }
         }
     }
+    let layout = layout.ok_or_else(|| "setxkbmap -query output had no layout".to_string())?;
     if layout != want_layout || variant.as_deref() != want_variant {
+        // Cap the echoed values: they are command output, not
+        // trusted short identifiers.
+        let shown_layout: String = layout.chars().take(64).collect();
+        let shown_variant: String = variant
+            .as_deref()
+            .unwrap_or("(none)")
+            .chars()
+            .take(64)
+            .collect();
         return Err(format!(
-            "setxkbmap read back layout {layout} variant {}, not requested {code}",
-            variant.as_deref().unwrap_or("(none)")
+            "setxkbmap read back layout {shown_layout} variant {shown_variant}, not requested {code}"
         ));
     }
     Ok(layout)
@@ -1101,5 +1131,23 @@ mod proof4_tests {
         assert!(verify_xkb_readback("us-intl", "layout:     us\nvariant:    intl\n").is_ok());
         assert!(verify_xkb_readback("us", "layout:     us\nvariant:    intl\n").is_err());
         assert!(verify_xkb_readback("de", "no layout here\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_xkb_readback_rejects_ambiguous_output() {
+        // Multi-layout: requested is not the sole active layout.
+        assert!(verify_xkb_readback("us", "layout:     us,de\n").is_err());
+        // Duplicate layout/variant lines: last-wins is not proof.
+        assert!(verify_xkb_readback("us", "layout:     de\nlayout:     us\n").is_err());
+        assert!(verify_xkb_readback(
+            "us-intl",
+            "layout:     us\nvariant:    nodeadkeys\nvariant:    intl\n"
+        )
+        .is_err());
+        assert!(verify_xkb_readback("us", "layout:     us\nvariant:    intl,variant2\n").is_err());
     }
 }

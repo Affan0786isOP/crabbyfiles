@@ -1458,6 +1458,9 @@ impl NotificationSurface {
             ToastDecision::Show => ToastVerdict::Show,
             ToastDecision::Coalesced => ToastVerdict::Coalesced,
             ToastDecision::Queued => ToastVerdict::Queued,
+            // Shed at the queue cap: no banner now or later,
+            // the center entry is all that remains.
+            ToastDecision::Dropped => ToastVerdict::CenterOnly,
             ToastDecision::SuppressedDnd => ToastVerdict::SuppressedDnd {
                 reason: "Do Not Disturb".into(),
             },
