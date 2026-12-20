@@ -1050,19 +1050,26 @@ impl Registry {
                 // prompt does.
                 '\u{0085}'
                 | '\u{00ad}'
+                | '\u{034f}'
                 | '\u{061c}'
-                | '\u{180e}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{17b4}'
+                | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{180b}'..='\u{180f}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
                 | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff9}'..='\u{fffc}'
                 | '\u{1bca0}'..='\u{1bca3}'
                 | '\u{1d173}'..='\u{1d17a}'
                 | '\u{e0000}'..='\u{e007f}'
-                | '\u{e0100}'..='\u{e01ef}'
-                | '\u{feff}' => {
+                | '\u{e0100}'..='\u{e01ef}' => {
                     out.push_str(&format!("\\u{{{:04x}}}", c as u32));
                 }
                 c => out.push(c),
@@ -2666,5 +2673,20 @@ mod tests {
         assert!(opt_bool(&ok, "flag", false).unwrap());
         assert_eq!(opt_str(&ok, "name").unwrap(), Some("x"));
         assert_eq!(opt_u64(&ok, "count").unwrap(), Some(2));
+    }
+    #[test]
+    fn proof99_audit_field_escapes_canonical_extended_format_set() {
+        for c in [
+            '\u{034f}', '\u{115f}', '\u{1160}', '\u{17b4}', '\u{17b5}', '\u{2065}', '\u{206a}',
+            '\u{2800}', '\u{3164}', '\u{ffa0}', '\u{fff9}', '\u{fffc}',
+        ] {
+            let out = Registry::audit_field(&format!("a{c}b"), 128);
+            assert!(!out.contains(c), "U+{:04X} raw in {out:?}", c as u32);
+            assert!(
+                out.contains(&format!("\\u{{{:04x}}}", c as u32)),
+                "U+{:04X} not escaped in {out:?}",
+                c as u32
+            );
+        }
     }
 }
