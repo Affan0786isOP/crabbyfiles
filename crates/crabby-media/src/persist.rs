@@ -944,10 +944,20 @@ pub fn deserialize(text: &str) -> Result<MediaState, String> {
                 let f = exact(2)?;
                 if MediaSettings::is_known_key(f[0]) {
                     let v = unesc(f[1]).ok_or_else(|| corrupt("invalid escape"))?;
-                    state
-                        .settings
-                        .apply_pair(f[0], &v)
-                        .map_err(|_| corrupt("invalid setting value"))?;
+                    if f[0] == "subtitle_lang" {
+                        // Older builds wrote non-canonical tags
+                        // ("enus", "xxxx...") from validated();
+                        // canonicalise on load instead of
+                        // refusing the whole state file. The
+                        // agent path stays strict.
+                        state.settings.subtitle_lang = v;
+                        state.settings = state.settings.clone().validated();
+                    } else {
+                        state
+                            .settings
+                            .apply_pair(f[0], &v)
+                            .map_err(|_| corrupt("invalid setting value"))?;
+                    }
                 } else if state.unknown_lines.len() < MAX_UNKNOWN_LINES {
                     // A newer build's setting: preserve verbatim.
                     state.unknown_lines.push(line.to_string());

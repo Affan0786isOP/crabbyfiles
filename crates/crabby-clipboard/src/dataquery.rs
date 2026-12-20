@@ -34,7 +34,7 @@
 
 use std::collections::HashMap;
 
-use crate::model::{looks_sensitive, Entry};
+use crate::model::{looks_sensitive, secret_key_parts, secret_key_strength, Entry};
 
 pub const MAX_DATA_INPUT_BYTES: usize = 262_144;
 pub const MAX_DATA_OUTPUT_BYTES: usize = 524_288;
@@ -75,19 +75,39 @@ impl DataValue {
             _ => None,
         }
     }
+    /// Iterative: a hand-built deeply nested value must
+    /// not overflow the stack just by being measured
+    /// (parsed values are depth-capped, public ones are
+    /// not).
     pub fn node_count(&self) -> usize {
-        match self {
-            DataValue::Arr(items) => 1 + items.iter().map(|v| v.node_count()).sum::<usize>(),
-            DataValue::Obj(pairs) => 1 + pairs.iter().map(|(_, v)| v.node_count()).sum::<usize>(),
-            _ => 1,
+        let mut total = 0usize;
+        let mut stack: Vec<&DataValue> = vec![self];
+        while let Some(value) = stack.pop() {
+            total = total.saturating_add(1);
+            match value {
+                DataValue::Arr(items) => stack.extend(items.iter()),
+                DataValue::Obj(pairs) => stack.extend(pairs.iter().map(|(_, v)| v)),
+                _ => {}
+            }
         }
+        total
     }
     pub fn depth(&self) -> usize {
-        match self {
-            DataValue::Arr(items) => 1 + items.iter().map(|v| v.depth()).max().unwrap_or(0),
-            DataValue::Obj(pairs) => 1 + pairs.iter().map(|(_, v)| v.depth()).max().unwrap_or(0),
-            _ => 1,
+        let mut deepest = 0usize;
+        let mut stack: Vec<(&DataValue, usize)> = vec![(self, 1)];
+        while let Some((value, depth)) = stack.pop() {
+            deepest = deepest.max(depth);
+            match value {
+                DataValue::Arr(items) => {
+                    stack.extend(items.iter().map(|v| (v, depth + 1)));
+                }
+                DataValue::Obj(pairs) => {
+                    stack.extend(pairs.iter().map(|(_, v)| (v, depth + 1)));
+                }
+                _ => {}
+            }
         }
+        deepest
     }
     /// Approximate heap size in bytes (string/key payloads
     /// plus per-node overhead), computed iteratively so a
@@ -3416,86 +3436,14 @@ pub fn convert_entry_data(
 /// `api_key`, `db_token`, ...)? Component-wise, so
 /// `author` and `tokenizer` are not secret keys.
 fn is_secret_key(key: &str) -> bool {
-    fn is_secret_part(part: &str) -> bool {
-        matches!(
-            part,
-            "password"
-                | "passwd"
-                | "passphrase"
-                | "pass"
-                | "pwd"
-                | "secret"
-                | "token"
-                | "apikey"
-                | "authorization"
-                | "credential"
-                | "credentials"
-                | "auth"
-                | "private"
-        )
-    }
-    // Split one alphanumeric run at camelCase boundaries.
-    // `acronym` additionally splits before the last capital
-    // of a run followed by lowercase (`HTTPAuth` -> HTTP,
-    // Auth). Both segmentations are checked so `APIKey`
-    // still matches as `apikey` while `HTTPAuth` matches
-    // as `auth`; component-wise either way, so `author`,
-    // `tokenizer`, `monkeyBusiness` stay non-secret.
-    fn camel_parts(run: &str, acronym: bool) -> Vec<String> {
-        let chars: Vec<char> = run.chars().collect();
-        let mut parts = Vec::new();
-        let mut start = 0;
-        for i in 1..chars.len() {
-            let (prev, cur) = (chars[i - 1], chars[i]);
-            let boundary = (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
-                || (acronym
-                    && prev.is_ascii_uppercase()
-                    && cur.is_ascii_uppercase()
-                    && chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase()));
-            if boundary {
-                parts.push(
-                    chars[start..i]
-                        .iter()
-                        .collect::<String>()
-                        .to_ascii_lowercase(),
-                );
-                start = i;
-            }
-        }
-        parts.push(
-            chars[start..]
-                .iter()
-                .collect::<String>()
-                .to_ascii_lowercase(),
-        );
-        parts
-    }
-    let lower = key.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "api_key" | "api-key" | "access_token" | "refresh_token" | "client_secret"
-    ) {
-        return true;
-    }
-    // camelCase secret keys (`dbPassword`, `accessToken`,
-    // `clientSecret`, `privateKey`, `authToken`) must not
-    // launder past the separator-only split.
-    key.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|run| !run.is_empty())
-        .any(|run| {
-            [camel_parts(run, false), camel_parts(run, true)]
-                .iter()
-                .any(|parts| {
-                    parts.iter().any(|part| is_secret_part(part))
-                        // `apiKey` splits to api+Key; the pair
-                        // rejoined is the secret part `apikey`.
-                        || parts
-                            .windows(2)
-                            .any(|pair| is_secret_part(&format!("{}{}", pair[0], pair[1])))
-                })
-        })
+    // Shared with the model detector (proof round 2):
+    // camelCase/snake_case/kebab parts, `<qualifier>Key`
+    // pairs (`accessKey`, `sessionKey`, `masterKey` — the
+    // old part list missed every one of those), cookie
+    // keys, and metadata exemptions (`password_hint`,
+    // `token_type`). A bare `private` key also counts.
+    secret_key_strength(key).is_some() || secret_key_parts(key).iter().any(|part| part == "private")
 }
-
 fn value_has_secret_key(value: &DataValue) -> bool {
     match value {
         DataValue::Obj(pairs) => pairs
@@ -4258,20 +4206,24 @@ mod proof_tests {
 
     #[test]
     fn proof_query_hits_under_secret_keys_are_dropped() {
-        // `pass`/`pwd` are not in the entry-level sensitivity
-        // list, so the entry itself is queryable; the hit
-        // under a secret-shaped key must still be dropped,
+        // Proof round 2 made `pass:`/`pwd:` entry-level
+        // sensitive, so that shape is refused whole now.
+        let e = entry(r#"{ "creds": { "pass": "hunter2x", "user": "ada" }, "a": 1 }"#);
+        assert!(query_entry_data(&e, None, "$.creds.user").is_err());
+        // A short cookie value is not entry-level sensitive,
+        // so the entry itself is queryable; the hit under
+        // the secret-shaped key must still be dropped,
         // including when the hit is a parent object that
         // merely contains such a key.
-        let e = entry(r#"{ "creds": { "pass": "hunter2x", "user": "ada" }, "a": 1 }"#);
+        let e = entry(r#"{ "creds": { "cookie": "abcdefghij", "user": "ada" }, "a": 1 }"#);
         // Direct secret-field queries are refused whole
         // (a filter on the field would be a guessing
         // oracle even with hits dropped).
-        assert!(query_entry_data(&e, None, "$.creds.pass").is_err());
-        assert!(query_entry_data(&e, None, "$.creds[?(@.pass == 'hunter2x')]").is_err());
+        assert!(query_entry_data(&e, None, "$.creds.cookie").is_err());
+        assert!(query_entry_data(&e, None, "$.creds[?(@.cookie == 'abcdefghij')]").is_err());
         let hits = query_entry_data(&e, None, "$.creds").unwrap();
         assert!(hits.hits.is_empty(), "parent hit leaked: {hits:?}");
-        assert!(query_entry_data(&e, None, "$..pass").is_err());
+        assert!(query_entry_data(&e, None, "$..cookie").is_err());
         // Non-secret hits still flow.
         let hits = query_entry_data(&e, None, "$.creds.user").unwrap();
         assert_eq!(hits.hits.len(), 1);

@@ -5033,27 +5033,30 @@ fn cues_from_samples(
         }
     }
     if let Some(decoder) = cea608 {
-        if decoder.skipped_channel2 > 0 {
+        // Finish first: the flush itself can drop a cue
+        // past the cap, and that drop must be warned.
+        let result = decoder.finish();
+        if result.skipped_channel2 > 0 {
             push_warning(
                 &mut extraction.warnings,
                 format!(
                     "track {}: {} CEA-608 second-channel (CC2/CC4) pair(s) skipped; \
                      only the primary channel is decoded",
-                    track.id, decoder.skipped_channel2
+                    track.id, result.skipped_channel2
                 ),
             );
         }
-        if decoder.skipped_other > 0 {
+        if result.skipped_other > 0 {
             push_warning(
                 &mut extraction.warnings,
                 format!(
                     "track {}: {} CEA-608 XDS/text-mode/unrecognised pair(s) skipped",
-                    track.id, decoder.skipped_other
+                    track.id, result.skipped_other
                 ),
             );
         }
-        if decoder.dropped_cues > 0 {
-            extraction.dropped_cues += decoder.dropped_cues;
+        if result.dropped_cues > 0 {
+            extraction.dropped_cues += result.dropped_cues;
             extraction.cues_truncated = true;
             push_warning(
                 &mut extraction.warnings,
@@ -5065,7 +5068,7 @@ fn cues_from_samples(
             );
         }
         push_caption_cues(
-            decoder.finish(),
+            result.cues,
             info,
             track,
             edits,
@@ -5076,36 +5079,38 @@ fn cues_from_samples(
         )?;
     }
     if let Some(decoder) = cea708 {
-        if decoder.skipped_608 > 0 {
+        // Finish first: truncated packets/pending commands
+        // and delayed-stream codes are only counted there.
+        let result = decoder.finish();
+        if result.skipped_608 > 0 {
             push_warning(
                 &mut extraction.warnings,
                 format!(
                     "track {}: {} CEA-608 compatibility triplet(s) inside c708 \
                      packets skipped; only the CEA-708 services are decoded",
-                    track.id, decoder.skipped_608
+                    track.id, result.skipped_608
                 ),
             );
         }
-        if decoder.unimplemented > 0 {
+        if result.unimplemented > 0 {
             push_warning(
                 &mut extraction.warnings,
                 format!(
                     "track {}: {} CEA-708 extension/reserved command(s) or \
                      character(s) skipped without rendering",
-                    track.id, decoder.unimplemented
+                    track.id, result.unimplemented
                 ),
             );
         }
-        if decoder.malformed > 0 {
+        if result.malformed > 0 {
             push_warning(
                 &mut extraction.warnings,
                 format!(
                     "track {}: {} malformed CEA-708 packet(s)/block(s) dropped",
-                    track.id, decoder.malformed
+                    track.id, result.malformed
                 ),
             );
         }
-        let result = decoder.finish();
         if !result.other_services.is_empty() {
             push_warning(
                 &mut extraction.warnings,

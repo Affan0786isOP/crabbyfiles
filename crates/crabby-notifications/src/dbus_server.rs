@@ -400,6 +400,12 @@ struct OwnerRecord {
     sender: String,
     app_id: String,
     title: String,
+    // Body/actions are part of the identity: a merge collision
+    // that keeps app/title/created but swaps the body (or its
+    // actions) is a different notification, and ownership must
+    // not transfer to it.
+    body: String,
+    actions: Vec<(String, String)>,
     created_unix: i64,
 }
 
@@ -517,6 +523,13 @@ impl NotificationServer {
                 owner.sender == sender
                     && owner.app_id == item.app_id
                     && owner.title == item.title
+                    && owner.body == item.body
+                    && owner.actions
+                        == item
+                            .actions
+                            .iter()
+                            .map(|a| (a.id.clone(), a.label.clone()))
+                            .collect::<Vec<_>>()
                     && owner.created_unix == item.created_unix
             }
             _ => false,
@@ -704,6 +717,8 @@ impl NotificationServer {
         // and proxies legitimately post for other apps).
         let identity = apply_sender_identity(&mut new, desktop_entry.as_deref(), credentials);
         let transient = matches!(hint(hints, "transient"), Some(Value::Bool(true)));
+        // Actually honor it: live only, never store/history.
+        new.transient = transient;
         let resident = matches!(hint(hints, "resident"), Some(Value::Bool(true)));
         // Only the creating connection may replace its live
         // notification. A replaces_id naming another sender's
@@ -726,6 +741,12 @@ impl NotificationServer {
                                 sender: sender.to_string(),
                                 app_id: item.app_id.clone(),
                                 title: item.title.clone(),
+                                body: item.body.clone(),
+                                actions: item
+                                    .actions
+                                    .iter()
+                                    .map(|a| (a.id.clone(), a.label.clone()))
+                                    .collect(),
                                 created_unix: item.created_unix,
                             },
                         );
@@ -1720,5 +1741,64 @@ mod tests {
         assert!(server
             .cached_sender_credentials("org.example.App")
             .is_none());
+    }
+
+    #[test]
+    fn proof26_transient_not_persisted_or_history_and_merge_owner_body() {
+        // transient hint: live banner only, never the shared
+        // store and never history after close.
+        let mut server = NotificationServer::default();
+        let reply = server.handle_message(
+            &call(
+                "Notify",
+                notify_args(vec![], vec![hint_pair("transient", Value::Bool(true))]),
+            ),
+            1000,
+        );
+        assert_eq!(reply, Reply::Return(vec![Value::UInt32(1)]));
+        assert!(server.center.get(1).is_some(), "transient still shows live");
+        let stored = crate::persist::serialize(&server.center);
+        assert!(
+            !stored.contains("Download complete"),
+            "transient title persisted: {stored}"
+        );
+        assert!(
+            !stored.contains("file.zip"),
+            "transient body persisted: {stored}"
+        );
+        server.handle_message(&call("CloseNotification", vec![Value::UInt32(1)]), 1001);
+        assert!(
+            server.center.history().is_empty(),
+            "transient entered history"
+        );
+
+        // Merge-owner: a disk item colliding on id/app/title/
+        // created but with a different body is a different
+        // notification; the original sender must not own it.
+        let mut server2 = NotificationServer::default();
+        server2.handle_message(&call("Notify", notify_args(vec![], vec![])), 2000);
+        let owned = server2.center.get(1).unwrap().clone();
+        let mut disk = Center::default();
+        disk.post(
+            crate::model::NewNotification::new(
+                owned.app_id.clone(),
+                owned.app_name.clone(),
+                owned.title.clone(),
+                "a different body entirely",
+            ),
+            2000,
+        )
+        .unwrap();
+        server2.center = crate::persist::merge_centers(&Center::default(), &server2.center, &disk);
+        server2.retain_live();
+        assert_eq!(
+            server2.center.get(1).unwrap().body,
+            "a different body entirely"
+        );
+        server2.handle_message(&call("CloseNotification", vec![Value::UInt32(1)]), 2001);
+        assert!(
+            server2.center.get(1).is_some(),
+            "ownership transferred across merge on title alone"
+        );
     }
 }

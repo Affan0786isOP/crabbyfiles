@@ -208,7 +208,11 @@ pub(crate) fn write_atomic_unique(path: &Path, bytes: &[u8]) -> Result<(), Strin
     for _ in 0..100 {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(".{stem}.tmp-{}-{n}", std::process::id()));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
             Ok(f) => {
                 staged = Some((tmp, f));
                 break;

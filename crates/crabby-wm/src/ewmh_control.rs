@@ -318,7 +318,9 @@ pub fn plan(
                     rect.w, rect.h
                 ));
             }
-            if rect.x.abs() > 32768 || rect.y.abs() > 32768 {
+            // unsigned_abs: rect comes from caller/CLI i32s, and
+            // i32::MIN.abs() panics in debug / wraps in release.
+            if rect.x.unsigned_abs() > 32768 || rect.y.unsigned_abs() > 32768 {
                 return Err(format!(
                     "move/resize origin {},{} is implausible",
                     rect.x, rect.y
@@ -792,6 +794,19 @@ mod tests {
             None
         )
         .is_err());
+        // i32::MIN origin must refuse, not panic/wrap past.
+        for rect in [
+            Geo::new(i32::MIN, 0, 800, 600),
+            Geo::new(0, i32::MIN, 800, 600),
+        ] {
+            assert!(plan(
+                &ControlRequest::MoveResize { window: 1, rect },
+                &g,
+                false,
+                None
+            )
+            .is_err());
+        }
     }
 
     #[test]
