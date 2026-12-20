@@ -16599,21 +16599,21 @@ impl SemanticApp for BackupApp {
                 None => "Repair: no pending plan (execute will refuse)".to_string(),
             },
             "execute_shared_store" => match self.api.pending_shared_store_summary() {
-                Some((jobs, store, fingerprint)) => format!(
+                Some(p) => format!(
                     "Migrate jobs [{}] to shared store {} (plan fingerprint {}; retire per-job copies: {})",
-                    jobs.join(", "),
-                    store.display(),
-                    fingerprint,
+                    p.job_ids.join(", "),
+                    p.shared_store.display(),
+                    p.fingerprint,
                     opt_bool(args, "retire", false)?
                 ),
                 None => "Shared-store migration: no pending plan (execute will refuse)".into(),
             },
             "execute_shared_gc" => match self.api.pending_shared_gc_summary() {
-                Some((jobs, store, fingerprint)) => format!(
+                Some(p) => format!(
                     "Shared-store GC for jobs [{}] in {} (plan fingerprint {})",
-                    jobs.join(", "),
-                    store.display(),
-                    fingerprint
+                    p.job_ids.join(", "),
+                    p.shared_store.display(),
+                    p.fingerprint
                 ),
                 None => "Shared-store GC: no pending plan (execute will refuse)".into(),
             },
