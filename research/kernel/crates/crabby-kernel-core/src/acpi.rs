@@ -397,7 +397,13 @@ pub fn decode_gas(bytes: &[u8]) -> Option<Gas> {
         access_size: bytes[3],
         address: u64::from_le_bytes(bytes[4..12].try_into().unwrap()),
     };
-    if gas.access_size > 4
+    // Defined address spaces are 0x00..=0x0A, 0x7F (functional
+    // fixed hardware) and 0x80..=0xBF (OEM-defined); the rest
+    // are reserved encodings, not registers a caller may drive.
+    if !(gas.address_space <= 0x0A
+        || gas.address_space == 0x7F
+        || (0x80..=0xBF).contains(&gas.address_space))
+        || gas.access_size > 4
         || gas.bit_width == 0
         || gas.bit_width > 64
         || gas.bit_offset >= 64
@@ -416,8 +422,17 @@ pub fn decode_gas(bytes: &[u8]) -> Option<Gas> {
     // System I/O addresses are port numbers (64K space); a
     // system-memory access must be naturally aligned for its
     // encoded width.
-    if gas.address_space == 1 && gas.address > 0xFFFF {
-        return None;
+    if gas.address_space == 1 {
+        // The whole access must fit the 64K port space: a word
+        // access at 0xFFFF wraps to port 0.
+        let access_bytes = if access_bits == 0 {
+            1
+        } else {
+            (access_bits / 8) as u64
+        };
+        if gas.address > 0xFFFF || gas.address + access_bytes > 0x1_0000 {
+            return None;
+        }
     }
     if gas.address_space == 0 && access_bits >= 8 {
         let access_bytes = (access_bits / 8) as u64;
@@ -2614,5 +2629,47 @@ mod proof22_tests {
         b[56..60].copy_from_slice(&0u32.to_le_bytes());
         set_gas(&mut b, 148, 1, 32, 2, 0x600);
         assert!(parse_fadt(&b).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    fn gas(space: u8, width: u8, access: u8, addr: u64) -> [u8; 12] {
+        let mut g = [0u8; 12];
+        g[0] = space;
+        g[1] = width;
+        g[3] = access;
+        g[4..12].copy_from_slice(&addr.to_le_bytes());
+        g
+    }
+
+    #[test]
+    fn proof28_gas_reserved_address_spaces_rejected() {
+        // Defined GAS spaces are 0x00..=0x0A, 0x7F (FFH) and
+        // 0x80..=0xBF (OEM); the rest are reserved encodings a
+        // caller must not treat as a register it can drive.
+        for space in [0x0Bu8, 0x40, 0x7E, 0xC0, 0xFF] {
+            assert_eq!(
+                decode_gas(&gas(space, 8, 1, 0x1000)),
+                None,
+                "space {space:#x}"
+            );
+        }
+        for space in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x0A, 0x7F, 0x80, 0xBF] {
+            assert!(
+                decode_gas(&gas(space, 8, 1, 0x1000)).is_some(),
+                "space {space:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof28_gas_io_access_must_fit_port_space() {
+        // A word access at the last port wraps the 64K I/O space.
+        assert_eq!(decode_gas(&gas(1, 16, 2, 0xFFFF)), None);
+        assert!(decode_gas(&gas(1, 16, 2, 0xFFFE)).is_some());
+        assert!(decode_gas(&gas(1, 8, 1, 0xFFFF)).is_some());
     }
 }

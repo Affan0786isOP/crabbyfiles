@@ -1588,11 +1588,22 @@ pub fn decode_msix_entry(dwords: &[u32]) -> Option<MsiXEntry> {
     }
     let address = (dwords[0] as u64) | ((dwords[1] as u64) << 32);
     let masked = dwords[3] & 1 != 0;
-    // An unmasked entry naming address 0 is armed to deliver
-    // nowhere (or wherever address 0 decodes); only a masked
-    // placeholder may carry it.
-    if !masked && address == 0 {
-        return None;
+    // An unmasked entry is armed: it must name the LAPIC MSI
+    // window (0xFEE0_0000, physical destination id in bits
+    // 19:12, redirection-hint/destination-mode clear) with
+    // fixed-delivery data naming a real IRQ vector. Anything
+    // else is a device write to arbitrary memory, a broadcast,
+    // or delivery through an exception/syscall/reserved
+    // handler. Only a masked placeholder may carry such values.
+    if !masked {
+        let dest = ((address >> 12) & 0xFF) as u8;
+        if address & !0x000F_F000 != 0xFEE0_0000
+            || dest == 0xFF
+            || dwords[2] & !0xFF != 0
+            || crate::apic::is_reserved_vector(dwords[2] as u8)
+        {
+            return None;
+        }
     }
     Some(MsiXEntry {
         address,
@@ -1606,7 +1617,8 @@ pub fn decode_msix_entry(dwords: &[u32]) -> Option<MsiXEntry> {
 /// destination mode clear (fixed physical delivery). Ids above
 /// 255 need x2APIC interrupt remapping, not truncation.
 pub fn msi_message_address(dest_apic_id: u32) -> Option<u32> {
-    if dest_apic_id > 0xFF {
+    // 0xFF is the broadcast/reserved xAPIC id, not a LAPIC.
+    if dest_apic_id >= 0xFF {
         return None;
     }
     Some(0xFEE0_0000 | (dest_apic_id << 12))
@@ -1615,7 +1627,7 @@ pub fn msi_message_address(dest_apic_id: u32) -> Option<u32> {
 /// x86 MSI message data: vector in bits 7:0, fixed delivery,
 /// edge-triggered, asserted. Exception vectors are refused.
 pub fn msi_message_data(vector: u8) -> Option<u16> {
-    if vector < 32 {
+    if crate::apic::is_reserved_vector(vector) {
         return None;
     }
     Some(vector as u16)
@@ -2871,5 +2883,48 @@ mod proof10_tests {
         assert!(cap(virtio_cfg::COMMON, 16).is_some());
         assert!(cap(virtio_cfg::NOTIFY, 20).is_some());
         assert_eq!(cap(virtio_cfg::NOTIFY, 16), None);
+    }
+}
+
+#[cfg(test)]
+mod proof28_tests {
+    use super::*;
+
+    #[test]
+    fn proof28_msi_reserved_vectors_and_broadcast_dest_refused() {
+        for v in [0x80u8, 0xFE, 0xFF] {
+            assert_eq!(msi_message_data(v), None, "vector {v:#x}");
+        }
+        assert_eq!(msi_message_data(0x40), Some(0x40));
+        assert_eq!(msi_message_address(0xFF), None);
+        assert_eq!(msi_message_address(3), Some(0xFEE0_3000));
+    }
+
+    #[test]
+    fn proof28_unmasked_msix_entry_must_name_lapic_fixed_delivery() {
+        // Armed entry to a non-LAPIC address: a device write to
+        // arbitrary memory, not an interrupt message.
+        assert_eq!(decode_msix_entry(&[0x1000, 0, 0x40, 0]), None);
+        assert_eq!(decode_msix_entry(&[0xFEE0_3000, 1, 0x40, 0]), None);
+        // Broadcast destination, exception/syscall/reserved
+        // vectors, and non-fixed delivery-mode bits.
+        assert_eq!(decode_msix_entry(&[0xFEEF_F000, 0, 0x40, 0]), None);
+        for data in [14u32, 0x80, 0xFE, 0xFF, 0x40 | (1 << 8), 0x40 | (1 << 14)] {
+            assert_eq!(
+                decode_msix_entry(&[0xFEE0_3000, 0, data, 0]),
+                None,
+                "data {data:#x}"
+            );
+        }
+        // Reserved address bits (outside the destination id) set.
+        assert_eq!(
+            decode_msix_entry(&[0xFEE0_3000 | (1 << 4), 0, 0x40, 0]),
+            None
+        );
+        assert_eq!(decode_msix_entry(&[0xFEE0_3000 | 0xC, 0, 0x40, 0]), None);
+        let e = decode_msix_entry(&[0xFEE0_3000, 0, 0x40, 0]).unwrap();
+        assert!(!e.masked);
+        // A masked placeholder may still carry anything.
+        assert!(decode_msix_entry(&[0, 0, 0x40, 1]).is_some());
     }
 }
