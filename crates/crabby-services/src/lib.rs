@@ -249,7 +249,10 @@ fn systemd_state(active: &str, sub: &str) -> ServiceState {
         ("deactivating", _) => ServiceState::Stopping,
         ("active", "running") => ServiceState::Running,
         ("active", "exited") => ServiceState::Exited,
-        ("active", _) => ServiceState::Running,
+        // Any other sub-state under `active` is not a shape
+        // systemctl emits for a service; claiming Running
+        // would be a false-ready verdict on hostile output.
+        ("active", _) => ServiceState::Unknown,
         ("inactive", _) => ServiceState::Stopped,
         _ => ServiceState::Unknown,
     }
@@ -299,6 +302,16 @@ pub fn parse_systemctl_list_units(text: &str) -> Vec<Service> {
         svc.active_state = bundle::sanitize_text(fields[2], 64);
         svc.sub_state = bundle::sanitize_text(fields[3], 64);
         svc.state = systemd_state(fields[2], fields[3]);
+        // An unloaded/masked/error unit cannot be running:
+        // contradictory columns are Unknown, never Running.
+        if fields[1] != "loaded"
+            && matches!(
+                svc.state,
+                ServiceState::Running | ServiceState::Exited | ServiceState::Starting
+            )
+        {
+            svc.state = ServiceState::Unknown;
+        }
         svc.description = bundle::sanitize_text(rest.trim(), 300);
         out.push(svc);
     }
@@ -466,9 +479,15 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
     let mut out: Vec<Service> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut current_live = false;
+    // First DISPLAY_NAME/STATE per block wins (sc.exe emits
+    // each once); a duplicate must not flip the verdict.
+    let mut seen_display = false;
+    let mut seen_state = false;
     for line in text.lines().take(32768) {
         let line = line.trim();
         if let Some(name) = line.strip_prefix("SERVICE_NAME:") {
+            seen_display = false;
+            seen_state = false;
             let name = bundle::sanitize_text(name.trim(), 255);
             current_live = !name.is_empty()
                 && validate_service_id(&name).is_ok()
@@ -480,12 +499,20 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
         } else if !current_live {
             continue;
         } else if let Some(display) = line.strip_prefix("DISPLAY_NAME:") {
+            if seen_display {
+                continue;
+            }
+            seen_display = true;
             if let Some(svc) = out.last_mut() {
                 let display = bundle::sanitize_text(display.trim(), 300);
                 svc.name = display.clone();
                 svc.description = display;
             }
         } else if line.starts_with("STATE") {
+            if seen_state {
+                continue;
+            }
+            seen_state = true;
             if let Some(svc) = out.last_mut() {
                 let mut words = line.split(|c: char| c.is_whitespace() || c == ':');
                 let code = words.find_map(|w| w.parse::<u32>().ok());
@@ -507,7 +534,7 @@ pub fn parse_launchctl_list(text: &str) -> Vec<Service> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for line in text.lines().take(8192) {
         let mut it = line.split_whitespace();
-        let (Some(pid), Some(_status), Some(label)) = (it.next(), it.next(), it.next()) else {
+        let (Some(pid), Some(status), Some(label)) = (it.next(), it.next(), it.next()) else {
             continue;
         };
         if pid == "PID" || validate_service_id(label).is_err() || !seen.insert(label.into()) {
@@ -521,6 +548,11 @@ pub fn parse_launchctl_list(text: &str) -> Vec<Service> {
             .filter(|p| *p != 0 && *p <= i32::MAX as u32);
         svc.state = if svc.main_pid.is_some() {
             ServiceState::Running
+        } else if status.parse::<i64>().is_ok_and(|s| s != 0) {
+            // launchctl Status is the last exit status: a crashed
+            // or signalled job is Failed, not merely Stopped, or
+            // health reports no failures for it.
+            ServiceState::Failed
         } else {
             ServiceState::Stopped
         };
@@ -1359,6 +1391,11 @@ pub fn service_detail(backend: Backend, id: &str) -> Result<ServiceDetail, Strin
         if out.timed_out {
             return Err("systemctl timed out after 10s".into());
         }
+        if out.truncated {
+            return Err(
+                "systemctl show output exceeded the capture cap; refusing partial detail".into(),
+            );
+        }
         if !out.status.success() {
             if let Some(d) = unitfiles::unit_file_detail(id) {
                 return Ok(d);
@@ -1875,7 +1912,9 @@ pub(crate) struct BoundedOutput {
 #[allow(dead_code)]
 impl BoundedOutput {
     pub fn success(&self) -> bool {
-        !self.timed_out && self.status.success()
+        // Truncated output is a partial listing/detail, never a
+        // complete one (a failed unit may be past the cut).
+        !self.timed_out && !self.truncated && self.status.success()
     }
     pub fn stdout_text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
@@ -2053,7 +2092,9 @@ mod chunk3_guard_tests {
         )
         .unwrap();
         assert!(!out.timed_out, "stderr spew false-timed-out");
-        assert!(out.success());
+        // Process succeeded but output was truncated: not a
+        // complete result, so success() must say so.
+        assert!(out.status.success() && !out.success());
         assert!(out.stderr.len() <= 4096 && out.truncated);
         assert!(out.stdout_text().contains("done"));
     }
@@ -2646,6 +2687,20 @@ mod hostile_tests {
         let win = parse_sc_query("SERVICE_NAME: A\nSTATE : 1 STOPPED (not RUNNING)\nSERVICE_NAME: A\nSTATE : 4 RUNNING\n");
         assert_eq!(win.len(), 1);
         assert_eq!(win[0].state, ServiceState::Stopped);
+        // Unknown sub-state / unloaded unit must not read Running,
+        // and a duplicate STATE line inside one sc block must not
+        // flip the first verdict.
+        let svcs = parse_systemctl_list_units(
+            "a.service loaded active banana A\nb.service not-found active running B\nc.service loaded active running C\n",
+        );
+        assert_eq!(svcs[0].state, ServiceState::Unknown);
+        assert_eq!(svcs[1].state, ServiceState::Unknown);
+        assert_eq!(svcs[2].state, ServiceState::Running);
+        let win = parse_sc_query(
+            "SERVICE_NAME: A\nDISPLAY_NAME: Real\nSTATE : 1 STOPPED\nDISPLAY_NAME: Evil\nSTATE : 4 RUNNING\n",
+        );
+        assert_eq!(win[0].state, ServiceState::Stopped);
+        assert_eq!(win[0].name, "Real");
         assert!(validate_service_id(".service").is_err());
         assert!(validate_service_id("a@b@c.service").is_err());
         assert!(validate_service_id(":").is_err());
@@ -2719,5 +2774,17 @@ mod chunk3_audit_tests {
         assert_eq!(gate.audit_dropped(), 6);
         assert_eq!(gate.audit[0].seq, 7);
         assert!(gate.audit[0].outcome.chars().count() <= AUDIT_FIELD_CAP);
+    }
+
+    #[test]
+    fn proof5_launchctl_crashed_is_failed() {
+        let svcs = parse_launchctl_list(
+            "PID\tStatus\tLabel\n-\t1\tcom.example.crashed\n-\t0\tcom.example.clean\n123\t0\tcom.example.running\n-\t-9\tcom.example.signalled\n",
+        );
+        let state = |id: &str| svcs.iter().find(|s| s.id == id).unwrap().state;
+        assert_eq!(state("com.example.crashed"), ServiceState::Failed);
+        assert_eq!(state("com.example.signalled"), ServiceState::Failed);
+        assert_eq!(state("com.example.clean"), ServiceState::Stopped);
+        assert_eq!(state("com.example.running"), ServiceState::Running);
     }
 }

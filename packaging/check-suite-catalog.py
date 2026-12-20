@@ -228,25 +228,38 @@ def main() -> int:
     except (OSError, UnicodeDecodeError) as exc:
         print(f"suite catalog check FAILED:\n  - cannot read {tsv}: {exc}")
         return 1
+    # The header is the first data line and names every column
+    # in order (install.sh parses positionally): a renamed,
+    # duplicated or second header is not this catalog.
+    header = ["id", "binary", "display", "group", "categories",
+              "comment", "nodisplay", "generic", "mimetype",
+              "keywords", "execargs", "package", "terminal"]
+    seen_header = False
     for lineno, line in enumerate(tsv_text.splitlines(), 1):
         if not line or line.startswith("#"):
             continue
         fields = line.split("\t")
-        if fields[0] == "id":
-            if len(fields) != 13:
-                err(f"suite-apps.tsv:{lineno}: header has "
-                    f"{len(fields)} fields, expected 13")
+        if not seen_header:
+            seen_header = True
+            if fields != header:
+                err(f"suite-apps.tsv:{lineno}: header {fields} "
+                    f"!= expected {header}")
+            continue
+        if fields == header or fields[0] == "id":
+            err(f"suite-apps.tsv:{lineno}: second header row")
             continue
         if len(fields) != 13:
             err(f"suite-apps.tsv:{lineno}: expected 13 fields, "
                 f"got {len(fields)}")
             continue
         rows.append(fields)
+    if not seen_header:
+        err("suite-apps.tsv: missing header row")
     ids = [r[0] for r in rows]
     binaries = [r[1] for r in rows]
     groups = [r[3] for r in rows]
     for label, values in (("id", ids), ("binary", binaries),
-                          ("display", [r[2] for r in rows])):
+                          ("display", [r[2].lower() for r in rows])):
         if len(values) != len(set(values)):
             err(f"suite-apps.tsv: duplicate {label}")
     if groups.count("core") != 1:
@@ -255,17 +268,32 @@ def main() -> int:
     for (app_id, _bin, display, group, categories, comment,
          nodisplay, generic, _mime, _kw, execargs, package,
          terminal) in rows:
-        if not re.fullmatch(r"[a-z0-9-]+", app_id):
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", app_id):
             err(f"{app_id}: id must be a lowercase slug")
-        if not re.fullmatch(r"[a-z0-9-]+", _bin):
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", _bin):
             err(f"{app_id}: binary {_bin!r} must be a lowercase "
                 "slug (it becomes an installer/desktop file name)")
         if group not in GROUPS:
             err(f"{app_id}: unknown group {group!r}")
-        if not categories.endswith(";"):
-            err(f"{app_id}: Categories must end with ';'")
+        # Fields land verbatim in generated .desktop entries:
+        # closed token shapes, no control chars, no duplicate
+        # list entries, display is a plain shortcut name.
+        if not re.fullmatch(r"([A-Za-z]+;)+", categories) or \
+                len(categories.split(";")) != \
+                len(set(categories.split(";"))):
+            err(f"{app_id}: Categories must be unique "
+                "';'-terminated tokens")
         if not display or not comment or not generic:
             err(f"{app_id}: display/comment/generic must be non-empty")
+        if any(ord(c) < 32 or ord(c) == 127
+               for c in display + comment + generic):
+            err(f"{app_id}: display/comment/generic has "
+                "control characters")
+        if display != display.strip() or display.startswith(".") \
+                or display.endswith(".") or any(
+                    c in display for c in '/\\:*?"<>|'):
+            err(f"{app_id}: display {display!r} is not a plain "
+                "shortcut name")
         if nodisplay not in ("true", "false"):
             err(f"{app_id}: nodisplay must be true/false")
         if nodisplay == "true" and group not in ("shell", "tools"):
@@ -280,6 +308,15 @@ def main() -> int:
             err(f"{app_id}: package must be a cargo package name")
         if execargs not in ("", "%F", "%U"):
             err(f"{app_id}: execargs must be '', %F or %U")
+        if not re.fullmatch(r"([a-z0-9][a-z0-9 -]*;)*", _kw) or \
+                len(_kw.split(";")) != len(set(_kw.split(";"))):
+            err(f"{app_id}: keywords must be unique "
+                "';'-terminated tokens")
+        if _mime and (not _mime.endswith(";") or ";;" in _mime
+                      or len(_mime.split(";")) !=
+                      len(set(_mime.split(";")))):
+            err(f"{app_id}: mimetype claims must be unique "
+                "';'-terminated entries")
 
     # Catalog <-> workspace binary crates, both directions.
     ws_binaries = workspace_binaries(root)
@@ -388,7 +425,10 @@ def main() -> int:
         exts, schemes = [], []
         for claim in filter(None, mime.split(";")):
             if claim.startswith("x-scheme-handler/"):
-                schemes.append(claim.split("/", 1)[1])
+                scheme = claim.split("/", 1)[1]
+                if not re.fullmatch(r"[a-z][a-z0-9+.-]*", scheme):
+                    err(f"{app_id}: bad URL scheme {scheme!r}")
+                schemes.append(scheme)
             elif claim == "inode/directory":
                 if group != "core":
                     err(f"{app_id}: inode/directory is core-only")

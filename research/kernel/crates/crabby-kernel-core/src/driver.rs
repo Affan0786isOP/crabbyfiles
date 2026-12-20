@@ -307,6 +307,7 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
         // satisfy a driver requiring that same invented bit.
         let granted = Capabilities(granted.0 & 0b11_1111);
         let mut best: Option<(usize, u32)> = None;
+        let mut best_tie = false;
         let mut best_bindable: Option<(usize, u32)> = None;
         let mut bindable_tie = false;
         for (i, driver) in self.drivers.iter().enumerate() {
@@ -315,8 +316,14 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
                 None => continue,
             };
             if let Some(score) = Self::match_score(driver, device) {
-                if best.map_or(true, |(_, s)| score > s) {
-                    best = Some((i, score));
+                match best {
+                    None => best = Some((i, score)),
+                    Some((_, s)) if score > s => {
+                        best = Some((i, score));
+                        best_tie = false;
+                    }
+                    Some((_, s)) if score == s => best_tie = true,
+                    _ => {}
                 }
                 // A design-only or capability-denied best match
                 // must not shadow a lower-scoring driver that can
@@ -346,6 +353,10 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
         }
         match best {
             None => BindingState::Unmatched,
+            // Nothing bindable and the top score is tied (e.g.
+            // design-only vs capability-denied): registration
+            // order must not decide which story is reported.
+            Some((_, score)) if best_tie => BindingState::Ambiguous { score },
             Some((i, score)) => {
                 let driver = self.drivers[i].unwrap();
                 if driver.stage == DriverStage::DesignOnly {
@@ -926,5 +937,69 @@ mod audit_tests {
         }
         // PS/2 keyboard is implemented in the shell: Prototype.
         assert_eq!(builtin::PS2_KEYBOARD.stage, DriverStage::Prototype);
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    use crate::pci::{MatchRule, PciAddress, PciId};
+    const RULES: &[MatchRule] = &[MatchRule::exact(0x8086, 0x100e)];
+    fn driver(name: &'static str, stage: DriverStage, requires: Capabilities) -> DriverDescriptor {
+        DriverDescriptor {
+            name,
+            bus: Bus::Pci,
+            pci_rules: RULES,
+            named_id: "",
+            requires,
+            stage,
+        }
+    }
+    #[test]
+    fn proof9_unbindable_tie_is_ambiguous_not_first_wins() {
+        // Design-only vs capability-denied at the same score:
+        // registration order must not decide which story the
+        // caller is told.
+        for order in [0, 1] {
+            let mut reg = Registry::<4, 2>::new();
+            let a = driver("design-nic", DriverStage::DesignOnly, Capabilities::NONE);
+            let b = driver("denied-nic", DriverStage::Prototype, Capabilities::DMA);
+            if order == 0 {
+                reg.register_driver(a).unwrap();
+                reg.register_driver(b).unwrap();
+            } else {
+                reg.register_driver(b).unwrap();
+                reg.register_driver(a).unwrap();
+            }
+            let dev = reg
+                .register_device(DeviceDescriptor {
+                    bus: Bus::Pci,
+                    pci_id: Some(PciId {
+                        vendor: 0x8086,
+                        device: 0x100e,
+                        class: 0x02,
+                        subclass: 0,
+                        prog_if: 0,
+                        revision: 0,
+                    }),
+                    pci_address: Some(PciAddress {
+                        segment: 0,
+                        bus: 0,
+                        device: 3,
+                        function: 0,
+                    }),
+                    named_id: "",
+                    label: "0000:00:03.0",
+                })
+                .unwrap();
+            assert!(
+                matches!(
+                    reg.bind(dev, Capabilities::NONE),
+                    BindingState::Ambiguous { .. }
+                ),
+                "order {order}: {:?}",
+                reg.bind(dev, Capabilities::NONE)
+            );
+        }
     }
 }

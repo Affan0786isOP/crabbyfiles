@@ -1299,6 +1299,7 @@ fn parse_avi(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
 
     // Walk top-level RIFF segments (AVI + OpenDML AVIX...).
     let mut seg = 0usize;
+    let mut strf_budget = MAX_AVI_STRF_TOTAL;
     while seg + 12 <= data.len() && &data[seg..seg + 4] == b"RIFF" {
         let seg_size = le32(&data[seg + 4..seg + 8]) as usize;
         let seg_end = (seg + 8 + seg_size).min(data.len());
@@ -1315,6 +1316,7 @@ fn parse_avi(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
             &mut audio_data,
             &mut avih_dims,
             0,
+            &mut strf_budget,
         );
         if seg_size == 0 {
             break;
@@ -1481,6 +1483,14 @@ fn wave_tag_label(tag: u16) -> (String, bool) {
 
 /// Recursive AVI chunk walk. Collects stream headers, video
 /// frame refs (pts placeholder = stream index), audio payloads.
+/// Total `strf` bytes retained across all AVI streams.
+/// A strf body is copied, and its claimed size clamps to
+/// the file, so many strl/strf pairs each claiming the
+/// whole file would copy it many times over. Real format
+/// headers (BITMAPINFOHEADER + palette, WAVEFORMATEX +
+/// extra) are far below this in aggregate.
+const MAX_AVI_STRF_TOTAL: usize = 4 * 1024 * 1024;
+
 #[allow(clippy::too_many_arguments)]
 fn walk_avi_chunks(
     data: &[u8],
@@ -1491,6 +1501,7 @@ fn walk_avi_chunks(
     audio_data: &mut Vec<Vec<u8>>,
     avih_dims: &mut (u32, u32),
     depth: usize,
+    strf_budget: &mut usize,
 ) {
     if depth > 8 {
         return;
@@ -1516,6 +1527,7 @@ fn walk_avi_chunks(
                     audio_data,
                     avih_dims,
                     depth + 1,
+                    strf_budget,
                 );
             }
             b"avih" if body_end - body >= 40 => {
@@ -1538,7 +1550,9 @@ fn walk_avi_chunks(
             }
             b"strf" => {
                 if let Some(s) = streams.last_mut() {
-                    s.strf = data[body..body_end].to_vec();
+                    let take = (body_end - body).min(*strf_budget);
+                    *strf_budget -= take;
+                    s.strf = data[body..body + take].to_vec();
                 }
             }
             _ => {
@@ -1634,9 +1648,17 @@ impl Mp4Track {
         let mut pts_units: Vec<u64> = Vec::with_capacity(self.sample_sizes.len());
         let mut t: u64 = 0;
         for &(count, delta) in &self.stts {
-            for _ in 0..count {
+            // Only sample_sizes.len() timestamps can ever
+            // be read; expanding to a forged stts count is
+            // an allocation amplifier (billions of entries
+            // for a handful of samples).
+            let take = (count as usize).min(self.sample_sizes.len() - pts_units.len());
+            for _ in 0..take {
                 pts_units.push(t);
                 t += delta as u64;
+            }
+            if pts_units.len() >= self.sample_sizes.len() {
+                break;
             }
         }
         let timescale = if self.timescale > 0 {
@@ -1644,18 +1666,23 @@ impl Mp4Track {
         } else {
             1.0
         };
+        // Keyframe lookup by binary search over a sorted
+        // copy, not a linear contains() per sample.
+        let mut sync_sorted = self.sync_samples.clone();
+        sync_sorted.sort_unstable();
         let mut sample = 0usize;
+        // Covering stsc run pointer (chunk numbers increase,
+        // runs are ordered): linear, not a rescan per chunk.
+        let mut run_idx = 0usize;
         for (chunk_idx, &chunk_off) in self.chunk_offsets.iter().enumerate() {
-            // Samples per chunk from the stsc run covering it.
             let chunk_no = chunk_idx as u32 + 1;
-            let mut per_chunk = 1u32;
-            for &(first, per, _) in &self.stsc {
-                if first <= chunk_no {
-                    per_chunk = per;
-                } else {
-                    break;
-                }
+            while run_idx + 1 < self.stsc.len() && self.stsc[run_idx + 1].0 <= chunk_no {
+                run_idx += 1;
             }
+            let per_chunk = match self.stsc.get(run_idx) {
+                Some(&(first, per, _)) if first <= chunk_no => per,
+                _ => 1,
+            };
             let mut off = chunk_off as usize;
             for _ in 0..per_chunk {
                 if sample >= self.sample_sizes.len() {
@@ -1667,8 +1694,8 @@ impl Mp4Track {
                         offset: off,
                         len,
                         pts_secs: pts_units.get(sample).copied().unwrap_or(0) as f64 / timescale,
-                        keyframe: self.sync_samples.is_empty()
-                            || self.sync_samples.contains(&(sample as u32 + 1)),
+                        keyframe: sync_sorted.is_empty()
+                            || sync_sorted.binary_search(&(sample as u32 + 1)).is_ok(),
                     });
                 }
                 off += len;
@@ -2617,5 +2644,44 @@ mod tests {
         assert!(looks_like_video_container(
             &crate::matroska::test_fixtures::sample_mkv()[..16]
         ));
+    }
+}
+
+#[cfg(test)]
+mod proof8_tests {
+    use super::*;
+
+    #[test]
+    fn proof8_sample_refs_stts_flood_capped_by_sample_count() {
+        // stts runs claiming billions of samples for a
+        // 3-sample track must not expand a pts vector to
+        // the claim: only sample_sizes.len() entries exist.
+        let mut track = Mp4Track::new();
+        track.timescale = 1;
+        track.sample_sizes = vec![4, 4, 4];
+        track.stts = vec![(u32::MAX, 1)];
+        track.stsc = vec![(1, 3, 1)];
+        track.chunk_offsets = vec![0];
+        let refs = track.sample_refs(1024);
+        assert_eq!(refs.len(), 3);
+        assert_eq!(refs[2].pts_secs, 2.0);
+    }
+
+    #[test]
+    fn proof8_sample_refs_many_runs_and_sync_exact() {
+        // One stsc run and one sync entry per sample:
+        // covering-run and keyframe lookups must not be
+        // quadratic rescans.
+        const N: u32 = 60_000;
+        let mut track = Mp4Track::new();
+        track.timescale = 1000;
+        track.sample_sizes = vec![4; N as usize];
+        track.stts = vec![(N, 1)];
+        track.stsc = (1..=N).map(|i| (i, 1, 1)).collect();
+        track.chunk_offsets = vec![0; N as usize];
+        track.sync_samples = (1..=N).collect();
+        let refs = track.sample_refs(1024);
+        assert_eq!(refs.len(), N as usize);
+        assert!(refs.iter().all(|r| r.keyframe));
     }
 }

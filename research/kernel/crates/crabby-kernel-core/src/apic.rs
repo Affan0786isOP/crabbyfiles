@@ -423,6 +423,11 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
                 // routing (last-wins would reroute to a forged
                 // IOAPIC): reject the table, do not guess.
                 let gsi_base = u32::from_le_bytes(e[8..12].try_into().unwrap());
+                // The 24-pin GSI range must not wrap past
+                // u32::MAX, or pin-ownership arithmetic wraps.
+                if gsi_base.checked_add(23).is_none() {
+                    return Err(MadtError::BadEntry);
+                }
                 if info.ioapics[..info.ioapic_count]
                     .iter()
                     .flatten()
@@ -1316,5 +1321,52 @@ mod proof3_tests {
         assert_eq!(x2apic_msr(lapic_reg::EOI), Some(0x80B));
         assert_eq!(x2apic_msr(lapic_reg::ID), Some(0x802));
         assert_eq!(x2apic_msr(lapic_reg::TIMER_DIVIDE), Some(0x83E));
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    fn build(entries: &[&[u8]]) -> ([u8; 256], usize) {
+        let mut b = [0u8; 256];
+        let total = 44 + entries.iter().map(|e| e.len()).sum::<usize>();
+        b[0..4].copy_from_slice(b"APIC");
+        b[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        b[8] = 5;
+        b[36..40].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
+        let mut off = 44;
+        for e in entries {
+            b[off..off + e.len()].copy_from_slice(e);
+            off += e.len();
+        }
+        let s: u8 = b[..total].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(s);
+        (b, total)
+    }
+    fn lapic() -> [u8; 8] {
+        [0, 8, 0, 0, 1, 0, 0, 0]
+    }
+    fn ioapic(gsi_base: u32) -> [u8; 12] {
+        let mut e = [0u8; 12];
+        e[0] = 1;
+        e[1] = 12;
+        e[2] = 2;
+        e[4..8].copy_from_slice(&0xFEC0_0000u32.to_le_bytes());
+        e[8..12].copy_from_slice(&gsi_base.to_le_bytes());
+        e
+    }
+
+    #[test]
+    fn madt_ioapic_gsi_range_must_not_wrap() {
+        let (b, n) = build(&[&lapic(), &ioapic(0)]);
+        assert!(parse_madt(&b[..n]).is_ok(), "valid MADT");
+        // Unknown entry types stay skippable (future tables).
+        let (b, n) = build(&[&lapic(), &ioapic(0), &[0x7F, 4, 0, 0]]);
+        assert!(parse_madt(&b[..n]).is_ok(), "unknown entry skipped");
+        // A GSI base whose 24-pin range wraps past u32::MAX
+        // makes pin ownership arithmetic wrap with it.
+        let (b, n) = build(&[&lapic(), &ioapic(0xFFFF_FFF0)]);
+        assert_eq!(parse_madt(&b[..n]), Err(MadtError::BadEntry));
     }
 }

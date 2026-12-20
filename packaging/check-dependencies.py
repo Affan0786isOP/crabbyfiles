@@ -96,12 +96,36 @@ def lock_sets(root, rel):
     return (len(packages), len(packages) - len(external), external), []
 
 
+_ALLOW_ENTRY = re.compile(
+    r"\(\s*(['\"])([A-Za-z0-9._+-]+)\1\s*,"
+    r"\s*(['\"])([A-Za-z0-9._+-]+)\3\s*\)")
+
+
 def allow_blocks(root):
     ci = root / ".github/workflows/ci.yml"
     if not ci.is_file():
         return [], [".github/workflows/ci.yml: missing"]
     blocks = re.findall(r"allow = \{(.*?)\n\s*\}", read_text_bounded(ci), re.S)
-    return [re.findall(r'\("([^"]+)", "([^"]+)"\)', b) for b in blocks], []
+    parsed, problems = [], []
+    for block in blocks:
+        # The CI consumer is Python: a commented-out entry is
+        # not in its set, and a junk token is a syntax error
+        # there. Word-searching the block counted the comment
+        # as allowlisted and ignored the junk, reporting parity
+        # CI would reject. Strip comments (entry names/versions
+        # carry no '#'), then require entries + commas only.
+        code = "\n".join(line.split("#", 1)[0]
+                          for line in block.splitlines())
+        entries = [(m.group(2), m.group(4))
+                   for m in _ALLOW_ENTRY.finditer(code)]
+        residue = _ALLOW_ENTRY.sub("", code)
+        if residue.strip(" \t\r\n,"):
+            problems.append(
+                "ci.yml allow block is malformed (only "
+                "('name', 'version') entries and commas allowed; "
+                f"found {residue.strip()[:80]!r})")
+        parsed.append(entries)
+    return parsed, problems
 
 
 def audit_counts(root):
@@ -109,14 +133,23 @@ def audit_counts(root):
     if not doc.is_file():
         return None, ["docs/DEPENDENCY_AUDIT.md: missing"]
     text = read_text_bounded(doc)
-    shipped = re.search(
+    shipped_all = re.findall(
         r"\*\*(\d{1,9}) external crates\*\* in `Cargo\.lock` "
         r"\((\d{1,9}) packages total, (\d{1,9})\s+workspace crates\)", text)
-    proto = re.search(r"Prototype lockfile: (\d{1,9}) external crates", text)
+    proto_all = re.findall(
+        r"Prototype lockfile: (\d{1,9}) external crates", text)
+    # Exactly one headline each: a correct quoted example above
+    # a wrong real headline (or vice versa) must not let the
+    # first match mask the drift.
+    if len(shipped_all) > 1 or len(proto_all) > 1:
+        return None, ["docs/DEPENDENCY_AUDIT.md: duplicated headline "
+                      "counts (expected one shipped + one prototype)"]
+    shipped = shipped_all[0] if shipped_all else None
+    proto = proto_all[0] if proto_all else None
     if not shipped or not proto:
         return None, ["docs/DEPENDENCY_AUDIT.md: headline counts not found "
                       "(external/total/workspace + prototype)"]
-    return (tuple(int(n) for n in shipped.groups()), int(proto.group(1))), []
+    return (tuple(int(n) for n in shipped), int(proto)), []
 
 
 def problems(root):

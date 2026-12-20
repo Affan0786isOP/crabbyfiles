@@ -19,9 +19,11 @@
 //!   format is the one the registered path's extension declares
 //!   (the same mapping registration accepted the image under).
 //!   Drift between that and the header-verified format is a
-//!   problem; a format only the extension vouches for is a
-//!   warning, because inspection cannot verify raw/VDI/VMDK
-//!   headers here.
+//!   problem; raw (no header to verify) is a warning, while a
+//!   VDI/VMDK/qcow2 name whose header does not parse is a
+//!   problem. VDI/VMDK verification walks the header plus
+//!   the block map / grain directory and tables against the
+//!   file; block/grain contents are not read.
 //! - Registry tree errors ([`VmImageRegistry::validate_tree`])
 //!   that name one of this image's snapshots are problems for
 //!   this image; tree errors attributable only to other images
@@ -469,20 +471,21 @@ fn assess_format(
     warnings: &mut Vec<String>,
 ) {
     for warning in &inspection.warnings {
-        if !warning.contains("does not parse") {
+        // does-not-parse becomes a problem below; the raw
+        // unverified note duplicates the extension-only warning.
+        if !warning.contains("does not parse") && !warning.contains("unverified") {
             warnings.push(warning.clone());
         }
     }
     if inspection.format_verified {
-        // Only qcow2 headers verify here.
         match registered {
-            ImageFormat::Qcow2 => {}
-            ImageFormat::Unknown => warnings.push(
+            ImageFormat::Unknown => warnings.push(format!(
                 "path extension declares no format, but the header \
-                 verifies as qcow2; rename or re-register so the \
-                 format is explicit"
-                    .into(),
-            ),
+                 verifies as {}; rename or re-register so the \
+                 format is explicit",
+                inspection.format.label()
+            )),
+            other if other == inspection.format => {}
             other => problems.push(format!(
                 "format drift: registered path declares {} but the \
                  header verifies as {}; QEMU would be told the \
@@ -491,15 +494,22 @@ fn assess_format(
                 inspection.format.label()
             )),
         }
+    } else if let Some(warning) = inspection
+        .warnings
+        .iter()
+        .find(|w| w.contains("does not parse"))
+    {
+        // Fake/corrupt header under a known extension (qcow2,
+        // VDI, VMDK, or raw carrying foreign magic): a problem,
+        // never a ready-with-warning.
+        problems.push(format!(
+            "registered as {} but the header does not parse — {warning}",
+            registered.label()
+        ));
     } else {
         match registered {
-            ImageFormat::Qcow2 => problems.push(
-                "registered as qcow2 but the header does not parse — \
-                 corrupt, truncated, or not actually qcow2"
-                    .into(),
-            ),
             ImageFormat::Unknown => problems.push(
-                "unknown disk-image format: no qcow2 header and the \
+                "unknown disk-image format: no verified header and the \
                  path extension declares no known format"
                     .into(),
             ),
@@ -575,6 +585,7 @@ mod tests {
             b[e + 8..e + 12].copy_from_slice(&l1_size.to_be_bytes());
             b[e + 12..e + 14].copy_from_slice(&2u16.to_be_bytes()); // id size
             b[e + 14..e + 16].copy_from_slice(&4u16.to_be_bytes()); // name size
+            b[e + 16..e + 20].copy_from_slice(&1_700_000_000u32.to_be_bytes()); // date_sec
             b[e + 40..e + 42].copy_from_slice(format!("s{s}").as_bytes());
             b[e + 42..e + 46].copy_from_slice(b"snap");
         }
@@ -923,7 +934,8 @@ mod tests {
     #[test]
     fn virtual_size_sanity() {
         let dir = fixture_dir("image-status-virtual");
-        // Zero virtual size blocks readiness.
+        // Zero virtual size blocks readiness: the header no
+        // longer parses as a usable qcow2 at all.
         let path = dir.join("win.qcow2");
         std::fs::write(&path, qcow2_bytes(0, 0, None)).unwrap();
         let image = image_at(path);
@@ -931,10 +943,7 @@ mod tests {
         let status = assess_image(&reg, &image);
         assert!(!status.is_ready());
         assert!(
-            status
-                .problems
-                .iter()
-                .any(|p| p.contains("virtual size of 0")),
+            status.problems.iter().any(|p| p.contains("does not parse")),
             "{:?}",
             status.problems
         );
@@ -1037,6 +1046,56 @@ mod tests {
         ))
         .unwrap();
         assert!(assess_image(&reg, &image).is_ready());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+    use crate::vm::GuestOs;
+    fn image_at(path: PathBuf) -> VmImage {
+        VmImage {
+            id: "win".into(),
+            name: "Windows apps".into(),
+            path,
+            guest: GuestOs::Windows,
+            created_unix: 1_700_000_000,
+            notes: String::new(),
+        }
+    }
+    fn registry_with(image: VmImage) -> VmImageRegistry {
+        let mut reg = VmImageRegistry::new();
+        reg.add_image(image).unwrap();
+        reg
+    }
+    #[test]
+    fn proof9_fake_vmdk_vdi_raw_not_ready() {
+        for name in ["fake.vmdk", "fake.vdi"] {
+            let dir = fixture_dir(&format!("proof9-{name}"));
+            let path = dir.join(name);
+            std::fs::write(&path, b"not a disk image at all").unwrap();
+            let image = image_at(path);
+            let reg = registry_with(image.clone());
+            let status = assess_image(&reg, &image);
+            assert!(!status.is_ready(), "{name}: {:?}", status.problems);
+            assert!(
+                status.problems.iter().any(|p| p.contains("does not parse")),
+                "{name}: {:?}",
+                status.problems
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // A raw file that is not a whole number of sectors is
+        // not a usable disk either.
+        let dir = fixture_dir("proof9-short-raw");
+        let path = dir.join("short.raw");
+        std::fs::write(&path, vec![0u8; 100]).unwrap();
+        let image = image_at(path);
+        let reg = registry_with(image.clone());
+        let status = assess_image(&reg, &image);
+        assert!(!status.is_ready(), "{:?}", status.problems);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
