@@ -599,11 +599,18 @@ pub fn fontconfig_dirs_from_conf(
 }
 
 fn is_format_char(c: char) -> bool {
-    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{17b4}'..='\u{17b5}' | '\u{180e}'
-        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+    // Canonical extended set (proof93/94/95 parity): the narrower
+    // list let Mongolian separators, Hangul fillers, deprecated
+    // formats, tag chars and variation-selector supplement spoof
+    // an identity past this check.
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-        | '\u{ffa0}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}')
 }
 
 /// Join a config-supplied relative path under `base`, refusing
@@ -1298,5 +1305,40 @@ mod proof64_tests {
         let dirs = fontconfig_dirs_from_conf(xml, Some("/home/u"), Some("/home/u/.local/share"));
         assert_eq!(dirs, vec![PathBuf::from("/usr/share/fonts")]);
         assert_eq!(xml_unescape("/a&#x2061;b"), "/a&#x2061;b");
+    }
+}
+
+#[cfg(test)]
+mod proof96_tests {
+    use super::*;
+    #[test]
+    fn proof96_canonical_extended_format_set() {
+        // Narrow set missed these canonical (proof93/94/95) spoof chars.
+        for c in [
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1bca3}',
+            '\u{1d173}',
+            '\u{1d17a}',
+            '\u{e0000}',
+            '\u{e0002}',
+            '\u{e001f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+        ] {
+            assert!(is_format_char(c), "{c:?} must be refused/stripped");
+        }
+        assert!(!is_format_char('a'));
     }
 }
