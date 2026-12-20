@@ -19,6 +19,25 @@ version (currently 0.2.0, pre-release; packaging prep on
   counting (PR #801, closes #758). Twelve merged PRs in one day;
   credited in `CONTRIBUTORS.md` and `README.md`.
 
+### Browser CSS var()/calc()/border-radius fixtures (#762)
+- 26 inline fixture pages in `engine.rs` tests assert computed and
+  laid-out values through the real cascade: `var()` fallbacks,
+  inheritance and cycles (11), `calc()`/`min()`/`max()`/`clamp()`
+  with mixed units (9), and `border-radius` resolution, overlap
+  scaling and rounded overflow clipping (6). Each expected value
+  carries its arithmetic in a comment.
+- var() cycles resolve per CSS Variables 1: every member is
+  guaranteed-invalid, a use-site fallback applies, and without one
+  the declaration unsets (no earlier cascaded value revives).
+- Fix: `em` in other properties now resolves against the element's
+  final `font-size` wherever it sits in the rule;
+  `width: calc(10em + 5px); font-size: 20px` gave 165px, now 205px.
+- Known gaps pinned as current behaviour: a substituted value invalid
+  for its property keeps the earlier value; `min()`/`clamp()` needing
+  the percentage basis are dropped; declaration-level `rem` uses a
+  fixed 16px root and `vw` a fixed 1200px viewport; a mixed
+  `calc(% - px)` radius is rejected.
+
 ### Browser public-suffix test vectors (#761)
 - `public_suffix` tests now embed 53 canonical Public Suffix List
   vectors (publicsuffix/list `tests/test_psl.txt`) plus 16
