@@ -171,6 +171,8 @@ def main():
     nearby = strip_comments(read(ROOT / "crates/core/src/nearby.rs"))
     protocol = strip_comments(read(APP / "Protocol.kt"))
     noise = strip_comments(read(APP / "Noise.kt"))
+    transfer = strip_comments(read(APP / "Transfer.kt"))
+    main_activity = strip_comments(read(APP / "MainActivity.kt"))
     discovery = strip_comments(read(APP / "Discovery.kt"))
     native = strip_comments(read(APP / "NativePake.kt"))
     jni = strip_comments(read(ROOT / "crates/crabby-nearby-jni/src/lib.rs"))
@@ -223,6 +225,80 @@ def main():
               f"Rust tok={tok} pin={pin}")
         check(f'"{m.group(1)}"' in nearby or m.group(1) in nearby,
               f"token prefix {m.group(1)} not found in nearby.rs")
+
+    # --- Kotlin parser parity with core nearby.rs (proof50) ---
+    # Per-kind caps before allocation, identity id-binding,
+    # strict UTF-8, header trailing/count/name/size refusal,
+    # chunk bounds, pairing-secret canonical form. Each pin is
+    # a live-code literal; mutations A7-A14 in
+    # packaging/test-checker-mutations.py prove they bite.
+    for needle, why in [
+        ("fun frameCap(kind: Byte): Int?", "per-kind frame cap"),
+        ("FRAME_HEADER -> 32 * 1024 * 1024 + 16", "header frame cap"),
+        ("FRAME_CHUNK -> 12 + CHUNK_SIZE + 16", "chunk frame cap"),
+        ("FRAME_PAKE_1 -> 33", "PAKE1 frame cap"),
+        ("FRAME_PAKE_2 -> 64", "PAKE2 frame cap"),
+        ("FRAME_HANDSHAKE_1 -> 32 + 16 + 32", "handshake1 frame cap"),
+        ("FRAME_HANDSHAKE_2, FRAME_HANDSHAKE_3 -> 1024", "handshake2/3 frame cap"),
+        ("require(cap != null && len in 0..minOf(cap, MAX_FRAME))",
+         "unknown-kind/oversize frame refusal before allocation"),
+        ("fun validatePairingSecret(secret: String)", "pairing secret validation"),
+        ("hex.length == 32", "canonical ct1_ token length"),
+        ("fun strictUtf8(bytes: ByteArray): String", "strict UTF-8 decode"),
+        ("CodingErrorAction.REPORT", "strict UTF-8 error action"),
+        ("id.contentEquals(Protocol.sha256(publicKey).copyOfRange(0, 16))",
+         "identity id bound to public key"),
+        ("validDisplayField(name, 128)", "identity name bound"),
+        ("validDisplayField(platform, 64)", "identity platform bound"),
+        ("require(count in 1..100_000)", "header file count bound"),
+        ('require(pos == data.size) { "header trailing bytes" }',
+         "header trailing-byte refusal"),
+        ("require(Protocol.isSafeFileName(name))", "header exact safe name"),
+        ("total = Math.addExact(total, size)", "header total overflow refusal"),
+        ("payload.size in 12..12 + Protocol.CHUNK_SIZE", "chunk size bound"),
+        ("require(index >= 0 && offset >= 0)", "chunk sign refusal"),
+        ('"COM1"', "reserved Windows stem COM1"),
+        ('"LPT9"', "reserved Windows stem LPT9"),
+    ]:
+        check(needle in protocol, f"Protocol.kt missing {why}: {needle}")
+    check(protocol.count(
+        "id.contentEquals(Protocol.sha256(publicKey).copyOfRange(0, 16))") == 2,
+        "Protocol.kt identity id-binding must guard both encode and decode")
+    for needle, why in [
+        ("Protocol.validatePairingSecret(secret)", "handshake secret validation"),
+        ('require(consumed2 == identityBytes2.size) { "identity trailing bytes" }',
+         "msg2 identity trailing refusal"),
+        ('require(consumed3 == identityBytes3.size) { "identity trailing bytes" }',
+         "msg3 identity trailing refusal"),
+        ("Protocol.FRAME_REJECT -> 0", "plaintext REJECT exact cap"),
+        ("require(peerPublicRaw.size == 32)", "DH peer key size"),
+    ]:
+        check(needle in noise, f"Noise.kt missing {why}: {needle}")
+    for needle, why in [
+        ("StandardOpenOption.CREATE_NEW", "receive output create-new"),
+        ("require(index in outputs.indices)", "chunk index bounds"),
+        ("chunk exceeds declared file size", "chunk declared-size bound"),
+        ('require(offset == file.size) { "file changed during send" }',
+         "send size honesty"),
+        ("require(size < 0 || size == counted)", "prepare counted-size honesty"),
+        ("Protocol.isSafeFileName(name)", "exact safe file name"),
+    ]:
+        check(needle in transfer, f"Transfer.kt missing {why}: {needle}")
+    check("substringAfterLast" not in transfer,
+          "Transfer.kt must not strip paths to a basename (renames ../../x)")
+    for needle, why in [
+        ("Protocol.validFingerprint(fingerprint)", "discovery fingerprint shape"),
+        ("info.port !in 1..65535", "discovery port bound"),
+        ("Protocol.strictUtf8(it)", "discovery strict TXT decode"),
+    ]:
+        check(needle in discovery, f"Discovery.kt missing {why}: {needle}")
+    for needle, why in [
+        ("Protocol.isValidPinOrToken(pin)", "UI PIN/token shape"),
+        ('uri.getQueryParameter("v") == Protocol.PROTOCOL_VERSION.toString()',
+         "pairing-link version gate"),
+        ("files.take(20)", "bounded accept prompt"),
+    ]:
+        check(needle in main_activity, f"MainActivity.kt missing {why}: {needle}")
 
     # --- Noise name + prologue ---
     for const_name in ["PROTOCOL_NAME", "PROLOGUE"]:

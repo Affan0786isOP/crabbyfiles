@@ -961,8 +961,29 @@ pub mod transport {
     /// `)`: the remainder starts at field 3, making start-time
     /// index 19 of the remainder.
     pub fn parse_proc_stat_start_time(stat: &str) -> Option<u64> {
-        let after_comm = stat.rsplit_once(')')?.1;
-        after_comm.split_whitespace().nth(19)?.parse().ok()
+        // Shape: `<pid> (<comm>) <state> ...` with a canonical
+        // pid and a non-empty comm; a bare `) ...` tail or a
+        // `+123`/`0123` spelling is not a kernel stat line.
+        let (pid, rest) = stat.split_once(" (")?;
+        if pid.is_empty()
+            || !pid.bytes().all(|b| b.is_ascii_digit())
+            || (pid.len() > 1 && pid.starts_with('0'))
+            || pid.parse::<u32>().ok()? == 0
+        {
+            return None;
+        }
+        let (comm, after_comm) = rest.rsplit_once(')')?;
+        if comm.is_empty() || !after_comm.starts_with(' ') {
+            return None;
+        }
+        let start = after_comm.split_whitespace().nth(19)?;
+        if start.is_empty()
+            || !start.bytes().all(|b| b.is_ascii_digit())
+            || (start.len() > 1 && start.starts_with('0'))
+        {
+            return None;
+        }
+        start.parse().ok().filter(|v| *v != 0)
     }
 
     /// Executable path of `pid` from `/proc/<pid>/exe` (Linux).
@@ -1800,5 +1821,29 @@ mod tests {
             server2.center.get(1).is_some(),
             "ownership transferred across merge on title alone"
         );
+    }
+
+    #[test]
+    fn proof53_proc_stat_canonical() {
+        #[cfg(unix)]
+        {
+            let tail = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 999 20";
+            assert_eq!(
+                transport::parse_proc_stat_start_time(&format!("123 (init) {tail}")),
+                Some(999)
+            );
+            for bad in [
+                format!(") {tail}"),
+                format!("0123 (init) {tail}"),
+                format!("+123 (init) {tail}"),
+                format!("123 init) {tail}"),
+                format!("123 () {tail}"),
+                "123 (init) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 +999 20".into(),
+                "123 (init) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 0999 20".into(),
+                "123 (init) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 0 20".into(),
+            ] {
+                assert_eq!(transport::parse_proc_stat_start_time(&bad), None, "{bad}");
+            }
+        }
     }
 }

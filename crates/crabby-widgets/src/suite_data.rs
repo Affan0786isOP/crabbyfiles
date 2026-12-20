@@ -279,6 +279,29 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
         title: String,
     }
     let mut rows: Vec<Row> = Vec::new();
+    let mut seen_ids: Vec<u64> = Vec::new();
+    let canon_u64 = |s: &str| -> Option<u64> {
+        if s.is_empty()
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            None
+        } else {
+            s.parse().ok()
+        }
+    };
+    let canon_i64 = |s: &str| -> Option<i64> {
+        let digits = s.strip_prefix('-').unwrap_or(s);
+        if digits.is_empty()
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+            || (digits.len() > 1 && digits.starts_with('0'))
+            || s == "-0"
+        {
+            None
+        } else {
+            s.parse().ok()
+        }
+    };
     for (n, line) in lines.enumerate() {
         let mut fields = line.split('\t');
         match fields.next() {
@@ -294,16 +317,30 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                     "1" => Ok(true),
                     _ => Err(format!("notes store line {}: bad flag", n + 2)),
                 };
+                let id = canon_u64(f[0])
+                    .filter(|v| *v != 0)
+                    .ok_or_else(|| format!("notes store line {}: bad id", n + 2))?;
+                if seen_ids.contains(&id) {
+                    return Err(format!("notes store line {}: duplicate note id", n + 2));
+                }
+                seen_ids.push(id);
+                if f[1] != "-" && canon_u64(f[1]).filter(|v| *v != 0).is_none() {
+                    return Err(format!("notes store line {}: bad notebook", n + 2));
+                }
                 let pinned = flag(f[2])?;
                 let archived = flag(f[3])?;
                 let trashed = flag(f[4])?;
-                let updated_at: i64 = f[6]
-                    .parse()
-                    .map_err(|_| format!("notes store line {}: bad timestamp", n + 2))?;
+                canon_i64(f[5])
+                    .ok_or_else(|| format!("notes store line {}: bad timestamp", n + 2))?;
+                let updated_at: i64 = canon_i64(f[6])
+                    .ok_or_else(|| format!("notes store line {}: bad timestamp", n + 2))?;
+                // Validate the title escape even for hidden
+                // rows: a corrupt archived record is still a
+                // corrupt store, not a clean summary.
+                let title = unescape_notes_field(f[8])?;
                 if archived || trashed {
                     continue;
                 }
-                let title = unescape_notes_field(f[8])?;
                 let title = sanitize_card_title(&title, "Untitled note");
                 rows.push(Row {
                     pinned,
@@ -362,6 +399,7 @@ pub fn parse_clock_alarms(
         enabled: bool,
     }
     let mut alarms: Vec<Alarm> = Vec::new();
+    let mut seen_alarm_ids: Vec<u64> = Vec::new();
     for (n, line) in lines.enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -372,14 +410,32 @@ pub fn parse_clock_alarms(
         if parts.next() != Some("alarm") {
             return Err(bad("record"));
         }
-        let _id: u64 = parts
+        let id: u64 = parts
             .next()
-            .and_then(|v| v.parse().ok())
+            .and_then(|v| {
+                if v.is_empty()
+                    || !v.bytes().all(|b| b.is_ascii_digit())
+                    || (v.len() > 1 && v.starts_with('0'))
+                {
+                    None
+                } else {
+                    v.parse().ok()
+                }
+            })
+            .filter(|v| *v != 0)
             .ok_or_else(|| bad("id"))?;
+        if seen_alarm_ids.contains(&id) {
+            return Err(bad("duplicate id"));
+        }
+        seen_alarm_ids.push(id);
         let (hour, minute) = parts
             .next()
             .and_then(|v| {
+                // Canonical HH:MM as the writer emits it.
                 let (h, m) = v.split_once(':')?;
+                if h.len() != 2 || m.len() != 2 {
+                    return None;
+                }
                 let h: u32 = h.parse().ok()?;
                 let m: u32 = m.parse().ok()?;
                 (h <= 23 && m <= 59).then_some((h, m))
@@ -398,7 +454,10 @@ pub fn parse_clock_alarms(
             Some("0") => false,
             _ => return Err(bad("enabled flag")),
         };
-        let label = parts.next().unwrap_or("Alarm");
+        let label = match parts.next() {
+            Some(l) if !l.trim().is_empty() => l,
+            _ => return Err(bad("label")),
+        };
         alarms.push(Alarm {
             label: sanitize_card_title(label, "Alarm"),
             hour,
@@ -479,8 +538,27 @@ fn unescape_ics_text(s: &str) -> String {
 /// at the board offset (the same fixed-offset model the
 /// calendar card already labels).
 fn parse_dtstart(params: &str, value: &str, offset_min: i32) -> Option<(i64, bool)> {
-    if params.to_ascii_uppercase().contains("TZID=") {
-        return None;
+    // Exact parameter keys: a TZID anywhere is unresolved, and
+    // a VALUE= type must match the value shape it declares.
+    let mut declared: Option<String> = None;
+    for param in params.split(';').filter(|p| !p.is_empty()) {
+        let (key, val) = param.split_once('=')?;
+        match key.to_ascii_uppercase().as_str() {
+            "TZID" => return None,
+            "VALUE" => {
+                if declared.is_some() {
+                    return None;
+                }
+                declared = Some(val.to_ascii_uppercase());
+            }
+            _ => {}
+        }
+    }
+    let v_trim = value.trim();
+    match declared.as_deref() {
+        None | Some("DATE-TIME") if v_trim.len() != 8 => {}
+        Some("DATE") if v_trim.len() == 8 => {}
+        _ => return None,
     }
     let v = value.trim();
     let digits = |s: &str| -> Option<Vec<u32>> {
@@ -496,7 +574,7 @@ fn parse_dtstart(params: &str, value: &str, offset_min: i32) -> Option<(i64, boo
             d[4] * 10 + d[5],
             d[6] * 10 + d[7],
         );
-        if !(1..=12).contains(&m) || day == 0 || day > crate::time::days_in_month(y, m) {
+        if y < 1 || !(1..=12).contains(&m) || day == 0 || day > crate::time::days_in_month(y, m) {
             return None;
         }
         return Some((
@@ -532,7 +610,8 @@ fn parse_dtstart(params: &str, value: &str, offset_min: i32) -> Option<(i64, boo
         d[6] * 10 + d[7],
     );
     let (hh, mm, ss) = (t[0] * 10 + t[1], t[2] * 10 + t[3], t[4] * 10 + t[5]);
-    if !(1..=12).contains(&m)
+    if y < 1
+        || !(1..=12).contains(&m)
         || day == 0
         || day > crate::time::days_in_month(y, m)
         || hh > 23
@@ -597,6 +676,9 @@ pub fn parse_calendar_ics(
     for line in &logical {
         let line = line.trim();
         if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
+            if in_event {
+                return Err("ics: nested BEGIN:VEVENT".into());
+            }
             in_event = true;
             title.clear();
             start = None;
@@ -642,13 +724,22 @@ pub fn parse_calendar_ics(
         match name.to_ascii_uppercase().as_str() {
             "SUMMARY" => title = sanitize_card_title(&unescape_ics_text(value), ""),
             "DTSTART" => {
+                if start_seen {
+                    // Two starts is ambiguity: count the event
+                    // unresolved instead of taking the last.
+                    start = None;
+                } else {
+                    start = parse_dtstart(params, value, offset_min);
+                }
                 start_seen = true;
-                start = parse_dtstart(params, value, offset_min);
             }
             "RRULE" => recurring = true,
             "STATUS" if value.trim().eq_ignore_ascii_case("CANCELLED") => cancelled = true,
             _ => {}
         }
+    }
+    if in_event {
+        return Err("ics: unterminated VEVENT".into());
     }
     upcoming.sort_by(|a, b| a.start_unix.cmp(&b.start_unix).then(a.title.cmp(&b.title)));
     upcoming.truncate(3);
@@ -838,5 +929,69 @@ mod tests {
         drop(f);
         assert!(read_capped(&big).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof53_suite_data_coherence() {
+        // Duplicate note id / non-canonical timestamps.
+        let dup = "crabby-notes-store\tv1\n\
+            note\t1\t-\t0\t0\t0\t100\t500\t\tOne\n\
+            note\t1\t-\t0\t0\t0\t100\t600\t\tTwo\n";
+        assert!(parse_notes_store(dup).is_err());
+        let bad_ts = "crabby-notes-store\tv1\n\
+            note\t1\t-\t0\t0\t0\t100\t+500\t\tOne\n";
+        assert!(parse_notes_store(bad_ts).is_err());
+        let bad_archived = "crabby-notes-store\tv1\n\
+            note\t1\t-\t0\t1\t0\t100\t500\t\tBad \\q title\n";
+        assert!(parse_notes_store(bad_archived).is_err());
+        // Clock: duplicate id, non-canonical time/id, missing label.
+        for bad in [
+            "crabby-clock-alarms 1\nalarm 1 07:30 0000000 1 A\nalarm 1 08:30 0000000 1 B\n",
+            "crabby-clock-alarms 1\nalarm 01 07:30 0000000 1 A\n",
+            "crabby-clock-alarms 1\nalarm 1 7:30 0000000 1 A\n",
+            "crabby-clock-alarms 1\nalarm 1 07:30 0000000 1\n",
+            "crabby-clock-alarms 1\nalarm 1 07:30 0000000 1 \n",
+        ] {
+            assert!(parse_clock_alarms(bad, NOW, OFFSET).is_err(), "{bad:?}");
+        }
+        // ICS: nested/unterminated event, duplicate DTSTART,
+        // STATUS flip, VALUE mismatch, year 0000.
+        let ics = |body: &str| format!("BEGIN:VCALENDAR\n{body}END:VCALENDAR\n");
+        assert!(parse_calendar_ics(
+            &ics("BEGIN:VEVENT\nSUMMARY:A\nBEGIN:VEVENT\nDTSTART:20261216T140000Z\nEND:VEVENT\n"),
+            NOW,
+            OFFSET
+        )
+        .is_err());
+        assert!(parse_calendar_ics(
+            &ics("BEGIN:VEVENT\nSUMMARY:A\nDTSTART:20261216T140000Z\n"),
+            NOW,
+            OFFSET
+        )
+        .is_err());
+        let dup_dt = parse_calendar_ics(
+            &ics("BEGIN:VEVENT\nSUMMARY:A\nDTSTART:20261216T140000Z\nDTSTART:20261217T140000Z\nEND:VEVENT\n"),
+            NOW, OFFSET).unwrap();
+        assert_eq!(dup_dt.upcoming.len(), 0);
+        assert_eq!(dup_dt.tz_unresolved, 1);
+        let flip = parse_calendar_ics(
+            &ics("BEGIN:VEVENT\nSUMMARY:A\nDTSTART:20261216T140000Z\nSTATUS:CANCELLED\nSTATUS:CONFIRMED\nEND:VEVENT\n"),
+            NOW, OFFSET).unwrap();
+        assert_eq!(flip.total_events, 0, "cancelled then confirmed stays out");
+        for dt in [
+            "DTSTART;VALUE=DATE:20261216T140000Z",
+            "DTSTART;VALUE=DATE-TIME:20261216",
+            "DTSTART:00001216T140000Z",
+            "DTSTART;VALUE=DATE:00001216",
+        ] {
+            let s = parse_calendar_ics(
+                &ics(&format!("BEGIN:VEVENT\nSUMMARY:A\n{dt}\nEND:VEVENT\n")),
+                NOW,
+                OFFSET,
+            )
+            .unwrap();
+            assert_eq!(s.upcoming.len(), 0, "{dt}");
+            assert_eq!(s.tz_unresolved, 1, "{dt}");
+        }
     }
 }
