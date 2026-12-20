@@ -853,7 +853,11 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
         {
             push_problem!(CreateProblem::FolderShapedFile(item.archive_name.clone()));
         }
-        if !root_dir && (key.is_empty() || unsafe_entry_name(&item.archive_name)) {
+        if !root_dir
+            && (key.is_empty()
+                || item.archive_name.contains('\\')
+                || unsafe_entry_name(&item.archive_name))
+        {
             push_problem!(CreateProblem::UnsafeName(item.archive_name.clone()));
         } else if !root_dir && windows_hostile_name(&key) {
             push_problem!(CreateProblem::WindowsHostile(item.archive_name.clone()));

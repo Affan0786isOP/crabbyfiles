@@ -194,7 +194,13 @@ impl EditReport {
 /// Output file name for an edit: source stem plus
 /// `-edited.<ext>` (same stem rules as `converted_name`).
 pub fn edited_name(display_name: &str, spec: CreateSpec) -> String {
-    crate::converted_name(display_name, spec).replacen("-converted.", "-edited.", 1)
+    // Replace the suffix converted_name appended, not an
+    // earlier "-converted." inside the stem itself.
+    let converted = crate::converted_name(display_name, spec);
+    match converted.rfind("-converted.") {
+        Some(at) => format!("{}-edited.{}", &converted[..at], &converted[at + 11..]),
+        None => converted,
+    }
 }
 
 /// The writable spec that keeps an opened archive's format
@@ -312,6 +318,16 @@ impl ArchiveDoc {
                     // whitespace is part of the typed name
                     // (and Windows-hostile), not noise to
                     // discard on the user's behalf.
+                    // Cap before subtree expansion builds a
+                    // rename string per descendant.
+                    if new_name.len() > 4096 {
+                        plan.problems.push(format!(
+                            "rename of {}: new name is {} bytes, over the 4096-byte cap",
+                            entry.name,
+                            new_name.len()
+                        ));
+                        continue;
+                    }
                     if new_name.trim().is_empty() {
                         plan.problems
                             .push(format!("rename of {}: new name is empty", entry.name));
