@@ -136,6 +136,8 @@ mod proof3;
 mod proof4;
 #[cfg(test)]
 mod proof5;
+#[cfg(test)]
+mod proof6;
 pub use crabby_core::password_prompt;
 pub mod probe;
 pub mod strict;
@@ -310,6 +312,17 @@ pub(crate) fn cab_shape_warnings(data: &[u8]) -> Vec<String> {
             "cabinet set: a next cabinet exists; this file alone may be incomplete".to_string(),
         );
     }
+    if declared > data.len() {
+        warnings.push(format!(
+            "declared cabinet size {declared} runs past the {} bytes present (truncated cabinet)",
+            data.len()
+        ));
+    }
+    if declared > 0 && declared < 36 {
+        warnings.push(format!(
+            "declared cabinet size {declared} is smaller than a cabinet header"
+        ));
+    }
     if declared > 0 && declared < data.len() {
         warnings.push(format!(
             "{} trailing byte(s) past the declared cabinet size (not part of this cabinet)",
@@ -403,11 +416,19 @@ pub(crate) fn lz4_shape_warnings(data: &[u8]) -> Vec<String> {
         if (0x184D_2A50..=0x184D_2A5F).contains(&magic) {
             let Some(size) = u32at(data, pos) else { break };
             pos += 4;
-            skippable += 1;
-            skippable_bytes += size as u64;
             match pos.checked_add(size as usize).filter(|&e| e <= data.len()) {
-                Some(end) => pos = end,
-                None => break,
+                Some(end) => {
+                    skippable += 1;
+                    skippable_bytes += size as u64;
+                    pos = end;
+                }
+                None => {
+                    warnings.push(format!(
+                        "truncated skippable LZ4 frame claiming {size} hidden byte(s) past end of file"
+                    ));
+                    pos = data.len();
+                    break;
+                }
             }
         } else if magic == MAGIC {
             frames += 1;
@@ -481,6 +502,12 @@ pub(crate) fn lz4_shape_warnings(data: &[u8]) -> Vec<String> {
             break;
         }
     }
+    if frames >= 1 && pos < data.len() {
+        warnings.push(format!(
+            "{} trailing byte(s) after the last LZ4 frame (not part of the file)",
+            data.len() - pos
+        ));
+    }
     if skippable > 0 {
         warnings.push(format!(
             "{skippable} skippable LZ4 frame(s) carrying {skippable_bytes} hidden byte(s) (skipped by readers, not part of the file)"
@@ -510,6 +537,7 @@ pub(crate) fn gzip_shape_warnings(data: &[u8]) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut pos = 0usize;
     let mut members = 0usize;
+    let mut decoded_total: u64 = 0;
     while pos < data.len() {
         if data.len() - pos < 18 || data[pos] != 0x1f || data[pos + 1] != 0x8b {
             break;
@@ -546,14 +574,23 @@ pub(crate) fn gzip_shape_warnings(data: &[u8]) -> Vec<String> {
         if at >= data.len() {
             break;
         }
-        match crabby_core::archive::inflate_consumed_capped(
-            &data[at..],
-            wrapper_decode_cap(data.len() as u64),
-        ) {
-            Ok((_, consumed)) => {
+        // Cumulative cap across members: each member
+        // inflating to the full wrapper cap made the walk
+        // quadratic in the member count.
+        let remaining = wrapper_decode_cap(data.len() as u64).saturating_sub(decoded_total);
+        match crabby_core::archive::inflate_consumed_capped(&data[at..], remaining) {
+            Ok((decoded, consumed)) => {
+                decoded_total = decoded_total.saturating_add(decoded.len() as u64);
                 members += 1;
                 pos = at + consumed + 8; // CRC32 + ISIZE trailer
                 if pos > data.len() {
+                    // Deflate body ended but the trailer is
+                    // cut: silently breaking called a
+                    // truncated member a clean single member.
+                    warnings.push(format!(
+                        "truncated gzip member: trailer runs {} byte(s) past end of file",
+                        pos - data.len()
+                    ));
                     break;
                 }
             }
@@ -589,18 +626,27 @@ pub(crate) fn zstd_shape_warnings(data: &[u8]) -> Vec<String> {
     let mut frames = 0usize;
     let mut skippable = 0usize;
     let mut skippable_bytes = 0u64;
+    let mut warnings = Vec::new();
     while pos < data.len() {
         let Some(magic) = u32at(pos) else { break };
         if (0x184D_2A50..=0x184D_2A5F).contains(&magic) {
             let Some(size) = u32at(pos + 4) else { break };
-            skippable += 1;
-            skippable_bytes += size as u64;
             match (pos + 8)
                 .checked_add(size as usize)
                 .filter(|&e| e <= data.len())
             {
-                Some(end) => pos = end,
-                None => break,
+                Some(end) => {
+                    skippable += 1;
+                    skippable_bytes += size as u64;
+                    pos = end;
+                }
+                None => {
+                    warnings.push(format!(
+                        "truncated skippable zstd frame claiming {size} hidden byte(s) past end of file"
+                    ));
+                    pos = data.len();
+                    break;
+                }
             }
             continue;
         }
@@ -683,7 +729,6 @@ pub(crate) fn zstd_shape_warnings(data: &[u8]) -> Vec<String> {
         frames += 1;
         pos = at;
     }
-    let mut warnings = Vec::new();
     if skippable > 0 {
         warnings.push(format!(
             "{skippable} skippable zstd frame(s) carrying {skippable_bytes} hidden byte(s) (skipped by readers, not part of the file)"
@@ -694,7 +739,7 @@ pub(crate) fn zstd_shape_warnings(data: &[u8]) -> Vec<String> {
             "concatenated zstd stream: {frames} frames decoded as one file"
         ));
     }
-    if frames >= 1 && pos < data.len() {
+    if (frames >= 1 || skippable >= 1) && pos < data.len() {
         warnings.push(format!(
             "{} trailing byte(s) after the last zstd frame (not part of the file)",
             data.len() - pos
@@ -1749,6 +1794,19 @@ impl ArchiveDoc {
                 rar_set: Some(set),
             });
         }
+        // Same forged-count guard as the strict audit: a
+        // ZIP64 directory declaring an astronomical entry
+        // count must be refused before the listing builder
+        // allocates for it.
+        if format == ArchiveKind::Core(ArchiveFormat::Zip) {
+            if let Some(probe) = probe::probe_zip(&data) {
+                if probe.entries_total > MAX_LISTED_ENTRIES as u64 {
+                    return Err(ArchiveError::LimitExceeded(format!(
+                        "more than {MAX_LISTED_ENTRIES} entries; refusing possible decompression bomb"
+                    )));
+                }
+            }
+        }
         let entries = build_entries(format, &display_name, &data, password)?;
         if entries.len() > MAX_LISTED_ENTRIES {
             return Err(ArchiveError::LimitExceeded(format!(
@@ -1819,6 +1877,14 @@ impl ArchiveDoc {
     }
     pub fn has_encrypted(&self) -> bool {
         self.encrypted_count() > 0
+    }
+    /// Entries whose encryption state could not be
+    /// determined; convert/edit refuse them like encrypted
+    /// ones, so catalogs must not call them allowed.
+    pub fn has_unknown_encryption(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|e| matches!(e.encryption, Encryption::Unknown(_)))
     }
 
     /// Whether any encrypted entry can actually be decrypted
@@ -3799,6 +3865,30 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
             CreateProblem::Truncated(_) => "too many create problems",
         }));
     }
+    // Store the destination the preflight judged, not the
+    // spelling noise it normalized away: `a//./b.txt`,
+    // and a `.` payload-root directory were
+    // stored verbatim while every checker judged the
+    // canonical destination. (Backslash is refused by
+    // the preflight: it is a different name, proof3.)
+    let canonical: Vec<CreateItem> = items
+        .iter()
+        .map(|item| {
+            let key = crate::analysis::destination_key(&item.archive_name);
+            let archive_name = if key.is_empty() {
+                "./".to_string()
+            } else if item.is_dir {
+                format!("{key}/")
+            } else {
+                key
+            };
+            CreateItem {
+                archive_name,
+                ..item.clone()
+            }
+        })
+        .collect();
+    let items = &canonical[..];
     for item in items {
         safe_join(Path::new("/__crabby_archive__"), &item.archive_name)?;
     }
@@ -4955,13 +5045,20 @@ impl DropQueue {
             // Removing the first of two same-name items promotes
             // the duplicate back to Ready; without this it stayed
             // excluded forever with no way to fix it in the GUI.
-            let mut seen: HashSet<String> = HashSet::new();
+            // Precompute every Ready fold first: walking in
+            // queue order promoted a Duplicate moved ahead
+            // of the surviving Ready item, yielding two
+            // Ready same-name items.
+            let mut seen: HashSet<String> = self
+                .items
+                .iter()
+                .filter(|i| i.state == QueueState::Ready)
+                .map(|i| crate::analysis::destination_fold(&i.archive_name))
+                .collect();
             for item in &mut self.items {
                 let fold = crate::analysis::destination_fold(&item.archive_name);
                 if item.state == QueueState::Duplicate && !seen.contains(&fold) {
                     item.state = QueueState::Ready;
-                }
-                if item.state == QueueState::Ready {
                     seen.insert(fold);
                 }
             }
@@ -5138,6 +5235,30 @@ fn expand_path(
             format!("skipped symlink: {}", path.display()),
         );
         return Ok(());
+    }
+    // A descendant whose name the create preflight would
+    // refuse (Windows-hostile, backslash, control/bidi) is
+    // skipped with a warning like a symlink, not included
+    // so creation refuses the whole queue afterwards. The
+    // top-level item was judged at queue time; descendants
+    // were not judged anywhere.
+    {
+        let leaf = archive_name.rsplit('/').next().unwrap_or(archive_name);
+        if archive_name.len() > 4096
+            || leaf.contains('\\')
+            || unsafe_entry_name(leaf)
+            || crate::analysis::windows_hostile_name(leaf)
+        {
+            expand_warn(
+                warnings,
+                suppressed,
+                format!(
+                    "skipped entry with a name archives cannot store safely: {}",
+                    path.display()
+                ),
+            );
+            return Ok(());
+        }
     }
     if !meta.is_dir() && !meta.is_file() {
         // FIFO/device/socket: opening a FIFO would block the app

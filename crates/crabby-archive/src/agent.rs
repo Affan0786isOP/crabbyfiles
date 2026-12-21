@@ -593,10 +593,12 @@ impl AgentApi {
                 // (it holds no password and must not strip
                 // protection), so the catalog must not call
                 // convert allowed on an encrypted archive.
-                control_allowed && !self.doc.has_encrypted(),
+                control_allowed
+                    && !self.doc.has_encrypted()
+                    && !self.doc.has_unknown_encryption(),
                 self.permissions.require_confirmation,
-                if self.doc.has_encrypted() {
-                    "permission denied: encrypted entries refuse agent convert (never strips encryption)"
+                if self.doc.has_encrypted() || self.doc.has_unknown_encryption() {
+                    "permission denied: encrypted or unknown-encryption entries refuse agent convert (never strips encryption)"
                         .to_string()
                 } else {
                     control_reason
@@ -1281,6 +1283,12 @@ impl AgentApi {
         for op in ops {
             match op {
                 AgentEditOp::Rename { index, new_name } => {
+                    if new_name.len() > 4096 {
+                        return Err(format!(
+                            "rename target is {} bytes, over the 4096-byte cap",
+                            new_name.len()
+                        ));
+                    }
                     let rel = PathBuf::from(new_name.replace('\\', "/"));
                     if let Some(name) = sensitive_component(&rel) {
                         self.log(
@@ -1349,6 +1357,16 @@ impl AgentApi {
                             "no state changed",
                         );
                         return Err(reason);
+                    }
+                    // Exactly one file item: a folder holding
+                    // one file plus subfolders would silently
+                    // drop the subfolders through this
+                    // all-or-nothing facade.
+                    if items.len() != 1 || items[0].is_dir {
+                        return Err(format!(
+                            "replace source {} must be exactly one file",
+                            path.display()
+                        ));
                     }
                     let files: Vec<_> = items.into_iter().filter(|i| !i.is_dir).collect();
                     if files.len() != 1 {
