@@ -1359,8 +1359,9 @@ pub fn timeshift_config_valid(text: &str) -> bool {
     // / traversing device path is not a backup-device choice,
     // however valid the JSON around it. UUID spellings timeshift
     // records: filesystem GUID, FAT XXXX-XXXX, NTFS 16-hex.
+    // No trim-repair: timeshift records the device choice
+    // unpadded; a padded string is not that evidence.
     let uuid_ok = |v: &str| {
-        let v = v.trim();
         let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
         let parts: Vec<&str> = v.split('-').collect();
         match parts.len() {
@@ -1374,10 +1375,11 @@ pub fn timeshift_config_valid(text: &str) -> bool {
         }
     };
     let path_ok = |v: &str| {
-        let v = v.trim();
         v.starts_with('/')
             && v.len() <= 512
-            && !v.chars().any(|c| c.is_control() || is_format_char(c))
+            && !v
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || is_format_char(c))
             && v.split('/')
                 .skip(1)
                 .all(|p| !p.is_empty() && p != "." && p != "..")
@@ -1428,8 +1430,9 @@ fn timeshift_point(name: &str, info: &str, now: i64) -> Option<RestorePoint> {
         // snapshot's date.
         JsonField::Absent => true,
         JsonField::Str(c) => {
-            let c = c.trim();
-            c == name.replace('_', " ")
+            // Exact agreement only: a padded created string
+            // is not the metadata timeshift writes.
+            c.as_str() == name.replace('_', " ")
                 || (c.len() <= 19
                     && !c.is_empty()
                     && !(c.len() > 1 && c.starts_with('0'))
@@ -4753,5 +4756,52 @@ mod proof81_tests {
         let names = snapper_config_names(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(names, vec!["root".to_string()], "{names:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof158_tests {
+    use super::*;
+
+    #[test]
+    fn proof158_timeshift_config_padded_device_not_valid() {
+        // Timeshift records the device uuid/path unpadded;
+        // trim-repairing a padded JSON string into a valid
+        // backup-device choice is false-ready evidence.
+        for bad in [
+            r#"{"backup_device_uuid":" 12345678-1234-1234-1234-1234567890ab"}"#,
+            r#"{"backup_device_uuid":"12345678-1234-1234-1234-1234567890ab "}"#,
+            r#"{"backup_device_path":" /dev/sda1"}"#,
+            r#"{"backup_device_path":"/dev/sda1 "}"#,
+            r#"{"backup_device_path":"/dev/ sda1"}"#,
+        ] {
+            assert!(!timeshift_config_valid(bad), "{bad}");
+        }
+        assert!(timeshift_config_valid(
+            r#"{"backup_device_uuid":"12345678-1234-1234-1234-1234567890ab"}"#
+        ));
+        assert!(timeshift_config_valid(
+            r#"{"backup_device_path":"/dev/sda1"}"#
+        ));
+    }
+
+    #[test]
+    fn proof158_timeshift_created_padded_not_verified() {
+        // A present `created` must agree exactly with the
+        // directory date; padded spellings are not the
+        // metadata timeshift writes and verify nothing.
+        let now = 1_800_000_000;
+        let name = "2026-12-14_09-30-00";
+        let epoch = parse_timeshift_dir_name(name).unwrap();
+        for bad in [
+            format!("{{\"comments\":\"x\",\"created\":\" 2026-12-14 09-30-00\"}}"),
+            format!("{{\"comments\":\"x\",\"created\":\"2026-12-14 09-30-00 \"}}"),
+            format!("{{\"comments\":\"x\",\"created\":\" {epoch}\"}}"),
+            format!("{{\"comments\":\"x\",\"created\":\"{epoch} \"}}"),
+        ] {
+            assert!(!timeshift_point(name, &bad, now).unwrap().verified, "{bad}");
+        }
+        let good = format!("{{\"comments\":\"x\",\"created\":\"{epoch}\"}}");
+        assert!(timeshift_point(name, &good, now).unwrap().verified);
     }
 }

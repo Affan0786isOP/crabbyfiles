@@ -309,11 +309,13 @@ impl Prefs {
                     ("profile", "home") => p.profile = Profile::Home,
                     ("profile", "public") => p.profile = Profile::Public,
                     ("profile", "all") => p.profile = Profile::All,
-                    ("locale", v) => {
-                        if let Some(l) = Locale::parse(v) {
-                            p.locale = l;
-                        }
-                    }
+                    // Writer emits Locale::code() only; env
+                    // leniency in Locale::parse (case/region/
+                    // codeset) must not repair a persisted value.
+                    ("locale", "en") => p.locale = Locale::En,
+                    ("locale", "fr") => p.locale = Locale::Fr,
+                    ("locale", "de") => p.locale = Locale::De,
+                    ("locale", "es") => p.locale = Locale::Es,
                     _ => {}
                 }
             }
@@ -492,6 +494,12 @@ pub fn audit_from_text_checkpoint(s: &str) -> Result<(Vec<AuditEntry>, u64, u64,
             // A 0/0 checkpoint is genesis: an arbitrary anchor
             // there would re-root the chain at a forged prev_hash.
             if anchor_seq == 0 && anchor_hash != "genesis" {
+                return Err("audit checkpoint genesis anchor mismatch".into());
+            }
+            // Conversely "genesis" is only the seq-0 anchor: a
+            // checkpoint claiming dropped entries anchored at
+            // genesis re-roots the chain at a forged prev_hash.
+            if anchor_seq > 0 && anchor_hash == "genesis" {
                 return Err("audit checkpoint genesis anchor mismatch".into());
             }
             if anchor_hash
@@ -1322,5 +1330,36 @@ mod proof138_tests {
         let ev = parse_log("BLOCK IN SRC=1.1.1.1 DST=2.2.2.2 DPT=22\n");
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].direction, "inbound");
+    }
+}
+
+#[cfg(test)]
+mod proof158_tests {
+    use super::*;
+
+    #[test]
+    fn proof158_prefs_locale_exact_writer_code_only() {
+        // to_text emits Locale::code() only (en/fr/de/es);
+        // Locale::parse env leniency (case, region, codeset)
+        // must not repair a persisted prefs value.
+        assert_eq!(Prefs::from_text("locale=fr\n").locale, Locale::Fr);
+        for bad in [
+            "locale=FR\n",
+            "locale=fr-FR\n",
+            "locale=fr_FR.UTF-8\n",
+            "locale=fr@euro\n",
+        ] {
+            assert_eq!(Prefs::from_text(bad).locale, Locale::En, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn proof158_audit_checkpoint_genesis_anchor_only_at_zero() {
+        // "genesis" is the seq-0 anchor; a checkpoint claiming
+        // dropped entries anchored at genesis re-roots the
+        // chain at a forged prev_hash for seq anchor+1.
+        assert!(audit_from_text_checkpoint("#checkpoint\t0\t0\tgenesis").is_ok());
+        assert!(audit_from_text_checkpoint("#checkpoint\t9\t9\tgenesis").is_err());
+        assert!(audit_from_text_checkpoint("#checkpoint\t9\t9\tanchorhash").is_ok());
     }
 }

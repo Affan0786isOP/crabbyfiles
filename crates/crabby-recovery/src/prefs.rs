@@ -30,8 +30,9 @@ impl Prefs {
         if text.len() > 64 * 1024 {
             return p;
         }
-        // A BOM (Windows-edited prefs) must not eat the first key.
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        // No BOM repair: serialize() never emits one, so a
+        // BOM-prefixed first line is not a writer line and
+        // must not be stripped into an applied key.
         // A duplicated key with conflicting (or valid-then-
         // invalid) values is ambiguous evidence: that key
         // falls back to its default instead of last-wins.
@@ -62,23 +63,46 @@ impl Prefs {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
+            // Exact writer values only: CLI/env leniency
+            // (parse_theme/Section::parse case-folding and
+            // restore/boot aliases, Locale::parse region/
+            // codeset spellings) must not repair persisted
+            // values serialize() never emits.
             match (k, v) {
                 ("theme", v) => fold(
                     &mut p.theme,
                     &mut theme_seen,
-                    crate::parse_theme(v),
+                    match v {
+                        "light" => Some(ThemeChoice::Light),
+                        "dark" => Some(ThemeChoice::Dark),
+                        "glass" => Some(ThemeChoice::Glass),
+                        _ => None,
+                    },
                     ThemeChoice::Glass,
                 ),
                 ("section", v) => fold(
                     &mut p.section,
                     &mut section_seen,
-                    Section::parse(v),
+                    match v {
+                        "points" => Some(Section::Points),
+                        "backup" => Some(Section::Backup),
+                        "startup" => Some(Section::Startup),
+                        "reset" => Some(Section::Reset),
+                        "drive" => Some(Section::Drive),
+                        _ => None,
+                    },
                     Section::Points,
                 ),
                 ("locale", v) => fold(
                     &mut p.locale,
                     &mut locale_seen,
-                    Locale::parse(v),
+                    match v {
+                        "en" => Some(Locale::En),
+                        "fr" => Some(Locale::Fr),
+                        "de" => Some(Locale::De),
+                        "es" => Some(Locale::Es),
+                        _ => None,
+                    },
                     Locale::En,
                 ),
                 _ => {}
@@ -339,9 +363,10 @@ mod tests {
         assert_eq!(q.theme, ThemeChoice::Dark);
         assert_eq!(q.section, Section::Points);
         assert_eq!(q.locale, Locale::De);
+        // proof158: a BOM is not stripped into a writer key.
         assert_eq!(
             Prefs::parse("\u{feff}theme=dark\n").theme,
-            ThemeChoice::Dark
+            ThemeChoice::Glass
         );
     }
 
@@ -478,11 +503,15 @@ mod proof49_tests {
             Prefs::parse("section=bogus\nsection=reset\n").section,
             Section::Points
         );
-        // Identical duplicates and case-variant spellings of the
-        // same value are not conflicts.
-        let p = Prefs::parse("theme=dark\ntheme=DARK\nlocale=fr\nlocale=fr_FR.UTF-8\n");
+        // Identical duplicates are not conflicts; proof158:
+        // case/region-variant spellings are not writer values,
+        // so they conflict with the canonical duplicate.
+        let p = Prefs::parse("theme=dark\ntheme=dark\nlocale=fr\nlocale=fr\n");
         assert_eq!(p.theme, ThemeChoice::Dark);
         assert_eq!(p.locale, Locale::Fr);
+        let p = Prefs::parse("theme=dark\ntheme=DARK\nlocale=fr\nlocale=fr_FR.UTF-8\n");
+        assert_eq!(p.theme, ThemeChoice::Glass);
+        assert_eq!(p.locale, Locale::En);
     }
 }
 
@@ -531,5 +560,42 @@ mod proof144_tests {
         ] {
             assert_eq!(Prefs::parse(text).theme, ThemeChoice::Glass, "{text:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof158_tests {
+    use super::*;
+
+    #[test]
+    fn proof158_prefs_exact_writer_values_and_no_bom_repair() {
+        // serialize() emits exact lower-case theme/section and
+        // Locale::code(), with no BOM. CLI/env leniency
+        // (case-folding, section aliases restore/boot, locale
+        // region/codeset spellings) must not repair persisted
+        // values, and a BOM must not be stripped into a key.
+        let p = Prefs::parse("theme=dark\nsection=drive\nlocale=fr\n");
+        assert_eq!(p.theme, ThemeChoice::Dark);
+        assert_eq!(p.section, Section::Drive);
+        assert_eq!(p.locale, Locale::Fr);
+        for text in ["theme=DARK\n", "theme=Dark\n", "\u{feff}theme=dark\n"] {
+            assert_eq!(Prefs::parse(text).theme, ThemeChoice::Glass, "{text:?}");
+        }
+        for text in ["section=restore\n", "section=boot\n", "section=DRIVE\n"] {
+            assert_eq!(Prefs::parse(text).section, Section::Points, "{text:?}");
+        }
+        for text in ["locale=FR\n", "locale=fr-FR\n", "locale=fr_FR.UTF-8\n"] {
+            assert_eq!(Prefs::parse(text).locale, Locale::En, "{text:?}");
+        }
+        // An alias duplicate is now a conflicting duplicate,
+        // not an identical one: the key falls back to default.
+        assert_eq!(
+            Prefs::parse("theme=dark\ntheme=DARK\n").theme,
+            ThemeChoice::Glass
+        );
+        assert_eq!(
+            Prefs::parse("locale=fr\nlocale=fr_FR.UTF-8\n").locale,
+            Locale::En
+        );
     }
 }

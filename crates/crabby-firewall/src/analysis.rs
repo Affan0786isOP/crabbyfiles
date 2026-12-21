@@ -584,7 +584,11 @@ struct JsonReader<'a> {
 
 impl<'a> JsonReader<'a> {
     fn ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+        // JSON whitespace only: is_ascii_whitespace also
+        // admits form feed, which is not JSON.
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+        {
             self.pos += 1;
         }
     }
@@ -827,7 +831,10 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
                     profile = Some(match r.string()?.as_str() {
                         "Home" => Profile::Home,
                         "Public" => Profile::Public,
-                        "All profiles" | "All" => Profile::All,
+                        // Exact Profile::label() only, like
+                        // protocol: the "All" alias is not
+                        // the shape rule_to_json emits.
+                        "All profiles" => Profile::All,
                         other => return Err(format!("unknown profile {other:?}")),
                     })
                 }
@@ -1156,7 +1163,7 @@ mod tests {
         let bad = format!("{{\"name\":\"x\",\"action\":\"Allow\",\"direction\":\"Inbound\",\"protocol\":\"Any\",\"app\":\"/bin/a{}b\"}}", '\u{1}');
         assert!(rule_from_json(&bad).is_err());
         assert!(rule_from_json(r#"{"id":"a\nb","name":"x","action":"Allow","direction":"Inbound","protocol":"TCP","ports":[80,80]}"#).is_err());
-        let r = rule_from_json(r#"{"id":"i","name":"x","enabled":true,"action":"Allow","direction":"Inbound","protocol":"Any","ports":null,"app":"/bin/\ud83d\ude00","remote":null,"profile":"All","backend":"ufw"}"#).unwrap();
+        let r = rule_from_json(r#"{"id":"i","name":"x","enabled":true,"action":"Allow","direction":"Inbound","protocol":"Any","ports":null,"app":"/bin/\ud83d\ude00","remote":null,"profile":"All profiles","backend":"ufw"}"#).unwrap();
         assert_eq!(r.app.as_deref(), Some("/bin/\u{1f600}"));
     }
 }
@@ -1369,5 +1376,35 @@ mod proof126_tests {
         for good in ["TCP", "UDP", "TCP+UDP", "ICMP", "Any"] {
             assert!(rule_from_json(&base(good)).is_ok(), "{good:?} refused");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof158_tests {
+    use super::*;
+
+    #[test]
+    fn proof158_rule_json_profile_label_and_json_whitespace_exact() {
+        // rule_to_json emits Profile::label() ("All profiles");
+        // the "All" alias is not that shape. Form feed is not
+        // JSON whitespace (space/tab/LF/CR only), so a document
+        // padded with it is not JSON this importer may accept.
+        let base = |profile: &str| {
+            format!(
+                "{{\"id\":\"x\",\"name\":\"x\",\"enabled\":true,\"action\":\"Allow\",\"direction\":\"Inbound\",\"protocol\":\"TCP\",\"ports\":[80,80],\"app\":null,\"remote\":null,\"profile\":\"{profile}\",\"backend\":\"ufw\"}}"
+            )
+        };
+        assert!(rule_from_json(&base("All profiles")).is_ok());
+        assert!(
+            rule_from_json(&base("All")).is_err(),
+            "alias profile imported"
+        );
+        let ff = format!("\u{c}{}", base("All profiles"));
+        assert!(
+            rule_from_json(&ff).is_err(),
+            "form-feed padded JSON imported"
+        );
+        let pretty = format!("  {}\n", base("All profiles"));
+        assert!(rule_from_json(&pretty).is_ok());
     }
 }
