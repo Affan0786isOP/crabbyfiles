@@ -360,7 +360,7 @@ def check(root):
             "catalog size assert missing or contradictory in bus.rs")
     else:
         readme = read_md_bounded((root / "README.md"))
-        claims = [_num(n) for n in re.findall(r"\*\*(\d+) typed actions\*\*", readme)]
+        claims = [_num(n) for n in re.findall(r"\*\*([0-9,]+) typed actions\*\*", readme)]
         if not claims:
             problems.append("README makes no typed-actions claim")
         for n in claims:
@@ -820,17 +820,27 @@ def _section(text, heading):
     return sections[0] if sections else None
 
 
+# Published naming since v0.2.0 is crabby-suite-<ver>-<os>.zip
+# (plus per-app crabby-<slug>-<ver>-<os>.zip); the older
+# single-binary crabbyfiles-<os>.zip naming stays accepted.
+# macOS was not in v0.2.0, so an explicit absence statement
+# also satisfies the macos-arm64 pin (see below).
 _ASSETS = (
     ("windows-x64",
-     r"(?<![A-Za-z0-9_-])crabbyfiles(?:-([0-9.]+))?-windows-x64"
+     r"(?<![A-Za-z0-9_-])(?:crabbyfiles|crabby-suite)"
+     r"(?:-([0-9.]+))?-windows-x64"
      r"\.zip(?![A-Za-z0-9_.-])"),
     ("linux-x86_64",
-     r"(?<![A-Za-z0-9_-])crabbyfiles(?:-([0-9.]+))?-linux-x86_64"
+     r"(?<![A-Za-z0-9_-])(?:crabbyfiles|crabby-suite)"
+     r"(?:-([0-9.]+))?-linux-x86_64"
      r"\.zip(?![A-Za-z0-9_.-])"),
     ("macos-arm64",
-     r"(?<![A-Za-z0-9_-])crabbyfiles(?:-([0-9.]+))?-macos-arm64"
+     r"(?<![A-Za-z0-9_-])(?:crabbyfiles|crabby-suite)"
+     r"(?:-([0-9.]+))?-macos-arm64"
      r"\.zip(?![A-Za-z0-9_.-])"),
 )
+_MACOS_ABSENT_RE = re.compile(
+    r"macOS is not in v?[0-9]+\.[0-9]+\.[0-9]+", re.I)
 _VERIFY_RE = re.compile(r"\b(?:sha256sum|Get-FileHash|shasum)\b")
 _UNSIGNED_RE = re.compile(r"unsigned|not signed|no signed", re.I)
 _SUMS_RE = re.compile(
@@ -865,7 +875,9 @@ def _download_section_problems(label, section, version):
         problems.append(f"{label} has no unsigned warning")
     for asset, pattern in _ASSETS:
         versions = re.findall(pattern, section)
-        if not versions:
+        if not versions and not (
+                asset == "macos-arm64"
+                and _MACOS_ABSENT_RE.search(section)):
             problems.append(
                 f"{label} does not name the {asset} zip asset")
         for found in versions:
@@ -1062,7 +1074,8 @@ def version_problems(root, size, shots, crates, rows):
     # Every claim, not the first: a union-merge stacked stale
     # second claim used to pass behind the current first one.
     readme = read_md_bounded((root / "README.md"))
-    claims = re.findall(r"Pre-release \*\*([0-9.]+)\*\*", readme)
+    claims = re.findall(r"Pre-release \*\*([0-9.]+)\*\*", readme) \
+        + re.findall(r"\*\*v([0-9.]+) pre-release\b", readme)
     if not claims:
         problems.append("README makes no pre-release version claim")
     for found in claims:
