@@ -56,7 +56,7 @@ pub mod time;
 pub fn is_format_spoof(c: char) -> bool {
     (c as u32 & 0xffff) >= 0xfffe
         || matches!(c,
-        '\u{00a0}' | '\u{00ad}' | '\u{034f}' | '\u{061c}'
+        '\u{00a0}' | '\u{00ad}' | '\u{1680}' | '\u{034f}' | '\u{061c}'
         | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
         | '\u{180b}'..='\u{180f}' | '\u{2000}'..='\u{200f}'
         | '\u{2028}' | '\u{2029}'
