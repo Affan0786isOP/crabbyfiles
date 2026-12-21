@@ -568,11 +568,17 @@ pub fn ntp_decode16(bytes: &[u8]) -> Option<NtpPacket16> {
         if packet.extensions.len() >= MAX_NTP_EXTENSIONS16 {
             return None;
         }
-        // Strip zero padding from the stored value, but keep
-        // at least the bytes up to the last non-zero one.
+        // Strip at most the 0-3 alignment padding bytes:
+        // trailing zeros beyond that are real value bytes
+        // (cookie material), and stripping them shrank the
+        // field on re-encode.
         let mut value = bytes[at + 4..at + field_len].to_vec();
-        while value.last() == Some(&0) {
-            value.pop();
+        for _ in 0..3 {
+            if value.last() == Some(&0) {
+                value.pop();
+            } else {
+                break;
+            }
         }
         let _ = field_type;
         packet.extensions.push(NtpExtension16 { field_type, value });
@@ -2529,7 +2535,11 @@ pub const METEOR_SHOWERS16: &[MeteorShower16] = &[
 /// and reaching zero at the window edge. (Real profiles
 /// are asymmetric; the triangle is the stated model.)
 pub fn meteor_activity16(shower: &MeteorShower16, solar_longitude_deg: f64) -> f64 {
-    if !solar_longitude_deg.is_finite() || shower.window_deg <= 0.0 {
+    if !solar_longitude_deg.is_finite()
+        || !shower.window_deg.is_finite()
+        || shower.window_deg <= 0.0
+        || !shower.peak_solar_longitude_deg.is_finite()
+    {
         return 0.0;
     }
     let distance = ang_diff16(solar_longitude_deg, shower.peak_solar_longitude_deg).abs();
@@ -2569,6 +2579,7 @@ pub fn meteor_rate_estimate16(
         || !finite_in16(radiant_altitude_deg, -90.0, 90.0)
         || !finite_in16(limiting_magnitude, 0.0, 8.0)
         || !finite_in16(moon_illumination, 0.0, 1.0)
+        || !finite_in16(shower.zhr, 0.0, 1.0e6)
     {
         return None;
     }
@@ -3072,7 +3083,16 @@ impl Backoff16 {
 
     /// The un-jittered ceiling for `attempt` (0-based):
     /// min(cap, base × 2^attempt), overflow-safe.
+    fn valid16(&self) -> bool {
+        (1..=86_400_000).contains(&self.base_ms)
+            && (1..=86_400_000).contains(&self.cap_ms)
+            && self.cap_ms >= self.base_ms
+    }
+
     pub fn ceiling_ms16(&self, attempt: u32) -> i64 {
+        if !self.valid16() {
+            return 0;
+        }
         let shift = attempt.min(40);
         let scaled = (self.base_ms as i128)
             .checked_shl(shift)
@@ -3122,7 +3142,7 @@ pub fn retry_schedule16(
     if max_attempts == 0 || max_attempts > MAX_RETRY_ATTEMPTS16 {
         return None;
     }
-    if !(0..=31_536_000_000).contains(&max_elapsed_ms) {
+    if !(0..=31_536_000_000).contains(&max_elapsed_ms) || !policy.valid16() {
         return None;
     }
     let mut rng = BackoffRng16::new16(seed);

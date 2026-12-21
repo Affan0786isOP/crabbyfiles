@@ -898,15 +898,21 @@ fn sub_daily_matches(rule: &Rrule2, local: &Civil, date: CivilDate) -> bool {
 /// Expansion search is period/step capped, so a rule that
 /// can never fire again terminates with what it has.
 pub fn expand_rrule2(rule: &Rrule2, dtstart_unix: i64, offset_min: i32) -> Option<Vec<i64>> {
+    expand_rrule2_capped(rule, dtstart_unix, offset_min, MAX_RRULE2_OCCURRENCES)
+}
+
+fn expand_rrule2_capped(
+    rule: &Rrule2,
+    dtstart_unix: i64,
+    offset_min: i32,
+    cap: usize,
+) -> Option<Vec<i64>> {
     if !rule.is_valid() || !valid_offset(offset_min) {
         return None;
     }
     let local = checked_civil_from_unix(dtstart_unix, offset_min)?;
     let start_date = CivilDate::new(local.year, local.month, local.day)?;
-    let limit = rule
-        .count
-        .map(|c| (c as usize).min(MAX_RRULE2_OCCURRENCES))
-        .unwrap_or(MAX_RRULE2_OCCURRENCES);
+    let limit = rule.count.map(|c| (c as usize).min(cap)).unwrap_or(cap);
     let mut out: Vec<i64> = Vec::new();
     // DTSTART first, subject to UNTIL.
     if rule.until_unix.is_none_or(|u| dtstart_unix <= u) {
@@ -1131,6 +1137,20 @@ pub fn expand_rrule2(rule: &Rrule2, dtstart_unix: i64, offset_min: i32) -> Optio
             }
             _ => break,
         }
+        // Chronological within the period regardless of
+        // BYDAY/BYMONTHDAY listing order, so COUNT/UNTIL
+        // consume occurrences in time order.
+        period_dates.sort_unstable();
+        period_dates.dedup();
+        // BYSETPOS selects from the whole period set; if
+        // that set exceeds the materialisation cap, picking
+        // from a truncated prefix would fabricate the
+        // selection (BYSETPOS=-1 landing months early).
+        if !rule.by_set_pos.is_empty()
+            && period_dates.len() * hours.len() * minutes.len() * seconds.len() > 200_000
+        {
+            return None;
+        }
         // Dates x times for this period, then BYSETPOS.
         let mut instants: Vec<i64> = Vec::new();
         for &date in &period_dates {
@@ -1249,22 +1269,63 @@ pub fn expand_recurrence_set(
         return None;
     }
     let limit = limit.min(MAX_RRULE2_OCCURRENCES);
-    let mut included: Vec<i64> = Vec::new();
-    for (rule, dtstart) in &set.rules {
-        included.extend(expand_rrule2(rule, *dtstart, offset_min)?);
+    if limit == 0 {
+        return Some(Vec::new());
     }
-    included.extend(set.rdates.iter().copied());
-    let mut excluded: Vec<i64> = set.exdates.clone();
-    for (rule, dtstart) in &set.exrules {
-        excluded.extend(expand_rrule2(rule, *dtstart, offset_min)?);
+    // Exclusions must not consume the limit: expand rules
+    // deeper than `limit` when excluded instants eat into
+    // the prefix, doubling the cap until the requested
+    // prefix is established or the search bound is hit
+    // (then refuse rather than return a short prefix
+    // dressed as complete).
+    let mut cap = limit.saturating_add(set.exdates.len()).max(limit).max(1);
+    loop {
+        let mut included: Vec<i64> = Vec::new();
+        let mut included_saturated = false;
+        for (rule, dtstart) in &set.rules {
+            let expanded = expand_rrule2_capped(rule, *dtstart, offset_min, cap)?;
+            if expanded.len() >= cap && rule.count.is_none_or(|c| c as usize > cap) {
+                included_saturated = true;
+            }
+            included.extend(expanded);
+        }
+        included.extend(set.rdates.iter().copied());
+        let mut excluded: Vec<i64> = set.exdates.clone();
+        let mut exrule_last: Option<i64> = None;
+        let mut exrule_saturated = false;
+        for (rule, dtstart) in &set.exrules {
+            let expanded = expand_rrule2_capped(rule, *dtstart, offset_min, cap)?;
+            if expanded.len() >= cap && rule.count.is_none_or(|c| c as usize > cap) {
+                exrule_saturated = true;
+                if let Some(&last) = expanded.last() {
+                    exrule_last = Some(exrule_last.map_or(last, |l: i64| l.min(last)));
+                }
+            }
+            excluded.extend(expanded);
+        }
+        excluded.sort_unstable();
+        excluded.dedup();
+        included.sort_unstable();
+        included.dedup();
+        included.retain(|t| excluded.binary_search(t).is_err());
+        if included.len() >= limit {
+            // Safe only if no unexpanded exclusion could
+            // still remove a retained prefix instant: the
+            // next exrule instant is after its last expanded
+            // one.
+            let prefix_last = included[limit - 1];
+            if !exrule_saturated || exrule_last.is_some_and(|last| last >= prefix_last) {
+                included.truncate(limit);
+                return Some(included);
+            }
+        } else if !included_saturated {
+            return Some(included);
+        }
+        if cap >= 16_384 {
+            return None;
+        }
+        cap = (cap * 2).min(16_384);
     }
-    excluded.sort_unstable();
-    excluded.dedup();
-    included.sort_unstable();
-    included.dedup();
-    included.retain(|t| excluded.binary_search(t).is_err());
-    included.truncate(limit);
-    Some(included)
 }
 
 /// Next set occurrence strictly after `after_unix`.
@@ -3060,9 +3121,14 @@ pub fn markov_transitions(states: &[u8], alphabet: usize) -> Option<MarkovReport
             }
         })
         .collect();
-    // Power iteration for the stationary distribution.
+    // Lazy-chain power iteration ((I+P)/2 has the same
+    // stationary distributions as P): plain iteration
+    // oscillates forever on periodic chains and used to
+    // return whichever phase it stopped in, labelled
+    // stationary. Verify the residual before reporting.
     let mut dist = vec![1.0 / alphabet as f64; alphabet];
-    for _ in 0..10_000 {
+    let mut converged = false;
+    for _ in 0..50_000 {
         let mut next = vec![0.0f64; alphabet];
         for (i, &p) in dist.iter().enumerate() {
             for (j, &t) in transition[i].iter().enumerate() {
@@ -3070,9 +3136,27 @@ pub fn markov_transitions(states: &[u8], alphabet: usize) -> Option<MarkovReport
             }
         }
         let delta: f64 = next.iter().zip(&dist).map(|(a, b)| (a - b).abs()).sum();
-        dist = next;
-        if delta < 1e-12 {
+        if delta < 1e-13 {
+            converged = true;
             break;
+        }
+        for (d, n) in dist.iter_mut().zip(&next) {
+            *d = 0.5 * (*d + n);
+        }
+    }
+    if !converged {
+        // One last residual check: slow-mixing chains that
+        // are close enough are reported, the rest refused
+        // rather than mislabelled stationary.
+        let mut next = vec![0.0f64; alphabet];
+        for (i, &p) in dist.iter().enumerate() {
+            for (j, &t) in transition[i].iter().enumerate() {
+                next[j] += p * t;
+            }
+        }
+        let delta: f64 = next.iter().zip(&dist).map(|(a, b)| (a - b).abs()).sum();
+        if delta >= 1e-10 {
+            return None;
         }
     }
     let total = states.len() as f64;

@@ -305,12 +305,13 @@ impl Recurrence {
                 }
             }
             Recurrence::Weekly { interval, weekdays } => {
-                let anchor_sunday = start.add_days(-(start.weekday() as i64));
-                let Some(anchor) = anchor_sunday else {
-                    return Ok(out);
-                };
+                // Anchor on day counts, not a CivilDate: the
+                // Sunday of the start week can precede the
+                // supported year range (start -9999-01-01 is a
+                // Monday) while occurrences are inside it.
+                let anchor_days = start.to_days() - start.weekday() as i64;
                 let from_sunday_days = earliest.to_days() - earliest.weekday() as i64;
-                let weeks_between = (from_sunday_days - anchor.to_days()) / 7;
+                let weeks_between = (from_sunday_days - anchor_days) / 7;
                 let mut week = if weeks_between <= 0 {
                     0
                 } else {
@@ -323,7 +324,7 @@ impl Recurrence {
                         if !weekdays[wd as usize] {
                             continue;
                         }
-                        if let Some(d) = anchor.add_days(week * 7 + wd as i64) {
+                        if let Some(d) = CivilDate::from_days(anchor_days + week * 7 + wd as i64) {
                             if d >= earliest && out.len() < count {
                                 out.push(d);
                             }
@@ -769,6 +770,7 @@ fn parse_relative_secs(text: &str) -> Result<i64, String> {
     let mut rest = t;
     let mut total_secs: f64 = 0.0;
     let mut any = false;
+    let mut seen_units: Vec<&'static str> = Vec::new();
     while !rest.trim().is_empty() {
         rest = rest.trim_start();
         let num_len = rest
@@ -785,21 +787,25 @@ fn parse_relative_secs(text: &str) -> Result<i64, String> {
             .find(|c: char| !c.is_ascii_alphabetic())
             .unwrap_or(rest.len());
         let unit = &rest[..unit_len];
-        let factor = match unit {
+        let (unit_class, factor): (&'static str, f64) = match unit {
             // A bare number after "in" reads as minutes
             // ("in 5" at a clock app), unlike timer durations
             // where it reads as seconds.
-            "" | "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
-            "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
-            "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
-            "d" | "day" | "days" => 86_400.0,
-            "w" | "week" | "weeks" => 604_800.0,
+            "" | "m" | "min" | "mins" | "minute" | "minutes" => ("m", 60.0),
+            "s" | "sec" | "secs" | "second" | "seconds" => ("s", 1.0),
+            "h" | "hr" | "hrs" | "hour" | "hours" => ("h", 3600.0),
+            "d" | "day" | "days" => ("d", 86_400.0),
+            "w" | "week" | "weeks" => ("w", 604_800.0),
             other => {
                 return Err(format!(
                     "unknown unit {other:?}; use minutes, hours or days"
                 ))
             }
         };
+        if seen_units.contains(&unit_class) {
+            return Err(format!("duplicate unit {unit:?} in duration"));
+        }
+        seen_units.push(unit_class);
         if !value.is_finite() || value < 0.0 {
             return Err("duration cannot be negative".into());
         }
@@ -812,6 +818,11 @@ fn parse_relative_secs(text: &str) -> Result<i64, String> {
     }
     if !any || total_secs < 1.0 {
         return Err("that is not in the future".into());
+    }
+    // Fractional seconds are not rounded into a different
+    // instant than the one asked for.
+    if (total_secs - total_secs.round()).abs() > 1e-9 {
+        return Err("that is finer than one second".into());
     }
     Ok(total_secs.round() as i64)
 }
@@ -1458,11 +1469,13 @@ pub struct DaylightChange {
 /// `None` for dates outside 1900..=2200 (the neighbours are
 /// read across year boundaries, so Dec 31 / Jan 1 work).
 pub fn daylight_change(city: &WorldCity, date: CivilDate) -> Option<DaylightChange> {
-    if !(1900..=2200).contains(&date.year) || !date.is_valid() {
+    if !city_is_valid(city) || !(1900..=2200).contains(&date.year) || !date.is_valid() {
         return None;
     }
     if let Some(coverage) = analytics_coverage_start(city) {
-        if date.to_days() * 86_400 < coverage {
+        // Yesterday is read too: it must be inside coverage,
+        // not just the requested date.
+        if (date.to_days() - 1) * 86_400 < coverage {
             return None;
         }
     }
@@ -1674,13 +1687,25 @@ pub fn alarm_dst_days(
     from: CivilDate,
     days: usize,
 ) -> Vec<AlarmDstDay> {
-    if hour > 23 || minute > 59 {
+    if hour > 23 || minute > 59 || !city_is_valid(city) || !from.is_valid() {
         return Vec::new();
     }
-    (0..days.min(62) as i64)
+    if let Some(coverage) = analytics_coverage_start(city) {
+        if from.to_days() * 86_400 < coverage {
+            return Vec::new();
+        }
+    }
+    let wanted = days.min(62);
+    let out: Vec<AlarmDstDay> = (0..wanted as i64)
         .filter_map(|i| from.add_days(i))
         .filter_map(|date| alarm_dst_day(city, hour, minute, date))
-        .collect()
+        .collect();
+    // All-or-nothing: a silently shortened list would claim
+    // the missing dates were checked and found ordinary.
+    if out.len() != wanted {
+        return Vec::new();
+    }
+    out
 }
 
 /// Only the gap/fold dates for a daily `hour:minute` alarm in
@@ -1864,11 +1889,19 @@ pub fn pace_plan_with_strategy(
     if target_total_ms <= 0 || total_laps == 0 || total_laps > MAX_PACE_LAPS {
         return None;
     }
-    // Forged laps (negative or non-monotonic totals) must
-    // not produce an on-pace plan.
+    // Forged laps must not produce an on-pace plan: within
+    // the configured race, lap_ms must be the exact total
+    // progression and indices sequential. Laps beyond the
+    // race are documented as ignored, so they are neither
+    // validated nor scanned (an unbounded forged tail must
+    // not make this linear in hostile input).
     let mut prev_total = 0i64;
-    for lap in &stopwatch.laps {
-        if lap.lap_ms < 0 || lap.total_ms < prev_total {
+    for (i, lap) in stopwatch.laps.iter().take(total_laps).enumerate() {
+        if lap.index != i + 1
+            || lap.lap_ms <= 0
+            || lap.total_ms <= prev_total
+            || lap.total_ms - prev_total != lap.lap_ms
+        {
             return None;
         }
         prev_total = lap.total_ms;

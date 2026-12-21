@@ -2471,9 +2471,14 @@ pub fn crossdate19(
     }
     let mut best: Option<(i64, f64, f64, usize)> = None;
     for lag in -max_lag..=max_lag {
-        // Overlap: master[i] vs floating[i - lag].
+        // Overlap: master[i] vs floating[i - lag]. Lags
+        // beyond either series have no overlap (the plain
+        // subtractions underflowed usize and panicked).
         let start = lag.max(0) as usize;
         let float_start = (-lag).max(0) as usize;
+        if start >= master.len() || float_start >= floating.len() {
+            continue;
+        }
         let overlap = (master.len() - start).min(floating.len() - float_start);
         if overlap < min_overlap {
             continue;

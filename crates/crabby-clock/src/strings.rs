@@ -35,6 +35,35 @@ pub enum Locale {
     Pt,
 }
 
+/// Locale suffix grammar after the primary subtag: a
+/// sequence of separator + non-empty alphanumeric component
+/// (`-FR`, `_FR.UTF-8`, `@euro`). Empty components and
+/// trailing separators are malformed.
+fn valid_locale_suffix(rest: &str) -> bool {
+    if rest.is_empty() {
+        return true;
+    }
+    let mut chars = rest.chars().peekable();
+    while let Some(sep) = chars.next() {
+        if !matches!(sep, '-' | '_' | '.' | '@') {
+            return false;
+        }
+        let mut component_len = 0usize;
+        while let Some(&c) = chars.peek() {
+            if c.is_ascii_alphanumeric() {
+                chars.next();
+                component_len += 1;
+            } else {
+                break;
+            }
+        }
+        if component_len == 0 {
+            return false;
+        }
+    }
+    true
+}
+
 impl Locale {
     pub fn code(self) -> &'static str {
         match self {
@@ -50,12 +79,22 @@ impl Locale {
     /// `pt-BR` or `de_DE@euro`. Returns None for languages
     /// Clock does not carry (caller falls back).
     pub fn parse(tag: &str) -> Option<Locale> {
-        let lang: String = tag
-            .trim()
-            .chars()
-            .take_while(|c| c.is_ascii_alphabetic())
-            .collect::<String>()
-            .to_ascii_lowercase();
+        // Bounded and canonical: a glued tag (`en123`,
+        // `fr!!!`) is not the language it starts with, and
+        // a hostile megabyte tag is not copied first.
+        let tag = tag.trim();
+        if tag.len() > 64 {
+            return None;
+        }
+        let primary = tag.split(['-', '_', '.', '@']).next().unwrap_or("");
+        if primary.len() != 2 || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        // Suffix grammar, as in parse_strict.
+        if !valid_locale_suffix(&tag[primary.len()..]) {
+            return None;
+        }
+        let lang = primary.to_ascii_lowercase();
         match lang.as_str() {
             "en" => Some(Locale::En),
             "es" => Some(Locale::Es),
@@ -82,16 +121,10 @@ impl Locale {
         if primary.len() != 2 || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
             return None;
         }
-        // Suffix, when present, must carry something after
-        // its separator (`fr-` is malformed, not French) and
-        // consist only of tag characters (`fr-!!!`, `fr- `
-        // are malformed too, not French with decoration).
-        if !rest.is_empty()
-            && (rest[1..].trim_matches(['-', '_', '.', '@']).is_empty()
-                || !rest
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@')))
-        {
+        // Suffix grammar: no empty/trailing components
+        // (`fr-`, `fr--FR`, `fr-FR-` are malformed, not
+        // French with decoration).
+        if !valid_locale_suffix(rest) {
             return None;
         }
         Locale::parse(primary)
@@ -187,11 +220,19 @@ impl Locale {
     }
 
     pub fn weekday_name(self, weekday: u32) -> &'static str {
-        self.strings().weekdays[(weekday % 7) as usize]
+        // Out-of-range does not wrap/clamp into a real name.
+        self.strings()
+            .weekdays
+            .get(weekday as usize)
+            .copied()
+            .unwrap_or("")
     }
 
     pub fn month_name(self, month: u32) -> &'static str {
-        self.strings().months[((month.max(1).min(12)) - 1) as usize]
+        month
+            .checked_sub(1)
+            .and_then(|m| self.strings().months.get(m as usize).copied())
+            .unwrap_or("")
     }
 
     /// Long date in locale order, e.g. EN "Tuesday,

@@ -800,10 +800,14 @@ impl Hlc17 {
             match self.logical.checked_add(1) {
                 Some(next) => self.logical = next,
                 None => {
-                    self.physical_ms = self.physical_ms.checked_add(1)?;
-                    if !self.bounded() {
+                    // Validate the candidate before assigning:
+                    // a refused spill must not poison the
+                    // clock into a permanently unbounded state.
+                    let next_physical = self.physical_ms.checked_add(1)?;
+                    if !bounded_unix_ms17(next_physical) {
                         return None;
                     }
+                    self.physical_ms = next_physical;
                     self.logical = 0;
                 }
             }
@@ -831,10 +835,11 @@ impl Hlc17 {
                 self.logical = l;
             }
             None => {
-                self.physical_ms = max_physical.checked_add(1)?;
-                if !self.bounded() {
+                let next_physical = max_physical.checked_add(1)?;
+                if !bounded_unix_ms17(next_physical) {
                     return None;
                 }
+                self.physical_ms = next_physical;
                 self.logical = 0;
             }
         }

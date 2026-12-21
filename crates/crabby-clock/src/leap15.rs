@@ -437,7 +437,8 @@ pub struct PtpServoReport {
     /// How many step corrections were applied.
     pub step_corrections: usize,
     /// First step from which |offset| stays under 1 µs for
-    /// the rest of the run, if that happens.
+    /// the rest of the run (including the final offset;
+    /// may equal the step count), if that happens.
     pub converged_at_step: Option<usize>,
 }
 
@@ -499,13 +500,20 @@ pub fn simulate_ptp_servo(
             return None;
         }
     }
-    let rms = (offsets.iter().map(|o| o * o).sum::<f64>() / steps as f64).sqrt();
-    let max_abs = offsets.iter().fold(0.0f64, |m, o| m.max(o.abs()));
+    // The final offset is part of the run: ignoring it let
+    // a one-step run ending 2 us out report converged with
+    // max/RMS of zero.
+    let rms = ((offsets.iter().map(|o| o * o).sum::<f64>() + offset * offset) / (steps + 1) as f64)
+        .sqrt();
+    let max_abs = offsets.iter().fold(offset.abs(), |m, o| m.max(o.abs()));
     let last_exceed = offsets.iter().rposition(|o| o.abs() >= 1_000.0);
-    let converged_at_step = match last_exceed {
-        None => Some(0),
-        Some(i) if i + 1 < steps => Some(i + 1),
-        Some(_) => None,
+    let converged_at_step = if offset.abs() >= 1_000.0 {
+        None
+    } else {
+        match last_exceed {
+            None => Some(0),
+            Some(i) => Some(i + 1),
+        }
     };
     Some(PtpServoReport {
         final_offset_ns: offset,
@@ -568,24 +576,57 @@ impl HoldoverModel {
         if self.error_at_ns(0.0)?.abs() > budget_ns {
             return Some(0.0);
         }
-        let scans = 4_096usize;
-        let mut prev_t = 0.0f64;
-        for i in 1..=scans {
-            let t = horizon_secs * i as f64 / scans as f64;
-            if self.error_at_ns(t)?.abs() > budget_ns {
-                let (mut lo, mut hi) = (prev_t, t);
-                for _ in 0..80 {
-                    let mid = (lo + hi) / 2.0;
-                    if self.error_at_ns(mid)?.abs() > budget_ns {
-                        hi = mid;
+        // Analytic quadratic solve: a scan can step over a
+        // narrow exceedance entirely (error peaking between
+        // scan points and back under budget at both).
+        let freq = self.freq_offset_ppb + self.temp_coeff_ppb_per_c * self.temp_delta_c;
+        let a = 0.5 * self.aging_ppb_per_day / 86_400.0;
+        let b = freq;
+        let c = self.initial_offset_ns;
+        let mut roots: Vec<f64> = Vec::new();
+        for target in [budget_ns, -budget_ns] {
+            let cc = c - target;
+            if a == 0.0 {
+                if b != 0.0 {
+                    roots.push(-cc / b);
+                }
+            } else {
+                let disc = b * b - 4.0 * a * cc;
+                if disc > 0.0 {
+                    let sqrt_disc = disc.sqrt();
+                    // Stable quadratic form.
+                    let q = if b >= 0.0 {
+                        -0.5 * (b + sqrt_disc)
                     } else {
-                        lo = mid;
+                        -0.5 * (b - sqrt_disc)
+                    };
+                    roots.push(q / a);
+                    if q != 0.0 {
+                        roots.push(cc / q);
                     }
                 }
-                return Some(hi);
             }
-            prev_t = t;
         }
+        // Root at 0 counts when the error starts exactly on
+        // budget and immediately moves outside it.
+        roots.retain(|t| t.is_finite() && *t >= 0.0 && *t < horizon_secs);
+        roots.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        roots.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
+        for (i, &root) in roots.iter().enumerate() {
+            let next = roots.get(i + 1).copied().unwrap_or(horizon_secs);
+            let probe = if next > root {
+                (root + next) / 2.0
+            } else {
+                root
+            };
+            if self.error_at_ns(probe)?.abs() > budget_ns {
+                return Some(root);
+            }
+        }
+        // Exceedance that begins before the horizon but
+        // whose crossing root is the horizon itself is not
+        // an exceedance inside it; a root-free exceedance
+        // would have shown at t=0.
         None
     }
 
@@ -1217,6 +1258,21 @@ pub fn satellite_state15(
     if !bounded_unix15(unix_secs) {
         return None;
     }
+    // A hand-built TLE outside the parser's physical ranges
+    // must not propagate into Some(NaN/inf) state.
+    if !finite_in15(tle.mean_motion_rev_day, 0.1, 30.0)
+        || !finite_in15(tle.eccentricity, 0.0, 0.95)
+        || tle.eccentricity >= 0.95
+        || !finite_in15(tle.inclination_deg, 0.0, 180.0)
+        || !finite_in15(tle.raan_deg, 0.0, 360.0)
+        || !finite_in15(tle.arg_perigee_deg, 0.0, 360.0)
+        || !finite_in15(tle.mean_anomaly_deg, 0.0, 360.0)
+        || !tle.epoch_unix_secs.is_finite()
+        || !tle.mean_motion_dot.is_finite()
+        || !tle.bstar.is_finite()
+    {
+        return None;
+    }
     let dt = unix_secs as f64 - tle.epoch_unix_secs;
     if !finite_in15(dt, -3.16e8, 3.16e8) {
         return None;
@@ -1263,6 +1319,13 @@ pub fn satellite_state15(
     let speed = (eci_km_s[0].powi(2) + eci_km_s[1].powi(2) + eci_km_s[2].powi(2)).sqrt();
     let gmst = gmst_deg(unix_secs)?.to_radians();
     let lon_eci = eci_km[1].atan2(eci_km[0]);
+    if !eci_km.iter().chain(&eci_km_s).all(|v| v.is_finite())
+        || !radius.is_finite()
+        || radius <= 0.0
+        || !speed.is_finite()
+    {
+        return None;
+    }
     Some(SatelliteState15 {
         eci_km,
         eci_km_s,
