@@ -124,13 +124,13 @@ impl FacetEntry {
             return Err(format!("search facet spec {spec:?} wants app-id|category|rating-x10|price-cents|size-mb|age|platforms"));
         }
         let entry = FacetEntry {
-            app_id: p[0].trim().into(),
-            category: p[1].trim().into(),
+            app_id: p[0].into(),
+            category: p[1].into(),
             rating_x10: num(p[2], "facet rating")?,
             price_cents: num(p[3], "facet price")?,
             size_mb: num(p[4], "facet size")?,
-            age_rating: p[5].trim().into(),
-            platforms: p[6].split(',').map(|x| x.trim().to_string()).collect(),
+            age_rating: p[5].into(),
+            platforms: p[6].split(',').map(str::to_string).collect(),
         };
         entry.validate()?;
         Ok(entry)
@@ -175,21 +175,17 @@ impl Default for FacetFilter {
 }
 impl FacetFilter {
     pub fn parse_spec(spec: &str) -> Result<FacetFilter, String> {
-        if spec.trim().is_empty() || spec.trim() == "-" {
+        if spec.is_empty() || spec == "-" {
             return Ok(FacetFilter::default());
         }
         let p: Vec<&str> = spec.split('|').collect();
         if p.len() != 6 {
             return Err(format!("search filter spec {spec:?} wants category|free|paid|any|max-price|min-rating-x10|platform|max-age"));
         }
-        let unset = |s: &str| s.trim() == "-" || s.trim().is_empty();
+        let unset = |s: &str| s == "-" || s.is_empty();
         let filter = FacetFilter {
-            category: if unset(p[0]) {
-                None
-            } else {
-                Some(p[0].trim().into())
-            },
-            price: p[1].trim().into(),
+            category: if unset(p[0]) { None } else { Some(p[0].into()) },
+            price: p[1].into(),
             max_price_cents: if unset(p[2]) {
                 None
             } else {
@@ -200,16 +196,8 @@ impl FacetFilter {
             } else {
                 Some(num(p[3], "filter min rating")?)
             },
-            platform: if unset(p[4]) {
-                None
-            } else {
-                Some(p[4].trim().into())
-            },
-            max_age: if unset(p[5]) {
-                None
-            } else {
-                Some(p[5].trim().into())
-            },
+            platform: if unset(p[4]) { None } else { Some(p[4].into()) },
+            max_age: if unset(p[5]) { None } else { Some(p[5].into()) },
         };
         if !matches!(filter.price.as_str(), "free" | "paid" | "any") {
             return Err(format!(
@@ -314,8 +302,10 @@ impl SearchFacetsBook {
     }
     pub fn parse_spec(entries: &str) -> Result<SearchFacetsBook, String> {
         let mut book = SearchFacetsBook::default();
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record(FacetEntry::parse_spec(part.trim())?)?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record(FacetEntry::parse_spec(part)?)?;
+            }
         }
         book.validate()?;
         Ok(book)
@@ -336,7 +326,7 @@ impl SearchFacetsBook {
         Ok(line)
     }
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let line = self.record(FacetEntry::parse_spec(spec.trim())?)?;
+        let line = self.record(FacetEntry::parse_spec(spec)?)?;
         self.validate()?;
         Ok(vec![
             format!("Recorded {line}."),

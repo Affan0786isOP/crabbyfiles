@@ -144,11 +144,11 @@ impl VerificationCheck {
             return Err(format!("developer_verification spec {spec:?} wants check|evidence-label|state|expiry-day|reviewer-role"));
         }
         let entry = VerificationCheck {
-            check: parts[0].trim().into(),
-            evidence: parts[1].trim().into(),
-            state: parts[2].trim().into(),
+            check: parts[0].into(),
+            evidence: parts[1].into(),
+            state: parts[2].into(),
             expiry_day: num(parts[3], "developer_verification expiry-day")?,
-            reviewer: parts[4].trim().into(),
+            reviewer: parts[4].into(),
         };
         entry.validate()?;
         Ok(entry)
@@ -241,21 +241,22 @@ impl DeveloperVerificationBook {
         entries: &str,
     ) -> Result<DeveloperVerificationBook, String> {
         let mut book = DeveloperVerificationBook {
-            developer: owner.trim().into(),
+            developer: owner.into(),
             ..Default::default()
         };
-        if !header.trim().is_empty() {
+        if !header.is_empty() {
             book.as_of_day = num(header, "developer-verification as-of day")?;
         }
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
     }
     /// Record one entry, or a step: `state:<check>:<state>` with legal transitions.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("state:") {
             let (check, value) = rest
                 .rsplit_once(':')
@@ -265,7 +266,7 @@ impl DeveloperVerificationBook {
                 .iter_mut()
                 .find(|e| e.check == check)
                 .ok_or_else(|| format!("no verification check {check} recorded; refusing"))?;
-            let next = value.trim();
+            let next = value;
             let legal = matches!(
                 (entry.state.as_str(), next),
                 ("missing", "submitted")

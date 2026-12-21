@@ -85,7 +85,17 @@ use crate::{
 fn typed_id_ok(id: &str) -> bool {
     !id.is_empty()
         && id.chars().count() <= 128
-        && !id.chars().any(|c| c.is_control() || is_format_char(c))
+        && !id
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || is_format_char(c))
+}
+
+/// Single-id list verbs: empty id is the documented
+/// list-all spelling; anything else must be a clean typed
+/// id. A whitespace-only or format-spoofed id is refused,
+/// never read as list-all or as an empty result (proof151).
+fn optional_typed_id_ok(id: &str) -> bool {
+    id.is_empty() || typed_id_ok(id)
 }
 
 fn relations_typed_ids_ok(relations: &[AppRelations]) -> bool {
@@ -560,6 +570,9 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
         let (home, _) = self.library_state("reviews_list", now)?;
         let reviews = crate::reviews::load_reviews(&home)
             .map_err(|e| format!("refused: {e}"))?
@@ -712,6 +725,9 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
         let (home, _) = self.library_state("storage_usage_list", now)?;
         let usage = crate::storage_usage::load_usage(&home)
             .map_err(|e| format!("refused: {e}"))?
@@ -739,6 +755,9 @@ impl AgentApi {
         now: i64,
     ) -> Result<Vec<String>, String> {
         self.gate("storage_clear_cache_plan", confirmed, now)?;
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
+        }
         let (home, _) = self.library_state("storage_clear_cache_plan", now)?;
         let usage = crate::storage_usage::load_usage(&home)
             .map_err(|e| format!("refused: {e}"))?
@@ -1008,11 +1027,14 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
         let (home, _) = self.library_state("app_compat_check", now)?;
         let book = crate::compat::load_compat(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
-        let lines = if app_id.trim().is_empty() {
+        let lines = if app_id.is_empty() {
             book.lines(50)
         } else {
             book.check_plan(app_id)?
@@ -1070,11 +1092,14 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !optional_typed_id_ok(collection_id) {
+            return Err(format!("refused: malformed id {collection_id:?}"));
+        }
         let (home, _) = self.library_state("editorial_list", now)?;
         let book = crate::editorial::load_editorial(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
-        let lines = if collection_id.trim().is_empty() {
+        let lines = if collection_id.is_empty() {
             book.lines(50)
         } else {
             book.publish_plan(collection_id)?
@@ -1130,9 +1155,12 @@ impl AgentApi {
         let book = crate::parental::load_parental(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
-        let lines = if profile.trim().is_empty() && app_id.trim().is_empty() {
+        if !optional_typed_id_ok(profile) || !optional_typed_id_ok(app_id) {
+            return Err("refused: malformed profile or app id".into());
+        }
+        let lines = if profile.is_empty() && app_id.is_empty() {
             book.lines(50)
-        } else if profile.trim().is_empty() || app_id.trim().is_empty() {
+        } else if profile.is_empty() || app_id.is_empty() {
             return Err("refused: parental check needs both profile and app_id".into());
         } else {
             book.check(profile, app_id)?
@@ -1190,11 +1218,14 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
         let (home, _) = self.library_state("preorder_list", now)?;
         let book = crate::preorder::load_preorder(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
-        let lines = if app_id.trim().is_empty() {
+        let lines = if app_id.is_empty() {
             book.lines(50)
         } else {
             book.release_plan(app_id, today)?
@@ -1241,11 +1272,14 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the catalog".into());
         }
+        if !optional_typed_id_ok(app_id) {
+            return Err(format!("refused: malformed id {app_id:?}"));
+        }
         let (home, _) = self.library_state("addons_list", now)?;
         let book = crate::addons::load_addons(&home)
             .map_err(|e| format!("refused: {e}"))?
             .unwrap_or_default();
-        let lines = if app_id.trim().is_empty() {
+        let lines = if app_id.is_empty() {
             book.lines(50)
         } else {
             book.collection_quote(app_id)?
@@ -2083,8 +2117,8 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the catalog".into());
         }
-        if app_id.chars().count() > 256 {
-            return Err("app_id too long (max 256 chars)".into());
+        if !typed_id_ok(app_id) {
+            return Err(format!("refused: malformed app id {app_id:?}"));
         }
         let entry = self
             .catalog

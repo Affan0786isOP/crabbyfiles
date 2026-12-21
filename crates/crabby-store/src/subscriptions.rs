@@ -149,14 +149,14 @@ impl Subscription {
             ));
         }
         let entry = Subscription {
-            app_id: parts[0].trim().into(),
-            plan: parts[1].trim().into(),
-            period: parts[2].trim().into(),
+            app_id: parts[0].into(),
+            plan: parts[1].into(),
+            period: parts[2].into(),
             price_cents: num(parts[3], "subscription price-cents")?,
-            currency: parts[4].trim().into(),
-            state: parts[5].trim().into(),
+            currency: parts[4].into(),
+            state: parts[5].into(),
             renew_day: num(parts[6], "subscription renew-day")?,
-            auto_renew: parts[7].trim().into(),
+            auto_renew: parts[7].into(),
             seats: num(parts[8], "subscription seats")?,
         };
         entry.validate()?;
@@ -266,15 +266,16 @@ impl SubscriptionsBook {
     /// Entries: `app-id|plan|period|price-cents|currency|state|renew-day|auto-renew|seats;...`.
     pub fn parse_spec(entries: &str) -> Result<SubscriptionsBook, String> {
         let mut book = SubscriptionsBook::default();
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
     }
     /// Record one entry, or a named step (see module docs).
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         for (prefix, target, allowed) in [
             ("pause:", "paused", &["active", "trial"][..]),
             ("resume:", "active", &["paused"][..]),
@@ -290,8 +291,8 @@ impl SubscriptionsBook {
                     .entries
                     .iter_mut()
                     .find(|e| {
-                        e.app_id.eq_ignore_ascii_case(parts[0].trim())
-                            && e.plan.eq_ignore_ascii_case(parts[1].trim())
+                        e.app_id.eq_ignore_ascii_case(parts[0])
+                            && e.plan.eq_ignore_ascii_case(parts[1])
                     })
                     .ok_or_else(|| {
                         format!(
@@ -328,8 +329,7 @@ impl SubscriptionsBook {
                 .entries
                 .iter_mut()
                 .find(|e| {
-                    e.app_id.eq_ignore_ascii_case(parts[0].trim())
-                        && e.plan.eq_ignore_ascii_case(parts[1].trim())
+                    e.app_id.eq_ignore_ascii_case(parts[0]) && e.plan.eq_ignore_ascii_case(parts[1])
                 })
                 .ok_or_else(|| {
                     format!(

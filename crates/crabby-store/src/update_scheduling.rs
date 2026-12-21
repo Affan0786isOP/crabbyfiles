@@ -171,11 +171,11 @@ impl UpdateSchedule {
             ));
         }
         let entry = UpdateSchedule {
-            app: parts[0].trim().into(),
-            window: parts[1].trim().into(),
-            metered: parts[2].trim().into(),
+            app: parts[0].into(),
+            window: parts[1].into(),
+            metered: parts[2].into(),
             battery_pct: num(parts[3], "update battery-pct")?,
-            mode: parts[4].trim().into(),
+            mode: parts[4].into(),
             next_day: num(parts[5], "update next-day")?,
         };
         entry.validate()?;
@@ -263,14 +263,16 @@ impl UpdateSchedulingBook {
         entries: &str,
     ) -> Result<UpdateSchedulingBook, String> {
         let mut book = UpdateSchedulingBook {
-            owner: owner.trim().into(),
+            owner: owner.into(),
             ..Default::default()
         };
-        if !header.trim().is_empty() {
+        if !header.is_empty() {
             book.as_of_day = num(header, "update scheduling as-of day")?;
         }
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
@@ -278,7 +280,6 @@ impl UpdateSchedulingBook {
     /// Record one schedule, or `reschedule:<app>:<day>`,
     /// `mode:<app>:<mode>`, `window:<app>:<window>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         for (prefix, what) in [
             ("reschedule:", "reschedule"),
             ("mode:", "mode"),
@@ -318,7 +319,7 @@ impl UpdateSchedulingBook {
                         candidate.next_day = day;
                     }
                     "mode" => {
-                        candidate.mode = value.trim().into();
+                        candidate.mode = value.into();
                         if candidate.mode == "manual" {
                             candidate.next_day = 0;
                         }
@@ -326,7 +327,7 @@ impl UpdateSchedulingBook {
                             candidate.next_day = self.as_of_day.max(1);
                         }
                     }
-                    _ => candidate.window = value.trim().into(),
+                    _ => candidate.window = value.into(),
                 }
                 candidate.validate()?;
                 *entry = candidate;

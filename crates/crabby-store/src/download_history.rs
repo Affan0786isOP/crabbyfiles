@@ -143,12 +143,12 @@ impl DownloadRecord {
             return Err(format!("download_history spec {spec:?} wants app|version|day|size-mb|result|verified yes/no"));
         }
         let entry = DownloadRecord {
-            app: parts[0].trim().into(),
-            version: parts[1].trim().into(),
+            app: parts[0].into(),
+            version: parts[1].into(),
             day: num(parts[2], "download_history day")?,
             size_mb: num(parts[3], "download_history size-mb")?,
-            result: parts[4].trim().into(),
-            verified: yes_no(parts[5].trim(), "download_history verified")?,
+            result: parts[4].into(),
+            verified: yes_no(parts[5], "download_history verified")?,
         };
         entry.validate()?;
         Ok(entry)
@@ -263,21 +263,22 @@ impl DownloadHistoryBook {
         entries: &str,
     ) -> Result<DownloadHistoryBook, String> {
         let mut book = DownloadHistoryBook {
-            account: owner.trim().into(),
+            account: owner.into(),
             ..Default::default()
         };
-        if !header.trim().is_empty() {
+        if !header.is_empty() {
             book.retention_days = num(header, "download-history retention days")?;
         }
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
     }
     /// Record one entry, or a step: `result:<app>:<version>:<day>:<result>` or `verify:<app>:<version>:<day>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("result:") {
             let parts: Vec<&str> = rest.split(':').collect();
             if parts.len() != 4 {
@@ -297,7 +298,7 @@ impl DownloadHistoryBook {
                     )
                 })?;
             let mut candidate = entry.clone();
-            candidate.result = parts[3].trim().into();
+            candidate.result = parts[3].into();
             if candidate.result != "completed" {
                 candidate.verified = false;
             }

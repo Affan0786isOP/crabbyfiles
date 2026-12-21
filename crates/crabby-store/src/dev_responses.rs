@@ -130,15 +130,15 @@ impl DevResponse {
             return Err(format!("developer response spec {spec:?} wants review-id|app-id|rating|state|template|text"));
         }
         let entry = DevResponse {
-            review_id: p[0].trim().into(),
-            app_id: p[1].trim().into(),
+            review_id: p[0].into(),
+            app_id: p[1].into(),
             rating: num(p[2], "review rating")?,
-            state: p[3].trim().into(),
-            template: p[4].trim().into(),
-            text: if p[5].trim() == "-" {
+            state: p[3].into(),
+            template: p[4].into(),
+            text: if p[5] == "-" {
                 String::new()
             } else {
-                p[5].trim().into()
+                p[5].into()
             },
         };
         entry.validate()?;
@@ -195,8 +195,10 @@ impl DevResponsesBook {
     }
     pub fn parse_spec(entries: &str) -> Result<DevResponsesBook, String> {
         let mut book = DevResponsesBook::default();
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record(DevResponse::parse_spec(part.trim())?)?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record(DevResponse::parse_spec(part)?)?;
+            }
         }
         book.validate()?;
         Ok(book)
@@ -225,7 +227,6 @@ impl DevResponsesBook {
     /// `moderate:<id>` (any live state->moderated),
     /// `remove:<id>` (moderated->removed).
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         let mut next = self.clone();
         let line = if let Some(rest) = spec.strip_prefix("respond:") {
             let mut parts = rest.splitn(3, ':');
@@ -242,7 +243,7 @@ impl DevResponsesBook {
             let entry = next
                 .entries
                 .iter_mut()
-                .find(|e| e.review_id == id.trim())
+                .find(|e| e.review_id == id)
                 .ok_or_else(|| format!("review {id:?} is not recorded; refusing"))?;
             if entry.state != "unanswered" {
                 return Err(format!(
@@ -250,11 +251,11 @@ impl DevResponsesBook {
                     entry.state
                 ));
             }
-            entry.template = template.trim().into();
-            entry.text = if text.trim() == "-" {
+            entry.template = template.into();
+            entry.text = if text == "-" {
                 String::new()
             } else {
-                text.trim().into()
+                text.into()
             };
             entry.state = "draft".into();
             entry.line()
@@ -262,7 +263,7 @@ impl DevResponsesBook {
             let entry = next
                 .entries
                 .iter_mut()
-                .find(|e| e.review_id == id.trim())
+                .find(|e| e.review_id == id)
                 .ok_or_else(|| format!("review {id:?} is not recorded; refusing"))?;
             if !matches!(entry.state.as_str(), "draft" | "edited") {
                 return Err(format!(
@@ -279,7 +280,7 @@ impl DevResponsesBook {
             let entry = next
                 .entries
                 .iter_mut()
-                .find(|e| e.review_id == id.trim())
+                .find(|e| e.review_id == id)
                 .ok_or_else(|| format!("review {id:?} is not recorded; refusing"))?;
             if entry.state != "published" {
                 return Err(format!(
@@ -287,14 +288,14 @@ impl DevResponsesBook {
                     entry.state
                 ));
             }
-            entry.text = text.trim().into();
+            entry.text = text.into();
             entry.state = "edited".into();
             entry.line()
         } else if let Some(id) = spec.strip_prefix("moderate:") {
             let entry = next
                 .entries
                 .iter_mut()
-                .find(|e| e.review_id == id.trim())
+                .find(|e| e.review_id == id)
                 .ok_or_else(|| format!("review {id:?} is not recorded; refusing"))?;
             if matches!(entry.state.as_str(), "moderated" | "removed") {
                 return Err(format!(
@@ -308,7 +309,7 @@ impl DevResponsesBook {
             let entry = next
                 .entries
                 .iter_mut()
-                .find(|e| e.review_id == id.trim())
+                .find(|e| e.review_id == id)
                 .ok_or_else(|| format!("review {id:?} is not recorded; refusing"))?;
             if entry.state != "moderated" {
                 return Err(format!(

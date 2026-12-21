@@ -114,7 +114,7 @@ pub enum AddonKind {
 
 impl AddonKind {
     pub fn parse(text: &str) -> Result<AddonKind, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        match text {
             "dlc" => Ok(AddonKind::Dlc),
             "content-pack" => Ok(AddonKind::ContentPack),
             "season-pass" => Ok(AddonKind::SeasonPass),
@@ -145,7 +145,7 @@ pub enum AddonState {
 
 impl AddonState {
     pub fn parse(text: &str) -> Result<AddonState, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        match text {
             "listed" => Ok(AddonState::Listed),
             "unlisted" => Ok(AddonState::Unlisted),
             "retired" => Ok(AddonState::Retired),
@@ -204,14 +204,14 @@ impl Addon {
             ));
         }
         let addon = Addon {
-            id: parts[0].trim().to_string(),
-            app_id: parts[1].trim().to_string(),
-            title: parts[2].trim().to_string(),
+            id: parts[0].to_string(),
+            app_id: parts[1].to_string(),
+            title: parts[2].to_string(),
             kind: AddonKind::parse(parts[3])?,
             price_cents: crate::parse_canonical_u64(parts[4])
                 .ok_or_else(|| format!("addon price wants canonical cents, got {:?}", parts[4]))?,
-            currency: parts[5].trim().to_string(),
-            requires_version: parts[6].trim().to_string(),
+            currency: parts[5].to_string(),
+            requires_version: parts[6].to_string(),
             state: AddonState::parse(parts[7])?,
         };
         addon.validate()?;
@@ -240,7 +240,7 @@ pub enum OwnershipState {
 
 impl OwnershipState {
     pub fn parse(text: &str) -> Result<OwnershipState, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        match text {
             "owned" => Ok(OwnershipState::Owned),
             "wishlist" => Ok(OwnershipState::Wishlist),
             "refunded" => Ok(OwnershipState::Refunded),

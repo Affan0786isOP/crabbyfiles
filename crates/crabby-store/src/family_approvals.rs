@@ -132,11 +132,11 @@ impl FamilyApproval {
             return Err(format!("approval spec {spec:?} wants id|profile|app|role|state|requested-day|expiry-day|price-cents"));
         }
         let entry = FamilyApproval {
-            id: parts[0].trim().into(),
-            profile: parts[1].trim().into(),
-            app: parts[2].trim().into(),
-            role: parts[3].trim().into(),
-            state: parts[4].trim().into(),
+            id: parts[0].into(),
+            profile: parts[1].into(),
+            app: parts[2].into(),
+            role: parts[3].into(),
+            state: parts[4].into(),
             requested_day: num(parts[5], "approval requested-day")?,
             expiry_day: num(parts[6], "approval expiry-day")?,
             price_cents: num(parts[7], "approval price-cents")?,
@@ -240,14 +240,16 @@ impl FamilyApprovalsBook {
         entries: &str,
     ) -> Result<FamilyApprovalsBook, String> {
         let mut book = FamilyApprovalsBook {
-            owner: owner.trim().into(),
+            owner: owner.into(),
             ..Default::default()
         };
-        if !header.trim().is_empty() {
+        if !header.is_empty() {
             book.as_of_day = num(header, "family approvals as-of day")?;
         }
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
@@ -256,13 +258,12 @@ impl FamilyApprovalsBook {
     /// (role must match the recorded approver, request must
     /// be pending and unexpired), `expire:<id>`, `cancel:<id>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("decide:") {
             let parts: Vec<&str> = rest.split(':').collect();
             if parts.len() != 3 {
                 return Err("approval decide wants decide:<id>:<approved|denied>:<role>".into());
             }
-            let (id, decision, role) = (parts[0], parts[1].trim(), parts[2].trim());
+            let (id, decision, role) = (parts[0], parts[1], parts[2]);
             one_of(decision, &["approved", "denied"], "approval decision")?;
             one_of(role, &ROLES, "approval approver role")?;
             let as_of = self.as_of_day;
@@ -303,7 +304,7 @@ impl FamilyApprovalsBook {
                 let entry = self
                     .entries
                     .iter_mut()
-                    .find(|e| e.id == id.trim())
+                    .find(|e| e.id == id)
                     .ok_or_else(|| format!("no approval {id:?} recorded; refusing"))?;
                 if entry.state != "pending" {
                     return Err(format!("approval {id:?} is {} and cannot become {target}; refusing illegal transition", entry.state));

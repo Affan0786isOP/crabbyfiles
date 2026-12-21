@@ -113,13 +113,13 @@ impl RatingsHistogram {
             return Err(format!("ratings_histogram spec {spec:?} wants app|one|two|three|four|five|state(current|stale|hidden)"));
         }
         let e = Self {
-            app: p[0].trim().into(),
+            app: p[0].into(),
             one: num(p[1], "one-star")?,
             two: num(p[2], "two-star")?,
             three: num(p[3], "three-star")?,
             four: num(p[4], "four-star")?,
             five: num(p[5], "five-star")?,
-            state: p[6].trim().into(),
+            state: p[6].into(),
         };
         e.validate()?;
         Ok(e)
@@ -208,20 +208,21 @@ impl RatingsHistogramBook {
     }
     pub fn parse_spec(owner: &str, header: &str, entries: &str) -> Result<Self, String> {
         let mut b = Self {
-            owner: owner.trim().into(),
+            owner: owner.into(),
             ..Default::default()
         };
-        if !header.trim().is_empty() {
+        if !header.is_empty() {
             b.header = num(header, "min_reviews")?
         }
-        for p in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            b.record_entry(p.trim())?;
+        if !entries.is_empty() {
+            for p in entries.split(';') {
+                b.record_entry(p)?;
+            }
         }
         b.validate()?;
         Ok(b)
     }
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("state:") {
             let (k, v) = rest
                 .rsplit_once(':')
@@ -232,7 +233,7 @@ impl RatingsHistogramBook {
                 .find(|e| e.app == k)
                 .ok_or_else(|| format!("no ratings_histogram {k} recorded; refusing"))?;
             let mut c = e.clone();
-            c.state = v.trim().into();
+            c.state = v.into();
             c.validate()?;
             *e = c;
             let l = e.line();
