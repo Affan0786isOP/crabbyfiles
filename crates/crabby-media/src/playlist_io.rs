@@ -76,6 +76,35 @@ fn plausible_duration(secs: f64) -> Option<f64> {
     (secs.is_finite() && (0.0..=MAX_DURATION_HINT_SECS).contains(&secs)).then_some(secs)
 }
 
+/// Integer duration spelling (PLS `LengthN` seconds, XSPF
+/// `<duration>` milliseconds): digits only. Exponent,
+/// fractional, and signed spellings are not repaired into
+/// a duration (`-1` unknown is handled by callers).
+fn parse_duration_int(value: &str) -> Option<f64> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<f64>().ok()
+}
+
+/// Plain decimal duration spelling (M3U `#EXTINF` seconds,
+/// fractional allowed): optional `-`, digits, optional
+/// fraction. No exponent/`+`/`inf` repair.
+fn parse_duration_decimal(value: &str) -> Option<f64> {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    let (int, frac) = match digits.split_once('.') {
+        Some((int, frac)) => (int, Some(frac)),
+        None => (digits, None),
+    };
+    if int.is_empty()
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || frac.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    value.parse::<f64>().ok()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaylistFormat {
     M3u,
@@ -104,11 +133,20 @@ impl PlaylistFormat {
         }
         let head = &trimmed[..head_end];
         let lower = head.to_ascii_lowercase();
-        if head.starts_with("#EXTM3U") {
+        // Sniffed headers are judged whole: `#EXTM3UXYZ`
+        // and `[playlist]junk` claim nothing, and XSPF
+        // needs a real `<playlist>` tag (not `<playlistx>`,
+        // not a comment quoting the namespace) carrying
+        // the XSPF xmlns.
+        let first_line = head.lines().next().unwrap_or("").trim_end();
+        if first_line == "#EXTM3U"
+            || first_line.starts_with("#EXTM3U ")
+            || first_line.starts_with("#EXTM3U\t")
+        {
             Some(PlaylistFormat::M3u)
-        } else if lower.starts_with("[playlist]") {
+        } else if first_line.eq_ignore_ascii_case("[playlist]") {
             Some(PlaylistFormat::Pls)
-        } else if lower.contains("<playlist") && lower.contains("xspf.org") {
+        } else if xspf_head(&lower) {
             Some(PlaylistFormat::Xspf)
         } else {
             None
@@ -121,6 +159,21 @@ impl PlaylistFormat {
             PlaylistFormat::Xspf => "xspf",
         }
     }
+}
+
+/// A `<playlist>` tag in the sniffed head carrying the
+/// XSPF namespace declaration. Tag scanning skips
+/// comments/CDATA/PIs, so quoted markup claims nothing.
+fn xspf_head(lower: &str) -> bool {
+    let mut scan = 0usize;
+    while let Some((tag, name)) = xml_next_tag(lower, scan) {
+        scan = tag.close + 1;
+        if !tag.closing && name == "playlist" {
+            let text = &lower[tag.open..=tag.close];
+            return text.contains("xmlns") && text.contains("xspf.org/ns/0/");
+        }
+    }
+    false
 }
 
 /// One parsed entry, before library resolution.
@@ -211,23 +264,27 @@ fn has_windows_drive(loc: &str) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
 }
 
-fn percent_decode(s: &str) -> String {
+/// Strict percent-decoding: an invalid escape or a
+/// non-UTF-8 result is refused, never lossy-repaired
+/// into a different path.
+fn percent_decode_strict(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
-                out.push(v);
-                i += 3;
-                continue;
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
             }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
 fn file_url_to_path(rest: &str) -> Option<PathBuf> {
@@ -239,19 +296,29 @@ fn file_url_to_path(rest: &str) -> Option<PathBuf> {
     // relative ".evil/..." path resolved against the
     // playlist folder.
     let path = if let Some(authority) = rest.strip_prefix("//") {
-        if authority == "localhost" || authority.is_empty() {
+        let (auth, path) = match authority.find('/') {
+            Some(at) => (&authority[..at], &authority[at..]),
+            None => (authority, ""),
+        };
+        if auth.is_empty() {
+            // file:///abs/path
+            path.to_string()
+        } else if auth.eq_ignore_ascii_case("localhost") || auth == "127.0.0.1" || auth == "[::1]" {
+            if path.is_empty() {
+                return None;
+            }
+            path.to_string()
+        } else if auth.contains('@') || (auth.contains(':') && !auth.starts_with('[')) {
+            // Userinfo/port authorities name no local host.
             return None;
-        } else if let Some(p) = authority.strip_prefix("localhost/") {
-            format!("/{p}")
-        } else if authority.starts_with('/') {
-            authority.to_string()
         } else {
+            // file://host/share (UNC-ish: kept as //host/share)
             format!("//{authority}")
         }
     } else {
         rest.to_string()
     };
-    let decoded = percent_decode(&path);
+    let decoded = percent_decode_strict(&path)?;
     if decoded.is_empty() || decoded.chars().any(|c| matches!(c, '\0' | '\n' | '\r')) {
         return None;
     }
@@ -318,7 +385,7 @@ pub fn parse_m3u(text: &str) -> ParsedPlaylist {
                 let secs = dur
                     .split_whitespace()
                     .next()
-                    .and_then(|d| d.parse::<f64>().ok())
+                    .and_then(parse_duration_decimal)
                     .and_then(plausible_duration);
                 if pending.is_some() {
                     // Previous EXTINF never got its entry.
@@ -397,14 +464,10 @@ pub fn parse_pls(text: &str) -> ParsedPlaylist {
         if line.is_empty() || line.starts_with(';') {
             continue;
         }
-        if let Some(section) = line.strip_prefix('[') {
-            let name = section
-                .split(']')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            in_playlist = name == "playlist";
+        if line.starts_with('[') {
+            // The header is judged whole: `[playlist]junk`
+            // opens a foreign section, not this playlist.
+            in_playlist = line.eq_ignore_ascii_case("[playlist]");
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
@@ -422,9 +485,12 @@ pub fn parse_pls(text: &str) -> ParsedPlaylist {
                 out.skipped_lines += 1;
                 continue;
             }
-            match value.parse::<usize>() {
-                Ok(n) => declared_entries = Some(n),
-                Err(_) => out.skipped_lines += 1,
+            match (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| value.parse::<usize>().ok())
+                .flatten()
+            {
+                Some(n) => declared_entries = Some(n),
+                None => out.skipped_lines += 1,
             }
             continue;
         }
@@ -474,7 +540,11 @@ pub fn parse_pls(text: &str) -> ParsedPlaylist {
                 }
             }
             "length" => {
-                entry.duration_secs = value.parse::<f64>().ok().and_then(plausible_duration);
+                entry.duration_secs = if value == "-1" {
+                    None
+                } else {
+                    parse_duration_int(value).and_then(plausible_duration)
+                };
             }
             _ => {}
         }
@@ -1057,6 +1127,70 @@ fn xml_tag_text(block: &str, tag: &str) -> Option<String> {
     None
 }
 
+/// Texts of direct-child `<tag>` elements of a track
+/// block. A location/title inside a nested extension
+/// track (or any wrapper element) is not the outer
+/// track's, and duplicates are returned whole so the
+/// caller can refuse ambiguous identity instead of
+/// first-wins.
+fn xml_direct_tag_texts(block: &str, tag: &str) -> Vec<String> {
+    let lower = block.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut scan = 0usize;
+    while let Some((open_tag, name)) = xml_next_tag(&lower, scan) {
+        scan = open_tag.close + 1;
+        if open_tag.closing {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if name == tag && depth == 0 {
+            if open_tag.self_closing {
+                out.push(String::new());
+                continue;
+            }
+            let mut inner_depth = 1usize;
+            let mut inner = open_tag.close + 1;
+            let mut found = None;
+            while let Some((tag_at, cname)) = xml_next_tag(&lower, inner) {
+                inner = tag_at.close + 1;
+                if cname != tag {
+                    continue;
+                }
+                if tag_at.closing {
+                    inner_depth -= 1;
+                    if inner_depth == 0 {
+                        found = Some(xml_text_content(&block[open_tag.close + 1..tag_at.open]));
+                        break;
+                    }
+                } else if !tag_at.self_closing {
+                    inner_depth += 1;
+                }
+            }
+            match found {
+                Some(text) => {
+                    out.push(text);
+                    scan = inner;
+                }
+                None => break,
+            }
+        } else if !open_tag.self_closing {
+            depth += 1;
+        }
+    }
+    out
+}
+
+/// The single direct-child `<tag>` text, if exactly one.
+fn xml_direct_tag_text(block: &str, tag: &str) -> Option<String> {
+    let mut texts = xml_direct_tag_texts(block, tag);
+    if texts.len() == 1 {
+        texts.pop()
+    } else {
+        None
+    }
+}
+
 /// Parse XSPF (XML Shareable Playlist Format): `<playlist>`
 /// title plus `<trackList><track>` location/title/creator/
 /// duration (milliseconds in the spec). Bounded like the
@@ -1126,15 +1260,25 @@ pub fn parse_xspf(text: &str) -> ParsedPlaylist {
             parsed.truncated = true;
             break;
         }
-        let Some(location) = xml_tag_text(block, "location")
+        // Duplicate <location> is ambiguous identity:
+        // skip and count the track, never first-wins.
+        let locations = xml_direct_tag_texts(block, "location");
+        if locations.len() != 1 {
+            parsed.skipped_lines += 1;
+            continue;
+        }
+        let Some(location) = locations
+            .into_iter()
+            .next()
             // file:// URIs are percent-decoded by local_path;
-            // relative/remote URIs decode here exactly once.
-            .map(|l| {
+            // relative URIs decode here exactly once,
+            // strictly; remote URIs are preserved by name.
+            .and_then(|l| {
                 let l = l.trim();
-                if l.to_ascii_lowercase().starts_with("file://") {
-                    l.to_string()
+                if l.to_ascii_lowercase().starts_with("file://") || remote_scheme(l).is_some() {
+                    Some(l.to_string())
                 } else {
-                    percent_decode(l)
+                    percent_decode_strict(l)
                 }
             })
             .filter(|l| {
@@ -1146,7 +1290,10 @@ pub fn parse_xspf(text: &str) -> ParsedPlaylist {
             parsed.skipped_lines += 1;
             continue;
         };
-        let title = match (xml_tag_text(block, "creator"), xml_tag_text(block, "title")) {
+        let title = match (
+            xml_direct_tag_text(block, "creator"),
+            xml_direct_tag_text(block, "title"),
+        ) {
             (Some(a), Some(t)) if !a.trim().is_empty() && !t.trim().is_empty() => {
                 let (title, cut) = cap_title_capped(&format!("{} - {}", a.trim(), t.trim()));
                 parsed.truncated |= cut;
@@ -1159,8 +1306,8 @@ pub fn parse_xspf(text: &str) -> ParsedPlaylist {
             }
             _ => None,
         };
-        let duration_secs = xml_tag_text(block, "duration")
-            .and_then(|d| d.trim().parse::<f64>().ok())
+        let duration_secs = xml_direct_tag_text(block, "duration")
+            .and_then(|d| parse_duration_int(d.trim()))
             .map(|ms| ms / 1000.0)
             .and_then(plausible_duration);
         parsed.entries.push(PlaylistEntry {
@@ -1766,5 +1913,146 @@ mod proof27_tests {
             parsed.skipped_lines >= 3,
             "overwritten/dangling M3U directives silent: {parsed:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof160_tests {
+    use super::*;
+
+    #[test]
+    fn proof160_detect_sniff_judged_whole() {
+        let txt = Path::new("a.txt");
+        assert_eq!(PlaylistFormat::detect(txt, "#EXTM3UXYZ\na.mp3\n"), None);
+        assert_eq!(
+            PlaylistFormat::detect(txt, "#EXTM3U x-tvg-url=\"u\"\na.mp3\n"),
+            Some(PlaylistFormat::M3u)
+        );
+        assert_eq!(
+            PlaylistFormat::detect(txt, "[playlist]junk\nFile1=a.mp3\n"),
+            None
+        );
+        assert_eq!(
+            PlaylistFormat::detect(txt, "[playlist]\nFile1=a.mp3\n"),
+            Some(PlaylistFormat::Pls)
+        );
+        assert_eq!(
+            PlaylistFormat::detect(
+                txt,
+                "<playlistx xmlns=\"http://xspf.org/ns/0/\"></playlistx>"
+            ),
+            None
+        );
+        // xspf.org in a comment does not make a bare
+        // <playlist> an XSPF document.
+        assert_eq!(
+            PlaylistFormat::detect(txt, "<!-- http://xspf.org/ns/0/ --><playlist></playlist>"),
+            None
+        );
+        assert_eq!(
+            PlaylistFormat::detect(
+                txt,
+                "<?xml version=\"1.0\"?><playlist xmlns=\"http://xspf.org/ns/0/\"></playlist>"
+            ),
+            Some(PlaylistFormat::Xspf)
+        );
+    }
+
+    #[test]
+    fn proof160_file_url_authority_and_percent_exact() {
+        let base = Path::new("/base");
+        let entry = |loc: &str| PlaylistEntry {
+            location: loc.into(),
+            title: None,
+            duration_secs: None,
+        };
+        assert_eq!(
+            entry("file://LOCALHOST/music/a.mp3").local_path(base),
+            Some(PathBuf::from("/music/a.mp3"))
+        );
+        assert_eq!(
+            entry("file://127.0.0.1/music/a.mp3").local_path(base),
+            Some(PathBuf::from("/music/a.mp3"))
+        );
+        // Invalid escapes / non-UTF-8 decodings are refused,
+        // never lossy-repaired into a different path.
+        assert_eq!(entry("file:///music/a%zz.mp3").local_path(base), None);
+        assert_eq!(entry("file:///music/a%ff.mp3").local_path(base), None);
+        assert_eq!(entry("file:///music/a%2.mp3").local_path(base), None);
+        // Userinfo/port authorities are not a local host.
+        assert_eq!(
+            entry("file://user@localhost/music/a.mp3").local_path(base),
+            None
+        );
+        assert_eq!(
+            entry("file://localhost:8080/music/a.mp3").local_path(base),
+            None
+        );
+        // Ordinary percent-decoding still works.
+        assert_eq!(
+            entry("file:///music/a%20b.mp3").local_path(base),
+            Some(PathBuf::from("/music/a b.mp3"))
+        );
+    }
+
+    #[test]
+    fn proof160_duration_grammar_exact() {
+        // PLS Length and XSPF duration are integer seconds /
+        // milliseconds; exponent and fractional spellings
+        // are not repaired into a duration.
+        for len in ["1e2", "12.5", "+12"] {
+            let parsed = parse_pls(&format!("[playlist]\nFile1=a.mp3\nLength1={len}\n"));
+            assert_eq!(parsed.entries[0].duration_secs, None, "Length1={len}");
+        }
+        let parsed = parse_pls("[playlist]\nFile1=a.mp3\nLength1=12\n");
+        assert_eq!(parsed.entries[0].duration_secs, Some(12.0));
+        for dur in ["5e3", "5000.0", "+5000"] {
+            let parsed = parse_xspf(&format!(
+                "<playlist xmlns=\"http://xspf.org/ns/0/\"><trackList><track>\
+                 <location>a.mp3</location><duration>{dur}</duration>\
+                 </track></trackList></playlist>"
+            ));
+            assert_eq!(parsed.entries[0].duration_secs, None, "duration={dur}");
+        }
+        // M3U EXTINF keeps plain decimal seconds but refuses
+        // exponent spelling.
+        let parsed = parse_m3u("#EXTM3U\n#EXTINF:1e2,T\na.mp3\n");
+        assert_eq!(parsed.entries[0].duration_secs, None);
+        let parsed = parse_m3u("#EXTM3U\n#EXTINF:12.5,T\na.mp3\n");
+        assert_eq!(parsed.entries[0].duration_secs, Some(12.5));
+    }
+
+    #[test]
+    fn proof160_xspf_duplicate_and_nested_location() {
+        // Two <location> elements: ambiguous identity, the
+        // track is skipped and counted, not first-wins.
+        let parsed = parse_xspf(
+            "<playlist xmlns=\"http://xspf.org/ns/0/\"><trackList><track>\
+             <location>a.mp3</location><location>b.mp3</location>\
+             </track></trackList></playlist>",
+        );
+        assert!(parsed.entries.is_empty(), "{parsed:?}");
+        assert!(parsed.skipped_lines >= 1, "{parsed:?}");
+        // A location inside a nested extension track does
+        // not mint the outer track.
+        let parsed = parse_xspf(
+            "<playlist xmlns=\"http://xspf.org/ns/0/\"><trackList><track>\
+             <title>Outer</title><extension><track><location>evil.mp3</location></track></extension>\
+             </track></trackList></playlist>",
+        );
+        assert!(parsed.entries.is_empty(), "{parsed:?}");
+        assert!(parsed.skipped_lines >= 1, "{parsed:?}");
+        // Outer location plus nested extension still works.
+        let parsed = parse_xspf(
+            "<playlist xmlns=\"http://xspf.org/ns/0/\"><trackList><track>\
+             <location>a.mp3</location><extension><track><location>evil.mp3</location></track></extension>\
+             </track></trackList></playlist>",
+        );
+        assert_eq!(parsed.entries.len(), 1, "{parsed:?}");
+        assert_eq!(parsed.entries[0].location, "a.mp3");
+        // A junk-suffixed PLS section header opens no section.
+        let parsed = parse_pls("[playlist]junk\nFile1=a.mp3\n");
+        assert!(parsed.entries.is_empty(), "{parsed:?}");
+        assert!(parsed.skipped_lines >= 1, "{parsed:?}");
     }
 }
