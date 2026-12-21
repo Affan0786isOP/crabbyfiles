@@ -978,11 +978,47 @@ pub(crate) fn read_frame<R: Read>(stream: &mut R) -> Result<Option<AgentMessage>
     Ok(Some(msg))
 }
 
-pub(crate) fn write_frame<W: Write>(stream: &mut W, msg: &AgentMessage) -> Result<(), String> {
-    let bytes = encode_message(msg)?;
-    stream
-        .write_all(&bytes)
-        .map_err(|e| format!("write failed: {e}"))
+/// A frame write failure, split so the daemon can tell
+/// "the host is gone" (broken pipe / reset / aborted /
+/// not-connected: the session simply ends, like EOF on the
+/// read side) from a real transport or encoding fault,
+/// which stays a session error. The message text is the
+/// same either way; only the classification differs.
+#[derive(Debug)]
+pub(crate) enum FrameWriteError {
+    Closed(String),
+    Message(String),
+}
+
+impl FrameWriteError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            FrameWriteError::Closed(m) | FrameWriteError::Message(m) => m,
+        }
+    }
+}
+
+impl From<FrameWriteError> for String {
+    fn from(e: FrameWriteError) -> String {
+        e.into_message()
+    }
+}
+
+pub(crate) fn write_frame<W: Write>(
+    stream: &mut W,
+    msg: &AgentMessage,
+) -> Result<(), FrameWriteError> {
+    let bytes = encode_message(msg).map_err(FrameWriteError::Message)?;
+    stream.write_all(&bytes).map_err(|e| {
+        let message = format!("write failed: {e}");
+        match e.kind() {
+            std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected => FrameWriteError::Closed(message),
+            _ => FrameWriteError::Message(message),
+        }
+    })
 }
 
 /// Connect to an existing guest-agent Unix socket, handshake,
