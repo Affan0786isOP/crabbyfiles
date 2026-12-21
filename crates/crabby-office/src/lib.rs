@@ -196,3 +196,88 @@ pub(crate) fn split_fields(line: &str) -> Vec<String> {
     fields.push(unesc(&cur));
     fields
 }
+
+/// Strict own-format record grammar helpers (chief lane 4).
+/// The lenient [`split_fields`]/[`unesc`] pair is shared by many
+/// small sidecar formats, but the primary document formats
+/// (`CRABDOC 1`, `CRABDECK 1`) must fail closed: a present but
+/// malformed record is refused by name instead of being
+/// defaulted, dropped, or spliced into a different document
+/// than the file spells. These helpers accept exactly what the
+/// writers emit (plus the documented older table record).
+
+/// A raw record line is well-formed only if every escape is one
+/// [`esc`] can emit (`\\`, `\n`, `\r`, `\t`, `\|`) and no raw
+/// control character appears (the writer escapes them all, so a
+/// raw one is never canonical).
+pub(crate) fn own_line_ok(line: &str) -> bool {
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\' | 'n' | 'r' | 't' | '|') => {}
+                _ => return false,
+            }
+        } else if c.is_control() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Boolean field: exactly `0` or `1`, as the writers emit.
+pub(crate) fn own_flag(s: &str) -> Option<bool> {
+    match s {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+/// Canonical unsigned count: decimal digits, no sign, no
+/// leading zero unless the value is exactly `0`, at most `max`.
+pub(crate) fn own_count(s: &str, max: usize) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse::<usize>().ok().filter(|v| *v <= max)
+}
+
+/// Plain finite decimal: optional `-`, integer part with no
+/// leading zero unless exactly `0`, optional fraction with at
+/// least one digit. This is the only shape the writers emit
+/// (`{:.0}`/`{:.1}`/`{}` of a finite value); `NaN`, `inf`,
+/// exponents, grouping commas, `+` signs and bare `.5`/`5.`
+/// are refused rather than reinterpreted. Range-checked
+/// against `min..=max` (callers pass the model's real bounds).
+pub(crate) fn own_decimal(s: &str, min: f64, max: f64) -> Option<f64> {
+    let body = s.strip_prefix('-').unwrap_or(s);
+    let (int, frac) = match body.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (body, None),
+    };
+    if int.is_empty()
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || (int.len() > 1 && int.starts_with('0'))
+        || frac.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    s.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= min && *v <= max)
+}
+
+/// Colour field: empty means none; otherwise exactly six hex
+/// digits (`RRGGBB`), never a wider value silently truncated
+/// or reinterpreted.
+pub(crate) fn own_color(s: &str) -> Option<Option<u32>> {
+    if s.is_empty() {
+        return Some(None);
+    }
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(s, 16).ok().map(Some)
+}
