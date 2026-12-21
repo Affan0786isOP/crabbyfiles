@@ -591,7 +591,10 @@ three mutation-checked test PRs (#778, #779, #780) merged the
 day the issues opened, followed by three fix PRs (#784, #785, #786)
 closing the findings those tests surfaced, then six more claimed
 issues the same day (#787, #790, #791, #799, #800, #801) — twelve
-merged PRs in one day. Merged contributors are also named in `CHANGELOG.md` and
+merged PRs in one day, then seven reference-corpus PRs the next
+(#812–#818, nineteen total) — and ItsYoshiSaikono, whose Notes
+search corpus (#802) and Python-verified ZIP/TAR extraction tests
+(#819) merged the same day. Merged contributors are also named in `CHANGELOG.md` and
 release notes.
 
 Want your avatar here? Claim a

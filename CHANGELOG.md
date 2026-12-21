@@ -7,6 +7,23 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Community contributors: ezherulutas third round + ItsYoshiSaikono (2026-12-21)
+- **Seven more PRs merged from [ezherulutas](https://github.com/ezherulutas)**
+  (with Claude / Claude Code, human-reviewed), detailed below:
+  Terminal VT chunk-boundary equivalence (PR #812), Editor rope
+  model sweep (PR #813), Calculator numeric corpus (PR #814),
+  Office formula corpus (PR #815), Browser CSS fixtures (PR #816),
+  Clock DST vs tzdata (PR #817), Calendar RRULE reference cases
+  (PR #818). Nineteen merged PRs total; credited in
+  `CONTRIBUTORS.md` and `README.md`.
+- **Two PRs merged from [ItsYoshiSaikono](https://github.com/ItsYoshiSaikono)**:
+  Notes search on a 5,000-note corpus (PR #802) and ZIP/TAR
+  extraction verified with Python (PR #819); credited in
+  `CONTRIBUTORS.md` and `README.md`.
+- Remy proof round 5 (hostile/false-ready depth) merged across
+  Paint, Calculator, Clock, Text Editor, Shell, Archive, Terminal,
+  Clipboard, and Image Viewer (PRs #803–#811).
+
 ### Office formula corpus: *IFS, MATCH/INDEX, wildcards (#759)
 - `sheet` tests pin 72 formula cases against Excel/LibreOffice
   documented semantics (hand-computed, not run in either):
