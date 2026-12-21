@@ -422,6 +422,15 @@ impl FamilyGate {
             // legacy file: never let it pass as fresh.
             _ => return GateFreshness::StaleAge { age_secs: u64::MAX },
         };
+        if pid == 0 {
+            // Pid 0 is never a writer process.
+            return GateFreshness::StaleAge { age_secs: u64::MAX };
+        }
+        if now_epoch_secs < 0 {
+            // A pre-epoch reader clock cannot judge age; clamping
+            // it to 0 would call an epoch-0 stamp fresh.
+            return GateFreshness::ClockSkew;
+        }
         if updated > now_epoch_secs.max(0) as u64 + MAX_GATE_CLOCK_SKEW_SECS {
             return GateFreshness::ClockSkew;
         }
@@ -1699,5 +1708,48 @@ mod proof70_tests {
         let mut g = gate();
         g.hour = 99;
         assert!(!g.evaluate("other", "2026-12-20", 99).blocks_login());
+    }
+}
+
+#[cfg(test)]
+mod proof157_tests {
+    use super::*;
+
+    #[test]
+    fn proof157_ogham_space_name_and_unfresh_stamp_refused() {
+        // U+1680 internal to a child/app identity is a space
+        // spoof the canonical format set refuses elsewhere.
+        for text in [
+            "crabby-family-gate 1\nchild\tkid\u{1680}x\ndate\t2026-12-20\nhour\t10\ndecision\tallowed\nremaining-mins\t30\ncategory\tnone\n",
+            "crabby-family-gate 3\nchild\tkid\ndate\t2026-12-20\nhour\t10\ndecision\tallowed\nremaining-mins\t30\ncategory\tnone\napp\tmy\u{1680}app\nwriter-pid\t7\nupdated-epoch-secs\t1000\n",
+        ] {
+            assert!(parse_family_gate(text).is_err(), "{text:?} must refuse");
+        }
+        let mut gate = FamilyGate {
+            child: "kid".into(),
+            date: "2026-12-20".into(),
+            hour: 10,
+            decision: GateDecision::Allowed,
+            remaining_mins: Some(30),
+            category: None,
+            app: None,
+            writer_pid: Some(0),
+            updated_epoch_secs: Some(1000),
+        };
+        // Pid 0 is never a writer; a pre-epoch reader clock is
+        // not "age zero, live" either.
+        assert!(gate
+            .freshness_at_with(1000, Some(600), |_| true)
+            .unrefreshed());
+        gate.writer_pid = Some(7);
+        gate.updated_epoch_secs = Some(0);
+        assert!(gate
+            .freshness_at_with(-5, Some(600), |_| true)
+            .unrefreshed());
+        // Pin: ordinary stamped gate still live.
+        gate.updated_epoch_secs = Some(1000);
+        assert!(!gate
+            .freshness_at_with(1100, Some(600), |_| true)
+            .unrefreshed());
     }
 }
