@@ -108,6 +108,21 @@ version (currently 0.2.0, pre-release; packaging prep on
   mtime, empty dirs, hard-link inode sharing, anchored /
   dir-only / negated excludes) on Linux. No fidelity gap
   found; symlink mtimes remain the documented unrecorded limit.
+### Search quick answers vs reference values (#822) + Task Manager units
+- 65 unit-conversion reference cases (NIST SP 811 exact factors,
+  IEC decimal-vs-binary data units, temperature offsets pinned)
+  and 32 compound calculator cases; nonsense (`5 blorks to kg`)
+  yields no answer card. Fixes found by the audit: bare `ton`
+  silently meant tonne, so it is now refused as ambiguous
+  (`short ton`/`long ton`/`metric ton` answer exactly); spaced
+  fractions (`1 / 2 inch in mm`) parse; digit-free math (`cos(pi)`) evaluates; compound measures
+  (`5 ft 6 in in cm`, `1 h 30 min in minutes`) convert; US
+  volume and thermochemical calorie labels say so. Known calc
+  gaps pinned: `(-8)^(1/3)` has no answer, `200+10%` is postfix
+  percent (200.1), not shopping percent.
+- Task Manager `human_kb`/`human_bytes`: rounding promotion
+  (never `1024 MiB`), TiB/PiB units, and byte counts no longer
+  truncated to KiB before formatting.
 
 ### Community contributors: ezherulutas third round + ItsYoshiSaikono (2026-12-21)
 - **Seven more PRs merged from [ezherulutas](https://github.com/ezherulutas)**
