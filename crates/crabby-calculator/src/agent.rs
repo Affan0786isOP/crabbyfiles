@@ -95,7 +95,16 @@ impl AgentApi {
     /// calculator state; the attempt is audited either way.
     pub fn evaluate(&mut self, expr: &str, mode: AngleMode, now: i64) -> Result<f64, String> {
         if !self.permissions.can_read {
-            self.log(now, "evaluate", expr.into(), false, "no state changed");
+            // Record length only: copying unbounded caller
+            // text into the audit detail allocates it whole
+            // before the log sanitizer truncates.
+            self.log(
+                now,
+                "evaluate",
+                format!("denied: expression of {} bytes", expr.len()),
+                false,
+                "no state changed",
+            );
             return Err("permission denied: agent may not read the calculator".into());
         }
         // Bound agent input before the recursive-descent engine:
@@ -147,7 +156,13 @@ impl AgentApi {
         now: i64,
     ) -> Result<f64, String> {
         if !self.permissions.can_read {
-            self.log(now, "convert", category.into(), false, "no state changed");
+            self.log(
+                now,
+                "convert",
+                format!("denied: category of {} bytes", category.len()),
+                false,
+                "no state changed",
+            );
             return Err("permission denied: agent may not read the calculator".into());
         }
         if [category, from, to]
@@ -1087,7 +1102,12 @@ impl AgentApi {
         self.log(
             now,
             "modular",
-            format!("{kind} mod {modulus}"),
+            // Never echo an unknown kind whole: it is
+            // unbounded caller text.
+            match kind {
+                "inverse" | "sqrt" | "order" => format!("{kind} mod {modulus}"),
+                _ => format!("unknown kind of {} bytes mod {modulus}", kind.len()),
+            },
             result.is_ok(),
             "no state changed",
         );
@@ -1199,7 +1219,10 @@ impl AgentApi {
         self.log(
             now,
             "option_price",
-            format!("{kind} option"),
+            match kind {
+                "call" | "put" => format!("{kind} option"),
+                _ => format!("unknown kind of {} bytes", kind.len()),
+            },
             result.is_ok(),
             "no state changed",
         );

@@ -1894,9 +1894,14 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
             // Scale reciprocals by the smallest-magnitude
             // value: 1/a overflows for subnormal a, turning
             // harmmean(5e-324,5e-324) into n/inf = 0.
-            // harmmean = n*s / sum(s/a) with s that value;
-            // divide before multiplying so huge s cannot
-            // overflow through n*s either.
+            // harmmean = n*s / sum(s/a) with s that value.
+            // Neither association is safe in plain f64: when
+            // reciprocals nearly cancel at subnormal scale
+            // (harmmean(5e-324,-5e-324,1) = 3), n / recip_sum
+            // overflows before rescaling by s; but s /
+            // recip_sum underflows for harmmean(5e-324,
+            // 5e-324). Scaled arithmetic decides overflow
+            // only on the true result.
             let s = *args
                 .iter()
                 .min_by(|a, b| a.abs().total_cmp(&b.abs()))
@@ -1907,7 +1912,11 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
                     "harmmean is undefined when reciprocals cancel".into(),
                 ));
             }
-            (args.len() as f64 / recip_sum) * s
+            crate::numeric::ScaledFloat::from_f64(args.len() as f64)
+                .mul(crate::numeric::ScaledFloat::from_f64(s))
+                .div(crate::numeric::ScaledFloat::from_f64(recip_sum))
+                .to_f64()
+                .unwrap_or(f64::INFINITY)
         }
         "rms" => {
             let scale = args.iter().map(|a| a.abs()).fold(0.0f64, f64::max);
@@ -2870,7 +2879,15 @@ pub fn format_number(v: f64) -> String {
         .unwrap_or(0);
     let decimals = (11 - exponent).max(0) as usize;
     let s = format!("{v:.decimals$}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
+    // Only trim zeros that are fractional: with zero decimals
+    // (non-integers >= 1e11) there is no decimal point, and
+    // trimming would eat significant integer zeros
+    // (1e15 + 0.5 displayed as "1").
+    let s = if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        &s
+    };
     let (sign, rest) = match s.strip_prefix('-') {
         Some(r) => ("-", r),
         None => ("", s),

@@ -565,6 +565,18 @@ pub fn convert(cat: &Category, value: f64, from: usize, to: usize) -> Option<f64
     result.is_finite().then_some(result)
 }
 
+/// Caller text echoed into an error, bounded: a hostile
+/// 100 MB unit/category name must not become a 100 MB error
+/// string. Real names are far shorter than the cap.
+fn echo_bounded(text: &str) -> String {
+    const MAX_ECHO_CHARS: usize = 64;
+    let mut out: String = text.chars().take(MAX_ECHO_CHARS).collect();
+    if text.chars().count() > MAX_ECHO_CHARS {
+        out.push_str("...");
+    }
+    out
+}
+
 /// Normalise a typed unit for matching: case, spacing,
 /// hyphens, abbreviation periods, the Greek mu vs micro sign,
 /// and degree prefixes (`degrees Fahrenheit`, `°F`, `deg F`)
@@ -758,6 +770,12 @@ const UNIT_ALIASES: &[(&str, &str, &str)] = &[
 /// Find a unit inside one category by symbol, name, plural, or
 /// alias, case-insensitively.
 pub fn find_unit(cat: &Category, want: &str) -> Option<usize> {
+    // Bound before normalising: normalisation and the
+    // per-unit singular-form copies would otherwise churn
+    // copies of an unbounded caller string for every unit.
+    if want.len() > 256 {
+        return None;
+    }
     // Case-sensitive symbol first: `kN` is kilonewton, `kn`
     // is knot, and only case tells them apart.
     if let Some(idx) = cat.units.iter().position(|u| u.symbol == want.trim()) {
@@ -783,10 +801,11 @@ pub fn find_unit(cat: &Category, want: &str) -> Option<usize> {
 /// `convert_named("Length", 1.0, "mi", "km")` or
 /// `convert_named("Length", 5.0, "feet", "meters")`.
 pub fn convert_named(category_name: &str, value: f64, from: &str, to: &str) -> Result<f64, String> {
-    let cat =
-        category(category_name).ok_or_else(|| format!("unknown category {category_name:?}"))?;
+    let cat = category(category_name)
+        .ok_or_else(|| format!("unknown category {:?}", echo_bounded(category_name)))?;
     let find = |want: &str| {
-        find_unit(cat, want).ok_or_else(|| format!("unknown unit {want:?} in {}", cat.name))
+        find_unit(cat, want)
+            .ok_or_else(|| format!("unknown unit {:?} in {}", echo_bounded(want), cat.name))
     };
     let (from_idx, to_idx) = (find(from)?, find(to)?);
     if !value.is_finite() {
@@ -809,6 +828,12 @@ pub fn convert_named(category_name: &str, value: f64, from: &str, to: &str) -> R
 fn fuel_convert(value: f64, from: &str, to: &str) -> Option<f64> {
     if value <= 0.0 || !value.is_finite() {
         return None;
+    }
+    if from == to {
+        // Identity must not route through the reciprocal
+        // form: 235.21 / 5e-324 = inf, so a valid subnormal
+        // mpg value "overflowed" converting to itself.
+        return Some(value);
     }
     // Exact from 1 mi = 1.609344 km and the gallon definitions:
     // 1 US mpg = 235.21458333… l/100km, imperial = 282.48093633…
@@ -1513,8 +1538,14 @@ const COMPOUND_ATOMS: &[(&str, f64, [i32; 7])] = &[
 /// (`^2`, `^-2`, `²`, `⁻¹`) are supported; length, term count,
 /// exponent and dimension magnitudes are capped.
 pub fn parse_compound_unit(text: &str) -> Result<(f64, Dimension), String> {
+    // Cap before trimming: whitespace padding must not
+    // bypass the bound (the padded text was later echoed
+    // whole into dimension-mismatch errors).
+    if text.len() > 128 {
+        return Err("unit expression is empty or too long".into());
+    }
     let t = text.trim();
-    if t.is_empty() || t.len() > 128 {
+    if t.is_empty() {
         return Err("unit expression is empty or too long".into());
     }
     // Normalize glyphs and superscript exponents to ASCII. A
@@ -1708,17 +1739,22 @@ pub fn convert_compound(value: f64, from: &str, to: &str) -> Result<f64, String>
     if from_dim != to_dim {
         return Err(format!(
             "incompatible dimensions: {} is {}, {} is {}",
-            from,
+            echo_bounded(from.trim()),
             from_dim.label(),
-            to,
+            echo_bounded(to.trim()),
             to_dim.label()
         ));
     }
-    let result = value * (from_factor / to_factor);
-    if result.is_finite() {
-        Ok(result)
-    } else {
-        Err("conversion overflows the finite range".into())
+    // Scaled arithmetic: the bare factor ratio can underflow
+    // to 0 (day^-24 -> GHz^24, ratio ~10^-334) or overflow
+    // although value * ratio is comfortably finite.
+    let result = crate::numeric::ScaledFloat::from_f64(value)
+        .mul(crate::numeric::ScaledFloat::from_f64(from_factor))
+        .div(crate::numeric::ScaledFloat::from_f64(to_factor))
+        .to_f64();
+    match result {
+        Some(result) => Ok(result),
+        None => Err("conversion overflows the finite range".into()),
     }
 }
 
