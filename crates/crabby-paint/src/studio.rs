@@ -40,6 +40,10 @@ use crate::document::Selection;
 
 /// Most points one symmetric/smudge stroke will process.
 pub const MAX_STUDIO_POINTS: usize = 100_000;
+/// Most stamps one smudge stroke lays.
+pub const MAX_SMUDGE_STAMPS: usize = 262_144;
+/// Stamp-area budget for one smudge stroke.
+pub const MAX_SMUDGE_WORK: u64 = 268_435_456;
 /// Most guide lines scanned per axis in [`snap_point`].
 pub const MAX_GUIDES: usize = 4_096;
 /// Radial symmetry sector bounds.
@@ -596,7 +600,12 @@ pub fn smudge_stroke(
     let mut carry: Option<u32> = None;
     let mut prev: Option<(f32, f32)> = None;
     let mut stamps = 0usize;
-    for &(x, y) in pts {
+    // Total budget: points x steps-per-segment x stamp area
+    // is a product; each factor alone was capped, the
+    // product was not.
+    let stamp_cost = ((2.0 * radius + 1.0) * (2.0 * radius + 1.0)) as u64;
+    let mut work = 0u64;
+    'stroke: for &(x, y) in pts {
         if !finite2(x, y) {
             carry = None;
             prev = None;
@@ -622,6 +631,10 @@ pub fn smudge_stroke(
                 (Some(carried), Some(c)) => {
                     // Lay the carried colour down, then mix
                     // what is now underneath back into it.
+                    if stamps >= MAX_SMUDGE_STAMPS || work > MAX_SMUDGE_WORK {
+                        break 'stroke;
+                    }
+                    work += stamp_cost;
                     canvas.stamp(sx, sy, radius, scale_alpha(carried, strength), hardness);
                     stamps += 1;
                     let now = canvas

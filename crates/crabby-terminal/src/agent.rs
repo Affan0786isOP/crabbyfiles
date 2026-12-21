@@ -2019,18 +2019,7 @@ fn sanitize_text(text: &str, max_chars: usize) -> String {
     // title or screen line cannot spoof the host's rendering
     // or logs (same set as tabs::sanitize_tab_title).
     text.chars()
-        .filter(|c| {
-            !matches!(
-                c,
-                '\u{061c}'
-                    | '\u{180e}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{feff}'
-            )
-        })
+        .filter(|c| !crate::proof3::is_spoof_format(*c))
         .take(max_chars)
         .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
         .collect()
@@ -2186,7 +2175,10 @@ fn validate_argv(program: &str, args: &[String]) -> Result<(), String> {
     if program.trim() != program {
         return Err("program must not have leading/trailing whitespace".into());
     }
-    if program.chars().any(|c| c.is_control()) {
+    if program
+        .chars()
+        .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+    {
         return Err("program must not contain control characters".into());
     }
     if args.iter().any(|a| a.contains('\0')) {

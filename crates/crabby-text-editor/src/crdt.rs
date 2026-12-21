@@ -33,6 +33,7 @@
 //! is refused, never wraps); unknown-actor floods are refused
 //! past the actor cap; no panics on any op stream.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Cap on elements (live + tombstoned) in one replica.
@@ -164,8 +165,11 @@ pub struct Crdt {
     next_seq: u64,
     clock: u64,
     elements: HashMap<Id, Element>,
-    /// children[anchor] sorted descending by id (RGA order).
-    children: HashMap<Option<Id>, Vec<Id>>,
+    /// children[anchor] keyed by descending (ts, actor, seq)
+    /// (RGA order). A tree map, not a Vec: inserting each new
+    /// highest-ts sibling at Vec position 0 was quadratic
+    /// memmove within the element cap.
+    children: HashMap<Option<Id>, BTreeMap<Reverse<(u64, u32, u64)>, Id>>,
     pending: Vec<Op>,
     seen: BTreeSet<Id>,
     /// Highest contiguous seq integrated per actor.
@@ -212,12 +216,12 @@ impl Crdt {
         // hostile chain must not overflow the call stack.
         let mut stack: Vec<Id> = Vec::new();
         if let Some(roots) = self.children.get(&None) {
-            stack.extend(roots.iter().rev());
+            stack.extend(roots.values().rev());
         }
         while let Some(id) = stack.pop() {
             out.push(id);
             if let Some(kids) = self.children.get(&Some(id)) {
-                stack.extend(kids.iter().rev());
+                stack.extend(kids.values().rev());
             }
         }
         out
@@ -396,23 +400,6 @@ impl Crdt {
         match op {
             Op::Insert { id, after, ch, ts } => {
                 self.clock = self.clock.max(ts);
-                let key = (ts, id.actor, id.seq);
-                // Position among siblings: descending (ts, actor, seq).
-                let pos = {
-                    let siblings = self.children.entry(after).or_default();
-                    let mut pos = siblings.len();
-                    for (i, sib) in siblings.iter().enumerate() {
-                        let sib_key = self
-                            .elements
-                            .get(sib)
-                            .map_or((0, sib.actor, sib.seq), |e| (e.ts, sib.actor, sib.seq));
-                        if key > sib_key {
-                            pos = i;
-                            break;
-                        }
-                    }
-                    pos
-                };
                 self.elements.insert(
                     id,
                     Element {
@@ -423,7 +410,10 @@ impl Crdt {
                         deleted_by: None,
                     },
                 );
-                self.children.entry(after).or_default().insert(pos, id);
+                self.children
+                    .entry(after)
+                    .or_default()
+                    .insert(Reverse((ts, id.actor, id.seq)), id);
             }
             Op::Delete { id, target } => {
                 if let Some(el) = self.elements.get_mut(&target) {
@@ -511,7 +501,12 @@ impl Crdt {
 
     /// Integrate a remote (or echoed) op with causal buffering.
     pub fn integrate(&mut self, op: Op) -> Integrated {
-        if op.id().seq == 0 || op.id().seq == u64::MAX {
+        // A Lamport ts near u64::MAX would pin the local clock
+        // (saturating increments lose sibling ordering forever).
+        if op.id().seq == 0
+            || op.id().seq == u64::MAX
+            || matches!(op, Op::Insert { ts, .. } if ts > u64::MAX - 1_000_000)
+        {
             self.stats.refused_ops = self.stats.refused_ops.saturating_add(1);
             return Integrated::Refused;
         }
@@ -593,6 +588,18 @@ impl Crdt {
         if replica_vectors.is_empty() {
             return 0;
         }
+        // Refuse unless this replica has integrated everything
+        // the supplied vectors cover: a peer vector may cover
+        // an in-flight insert anchored on a tombstone we have
+        // not seen yet, and dropping it would orphan that
+        // insert permanently (divergence).
+        let dominated = replica_vectors.iter().all(|v| {
+            v.iter()
+                .all(|(actor, seq)| self.vector.get(actor).is_some_and(|f| f >= seq))
+        });
+        if !dominated {
+            return 0;
+        }
         let stable = |id: Id| {
             replica_vectors
                 .iter()
@@ -606,7 +613,8 @@ impl Crdt {
             let has_children = self
                 .children
                 .get(&Some(el.id))
-                .is_some_and(|c| !c.is_empty());
+                .is_some_and(|c| !c.is_empty())
+                || self.pending.iter().any(|op| op.dependency() == Some(el.id));
             if !has_children && stable(el.id) && stable(deleter) {
                 doomed.push(el.id);
             }
@@ -615,7 +623,7 @@ impl Crdt {
         for id in doomed {
             if let Some(el) = self.elements.remove(&id) {
                 if let Some(siblings) = self.children.get_mut(&el.after) {
-                    siblings.retain(|s| *s != id);
+                    siblings.remove(&Reverse((el.ts, id.actor, id.seq)));
                 }
                 self.children.remove(&Some(id));
                 removed += 1;
@@ -648,6 +656,9 @@ impl Crdt {
         // Inserts before deletes, lower seq first: dependencies
         // (anchors have smaller causal history) mostly resolve
         // in one pass; the pending buffer catches the rest.
+        // Buffered ops the source knows about travel too, or a
+        // late joiner silently misses them.
+        ops.extend(other.pending.iter().copied());
         ops.sort_by_key(|op| (matches!(op, Op::Delete { .. }), op.id().seq, op.id().actor));
         let mut applied = 0;
         for op in ops {
@@ -1145,5 +1156,56 @@ mod tests {
         }
         assert_eq!(a.text(), b.text());
         assert_eq!(a.text().chars().count(), 6);
+    }
+    #[test]
+    fn proof4_gc_orphan_clock_pin_and_pending_merge() {
+        // GC must not drop a tombstone when a supplied vector
+        // covers ops this replica has not integrated (an
+        // in-flight insert may be anchored on it).
+        let mut a = Crdt::new(1);
+        let base = a.insert_local(0, "ab").unwrap();
+        let mut b = Crdt::new(2);
+        let mut c = Crdt::new(3);
+        for op in &base {
+            b.integrate(*op);
+            c.integrate(*op);
+        }
+        let x = c.insert_local(2, "X").unwrap();
+        let del = b.delete_local(1).unwrap();
+        a.integrate(del);
+        c.integrate(del);
+        let vectors = vec![a.version_vector(), b.version_vector(), c.version_vector()];
+        assert_eq!(
+            a.collect_garbage(&vectors),
+            0,
+            "GC orphaned in-flight insert"
+        );
+        for op in &x {
+            a.integrate(*op);
+        }
+        assert_eq!(a.text(), "aX");
+        // Hostile Lamport ts at u64::MAX is refused, not pinning.
+        let mut d = Crdt::new(1);
+        let hostile = Op::Insert {
+            id: Id { actor: 2, seq: 1 },
+            after: None,
+            ch: 'X',
+            ts: u64::MAX,
+        };
+        assert_eq!(d.integrate(hostile), Integrated::Refused);
+        d.insert_local(0, "Y").unwrap();
+        assert_eq!(d.text(), "Y");
+        // merge_state carries buffered ops too.
+        let mut src = Crdt::new(9);
+        let orphan = Op::Insert {
+            id: Id { actor: 5, seq: 1 },
+            after: Some(Id { actor: 6, seq: 1 }),
+            ch: 'z',
+            ts: 1,
+        };
+        assert_eq!(src.integrate(orphan), Integrated::Buffered);
+        let mut late = Crdt::new(10);
+        late.merge_state(&src);
+        assert_eq!(late.stats().pending, 1);
     }
 }

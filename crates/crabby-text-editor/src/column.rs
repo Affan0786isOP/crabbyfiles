@@ -101,7 +101,9 @@ pub fn visual_col(line: &str, byte_in_line: usize, tab: usize) -> usize {
     let mut col = 0usize;
     let mut pos = 0usize;
     for ch in line.chars() {
-        if pos >= byte_in_line {
+        // Snap down: an offset inside a scalar reports the
+        // column where that scalar starts, never past it.
+        if pos >= byte_in_line || pos + ch.len_utf8() > byte_in_line {
             break;
         }
         if ch == '\t' {
@@ -221,10 +223,12 @@ impl ColumnSelection {
     /// invented.
     pub fn line_ranges(&self, text: &str) -> Vec<(usize, usize, usize)> {
         let rect = self.normalized();
-        let lines: Vec<&str> = text.split('\n').collect();
         let mut out = Vec::new();
         let mut offset = 0usize;
-        for (i, line) in lines.iter().enumerate() {
+        // Stream the split: collecting every line of a huge
+        // document to serve a small block at its top was an
+        // unbounded allocation the caps never accounted for.
+        for (i, line) in text.split('\n').enumerate() {
             if i > rect.bottom || out.len() >= MAX_BLOCK_LINES {
                 break;
             }
@@ -286,31 +290,43 @@ impl ColumnSelection {
             return Err("column insert must be a single line".into());
         }
         let rect = self.normalized();
-        let lines: Vec<&str> = text.split('\n').collect();
         let height = rect.height().min(MAX_BLOCK_LINES);
-        if insert.len().saturating_mul(height) > MAX_BLOCK_BYTES
-            || text.len().saturating_add(insert.len() * height) > MAX_BLOCK_BYTES * 4
+        // Padding counts toward the cap: a hostile left
+        // column (e.g. usize::MAX) previously reached
+        // `" ".repeat(rect.left - have)` unchecked — a huge
+        // allocation / capacity-overflow panic.
+        if rect.left > MAX_BLOCK_BYTES
+            || rect.left.saturating_mul(height) > MAX_BLOCK_BYTES
+            || insert.len().saturating_mul(height) > MAX_BLOCK_BYTES
+            || text
+                .len()
+                .saturating_add(insert.len().saturating_mul(height))
+                .saturating_add(rect.left.saturating_mul(height))
+                > MAX_BLOCK_BYTES * 4
         {
             return Err("column insert too large".into());
         }
-        let mut out: Vec<String> = Vec::with_capacity(lines.len());
-        for (i, line) in lines.iter().enumerate() {
+        // Stream lines into one output; cloning every line
+        // into a Vec<String> first doubled the document.
+        let mut out = String::with_capacity(text.len());
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
             if i >= rect.top && i <= rect.bottom && i - rect.top < MAX_BLOCK_LINES {
                 let at = byte_at_visual_col(line, rect.left, self.tab_width, false);
                 let have = visual_col(line, at, self.tab_width);
-                let mut row = String::with_capacity(line.len() + insert.len() + rect.left);
-                row.push_str(&line[..at]);
+                out.push_str(&line[..at]);
                 if have < rect.left {
-                    row.push_str(&" ".repeat(rect.left - have));
+                    out.extend(std::iter::repeat_n(' ', rect.left - have));
                 }
-                row.push_str(insert);
-                row.push_str(&line[at..]);
-                out.push(row);
+                out.push_str(insert);
+                out.push_str(&line[at..]);
             } else {
-                out.push(line.to_string());
+                out.push_str(line);
             }
         }
-        Ok(out.join("\n"))
+        Ok(out)
     }
 
     /// Replace the block with the rows of `replacement` (split on
@@ -323,13 +339,15 @@ impl ColumnSelection {
                 "column replacement too large (max {MAX_BLOCK_BYTES} bytes)"
             ));
         }
-        let rows: Vec<&str> = replacement.split('\n').collect();
+        // Rows lazily: a replacement of millions of empty
+        // rows must not materialise a Vec of them first.
+        let mut rows = replacement.split('\n');
         let ranges = self.line_ranges(text);
         let mut out = String::with_capacity(text.len() + replacement.len());
         let mut pos = 0usize;
-        for (n, (_, s, e)) in ranges.iter().enumerate() {
+        for (_, s, e) in ranges.iter() {
             out.push_str(&text[pos..*s]);
-            if let Some(row) = rows.get(n) {
+            if let Some(row) = rows.next() {
                 out.push_str(row);
             }
             pos = *e;
@@ -353,11 +371,17 @@ impl ColumnSelection {
             return Err("sequence suffix must be a short single line".into());
         }
         let rect = self.normalized();
-        let lines: Vec<&str> = text.split('\n').collect();
+        let line_total = text.bytes().filter(|b| *b == b'\n').count() + 1;
         let height = rect
             .height()
             .min(MAX_BLOCK_LINES)
-            .min(lines.len().saturating_sub(rect.top));
+            .min(line_total.saturating_sub(rect.top));
+        // Same padding cap as insert_each_line: the left
+        // column is caller-controlled and was repeated
+        // unchecked on every row.
+        if rect.left > MAX_BLOCK_BYTES || rect.left.saturating_mul(height) > MAX_BLOCK_BYTES {
+            return Err("column sequence too large".into());
+        }
         let values: Vec<i64> = (0..height)
             .map(|i| start.saturating_add(step.saturating_mul(i as i64)))
             .collect();
@@ -366,8 +390,11 @@ impl ColumnSelection {
             .map(|v| v.to_string().len())
             .max()
             .unwrap_or(1);
-        let mut out: Vec<String> = Vec::with_capacity(lines.len());
-        for (i, line) in lines.iter().enumerate() {
+        let mut out = String::with_capacity(text.len());
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
             if i >= rect.top && i - rect.top < height {
                 let value = values[i - rect.top];
                 let label = if value < 0 {
@@ -377,20 +404,18 @@ impl ColumnSelection {
                 };
                 let at = byte_at_visual_col(line, rect.left, self.tab_width, false);
                 let have = visual_col(line, at, self.tab_width);
-                let mut row = String::new();
-                row.push_str(&line[..at]);
+                out.push_str(&line[..at]);
                 if have < rect.left {
-                    row.push_str(&" ".repeat(rect.left - have));
+                    out.extend(std::iter::repeat_n(' ', rect.left - have));
                 }
-                row.push_str(&label);
-                row.push_str(suffix);
-                row.push_str(&line[at..]);
-                out.push(row);
+                out.push_str(&label);
+                out.push_str(suffix);
+                out.push_str(&line[at..]);
             } else {
-                out.push(line.to_string());
+                out.push_str(line);
             }
         }
-        Ok(out.join("\n"))
+        Ok(out)
     }
 
     /// The block as multi-cursor selections (one per line), so
