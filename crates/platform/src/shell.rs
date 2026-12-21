@@ -169,6 +169,7 @@ pub fn validate_http_url(url: &str) -> io::Result<()> {
         return Err(invalid());
     }
     // Host[:port], with [ipv6]:port support.
+    let bracketed = authority.starts_with('[');
     let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
         let Some((host, after)) = stripped.split_once(']') else {
             return Err(invalid());
@@ -188,8 +189,53 @@ pub fn validate_http_url(url: &str) -> io::Result<()> {
     if host.is_empty() {
         return Err(invalid());
     }
+    // Host identity is exact: a bracketed host is a real IPv6
+    // literal; a bare host is LDH labels (one trailing root dot
+    // allowed) or a canonical dotted-quad. Percent/underscore/
+    // empty-label spellings and numeric-TLD forms browsers read
+    // as IPs (127.1, 0x7f.1) must not open as a different host
+    // than the one reviewed.
+    if bracketed {
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid());
+        }
+    } else {
+        let name = host.strip_suffix('.').unwrap_or(host);
+        let labels: Vec<&str> = name.split('.').collect();
+        let ldh = !name.is_empty()
+            && name.len() <= 253
+            && labels.iter().all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        if !ldh {
+            return Err(invalid());
+        }
+        if labels
+            .last()
+            .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let quad = labels.len() == 4
+                && labels.iter().all(|label| {
+                    (label.len() == 1 || !label.starts_with('0')) && label.parse::<u8>().is_ok()
+                });
+            if !quad {
+                return Err(invalid());
+            }
+        }
+    }
     if let Some(port) = port {
-        if port.parse::<u16>().map(|p| p == 0).unwrap_or(true) {
+        // Canonical decimal port: no sign or leading zeros.
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || (port.len() > 1 && port.starts_with('0'))
+            || port.parse::<u16>().map(|p| p == 0).unwrap_or(true)
+        {
             return Err(invalid());
         }
     }
@@ -2114,6 +2160,39 @@ mod proof149_tests {
             ("inode/directory", "a\u{a0}.desktop"),
         ] {
             assert_eq!(mimeapps_set_default(content, mime, Some(id), None), content);
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof165_tests {
+    use super::*;
+    #[test]
+    fn proof165_url_host_and_port_spoofs_refused() {
+        for ok in [
+            "https://example.com/",
+            "https://example.com.:8443/",
+            "https://127.0.0.1/",
+            "https://[::1]/",
+        ] {
+            assert!(validate_http_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "https://example.com:+443/",
+            "https://example.com:0443/",
+            "https://%65xample.com/",
+            "https://exa_mple.com/",
+            "https://.example.com/",
+            "https://example..com/",
+            "https://-example.com/",
+            "https://example-.com/",
+            "https://127.1/",
+            "https://0x7f.1/",
+            "https://[not-an-ip]/",
+            "https://[::1%25eth0]/",
+            "https://a:b:443/",
+        ] {
+            assert!(validate_http_url(bad).is_err(), "{bad}");
         }
     }
 }
