@@ -57,6 +57,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::dup_detect::escape_display_text;
 use crate::entry::{format_size, now_unix};
 use crate::trash::Trash;
 
@@ -1155,7 +1156,7 @@ fn execute_one(plan: &CleanupPlan, item: &CleanupCandidate, trash: &Trash) -> Cl
 pub fn format_cleanup_report(report: &CleanupReport) -> String {
     let mut out = format!(
         "Cleanup scan of {}: {} visited, {} reclaimable{}\n",
-        report.root.display(),
+        escape_display_text(&report.root.to_string_lossy()),
         report.visited,
         format_size(report.reclaimable_bytes()),
         if report.is_complete() {
@@ -1514,3 +1515,21 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+mod chief1725_tests {
+    use super::*;
+    #[test]
+    fn chief1725_report_sanitizes_format_spoof_root() {
+        let report = CleanupReport {
+            root: PathBuf::from("/tmp/evil\u{13430}\u{202e}root"),
+            scanned_at_unix: 0, visited: 0, files: 0, dirs: 0, symlinks: 0,
+            candidates: vec![], totals: vec![], skipped_hidden: 0,
+            excluded_entries: 0, depth_limited_dirs: 0, errors: vec![],
+            error_count: 0, truncated: false, cancelled: false,
+        };
+        let text = format_cleanup_report(&report);
+        assert!(!text.contains('\u{13430}') && !text.contains('\u{202e}'), "{text}");
+    }
+}
+
