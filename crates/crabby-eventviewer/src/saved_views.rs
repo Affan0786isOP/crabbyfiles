@@ -587,9 +587,30 @@ mod proof150_tests {
         }
         // Writer output and comment/blank lines still parse.
         let (v, skipped) = parse_views(
-            "# Crabby Event Viewer saved views v1\n\n[view]\nname=Ok\nlevels=31\nsort=newest\n",
+            "# Crabby Event Viewer saved views v1\n\n[view]\nname=Ok\nlevels=31\nsort=Newest first\n",
         );
         assert_eq!(v.len(), 1);
         assert_eq!(skipped, 0);
+    }
+}
+
+#[cfg(test)]
+mod proof168_tests {
+    use super::*;
+    #[test]
+    fn proof168_sort_exact_writer_label() {
+        for (val, ok) in [
+            ("Newest first", true),
+            ("Oldest first", true),
+            ("Severity", true),
+            ("Provider", true),
+            ("newest", false),
+            ("newest first", false),
+            ("NEWEST FIRST", false),
+            ("oldest", false),
+        ] {
+            let (v, _) = parse_views(&format!("[view]\nname=Ok\nsort={val}\n"));
+            assert_eq!(!v.is_empty(), ok, "{val:?}");
+        }
     }
 }

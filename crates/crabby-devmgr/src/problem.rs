@@ -786,15 +786,27 @@ impl ProblemAssessment {
 }
 
 fn property_ci<'a>(d: &'a Device, keys: &[&str]) -> Option<&'a str> {
-    d.properties.iter().find_map(|(k, v)| {
-        keys.iter()
-            .any(|want| k.eq_ignore_ascii_case(want))
-            .then_some(v.as_str())
-    })
+    // Duplicate/alias keys carrying different values are
+    // ambiguous evidence, not first-wins (proof168): a second
+    // "Error code" must not be silently shadowed by "Problem
+    // code", nor a conflicting Signature by Driver signed.
+    let mut found: Option<&str> = None;
+    for (k, v) in &d.properties {
+        if keys.iter().any(|want| k.eq_ignore_ascii_case(want)) {
+            match found {
+                None => found = Some(v.as_str()),
+                Some(prev) if prev == v.as_str() => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    found
 }
 
 fn truthy(s: &str) -> Option<bool> {
-    match s.trim().to_ascii_lowercase().as_str() {
+    // Exact value only (case-insensitive): padded/NBSP/format
+    // spellings are not enumeration's boolean (proof168).
+    match s.to_ascii_lowercase().as_str() {
         "yes" | "true" | "1" | "required" | "signed" => Some(true),
         "no" | "false" | "0" | "not required" | "unsigned" => Some(false),
         _ => None,
@@ -1393,16 +1405,16 @@ impl DriverSnapshot {
     /// device's properties (`Driver version`, `Driver date`,
     /// `Driver signed`/`Signature`, `Driver provider`).
     pub fn from_device(d: &Device) -> DriverSnapshot {
-        let signed = property_ci(d, &["Driver signed", "Signed", "Signature"]).and_then(|v| {
-            let v = v.to_ascii_lowercase();
-            if v.contains("unsigned") || v.contains("not signed") {
-                Some(false)
-            } else if v.contains("signed") {
-                Some(true)
-            } else {
-                truthy(&v)
-            }
-        });
+        // Exact signed vocabulary only (proof168): substring
+        // matching read "signed: no"/"self-signed" as signed.
+        let signed =
+            property_ci(d, &["Driver signed", "Signed", "Signature"]).and_then(|v| {
+                match v.to_ascii_lowercase().as_str() {
+                    "signed" | "yes" | "true" | "1" => Some(true),
+                    "unsigned" | "not signed" | "no" | "false" | "0" => Some(false),
+                    _ => None,
+                }
+            });
         DriverSnapshot {
             version: property_ci(d, &["Driver version", "Version"]).and_then(DriverVersion::parse),
             date: property_ci(d, &["Driver date", "Date"]).and_then(DriverDate::parse),
@@ -2808,5 +2820,62 @@ mod proof109_tests {
         ] {
             assert_eq!(DriverDate::parse(&format!("2026-01-01{c}")), None, "{c:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof168_tests {
+    use super::*;
+    fn dev_with(props: Vec<(&str, &str)>) -> Device {
+        Device {
+            id: "pci:1".into(),
+            name: "Dev".into(),
+            category: Category::Network,
+            status: Status::Unknown,
+            manufacturer: None,
+            driver: None,
+            bus: "pci".into(),
+            location: "slot".into(),
+            sysfs_path: None,
+            properties: props
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        }
+    }
+    #[test]
+    fn proof168_signed_exact_and_duplicate_props_ambiguous() {
+        for (v, want) in [
+            ("signed", Some(true)),
+            ("Signed", Some(true)),
+            ("unsigned", Some(false)),
+            ("not signed", Some(false)),
+            ("yes", Some(true)),
+            ("no", Some(false)),
+            ("signed: no", None),
+            ("signed=false", None),
+            ("self-signed", None),
+            ("signature verified", None),
+            (" signed", None),
+            ("signed ", None),
+            ("\u{00a0}signed", None),
+            ("signed\u{200b}", None),
+            ("not unsigned", None),
+        ] {
+            let d = dev_with(vec![("Driver signed", v)]);
+            assert_eq!(DriverSnapshot::from_device(&d).signed, want, "{v:?}");
+        }
+        // Duplicate/alias properties with differing values are ambiguous, not first-wins.
+        let d = dev_with(vec![("Problem code", "28"), ("Error code", "10")]);
+        assert_eq!(reported_problem_code(&d), None);
+        let d = dev_with(vec![("Problem code", "28"), ("problem code", "28")]);
+        assert_eq!(reported_problem_code(&d), Some(28));
+        let d = dev_with(vec![("Driver signed", "signed"), ("Signature", "unsigned")]);
+        assert_eq!(DriverSnapshot::from_device(&d).signed, None);
+        // Padded truthy values mint nothing.
+        for v in [" yes", "yes ", "\u{00a0}yes", "yes\u{200b}"] {
+            assert_eq!(truthy(v), None, "{v:?}");
+        }
+        assert_eq!(truthy("Yes"), Some(true));
     }
 }
