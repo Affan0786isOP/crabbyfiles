@@ -97,19 +97,22 @@ impl JobNode {
                 "job node spec {spec:?} wants name:deps:group:minutes:enabled"
             ));
         }
+        // Exact grammar (proof153): no trim repair, empty dep
+        // segments poison, and enabled is the writer/decode
+        // yes|no only (on/off aliases dropped).
         let node = JobNode {
-            name: parts[0].trim().to_string(),
-            depends_on: parts[1]
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            group: parts[2].trim().to_string(),
-            est_minutes: crate::parse_canonical_u64(parts[3].trim())
+            name: parts[0].to_string(),
+            depends_on: if parts[1].is_empty() {
+                Vec::new()
+            } else {
+                parts[1].split(',').map(str::to_string).collect()
+            },
+            group: parts[2].to_string(),
+            est_minutes: crate::parse_canonical_u64(parts[3])
                 .ok_or_else(|| format!("job node spec {spec:?} has a bad minute estimate"))?,
-            enabled: match parts[4].trim() {
-                "yes" | "on" => true,
-                "no" | "off" => false,
+            enabled: match parts[4] {
+                "yes" => true,
+                "no" => false,
                 other => return Err(format!("job node enabled wants yes or no, got {other:?}")),
             },
         };
@@ -144,12 +147,12 @@ pub struct JobDepsBook {
 impl JobDepsBook {
     /// Nodes spec: `name:deps:group:minutes:enabled;...`.
     pub fn parse_spec(spec: &str) -> Result<JobDepsBook, String> {
-        if spec.trim().is_empty() {
+        if spec.is_empty() {
             return Err("job deps needs recorded jobs; refusing to invent a graph".into());
         }
         let mut book = JobDepsBook::default();
-        for part in spec.split(';').filter(|s| !s.trim().is_empty()) {
-            book.record(JobNode::parse_spec(part.trim())?)?;
+        for part in spec.split(';') {
+            book.record(JobNode::parse_spec(part)?)?;
         }
         book.validate_graph()?;
         Ok(book)
@@ -724,5 +727,25 @@ mod tests {
             assert!(save_job_deps(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof153_job_deps_spec_exact_no_trim_or_alias() {
+        for bad in [
+            " Documents::nightly:30:yes",
+            "Documents: Photos:nightly:30:yes",
+            "Documents:Photos,,Archive:nightly:30:yes",
+            "Documents::nightly: 30:yes",
+            "Documents::nightly:30: yes",
+            // Writer/decode grammar is yes|no; on/off are aliases.
+            "Documents::nightly:30:on",
+            "Documents::nightly:30:off",
+        ] {
+            assert!(JobNode::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(JobDepsBook::parse_spec("A::g:1:yes;;B::g:1:yes").is_err());
+        assert!(JobDepsBook::parse_spec("A::g:1:yes; B::g:1:yes").is_err());
+        assert!(JobDepsBook::parse_spec(" A::g:1:yes").is_err());
+        assert!(JobNode::parse_spec("Documents::nightly:30:yes").is_ok());
     }
 }
