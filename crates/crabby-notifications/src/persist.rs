@@ -104,6 +104,15 @@ fn clean(s: &str, bound: usize, max: usize, allow_newlines: bool) -> Option<Stri
     ))
 }
 
+/// Identity fields must already be in writer form: a stored
+/// app id/name that sanitize would rewrite (format-spoofed,
+/// padded, oversized) is foreign, not repaired into another
+/// app's identity.
+fn clean_exact(s: &str, bound: usize, max: usize) -> Option<String> {
+    let raw = unesc_bounded(s, bound)?;
+    (sanitize_text(&raw, max, false) == raw).then_some(raw)
+}
+
 fn opt(v: &Option<String>) -> String {
     v.as_deref()
         .map(|v| esc(&sanitize_text(v, 128, false)))
@@ -335,7 +344,10 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!("store text exceeds {MAX_STORE_BYTES} byte cap"));
     }
-    let mut lines = text.lines();
+    // Writer grammar is LF only: split on LF so a CRLF header
+    // fails exact match and CRLF rows keep their CR and are
+    // skipped as malformed instead of being repaired.
+    let mut lines = text.split('\n');
     match lines.next() {
         Some(h) if h == HEADER => {}
         _ => return Err("not a crabby-notifications store (bad header)".into()),
@@ -372,7 +384,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     parse_canon::<u16>(f[3]),
                     parse_bool(f[4]),
                 ) {
-                    if start < 1440 && end < 1440 {
+                    if start < 1440 && end < 1440 && start != end {
                         seen_focus = true;
                         focus = mode;
                         quiet = QuietHours {
@@ -394,6 +406,12 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                         _ => return None,
                     };
                     let days = parse_days(f[3])?;
+                    // Store rows carry days_tag form only; the
+                    // lenient day-spec aliases are user input,
+                    // not writer output.
+                    if days_tag(days) != f[3] {
+                        return None;
+                    }
                     let start: u16 = parse_canon(f[4])?;
                     let end: u16 = parse_canon(f[5])?;
                     let mut schedule =
@@ -408,7 +426,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
             }
             Some("app") if f.len() == 7 && permissions.len() < MAX_PERMISSIONS => {
                 let (Some(app_id), Some(app_name)) =
-                    (clean(f[1], 512, 128, false), clean(f[2], 256, 60, false))
+                    (clean_exact(f[1], 512, 128), clean_exact(f[2], 256, 60))
                 else {
                     continue;
                 };
@@ -441,35 +459,38 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 })
             }
             Some("item") if f.len() == 15 && items.len() < DEFAULT_MAX_ITEMS => {
-                let mut actions = if f[9].is_empty() {
-                    Vec::new()
+                // Actions judged whole: a malformed, duplicate,
+                // foreign-escape or over-cap action list poisons
+                // the item rather than loading a silently
+                // reduced subset the sender never stored.
+                let actions: Option<Vec<NotificationAction>> = if f[9].is_empty() {
+                    Some(Vec::new())
                 } else {
-                    split_escaped(f[9], ',')
-                        .into_iter()
-                        .take(32)
-                        .filter_map(|pair| {
-                            let (id, label) = split_once_escaped(pair, '=')?;
-                            // A foreign-escape action is dropped,
-                            // never rewritten into a real action id.
-                            Some(NotificationAction::new(
-                                clean(id, 256, 64, false)?,
-                                clean(label, 256, 40, false)?,
-                            ))
-                        })
-                        .take(MAX_ACTIONS)
-                        .collect()
-                };
-                // Duplicate action ids: first wins, a later
-                // same-id action must not shadow its label.
-                let mut seen_action_ids: Vec<String> = Vec::new();
-                actions.retain(|a: &NotificationAction| {
-                    if a.id.is_empty() || seen_action_ids.contains(&a.id) {
-                        false
+                    let pairs = split_escaped(f[9], ',');
+                    if pairs.len() > MAX_ACTIONS {
+                        None
                     } else {
-                        seen_action_ids.push(a.id.clone());
-                        true
+                        let mut out: Vec<NotificationAction> = Vec::new();
+                        let mut valid = true;
+                        for pair in pairs {
+                            let parsed = split_once_escaped(pair, '=').and_then(|(id, label)| {
+                                let id = clean_exact(id, 256, 64)?;
+                                let label = clean_exact(label, 256, 40)?;
+                                (!id.is_empty() && !label.is_empty())
+                                    .then(|| NotificationAction::new(id, label))
+                            });
+                            match parsed {
+                                Some(a) if !out.iter().any(|x| x.id == a.id) => out.push(a),
+                                _ => {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        valid.then_some(out)
                     }
-                });
+                };
+                let Some(actions) = actions else { continue };
                 if let Some(id) = parse_canon::<u64>(f[1]) {
                     if id == 0
                         || id > MAX_NOTIFICATION_ID
@@ -493,8 +514,8 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                         parse_source(f[14]),
                         parse_bool(f[12]),
                         parse_ts(f[10]),
-                        clean(f[2], 512, 128, false),
-                        clean(f[3], 256, 60, false),
+                        clean_exact(f[2], 512, 128),
+                        clean_exact(f[3], 256, 60),
                         clean(f[4], 1024, MAX_TITLE_CHARS, false),
                         clean(f[5], 8192, MAX_BODY_CHARS, true),
                         parse_opt(f[7]),
@@ -556,8 +577,8 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                         parse_source(f[10]),
                         parse_ts(f[7]),
                         parse_ts(f[8]),
-                        clean(f[2], 512, 128, false),
-                        clean(f[3], 256, 60, false),
+                        clean_exact(f[2], 512, 128),
+                        clean_exact(f[3], 256, 60),
                         clean(f[4], 1024, MAX_TITLE_CHARS, false),
                         clean(f[5], 8192, MAX_BODY_CHARS, true),
                         parse_reason(f[9]),
@@ -1425,7 +1446,7 @@ mod tests {
             "{HEADER}\nschedule\tBad\toff\tmon\t60\t120\t1\n\
              schedule\tBad2\tfocus\tfunday\t60\t120\t1\n\
              schedule\tBad3\tfocus\tmon\t120\t120\t1\n\
-             schedule\tGood\tdnd\tmon-fri\t1320\t420\t1\n\
+             schedule\tGood\tdnd\tmon,tue,wed,thu,fri\t1320\t420\t1\n\
              schedule\tgood\tdnd\tmon\t60\t120\t1\n"
         );
         let back = deserialize(&text).unwrap();
@@ -1965,7 +1986,7 @@ mod tests {
             "app\tmail\t\t1\t1\t0\t1\n",
             "app\tchat\tChat\t1\t1\t0\t1\n",
             "item\t1\tmail\tMail\tOld\tb\t1\t\t\topen=Open,open=Again\t1000\t900\t0\t\tlocal\n",
-            "item\t2\tmail\tMail\tLive\tb\t1\t\t\topen=Open,open=Again,close=Close\t1000\t2000\t0\t\tlocal\n",
+            "item\t2\tmail\tMail\tLive\tb\t1\t\t\topen=Open,close=Close\t1000\t2000\t0\t\tlocal\n",
         );
         let c = deserialize(text).unwrap();
         assert_eq!(c.schedules.len(), 1, "duplicate-days row must be skipped");
@@ -1977,7 +1998,72 @@ mod tests {
             c.items()
         );
         assert_eq!(c.items()[0].id, 2);
-        assert_eq!(c.items()[0].actions.len(), 2, "duplicate action id dropped");
+        assert_eq!(c.items()[0].actions.len(), 2, "unique actions kept whole");
         assert_eq!(c.items()[0].actions[0].label, "Open");
+    }
+}
+
+#[cfg(test)]
+mod proof141_tests {
+    use super::*;
+    const NOW: i64 = 1_797_372_330;
+    fn item(actions: &str) -> String {
+        format!("{HEADER}\nitem\t1\tmail\tMail\tHi\tbody\t1\t\t\t{actions}\t{NOW}\t\t0\t\tlocal\n")
+    }
+    #[test]
+    fn proof141_store_schedule_canonical_and_crlf_refused() {
+        // Writer emits days_tag form only; aliases/ranges/masks/
+        // padded names in a store row are foreign, not repaired.
+        for days in ["mon-fri", "31", "MON", "mon, tue", "weekdays", "tue,mon"] {
+            let text = format!("{HEADER}\nschedule\tWork\tfocus\t{days}\t540\t1020\t1\n");
+            assert!(deserialize(&text).unwrap().schedules.is_empty(), "{days:?}");
+        }
+        let text = format!("{HEADER}\nschedule\t Work\tfocus\tmon,tue\t540\t1020\t1\n");
+        assert!(deserialize(&text).unwrap().schedules.is_empty());
+        let text = format!("{HEADER}\nschedule\tWork\tfocus\tmon,tue\t540\t1020\t1\n");
+        assert_eq!(deserialize(&text).unwrap().schedules.len(), 1);
+        // CRLF is not the writer's LF grammar: header refused,
+        // CRLF rows skipped rather than repaired.
+        assert!(deserialize(&format!("{HEADER}\r\nfocus\tdnd\t1320\t420\t1\r\n")).is_err());
+        let text = format!("{HEADER}\nfocus\tdnd\t1320\t420\t1\r\n");
+        assert_eq!(deserialize(&text).unwrap().focus, FocusMode::Off);
+        // Empty quiet window (start == end) is not a real window.
+        let text = format!("{HEADER}\nfocus\tdnd\t1320\t1320\t1\n");
+        let c = deserialize(&text).unwrap();
+        assert_eq!(c.focus, FocusMode::Off);
+        assert!(!c.quiet_hours.enabled);
+    }
+    #[test]
+    fn proof141_actions_and_identity_judged_whole() {
+        // Malformed/duplicate/oversized action lists poison the
+        // item instead of loading a silently reduced subset.
+        for actions in [
+            "open=Open,broken",
+            "open=Open,open=Again",
+            "=Open",
+            "open=",
+            "a=1,b=2,c=3,d=4,e=5,f=6",
+            "op\\qen=Open",
+            " open=Open",
+        ] {
+            assert!(
+                deserialize(&item(actions)).unwrap().items().is_empty(),
+                "{actions:?}"
+            );
+        }
+        let c = deserialize(&item("open=Open,snooze=Snooze")).unwrap();
+        assert_eq!(c.items()[0].actions.len(), 2);
+        // Format-spoofed / padded app identity must not be
+        // sanitize-repaired into another app's row.
+        for app in ["ma\u{200d}il", " mail", "mail ", "ma\u{202e}il"] {
+            let text = format!("{HEADER}\napp\t{app}\tMail\t0\t1\t0\t1\n");
+            assert!(
+                deserialize(&text).unwrap().permissions.is_empty(),
+                "{app:?}"
+            );
+            let text =
+                format!("{HEADER}\nitem\t1\t{app}\tMail\tHi\tbody\t1\t\t\t\t{NOW}\t\t0\t\tlocal\n");
+            assert!(deserialize(&text).unwrap().items().is_empty(), "{app:?}");
+        }
     }
 }

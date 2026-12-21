@@ -69,7 +69,7 @@ impl FocusSchedule {
             ));
         }
         let schedule = Self {
-            name: raw.trim().to_string(),
+            name: raw,
             mode,
             days,
             start_min,
@@ -85,8 +85,8 @@ impl FocusSchedule {
             return Err("schedule needs a name".into());
         }
         // Padded names are look-alike duplicates of the trimmed
-        // name in every by-name operation; new() trims, so a
-        // padded name here was hand-built to shadow one.
+        // name in every by-name operation; new() refuses
+        // padding too, so a padded name was hand-built.
         if self.name.trim() != self.name {
             return Err("schedule name has leading/trailing whitespace".into());
         }
@@ -256,7 +256,10 @@ pub fn parse_days(spec: &str) -> Option<u8> {
     if spec.len() > 256 {
         return None; // bounded scan; longest legit spec is tiny
     }
-    let s = spec.trim().to_ascii_lowercase();
+    // Exact spacing: padded specs and spaces around separators
+    // are foreign spellings, not repaired into a window. The
+    // one documented space is inside "every day" below.
+    let s = spec.to_ascii_lowercase();
     match s.as_str() {
         "" => return None,
         "daily" | "every day" | "everyday" | "all" => return Some(DAYS_EVERY_DAY),
@@ -274,7 +277,7 @@ pub fn parse_days(spec: &str) -> Option<u8> {
         return (mask != 0 && mask & !DAYS_EVERY_DAY == 0).then_some(mask);
     }
     let day_index = |token: &str| -> Option<u8> {
-        match token.trim() {
+        match token {
             "mon" | "monday" => Some(0),
             "tue" | "tues" | "tuesday" => Some(1),
             "wed" | "wednesday" => Some(2),
@@ -287,7 +290,6 @@ pub fn parse_days(spec: &str) -> Option<u8> {
     };
     let mut mask = 0u8;
     for part in s.split(',') {
-        let part = part.trim();
         // A day named twice (directly or via a range) is a
         // contradictory spec, not a union to guess at.
         let mut part_mask = 0u8;
@@ -326,8 +328,9 @@ pub fn weekday_minute_from_unix(unix_secs: i64, offset_min: i32) -> (u8, u16) {
 
 /// Parse `+HHMM` / `-HHMM` (the `date +%z` shape).
 pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
-    // ASCII trim only: NBSP padding is not `date +%z` output.
-    let s = s.trim_ascii();
+    // Exact `date +%z` output: the value plus its single
+    // trailing LF. Space/tab/CRLF padding is foreign output.
+    let s = s.strip_suffix('\n').unwrap_or(s);
     // Sign is required (`date +%z` always emits one); an
     // unsigned value is a foreign/truncated spelling, and
     // guessing + could shift quiet hours by hours.
@@ -693,7 +696,7 @@ mod tests {
             parse_days("fri-mon"),
             Some((1 << 4) | (1 << 5) | (1 << 6) | 1)
         );
-        assert_eq!(parse_days("mon, wed, friday"), Some(1 | 4 | 16));
+        assert_eq!(parse_days("mon,wed,friday"), Some(1 | 4 | 16));
         assert_eq!(parse_days("31"), Some(DAYS_WEEKDAYS));
         assert_eq!(parse_days(""), None);
         assert_eq!(parse_days("0"), None);
@@ -853,6 +856,58 @@ mod proof108_tests {
                 FocusSchedule::new(format!("a{c}b"), FocusMode::Focus, DAYS_EVERY_DAY, 60, 120)
                     .is_err(),
                 "{c:?} accepted"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof141_tests {
+    use super::*;
+    #[test]
+    fn proof141_day_spec_and_offset_exact_grammar() {
+        for bad in [
+            "\u{a0}mon",
+            "mon\u{a0}",
+            " mon",
+            "mon ",
+            "mon, wed",
+            "mon ,wed",
+            "mon -fri",
+            "mon- fri",
+            "every  day",
+            "every\tday",
+            "mon,,wed",
+            "mon,",
+            ",mon",
+            "mon--fri",
+            "mon-fri-sat",
+        ] {
+            assert_eq!(parse_days(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_days("mon,wed,fri"), Some(0b001_0101));
+        assert_eq!(parse_days("mon-fri"), Some(DAYS_WEEKDAYS));
+        assert_eq!(parse_days("every day"), Some(DAYS_EVERY_DAY));
+        assert_eq!(parse_days("Mon"), Some(1));
+        for bad in [
+            " +0530",
+            "+0530 ",
+            "\t+0530",
+            "+0530\t",
+            "+0530\r\n",
+            "+0530\n\n",
+            "\n+0530",
+        ] {
+            assert_eq!(parse_offset_hhmm(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_offset_hhmm("+0530"), Some(330));
+        assert_eq!(parse_offset_hhmm("+0530\n"), Some(330));
+        // Padded schedule names are refused, not trim-repaired into
+        // a look-alike of an existing schedule.
+        for bad in [" Work", "Work ", "\u{a0}Work", "Work\t"] {
+            assert!(
+                FocusSchedule::new(bad, FocusMode::Focus, DAYS_WEEKDAYS, 540, 1020).is_err(),
+                "{bad:?}"
             );
         }
     }
