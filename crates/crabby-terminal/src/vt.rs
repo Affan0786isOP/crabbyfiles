@@ -386,7 +386,14 @@ impl ScanReport {
     }
 
     /// Highest risk present, for a one-line policy decision.
+    /// A truncated scan reports [`Risk::Malformed`]: what was
+    /// not scanned may contain anything, and padding past the
+    /// caps must not launder a clipboard query into a clean
+    /// gate result (proof round 6).
     pub fn max_risk(&self) -> Risk {
+        if self.truncated_input {
+            return Risk::Malformed;
+        }
         self.sequences
             .iter()
             .map(Sequence::risk)
@@ -395,7 +402,9 @@ impl ScanReport {
     }
 
     pub fn has_sensitive(&self) -> bool {
-        self.sequences.iter().any(|s| s.risk() == Risk::Sensitive)
+        // Truncated: the unscanned tail may be sensitive;
+        // fail closed like `max_risk`.
+        self.truncated_input || self.sequences.iter().any(|s| s.risk() == Risk::Sensitive)
     }
 
     pub fn malformed_count(&self) -> usize {

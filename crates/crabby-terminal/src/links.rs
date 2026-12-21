@@ -520,7 +520,9 @@ fn is_path(path: &str) -> bool {
 
 /// The link under cell column `col`, if any.
 pub fn link_at(links: &[Link], col: usize) -> Option<&Link> {
-    links.iter().find(|l| col >= l.col && col < l.col + l.len)
+    links
+        .iter()
+        .find(|l| col >= l.col && col < l.col.saturating_add(l.len))
 }
 
 // ------------------------------------------------------------------
