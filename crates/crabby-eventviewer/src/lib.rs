@@ -674,7 +674,9 @@ fn json_field<'a>(line: &'a str, key: &str) -> Option<JsonValue<'a>> {
         match s.chars().next()? {
             '"' => scan_string(&s[1..]).map(|n| n + 1),
             '{' | '[' => {
-                let mut depth = 0usize;
+                // Bracket types must match: `[}]`/`{]` is malformed
+                // JSON, not a nested value to skip over.
+                let mut stack: Vec<char> = Vec::new();
                 let mut rest = s;
                 loop {
                     let c = rest.chars().next()?;
@@ -684,14 +686,20 @@ fn json_field<'a>(line: &'a str, key: &str) -> Option<JsonValue<'a>> {
                             rest = &rest[1 + n..];
                             continue;
                         }
-                        '{' | '[' => depth += 1,
+                        '{' => stack.push('}'),
+                        '[' => stack.push(']'),
                         '}' | ']' => {
-                            depth -= 1;
-                            if depth == 0 {
+                            if stack.pop() != Some(c) {
+                                return None;
+                            }
+                            if stack.is_empty() {
                                 return Some(s.len() - rest.len() + c.len_utf8());
                             }
                         }
                         _ => {}
+                    }
+                    if stack.len() > 128 {
+                        return None;
                     }
                     rest = &rest[c.len_utf8()..];
                 }
@@ -863,6 +871,37 @@ fn canonical_num(s: &str, signed: bool) -> bool {
         && s != "-0"
 }
 
+/// Exact JSON raw literal: `true`/`false` or a canonical JSON
+/// number. `truely`/`01`/`+1`/`NaN` mint no field identity.
+fn valid_json_raw(r: &str) -> bool {
+    if matches!(r, "true" | "false") {
+        return true;
+    }
+    let (mantissa, exp) = match r.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e)),
+        None => (r, None),
+    };
+    if let Some(e) = exp {
+        let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+        if e.is_empty() || !e.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    let (int, frac) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (mantissa, None),
+    };
+    if let Some(f) = frac {
+        if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    let int = int.strip_prefix('-').unwrap_or(int);
+    !int.is_empty()
+        && int.bytes().all(|b| b.is_ascii_digit())
+        && !(int.len() > 1 && int.starts_with('0'))
+}
+
 fn json_string(line: &str, key: &str) -> Option<String> {
     match json_field(line, key) {
         Some(JsonValue::Str(s)) if !s.is_empty() => Some(
@@ -890,7 +929,7 @@ fn json_string(line: &str, key: &str) -> Option<String> {
                 })
                 .collect(),
         ),
-        Some(JsonValue::Raw(r)) if !r.is_empty() && r != "null" => Some(r.to_string()),
+        Some(JsonValue::Raw(r)) if valid_json_raw(r) => Some(r.to_string()),
         _ => None,
     }
 }
@@ -898,9 +937,12 @@ fn json_string(line: &str, key: &str) -> Option<String> {
 /// Parse `journalctl -o json` output (one JSON object per line).
 pub fn parse_journal_json(text: &str, source_id: &str) -> Vec<Event> {
     let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || !line.starts_with('{') {
+    // split, not lines(): lines() would strip a CR and repair
+    // CRLF into canonical ndjson.
+    for line in text.split('\n') {
+        // Canonical ndjson like mac: one exact JSON object per
+        // line; padded/CRLF lines mint no event.
+        if line.is_empty() || !line.starts_with('{') || !line.ends_with('}') {
             continue;
         }
         let message = json_string(line, "MESSAGE").unwrap_or_default();
@@ -3160,6 +3202,45 @@ mod proof109_tests {
             '\u{10ffff}',
         ] {
             assert_eq!(sanitize_untrusted(&format!("a{c}b"), 80), "ab", "{c:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof150_tests {
+    use super::*;
+    #[test]
+    fn proof150_journal_exact_line_and_raw_literals() {
+        // Padded / CRLF journal lines are not exporter output (mac parity).
+        assert!(parse_journal_json(" {\"MESSAGE\":\"hi\"}\n", "j").is_empty());
+        assert!(parse_journal_json("{\"MESSAGE\":\"hi\"} \n", "j").is_empty());
+        assert!(parse_journal_json("{\"MESSAGE\":\"hi\"}\r\n", "j").is_empty());
+        assert_eq!(parse_journal_json("{\"MESSAGE\":\"hi\"}\n", "j").len(), 1);
+        // Malformed raw literals mint no message identity.
+        for v in ["truely", "01", "+1", "1.", ".5", "NaN", "undefined"] {
+            let ev = parse_journal_json(&format!("{{\"MESSAGE\":{v}}}\n"), "j");
+            assert!(ev.iter().all(|e| e.message.is_empty()), "{v}: {ev:?}");
+        }
+        // Canonical raw number still reads.
+        let ev = parse_journal_json("{\"MESSAGE\":42}\n", "j");
+        assert_eq!(ev[0].message, "42");
+    }
+    #[test]
+    fn proof150_json_bracket_mismatch_mints_nothing() {
+        // Mismatched nested brackets are malformed JSON, not a value.
+        for line in [
+            "{\"MESSAGE\":\"hi\",\"X\":[}]}\n",
+            "{\"MESSAGE\":\"hi\",\"X\":{]}\n",
+            "{\"X\":[}],\"MESSAGE\":\"hi\"}\n",
+        ] {
+            let ev = parse_journal_json(line, "j");
+            assert!(ev.iter().all(|e| e.message.is_empty()), "{line}: {ev:?}");
+            let ev =
+                crate::winmac::parse_mac_log_ndjson(&line.replace("MESSAGE", "eventMessage"), "m");
+            assert!(
+                ev.iter().all(|e| e.message.is_empty()),
+                "mac {line}: {ev:?}"
+            );
         }
     }
 }

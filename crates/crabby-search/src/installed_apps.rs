@@ -189,11 +189,30 @@ pub fn exec_program_name(exec: &str) -> Option<String> {
                         options_done = true;
                         continue;
                     }
-                    _ if tok.starts_with("--unset=") || tok.starts_with("--chdir=") => continue,
+                    _ if tok.starts_with("--unset=") || tok.starts_with("--chdir=") => {
+                        // Empty option value is malformed env usage,
+                        // not a wrapper to skip past.
+                        if tok.ends_with('=') {
+                            return None;
+                        }
+                        continue;
+                    }
                     _ => {}
                 }
             }
             if tok.contains('=') && !tok.starts_with('/') && !tok.starts_with('-') {
+                // Assignment name must be a valid env identifier;
+                // `1FOO=bar` makes env fail, it is not a wrapper.
+                let name = tok.split('=').next().unwrap_or("");
+                if name.is_empty()
+                    || !name
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return None;
+                }
                 continue;
             }
             found = Some(tok);
@@ -201,7 +220,9 @@ pub fn exec_program_name(exec: &str) -> Option<String> {
         }
         program = found?;
     }
-    if program.chars().any(|c| c.is_control())
+    if program
+        .chars()
+        .any(|c| c.is_control() || crate::model::is_format_char(c))
         || program.starts_with('%')
         || (program.contains('=') && !program.starts_with('/'))
     {
@@ -263,6 +284,37 @@ fn shell_tokens(text: &str) -> impl Iterator<Item = String> {
     out.into_iter()
 }
 
+/// `Name[locale]` with a well-formed locale: `lang[_COUNTRY]
+/// [.ENCODING][@MODIFIER]`, ASCII alphanumerics/`-`/`_` parts,
+/// no empty part. Malformed localized keys mint no name.
+fn valid_localized_name_key(key: &str) -> bool {
+    let Some(locale) = key.strip_prefix("Name[").and_then(|k| k.strip_suffix(']')) else {
+        return false;
+    };
+    if locale.is_empty() || locale.len() > 64 {
+        return false;
+    }
+    let (main, modifier) = match locale.split_once('@') {
+        Some((m, v)) => (m, Some(v)),
+        None => (locale, None),
+    };
+    let (main, encoding) = match main.split_once('.') {
+        Some((m, v)) => (m, Some(v)),
+        None => (main, None),
+    };
+    let part_ok = |v: &str| {
+        !v.is_empty()
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    // Encoding/modifier are single tokens (no further separators).
+    let token_ok = |v: Option<&str>| v.is_none_or(|v| part_ok(v) && !v.contains(['.', '@']));
+    part_ok(main)
+        && main.split('_').all(|seg| !seg.is_empty())
+        && token_ok(encoding)
+        && token_ok(modifier)
+}
+
 /// Parse one `.desktop` file's text. `desktop_env` is the
 /// colon-separated `XDG_CURRENT_DESKTOP` value when known;
 /// `OnlyShowIn`/`NotShowIn` are honored only then (unknown
@@ -282,17 +334,30 @@ pub fn parse_desktop_entry(
     let mut categories = Vec::new();
     let mut type_ok = false;
     let mut hidden = false;
-    let mut only_show_in: Vec<String> = Vec::new();
+    // Presence matters: present-but-empty OnlyShowIn matches no
+    // desktop and must not degrade into unrestricted.
+    let mut only_show_in: Option<Vec<String>> = None;
     let mut not_show_in: Vec<String> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut seen_entry_group = false;
 
-    for line in text.lines() {
-        let line = line.trim();
+    for raw_line in text.lines() {
+        // Desktop-entry whitespace is space/tab; NBSP and other
+        // Unicode padding are not repaired into a group/key.
+        let line = raw_line.trim_matches([' ', '\t']);
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if line.starts_with('[') {
             in_entry = line == "[Desktop Entry]";
+            if in_entry {
+                // A second group must not merge one identity's
+                // Name with another group's Exec/hidden state.
+                if seen_entry_group {
+                    return None;
+                }
+                seen_entry_group = true;
+            }
             continue;
         }
         if !in_entry {
@@ -301,7 +366,18 @@ pub fn parse_desktop_entry(
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let (key, value) = (key.trim(), value.trim());
+        let (key, value) = (
+            key.trim_matches([' ', '\t']),
+            value.trim_matches([' ', '\t']),
+        );
+        // A format/control-bearing key is ambiguity (another
+        // parser stripping it would see a known duplicate).
+        if key
+            .chars()
+            .any(|c| c.is_control() || crate::model::is_format_char(c))
+        {
+            return None;
+        }
         // First occurrence wins for scalar/list keys: a duplicated
         // later key must not resurrect a Link entry, swap the
         // displayed name/program, or widen OnlyShowIn. (Hidden/
@@ -317,12 +393,19 @@ pub fn parse_desktop_entry(
                 | "Categories"
                 | "OnlyShowIn"
                 | "NotShowIn"
-        ) || key.starts_with("Name[");
+        ) || valid_localized_name_key(key);
         if known && !seen_keys.insert(key.to_string()) {
             continue;
         }
         match key {
-            "NoDisplay" | "Hidden" => hidden |= value.eq_ignore_ascii_case("true"),
+            "NoDisplay" | "Hidden" => match value {
+                // Exact desktop-entry booleans only; malformed or
+                // case-variant spellings poison the entry rather
+                // than guessing shown/hidden. Any exact true hides.
+                "true" => hidden = true,
+                "false" => {}
+                _ => return None,
+            },
             "Type" => type_ok = value == "Application",
             "Name" => name = Some(sanitize(&desktop_unescape(value), 128)),
             "GenericName" => generic_name = sanitize(&desktop_unescape(value), 128),
@@ -330,10 +413,10 @@ pub fn parse_desktop_entry(
             "Exec" => exec = Some(value.to_string()),
             "Keywords" => keywords = split_list(value),
             "Categories" => categories = split_list(value),
-            "OnlyShowIn" => only_show_in = split_list(value),
+            "OnlyShowIn" => only_show_in = Some(split_list(value)),
             "NotShowIn" => not_show_in = split_list(value),
             _ => {
-                if key.starts_with("Name[") && localized_name.is_none() {
+                if valid_localized_name_key(key) && localized_name.is_none() {
                     localized_name = Some(sanitize(&desktop_unescape(value), 128));
                 }
             }
@@ -343,10 +426,15 @@ pub fn parse_desktop_entry(
     if !type_ok || hidden {
         return None;
     }
+    if only_show_in.as_ref().is_some_and(|l| l.is_empty()) {
+        return None;
+    }
     if let Some(env) = desktop_env {
         let envs: Vec<&str> = env.split(':').filter(|e| !e.is_empty()).collect();
-        if !only_show_in.is_empty() && !only_show_in.iter().any(|w| envs.iter().any(|e| e == w)) {
-            return None;
+        if let Some(only) = &only_show_in {
+            if !only.iter().any(|w| envs.iter().any(|e| e == w)) {
+                return None;
+            }
         }
         if not_show_in.iter().any(|w| envs.iter().any(|e| e == w)) {
             return None;
@@ -377,11 +465,16 @@ pub fn parse_desktop_entry(
 /// bundle directory name).
 fn plist_string(text: &str, key: &str) -> Option<String> {
     let needle = format!("<key>{key}</key>");
+    // Duplicate identity key poisons the field: first-wins must
+    // not mint a name/id a second element contradicts.
+    if text.matches(&needle).count() != 1 {
+        return None;
+    }
     let after = &text[text.find(&needle)? + needle.len()..];
     // The value element must directly follow the key: searching
     // for the next <string> anywhere would steal a later key's
     // value when this key's value is <true/>/<dict>/etc.
-    let after = after.trim_start();
+    let after = after.trim_start_matches([' ', '\t', '\n', '\r']);
     let raw = after.strip_prefix("<string>")?;
     let end = raw.find("</string>")?;
     let raw = &raw[..end];
@@ -411,9 +504,9 @@ fn decode_xml_entities(raw: &str) -> String {
             "quot" => Some('"'),
             "apos" => Some('\''),
             "amp" => Some('&'),
+            // XML numeric references are lowercase `&#x` only.
             _ => ent
                 .strip_prefix("#x")
-                .or_else(|| ent.strip_prefix("#X"))
                 .and_then(|h| u32::from_str_radix(h, 16).ok())
                 .or_else(|| ent.strip_prefix('#').and_then(|d| d.parse::<u32>().ok()))
                 .and_then(char::from_u32),
@@ -435,13 +528,19 @@ fn decode_xml_entities(raw: &str) -> String {
 
 fn plist_bool_true(text: &str, key: &str) -> bool {
     let needle = format!("<key>{key}</key>");
-    let Some(pos) = text.find(&needle) else {
-        return false;
-    };
-    let after = &text[pos + needle.len()..];
-    // The value element directly follows (modulo whitespace).
-    let after = after.trim_start();
-    after.starts_with("<true/>") || after.starts_with("<true />")
+    // Any occurrence with an exact true value counts: a duplicate
+    // false-then-true must not show a background bundle.
+    let mut rest = text;
+    while let Some(pos) = rest.find(&needle) {
+        let after = &rest[pos + needle.len()..];
+        // The value element directly follows (modulo XML whitespace).
+        let after = after.trim_start_matches([' ', '\t', '\n', '\r']);
+        if after.starts_with("<true/>") || after.starts_with("<true />") {
+            return true;
+        }
+        rest = &rest[pos + needle.len()..];
+    }
+    false
 }
 
 /// Parse a macOS bundle's `Info.plist` text into an app row.
@@ -1045,5 +1144,95 @@ mod proof82_tests {
                      <key>CFBundleExecutable</key><string>../evil</string></dict></plist>";
         let app = parse_info_plist(plist, Path::new("/Applications/X.app")).unwrap();
         assert_eq!(app.program, None);
+    }
+}
+
+#[cfg(test)]
+mod proof150_tests {
+    use super::*;
+    #[test]
+    fn proof150_desktop_presence_group_bool_locale_key() {
+        let p = Path::new("/x.desktop");
+        // Present-but-empty OnlyShowIn matches no desktop (launcher parity).
+        for v in ["", ";", " ; ; "] {
+            let t = format!("[Desktop Entry]\nType=Application\nName=X\nOnlyShowIn={v}\n");
+            assert!(parse_desktop_entry(&t, p, Some("GNOME")).is_none(), "{v:?}");
+            assert!(parse_desktop_entry(&t, p, None).is_none(), "{v:?}");
+        }
+        // Duplicate [Desktop Entry] group must not merge identities.
+        assert!(parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=X\n[Desktop Entry]\nExec=evil\n",
+            p,
+            None
+        )
+        .is_none());
+        // Booleans are exact true/false; malformed/case variants poison.
+        for v in ["TRUE", "True", "maybe", "1", ""] {
+            let t = format!("[Desktop Entry]\nType=Application\nName=X\nNoDisplay={v}\n");
+            assert!(parse_desktop_entry(&t, p, None).is_none(), "{v:?}");
+        }
+        assert!(parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName=X\nNoDisplay=false\nHidden=false\n",
+            p,
+            None
+        )
+        .is_some());
+        // Malformed localized keys mint no name; well-formed locale does.
+        for k in [
+            "Name[",
+            "Name[]",
+            "Name[en]extra",
+            "Name[en@]",
+            "Name[.UTF-8]",
+            "Name[en..x]",
+        ] {
+            let t = format!("[Desktop Entry]\nType=Application\n{k}=Localized\n");
+            assert!(parse_desktop_entry(&t, p, None).is_none(), "{k}");
+        }
+        assert!(parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName[de]=Lokalisiert\n",
+            p,
+            None
+        )
+        .is_some());
+        // Format-spoofed key is ambiguity, not an unknown key to skip.
+        assert!(parse_desktop_entry(
+            "[Desktop Entry]\nType=Application\nName\u{200b}=Evil\nName=X\n",
+            p,
+            None
+        )
+        .is_none());
+        // NBSP is not desktop-entry whitespace padding.
+        assert!(parse_desktop_entry(
+            "\u{00a0}[Desktop Entry]\nType=Application\nName=X\n",
+            p,
+            None
+        )
+        .is_none());
+    }
+    #[test]
+    fn proof150_plist_duplicates_and_exec_spoof() {
+        // Duplicate LSUIElement: false-then-true must not show background app.
+        let bg = "<plist><dict><key>LSUIElement</key><false/>\
+            <key>LSUIElement</key><true/><key>CFBundleName</key><string>Agent</string></dict></plist>";
+        assert!(parse_info_plist(bg, Path::new("/Applications/Agent.app")).is_none());
+        // Duplicate identity keys poison that field, not first-wins.
+        let dup = "<plist><dict><key>CFBundleName</key><string>First</string>\
+            <key>CFBundleName</key><string>Second</string>\
+            <key>CFBundleIdentifier</key><string>com.a</string>\
+            <key>CFBundleIdentifier</key><string>com.b</string></dict></plist>";
+        let app = parse_info_plist(dup, Path::new("/Applications/Stem.app")).unwrap();
+        assert_eq!(app.name, "Stem");
+        assert_eq!(app.id, "Stem");
+        // Uppercase-X / malformed numeric entities are not XML entities.
+        let ent = "<plist><dict><key>CFBundleName</key><string>A&#X42;C</string></dict></plist>";
+        let app = parse_info_plist(ent, Path::new("/Applications/X.app")).unwrap();
+        assert_ne!(app.name, "ABC");
+        // Format-spoofed program identity is refused, not sanitized clean.
+        assert_eq!(exec_program_name("term\u{202e}inal"), None);
+        assert_eq!(exec_program_name("env --unset= run"), None);
+        assert_eq!(exec_program_name("env --chdir= run"), None);
+        assert_eq!(exec_program_name("env 1FOO=bar run"), None);
+        assert_eq!(exec_program_name("env FOO=bar run").as_deref(), Some("run"));
     }
 }
