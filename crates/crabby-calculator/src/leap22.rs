@@ -380,7 +380,7 @@ impl DecisionTreeClassifier {
             return None;
         }
         check_tree_params(&params, features)?;
-        let n_classes = y.iter().max().map(|m| m + 1).unwrap_or(0);
+        let n_classes = y.iter().max().and_then(|m| m.checked_add(1)).unwrap_or(0);
         if n_classes == 0 || n_classes > MAX_TREE_CLASSES {
             return None;
         }

@@ -231,6 +231,17 @@ pub(crate) fn trust_path() -> PathBuf {
     config_dir().join("trusted-devices.txt")
 }
 
+/// Operation-journal sidecar (core `opjournal` text form):
+/// write-ahead record of batch renames plus committed
+/// transfer/trash/organize transactions, so undo and crash
+/// recovery survive restart. Next to the library/session files.
+pub(crate) fn journal_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CRABBY_JOURNAL_FILE") {
+        return PathBuf::from(path);
+    }
+    data_dir().join("operation-journal.txt")
+}
+
 pub(crate) fn library_path() -> PathBuf {
     if let Some(path) = std::env::var_os("CRABBY_LIBRARY_FILE") {
         return PathBuf::from(path);
@@ -505,6 +516,9 @@ pub(crate) struct AppSettings {
     pub receive_folder: String,
     pub index_roots: Vec<String>,
     pub index_exclusions: Vec<String>,
+    /// Decoded-thumbnail cache budget in MiB (index/cache
+    /// dialog cycles 4/8/16/32; clamped on load).
+    pub thumb_budget_mb: i64,
     /// Interface language: "system" or a locale tag ("es", "ar", ...).
     pub language: String,
     pub update_check_on_startup: bool,
@@ -581,6 +595,7 @@ impl Default for AppSettings {
             receive_folder: String::new(),
             index_roots: Vec::new(),
             index_exclusions: Vec::new(),
+            thumb_budget_mb: 16,
             language: "system".to_string(),
             // Off by default: no update server exists yet, and the
             // app must never phone home unasked (docs/PRIVACY.md).
@@ -622,15 +637,211 @@ impl Default for AppSettings {
     }
 }
 
+/// Bidi/format controls that make a displayed name or path read
+/// differently from the bytes that will be used (spoofing), plus
+/// C0/C1 controls. Such a value is refused whole, never repaired
+/// by stripping characters out of the middle of it.
+fn has_hostile_format(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{00ad}'
+                    | '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+    })
+}
+
+/// Trim a free-text setting; refuse (empty) when it carries
+/// hostile format characters or exceeds `max_chars` — an
+/// overlong value is not silently truncated into a different
+/// name/path than the one that was written.
+fn clean_text(value: &str, max_chars: usize) -> String {
+    let trimmed = value.trim();
+    if trimmed.chars().count() > max_chars || has_hostile_format(trimmed) {
+        String::new()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Canonical accent: `#RRGGBB` uppercase. Short/lowercase forms
+/// canonicalize (` #e11 ` -> `#EE1111`); a translucent accent
+/// (alpha other than opaque) is refused, not made opaque.
+fn canonical_accent(value: &str) -> Option<String> {
+    let color = Color::from_hex(value)?;
+    (color.a == 255).then(|| color.to_hex())
+}
+
+/// Canonical language tag: `system`, or BCP-47-shaped
+/// `primary[-subtag...]` with a 2-3 letter primary subtag and
+/// 2-8 character alphanumeric subtags, case-canonicalized
+/// (`pt-br` -> `pt-BR`, `zh-hans` -> `zh-Hans`). Anything else
+/// (underscores, spaces, empty subtags, a bare letter, a full
+/// language name) is refused so the caller falls back to
+/// `system` rather than guessing.
+fn canonical_language(value: &str) -> Option<String> {
+    let value = value.trim_matches(|c: char| c.is_ascii_whitespace());
+    if value == "system" {
+        return Some(value.to_string());
+    }
+    let mut subtags = value.split('-');
+    let primary = subtags.next()?;
+    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut out = primary.to_ascii_lowercase();
+    for subtag in subtags {
+        if !(2..=8).contains(&subtag.len()) || !subtag.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        out.push('-');
+        if subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic()) {
+            out.push_str(&subtag.to_ascii_uppercase());
+        } else if subtag.len() == 4 && subtag.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let lower = subtag.to_ascii_lowercase();
+            out.push((lower.as_bytes()[0] as char).to_ascii_uppercase());
+            out.push_str(&lower[1..]);
+        } else {
+            out.push_str(&subtag.to_ascii_lowercase());
+        }
+    }
+    Some(out)
+}
+
+/// Exact update-manifest URL grammar. HTTPS anywhere; plain
+/// HTTP only to a loopback host (local test manifests). No
+/// userinfo, fragment, backslash, whitespace/control/format
+/// characters, non-canonical port (leading zero, 0, >65535),
+/// uppercase/trailing-dot/underscore host, or malformed
+/// percent-encoding. Returns the URL unchanged when valid —
+/// a near-miss is refused, never repaired into a different
+/// endpoint than the one written.
+fn valid_update_url(value: &str) -> Option<String> {
+    let url = value.trim_matches(|c: char| c.is_ascii_whitespace());
+    if url.is_empty()
+        || url.len() > 2048
+        || has_hostile_format(url)
+        || url
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || b == b'\\' || b == b'#')
+    {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') || !path.starts_with('/') {
+        return None;
+    }
+    // Path/query: printable ASCII minus the characters that are
+    // never valid unencoded, with well-formed %HH escapes.
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                if i + 2 >= bytes.len()
+                    || !bytes[i + 1].is_ascii_hexdigit()
+                    || !bytes[i + 2].is_ascii_hexdigit()
+                {
+                    return None;
+                }
+                i += 3;
+            }
+            b'"' | b'<' | b'>' | b'^' | b'`' | b'{' | b'|' | b'}' => return None,
+            0x21..=0x7e => i += 1,
+            _ => return None,
+        }
+    }
+    // Authority: host[:port], host bracketed IPv6 or reg-name/IPv4.
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = match tail {
+            "" => None,
+            _ => Some(tail.strip_prefix(':')?),
+        };
+        (host, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    if let Some(port) = port {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || (port.len() > 1 && port.starts_with('0'))
+        {
+            return None;
+        }
+        match port.parse::<u32>() {
+            Ok(1..=65535) => {}
+            _ => return None,
+        }
+    }
+    let loopback = if authority.starts_with('[') {
+        let addr: std::net::Ipv6Addr = host.parse().ok()?;
+        addr.is_loopback()
+    } else if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        // Dotted-decimal shape must be a canonical IPv4 address,
+        // not a reg-name that other parsers read as an address.
+        let octets: Vec<&str> = host.split('.').collect();
+        if octets.len() != 4
+            || octets.iter().any(|o| {
+                o.is_empty()
+                    || (o.len() > 1 && o.starts_with('0'))
+                    || o.parse::<u32>().map_or(true, |v| v > 255)
+            })
+        {
+            return None;
+        }
+        octets[0] == "127"
+    } else {
+        if host.len() > 253 || host.ends_with('.') {
+            return None;
+        }
+        for label in host.split('.') {
+            if label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                return None;
+            }
+        }
+        host == "localhost"
+    };
+    if scheme == "http" && !loopback {
+        return None;
+    }
+    Some(url.to_string())
+}
+
 fn string_array(cfg: &Config, path: &str) -> Vec<String> {
-    cfg.get_array(path)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default()
+    // A non-string item poisons the whole list: silently
+    // dropping it would index a different set of roots than
+    // the file describes. Absent key is simply empty.
+    match cfg.get_array(path) {
+        Some(items) if items.iter().all(|v| v.as_str().is_some()) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Read the settings file, preserving a corrupt/unreadable/
@@ -640,6 +851,11 @@ fn string_array(cfg: &Config, path: &str) -> Vec<String> {
 /// on any failure, so startup never bricks on settings).
 fn read_settings_config(path: &Path) -> Config {
     let text = match std::fs::metadata(path) {
+        // A directory/FIFO/device at the settings path is not a
+        // corrupt settings file: never read it (a FIFO read
+        // would block startup) and never preserve it as a
+        // `.corrupt-backup` copy.
+        Ok(meta) if !meta.is_file() => return Config::default(),
         Ok(meta) if meta.len() > crabby_core::library::MAX_SIDECAR_BYTES => {
             crabby_core::library::preserve_unreadable(path);
             return Config::default();
@@ -662,12 +878,15 @@ fn read_settings_config(path: &Path) -> Config {
     }
 }
 
-/// Trim, drop empties/duplicates, and cap a persisted string
-/// list (index roots/exclusions from a hand-edited file).
+/// Trim, drop empties/duplicates/hostile-or-overlong items,
+/// and cap a persisted string list (index roots/exclusions
+/// from a hand-edited file). Individual bad items drop; a
+/// non-string item poisons the list earlier, in
+/// `string_array`.
 fn clean_string_list(items: Vec<String>, cap: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for item in items {
-        let item = item.trim().to_string();
+        let item = clean_text(&item, 4096);
         if item.is_empty() || out.contains(&item) {
             continue;
         }
@@ -698,8 +917,7 @@ impl AppSettings {
                 .unwrap_or(d.theme_pref),
             accent_hex: cfg
                 .get_string("appearance.accent")
-                .filter(|s| Color::from_hex(s).is_some())
-                .map(|s| s.to_string())
+                .and_then(canonical_accent)
                 .unwrap_or(d.accent_hex),
             density: cfg
                 .get_string("appearance.density")
@@ -747,39 +965,32 @@ impl AppSettings {
             reduce_motion: cfg
                 .get_bool("behavior.reduce_motion")
                 .unwrap_or(d.reduce_motion),
-            device_name: cfg
-                .get_string("nearby.device_name")
-                .unwrap_or_default()
-                .trim()
-                .chars()
-                .take(64)
-                .collect(),
+            device_name: clean_text(cfg.get_string("nearby.device_name").unwrap_or_default(), 64),
             visibility: cfg
                 .get_string("nearby.visibility")
                 .and_then(Visibility::from_id)
                 .unwrap_or(d.visibility),
-            receive_folder: cfg
-                .get_string("nearby.receive_folder")
-                .unwrap_or_default()
-                .trim()
-                .to_string(),
+            receive_folder: clean_text(
+                cfg.get_string("nearby.receive_folder").unwrap_or_default(),
+                4096,
+            ),
             index_roots: clean_string_list(string_array(cfg, "index.roots"), 64),
             index_exclusions: clean_string_list(string_array(cfg, "index.exclusions"), 256),
+            thumb_budget_mb: cfg
+                .get_int("cache.thumb_budget_mb")
+                .unwrap_or(d.thumb_budget_mb)
+                .clamp(1, 256),
             language: cfg
                 .get_string("appearance.language")
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or("system")
-                .to_string(),
+                .and_then(canonical_language)
+                .unwrap_or_else(|| "system".to_string()),
             update_check_on_startup: cfg
                 .get_bool("updates.check_on_startup")
                 .unwrap_or(d.update_check_on_startup),
             update_manifest_url: cfg
                 .get_string("updates.manifest_url")
-                .unwrap_or_default()
-                .trim()
-                .chars()
-                .take(2048)
-                .collect(),
+                .and_then(valid_update_url)
+                .unwrap_or_default(),
             shell_default: cfg.get_bool("shell.default_file_manager").unwrap_or(false),
             shell_context_menus: cfg.get_bool("shell.context_menus").unwrap_or(false),
             shell_handlers: cfg
@@ -860,25 +1071,56 @@ impl AppSettings {
     }
 
     pub(crate) fn apply_to_config(&self, cfg: &mut Config) {
+        // A save must never persist a value the loader would
+        // refuse or repair differently: in-memory state can be
+        // set by dialogs/imports that bypass `from_config`, so
+        // apply the same canonicalization/clamps here. Enum-like
+        // ids are exact (no trim/case repair): a near-miss falls
+        // back to the default rather than guessing intent.
         let s = |v: &str| ConfigValue::String(v.to_string());
+        let accent = canonical_accent(&self.accent_hex).unwrap_or_else(|| "#EA580C".into());
+        let scale = ui::UiScaleSettings::new(self.density, self.ui_scale_pct, self.text_scale_pct);
+        let language = canonical_language(&self.language).unwrap_or_else(|| "system".to_string());
+        let device_name = clean_text(&self.device_name, 64);
+        let receive_folder = clean_text(&self.receive_folder, 4096);
+        let index_roots = clean_string_list(self.index_roots.clone(), 64);
+        let index_exclusions = clean_string_list(self.index_exclusions.clone(), 256);
+        let update_manifest_url = valid_update_url(&self.update_manifest_url).unwrap_or_default();
+        let power_mode = if ["saver", "balanced", "performance"].contains(&self.power_mode.as_str())
+        {
+            self.power_mode.as_str()
+        } else {
+            "balanced"
+        };
+        let perm = |v: &str| match v {
+            "allow" => "allow",
+            "deny" => "deny",
+            _ => "ask",
+        };
         cfg.set("appearance.theme", s(self.theme_pref.id()));
-        cfg.set("appearance.accent", s(&self.accent_hex));
+        cfg.set("appearance.accent", s(&accent));
         cfg.set("appearance.density", s(self.density.id()));
-        cfg.set("appearance.font_size", ConfigValue::Integer(self.font_size));
+        cfg.set(
+            "appearance.font_size",
+            ConfigValue::Integer(self.font_size.clamp(11, 20)),
+        );
         cfg.set(
             "appearance.ui_scale_pct",
-            ConfigValue::Integer(self.ui_scale_pct),
+            ConfigValue::Integer(scale.ui_scale_pct as i64),
         );
         cfg.set(
             "appearance.text_scale_pct",
-            ConfigValue::Integer(self.text_scale_pct),
+            ConfigValue::Integer(scale.text_scale_pct as i64),
         );
         // Mirror to the shell's legacy keys: one shared file, so
         // changing scale in Explorer moves the shell/suite too.
-        cfg.set("display.scale_pct", ConfigValue::Integer(self.ui_scale_pct));
+        cfg.set(
+            "display.scale_pct",
+            ConfigValue::Integer(scale.ui_scale_pct as i64),
+        );
         cfg.set(
             "accessibility.text_scale_pct",
-            ConfigValue::Integer(self.text_scale_pct),
+            ConfigValue::Integer(scale.text_scale_pct as i64),
         );
         cfg.set("personalization.density", s(self.density.id()));
         cfg.set(
@@ -892,7 +1134,7 @@ impl AppSettings {
         cfg.set("appearance.preview_pane", ConfigValue::Bool(self.preview));
         cfg.set("appearance.dual_pane", ConfigValue::Bool(self.dual));
         cfg.set("appearance.view", s(self.view.id()));
-        cfg.set("appearance.language", s(&self.language));
+        cfg.set("appearance.language", s(&language));
         cfg.set("behavior.show_hidden", ConfigValue::Bool(self.show_hidden));
         cfg.set(
             "behavior.confirm_delete",
@@ -914,9 +1156,9 @@ impl AppSettings {
                 "double"
             }),
         );
-        cfg.set("nearby.device_name", s(&self.device_name));
+        cfg.set("nearby.device_name", s(&device_name));
         cfg.set("nearby.visibility", s(self.visibility.id()));
-        cfg.set("nearby.receive_folder", s(&self.receive_folder));
+        cfg.set("nearby.receive_folder", s(&receive_folder));
         let arr = |items: &[String]| {
             ConfigValue::Array(
                 items
@@ -925,13 +1167,17 @@ impl AppSettings {
                     .collect(),
             )
         };
-        cfg.set("index.roots", arr(&self.index_roots));
-        cfg.set("index.exclusions", arr(&self.index_exclusions));
+        cfg.set("index.roots", arr(&index_roots));
+        cfg.set("index.exclusions", arr(&index_exclusions));
+        cfg.set(
+            "cache.thumb_budget_mb",
+            ConfigValue::Integer(self.thumb_budget_mb.clamp(1, 256)),
+        );
         cfg.set(
             "updates.check_on_startup",
             ConfigValue::Bool(self.update_check_on_startup),
         );
-        cfg.set("updates.manifest_url", s(&self.update_manifest_url));
+        cfg.set("updates.manifest_url", s(&update_manifest_url));
         cfg.set(
             "shell.default_file_manager",
             ConfigValue::Bool(self.shell_default),
@@ -956,7 +1202,7 @@ impl AppSettings {
         cfg.set("migration.wizard_done", ConfigValue::Bool(self.wizard_done));
         cfg.set(
             "display.brightness_pct",
-            ConfigValue::Integer(self.brightness_pct),
+            ConfigValue::Integer(self.brightness_pct.clamp(5, 100)),
         );
         cfg.set("display.night_light", ConfigValue::Bool(self.night_light));
         cfg.set("display.hdr", ConfigValue::Bool(self.hdr_pref));
@@ -964,10 +1210,10 @@ impl AppSettings {
             "display.adaptive_brightness",
             ConfigValue::Bool(self.adaptive_brightness),
         );
-        cfg.set("power.mode", s(&self.power_mode));
+        cfg.set("power.mode", s(power_mode));
         cfg.set(
             "power.battery_saver_pct",
-            ConfigValue::Integer(self.battery_saver_pct),
+            ConfigValue::Integer(self.battery_saver_pct.clamp(5, 95)),
         );
         cfg.set(
             "power.battery_saver",
@@ -975,17 +1221,20 @@ impl AppSettings {
         );
         cfg.set(
             "power.screen_off_min",
-            ConfigValue::Integer(self.screen_off_min),
+            ConfigValue::Integer(self.screen_off_min.clamp(0, 240)),
         );
-        cfg.set("power.sleep_min", ConfigValue::Integer(self.sleep_min));
+        cfg.set(
+            "power.sleep_min",
+            ConfigValue::Integer(self.sleep_min.clamp(0, 480)),
+        );
         cfg.set("privacy.diagnostics", ConfigValue::Bool(self.diagnostics));
         cfg.set(
             "privacy.activity_history",
             ConfigValue::Bool(self.activity_history),
         );
-        cfg.set("privacy.perm_camera", s(&self.perm_camera));
-        cfg.set("privacy.perm_microphone", s(&self.perm_microphone));
-        cfg.set("privacy.perm_location", s(&self.perm_location));
+        cfg.set("privacy.perm_camera", s(perm(&self.perm_camera)));
+        cfg.set("privacy.perm_microphone", s(perm(&self.perm_microphone)));
+        cfg.set("privacy.perm_location", s(perm(&self.perm_location)));
         cfg.set(
             "accessibility.high_contrast",
             ConfigValue::Bool(self.high_contrast),
@@ -1006,7 +1255,7 @@ impl AppSettings {
         cfg.set("accessibility.slow_keys", ConfigValue::Bool(self.slow_keys));
         cfg.set(
             "accessibility.slow_keys_delay_ms",
-            ConfigValue::Integer(self.slow_keys_delay_ms),
+            ConfigValue::Integer(self.slow_keys_delay_ms.clamp(50, 5000)),
         );
         cfg.set(
             "accessibility.bounce_keys",
@@ -1014,7 +1263,7 @@ impl AppSettings {
         );
         cfg.set(
             "accessibility.bounce_keys_window_ms",
-            ConfigValue::Integer(self.bounce_keys_window_ms),
+            ConfigValue::Integer(self.bounce_keys_window_ms.clamp(50, 5000)),
         );
         cfg.set("recovery.auto_backup", ConfigValue::Bool(self.auto_backup));
     }
@@ -4261,5 +4510,168 @@ mod tests {
         assert_eq!(settings.screen_off_min, 0);
         assert_eq!(settings.sleep_min, 480);
         assert_eq!(settings.index_roots, ["/a", "/b"]);
+    }
+
+    #[test]
+    fn chief0116_hostile_strings_and_list_poison() {
+        let long = "x".repeat(5000);
+        let cfg = Config::parse(&format!(
+            "[nearby]\ndevice_name = \"PC\u{202e}evil\"\nreceive_folder = \"/tmp/a\\nb\"\n[index]\nroots = [\"/ok\", 42]\nexclusions = [\"/ok\", \"/bad\u{200b}\", \"{long}\"]\n"
+        )).unwrap();
+        let s = AppSettings::from_config(&cfg);
+        assert_eq!(s.device_name, "");
+        assert_eq!(s.receive_folder, "");
+        assert!(
+            s.index_roots.is_empty(),
+            "non-string item poisons list: {:?}",
+            s.index_roots
+        );
+        assert_eq!(s.index_exclusions, ["/ok"]);
+        let cfg =
+            Config::parse("[nearby]\ndevice_name = \"  My PC  \"\nreceive_folder = \" ~/In \"\n")
+                .unwrap();
+        let s = AppSettings::from_config(&cfg);
+        assert_eq!(s.device_name, "My PC");
+        assert_eq!(s.receive_folder, "~/In");
+    }
+
+    #[test]
+    fn chief0116_language_and_accent_canonical() {
+        for bad in [
+            "pt_BR",
+            "es\u{202e}",
+            "ENGLISH",
+            "e",
+            "en-",
+            "-en",
+            "en--US",
+            "en US",
+        ] {
+            let cfg = Config::parse(&format!("[appearance]\nlanguage = \"{bad}\"\n")).unwrap();
+            assert_eq!(AppSettings::from_config(&cfg).language, "system", "{bad:?}");
+        }
+        let cfg =
+            Config::parse("[appearance]\nlanguage = \"pt-BR\"\naccent = \" #e11 \"\n").unwrap();
+        let s = AppSettings::from_config(&cfg);
+        assert_eq!(s.language, "pt-BR");
+        assert_eq!(s.accent_hex, "#EE1111");
+    }
+
+    #[test]
+    fn chief0116_update_url_exact_grammar() {
+        for bad in [
+            "http://example.com/m.json",
+            "https://user@example.com/m.json",
+            "https://example.com/m.json#frag",
+            "https://example.com\\m.json",
+            "https://example.com:0443/m.json",
+            "https://example.com:0/m.json",
+            "https://example.com:99999/m.json",
+            "https://exa mple.com/m.json",
+            "javascript:alert(1)",
+            "//example.com/m.json",
+        ] {
+            // Escape for the config text so the backslash case
+            // reaches settings validation instead of failing
+            // config parsing first.
+            let escaped = bad.replace('\\', "\\\\");
+            let cfg = Config::parse(&format!("[updates]\nmanifest_url = \"{escaped}\"\n")).unwrap();
+            assert_eq!(
+                AppSettings::from_config(&cfg).update_manifest_url,
+                "",
+                "{bad}"
+            );
+        }
+        for good in [
+            "https://example.com/m.json",
+            "http://127.0.0.1:8080/m.json",
+            "http://localhost/m.json",
+            "https://[::1]/m.json",
+        ] {
+            let cfg = Config::parse(&format!("[updates]\nmanifest_url = \"{good}\"\n")).unwrap();
+            assert_eq!(AppSettings::from_config(&cfg).update_manifest_url, good);
+        }
+    }
+
+    #[test]
+    fn chief0116_apply_sanitizes_in_memory_values() {
+        let mut s = AppSettings::default();
+        s.power_mode = "Performance ".into();
+        s.perm_camera = "allow ".into();
+        s.language = "junk tag!".into();
+        s.brightness_pct = 999;
+        s.font_size = 99;
+        s.slow_keys_delay_ms = 1;
+        s.device_name = "PC\u{202e}".into();
+        s.update_manifest_url = "http://example.com/m.json".into();
+        s.index_roots = vec!["/a".into(), "/a".into(), "/b\u{7}".into()];
+        s.accent_hex = "junk".into();
+        let mut cfg = Config::default();
+        s.apply_to_config(&mut cfg);
+        let text = cfg.serialize();
+        for junk in ["Performance", "allow ", "junk tag", "999", "example.com"] {
+            assert!(!text.contains(junk), "{junk} in {text}");
+        }
+        let back = AppSettings::from_config(&Config::parse(&text).unwrap());
+        assert_eq!(back.power_mode, "balanced");
+        assert_eq!(back.perm_camera, "ask");
+        assert_eq!(back.language, "system");
+        assert_eq!(back.brightness_pct, 100);
+        assert_eq!(back.font_size, 20);
+        assert_eq!(back.slow_keys_delay_ms, 50);
+        assert_eq!(back.device_name, "");
+        assert_eq!(back.index_roots, ["/a"]);
+        assert_eq!(back.accent_hex, "#EA580C");
+    }
+
+    #[test]
+    fn chief0116_non_regular_settings_path_not_preserved_or_read() {
+        let dir = std::env::temp_dir().join(format!("crabby-settings-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = read_settings_config(&dir);
+        assert!(cfg.get_string("appearance.theme").is_none());
+        let backup = dir.with_extension("corrupt-backup");
+        assert!(
+            !backup.exists(),
+            "directory must not be copied as corrupt file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chief0116_canonical_pins() {
+        // Language/accent canonicalize case; translucent accent
+        // and non-canonical hosts refuse rather than repair.
+        let cfg =
+            Config::parse("[appearance]\nlanguage = \"zh-hans-cn\"\naccent = \"#e11d4800\"\n")
+                .unwrap();
+        let s = AppSettings::from_config(&cfg);
+        assert_eq!(s.language, "zh-Hans-CN");
+        assert_eq!(s.accent_hex, "#EA580C");
+        for bad in [
+            "https://EXAMPLE.com/m.json",
+            "https://example.com./m.json",
+            "https://exa_mple.com/m.json",
+            "https://0177.0.0.1/m.json",
+            "https://example.com/%zz",
+            "https://example.com",
+            "http://192.168.1.1/m.json",
+        ] {
+            let cfg = Config::parse(&format!("[updates]\nmanifest_url = \"{bad}\"\n")).unwrap();
+            assert_eq!(
+                AppSettings::from_config(&cfg).update_manifest_url,
+                "",
+                "{bad}"
+            );
+        }
+        let cfg = Config::parse(
+            "[updates]\nmanifest_url = \"https://example.com:8443/a%20b.json?x=1\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            AppSettings::from_config(&cfg).update_manifest_url,
+            "https://example.com:8443/a%20b.json?x=1"
+        );
     }
 }

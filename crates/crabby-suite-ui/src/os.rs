@@ -426,8 +426,19 @@ pub enum WindowButton {
 /// Caption-button rects for a window: three 46px targets flush to
 /// the top-right, inside the title bar.
 pub fn window_button_rects(win: Rect) -> [(WindowButton, Rect); 3] {
-    let bw = 46.0 * crate::density::current().ui();
-    let bh = crate::density::metrics().title_h.min(win.height());
+    // Caption buttons stay inside the window: narrower than
+    // three full buttons they shrink to thirds instead of
+    // starting left of the window over neighbouring content,
+    // and hostile geometry yields finite empty rects.
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let win = Rect::new(
+        finite(win.x()),
+        finite(win.y()),
+        finite(win.width()).max(0.0),
+        finite(win.height()).max(0.0),
+    );
+    let bw = (46.0 * crate::density::current().ui()).min(win.width() / 3.0);
+    let bh = crate::density::metrics().title_h.min(win.height()).max(0.0);
     let x = win.right() - bw * 3.0;
     [
         (WindowButton::Minimize, Rect::new(x, win.y(), bw, bh)),
@@ -548,7 +559,7 @@ pub fn draw_window_chrome(
     );
     let ink = if focused { tok.text } else { tok.faint };
     let sub_ink = if focused { tok.muted } else { tok.faint };
-    let max_w = (win.width() - 210.0 * crate::density::current().ui()).max(80.0);
+    let max_w = (win.width() - 210.0 * crate::density::current().ui()).max(0.0);
     text.draw_bold(
         p,
         &text.fit(title, TYPE_BODY_LG, max_w),
@@ -575,11 +586,17 @@ pub fn draw_window_chrome(
         );
     }
     draw_window_buttons(p, win, tok, focused, hover);
+    // Content starts below the title bar but never below the
+    // window itself (short/hostile windows), and the returned
+    // rect is always finite with non-negative size.
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let win_h = finite(win.height()).max(0.0);
+    let title_eff = title_h.min(win_h);
     Rect::new(
-        win.x(),
-        win.y() + title_h,
-        win.width(),
-        (win.height() - title_h).max(0.0),
+        finite(win.x()),
+        finite(win.y()) + title_eff,
+        finite(win.width()).max(0.0),
+        (win_h - title_eff).max(0.0),
     )
 }
 
@@ -1033,5 +1050,55 @@ mod tests {
             assert!(tok.acrylic.a < 255, "{kind:?} acrylic must be translucent");
             assert!(tok.text.contrast_ratio(tok.surface1.with_alpha(255)) > 4.5);
         }
+    }
+
+    #[test]
+    fn proof61_window_chrome_stays_inside_small_windows() {
+        let _guard = crate::density::TEST_DENSITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::density::set_current(crate::UiDensity::default());
+        // Narrower than three 46px caption buttons: they used
+        // to start left of the window, over neighbouring
+        // content, while still claiming the close corner.
+        let win = Rect::new(10.0, 20.0, 90.0, 30.0);
+        let btns = window_button_rects(win);
+        for (_, r) in btns {
+            assert!(r.x() >= win.x() && r.right() <= win.right(), "{r:?}");
+            assert!(r.y() >= win.y() && r.bottom() <= win.bottom(), "{r:?}");
+            assert!(r.width() > 0.0 && r.height() > 0.0, "{r:?}");
+        }
+        assert_eq!(btns[2].1.right(), win.right());
+        for win in [
+            Rect::new(f32::NAN, f32::NAN, f32::NAN, f32::NAN),
+            Rect::new(0.0, 0.0, 300.0, -10.0),
+        ] {
+            for (_, r) in window_button_rects(win) {
+                assert!(
+                    r.x().is_finite() && r.y().is_finite() && r.width() >= 0.0 && r.height() >= 0.0,
+                    "{r:?}"
+                );
+            }
+        }
+        // Shorter than the title bar: the returned content rect
+        // used to start below the window's bottom edge.
+        let text = crate::chrome::Text::load();
+        let tok = default_tokens(ThemeKind::Dark);
+        let mut fb = Framebuffer::new(320, 40);
+        let mut p = Painter::new(&mut fb);
+        let win = Rect::new(0.0, 0.0, 300.0, 20.0);
+        let content = draw_window_chrome(
+            &text,
+            &mut p,
+            win,
+            "Settings",
+            "System",
+            &tok,
+            true,
+            Point::new(-1.0, -1.0),
+        );
+        assert!(content.y() <= win.bottom(), "{content:?}");
+        assert!(content.bottom() <= win.bottom(), "{content:?}");
+        crate::density::set_current(crate::UiDensity::default());
     }
 }
