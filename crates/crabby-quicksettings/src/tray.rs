@@ -366,34 +366,41 @@ impl TrayItem {
         }
         // Duplicate menu ids make a click ambiguous (the same
         // id could be a benign label and a destructive one):
-        // first entry wins, later duplicates are dropped here
-        // as well as in the dbusmenu parser, so persisted or
-        // directly-constructed items cannot reintroduce them.
-        let mut seen_menu_ids: Vec<i32> = Vec::new();
-        self.menu_entries = self
-            .menu_entries
-            .iter()
-            .take(MAX_MENU_ITEMS * 4)
-            .map(|e| TrayMenuEntry {
+        // differing duplicates drop BOTH (proof175; first-wins
+        // let one shadow the other), identical duplicates
+        // collapse to one. Same rule in the dbusmenu parser, so
+        // persisted or directly-constructed items cannot
+        // reintroduce them.
+        let had_menu_entries = !self.menu_entries.is_empty();
+        let mut kept: Vec<TrayMenuEntry> = Vec::new();
+        let mut poisoned_ids: Vec<i32> = Vec::new();
+        for e in self.menu_entries.iter().take(MAX_MENU_ITEMS * 4) {
+            let entry = TrayMenuEntry {
                 id: e.id,
                 label: sanitize_text(&e.label, MAX_MENU_ITEM_CHARS),
                 enabled: e.enabled,
                 visible: e.visible,
                 separator: e.separator,
                 depth: e.depth.min(8),
-            })
-            .filter(|e| e.separator || !e.label.is_empty())
-            .filter(|e| {
-                if seen_menu_ids.contains(&e.id) {
-                    false
-                } else {
-                    seen_menu_ids.push(e.id);
-                    true
+            };
+            if !entry.separator && entry.label.is_empty() {
+                continue;
+            }
+            if poisoned_ids.contains(&entry.id) {
+                continue;
+            }
+            match kept.iter().position(|k| k.id == entry.id) {
+                Some(i) if kept[i] == entry => {}
+                Some(i) => {
+                    kept.remove(i);
+                    poisoned_ids.push(entry.id);
                 }
-            })
-            .take(MAX_MENU_ITEMS)
-            .collect();
-        if !self.menu_entries.is_empty() {
+                None => kept.push(entry),
+            }
+        }
+        kept.truncate(MAX_MENU_ITEMS);
+        self.menu_entries = kept;
+        if had_menu_entries {
             self.menu_items = self
                 .menu_entries
                 .iter()
@@ -1076,7 +1083,7 @@ mod proof2_tests {
     }
 
     #[test]
-    fn duplicate_menu_ids_first_wins_at_registration() {
+    fn duplicate_menu_ids_differing_drop_both_at_registration() {
         let mut r = TrayRegistry::new();
         let mut item = base(":1.8");
         item.menu_entries = vec![
@@ -1099,9 +1106,11 @@ mod proof2_tests {
         ];
         r.try_register(item).unwrap();
         let stored = r.get(":1.8", "/StatusNotifierItem").unwrap();
-        assert_eq!(stored.menu_entries.len(), 1);
-        assert_eq!(stored.menu_entries[0].label, "Open");
-        assert_eq!(stored.menu_items, vec!["Open".to_string()]);
+        assert!(
+            stored.menu_entries.is_empty(),
+            "differing duplicates poison (proof175)"
+        );
+        assert!(stored.menu_items.is_empty());
     }
 }
 
@@ -1250,5 +1259,60 @@ mod proof156_tests {
             .expect("item survives bad menu path");
         assert!(item.menu_path.is_empty());
         assert!(item.menu_entries.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof175_tests {
+    use super::*;
+    fn item(entries: Vec<TrayMenuEntry>) -> TrayItem {
+        TrayItem {
+            service: ":1.75".into(),
+            path: "/StatusNotifierItem".into(),
+            app_id: "mail".into(),
+            title: "Mail".into(),
+            category: TrayCategory::Communications,
+            status: TrayStatus::Active,
+            icon_name: "mail".into(),
+            tooltip: String::new(),
+            menu_path: "/MenuBar".into(),
+            menu_entries: entries,
+            menu_items: vec![],
+            pinned: false,
+            seq: 0,
+        }
+    }
+    fn entry(id: i32, label: &str) -> TrayMenuEntry {
+        TrayMenuEntry {
+            id,
+            label: label.into(),
+            enabled: true,
+            visible: true,
+            separator: false,
+            depth: 0,
+        }
+    }
+    #[test]
+    fn proof175_differing_duplicate_menu_id_drops_both() {
+        // First-wins let a benign "Open" shadow a destructive
+        // same-id entry (or vice versa): the click target is
+        // ambiguous, so neither differing duplicate is clickable.
+        let mut r = TrayRegistry::new();
+        r.try_register(item(vec![
+            entry(5, "Open"),
+            entry(5, "Delete everything"),
+            entry(6, "Quit"),
+        ]))
+        .unwrap();
+        let stored = r.get(":1.75", "/StatusNotifierItem").unwrap();
+        assert_eq!(stored.menu_entries.len(), 1);
+        assert_eq!(stored.menu_entries[0].label, "Quit");
+        assert_eq!(stored.menu_items, vec!["Quit".to_string()]);
+        // Identical duplicates collapse to one, as before.
+        let mut r = TrayRegistry::new();
+        r.try_register(item(vec![entry(5, "Open"), entry(5, "Open")]))
+            .unwrap();
+        let stored = r.get(":1.75", "/StatusNotifierItem").unwrap();
+        assert_eq!(stored.menu_entries.len(), 1);
     }
 }

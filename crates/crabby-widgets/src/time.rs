@@ -84,7 +84,7 @@ pub fn weekday_from_days(days: i64) -> u32 {
 
 /// Civil time at a fixed offset (minutes east of UTC).
 pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
-    let offset_min = offset_min.clamp(-14 * 60, 14 * 60);
+    let offset_min = offset_min.clamp(-12 * 60, 14 * 60);
     let local = unix_secs.saturating_add(offset_min as i64 * 60);
     let days = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
@@ -102,7 +102,7 @@ pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
 
 /// Inverse of [`civil_from_unix`].
 pub fn unix_from_civil(c: &Civil, offset_min: i32) -> i64 {
-    let offset_min = offset_min.clamp(-14 * 60, 14 * 60);
+    let offset_min = offset_min.clamp(-12 * 60, 14 * 60);
     days_from_civil(c.year, c.month, c.day)
         .saturating_mul(86_400)
         .saturating_add(c.hour.min(23) as i64 * 3600)
@@ -197,7 +197,7 @@ pub fn format_offset(offset_min: i32) -> String {
     if offset_min == 0 {
         return "UTC".into();
     }
-    let offset_min = offset_min.clamp(-14 * 60, 14 * 60);
+    let offset_min = offset_min.clamp(-12 * 60, 14 * 60);
     if offset_min == 0 {
         return "UTC".into();
     }
@@ -405,7 +405,7 @@ mod tests {
         assert!(format_date_short(&bad).contains("Jan"));
         assert_eq!(format_month_year(2026, 0), "January 2026");
         assert_eq!(format_month_year(2026, 99), "December 2026");
-        assert_eq!(format_offset(i32::MIN), "UTC-14:00");
+        assert_eq!(format_offset(i32::MIN), "UTC-12:00");
         assert_eq!(format_offset(i32::MAX), "UTC+14:00");
         assert_eq!(parse_offset_hhmm("+1430"), None);
         assert_eq!(parse_offset_hhmm("-1300"), None);
@@ -432,5 +432,24 @@ mod proof39_tests {
         for bad in ["+3600", "03600", "-0", " 3600", "3599", "-46800", ""] {
             assert_eq!(parse_env_offset_secs(bad), None, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof176_tests {
+    use super::*;
+    #[test]
+    fn proof176_offset_clamp_asymmetric() {
+        // Real offsets are -12:00..=+14:00 (parse_offset_hhmm /
+        // parse_env_offset_secs already refuse -13:00); the
+        // clamp/display helpers must not invent UTC-13/-14.
+        for off in [-721, -780, -840, i32::MIN] {
+            assert_eq!(format_offset(off), "UTC-12:00", "{off}");
+            assert_eq!(civil_from_unix(0, off), civil_from_unix(0, -720));
+            let c = civil_from_unix(0, -720);
+            assert_eq!(unix_from_civil(&c, off), unix_from_civil(&c, -720));
+        }
+        assert_eq!(format_offset(840), "UTC+14:00");
+        assert_eq!(format_offset(-720), "UTC-12:00");
     }
 }

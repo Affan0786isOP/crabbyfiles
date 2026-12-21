@@ -50,7 +50,32 @@ pub fn default_store_path_from(
     if let Some(p) = store_env.filter(|p| !p.as_os_str().is_empty()) {
         return Some(p);
     }
-    let absolute = |p: &PathBuf| p.is_absolute();
+    // A base must be a clean absolute directory spelling:
+    // root alone, `.`/`..` components, doubled/trailing
+    // separators, or control/format/Unicode-whitespace chars
+    // name a different (or disguised) directory than the one
+    // shown, so they are refused, never repaired.
+    let absolute = |p: &PathBuf| {
+        if !p.is_absolute() {
+            return false;
+        }
+        let Some(text) = p.to_str() else {
+            return false;
+        };
+        if text.len() <= 1
+            || text.ends_with('/')
+            || text.ends_with('\\')
+            || text.contains("//")
+            || text.contains("\\\\")
+            || text
+                .chars()
+                .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+            || sanitize_text(text, text.chars().count(), false) != text
+        {
+            return false;
+        }
+        !text.split(['/', '\\']).any(|c| c == "." || c == "..")
+    };
     if let Some(x) = xdg_data_home.filter(absolute) {
         return Some(x.join("crabby/notifications.crabby"));
     }
@@ -364,5 +389,49 @@ mod tests {
         .unwrap();
         assert!(!second.replaced, "expired item must not be resurrected");
         assert_ne!(second.id, first.id);
+    }
+}
+
+#[cfg(test)]
+mod proof177_tests {
+    use super::*;
+
+    #[test]
+    #[cfg(not(windows))]
+    fn proof177_store_base_hostile_spellings_refused() {
+        for bad in [
+            "/",
+            "/x/../etc",
+            "/x/./y",
+            "//x",
+            "/x//y",
+            "/x/",
+            "/x\u{a0}y",
+            "/x\u{200b}y",
+            "/x\ty",
+        ] {
+            assert_eq!(
+                default_store_path_from(None, Some(PathBuf::from(bad)), None),
+                None,
+                "XDG {bad:?}"
+            );
+            assert_eq!(
+                default_store_path_from(None, None, Some(PathBuf::from(bad))),
+                None,
+                "HOME {bad:?}"
+            );
+        }
+        // A hostile XDG base falls back to a clean HOME, never to
+        // a repaired spelling of itself.
+        assert_eq!(
+            default_store_path_from(
+                None,
+                Some(PathBuf::from("/x/../etc")),
+                Some(PathBuf::from("/home/u"))
+            ),
+            Some(PathBuf::from(
+                "/home/u/.local/share/crabby/notifications.crabby"
+            ))
+        );
     }
 }

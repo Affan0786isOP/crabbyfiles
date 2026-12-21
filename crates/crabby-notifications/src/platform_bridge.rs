@@ -185,70 +185,120 @@ pub fn strip_markup(body: &str) -> String {
     // Bounded scan (stored bodies cap at 1000 chars) and a
     // single-pass entity decode: the old replace chain
     // double-decoded `&amp;lt;` into `<`, resurrecting markup
-    // the sender had escaped.
+    // the sender had escaped. Only the documented tag subset
+    // is markup: an unknown tag, a bare `<` in math text, or
+    // an unterminated tag is sender text and survives whole
+    // instead of swallowing the rest of the body.
+    let chars: Vec<char> = body.chars().take(16_384).collect();
     let mut out = String::new();
-    let mut out_chars = 0usize;
-    let mut in_tag = false;
-    let mut chars = body.chars().take(16_384).peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            '&' if !in_tag => {
-                let mut entity = String::new();
-                let mut terminated = false;
-                for next in chars.by_ref().take(10) {
-                    if next == ';' {
-                        terminated = true;
-                        break;
-                    }
-                    if next.is_ascii_alphanumeric() || next == '#' {
-                        entity.push(next);
-                    } else {
-                        entity.push(next);
-                        break;
-                    }
+    let mut i = 0usize;
+    while i < chars.len() && out.chars().count() < 8192 {
+        match chars[i] {
+            '<' => {
+                // Try to recognise one known tag starting here.
+                let mut j = i + 1;
+                if chars.get(j) == Some(&'/') {
+                    j += 1;
                 }
-                match (terminated, entity.as_str()) {
-                    (true, "amp") => {
-                        out.push('&');
-                        out_chars += 1;
-                    }
-                    (true, "lt") => {
-                        out.push('<');
-                        out_chars += 1;
-                    }
-                    (true, "gt") => {
-                        out.push('>');
-                        out_chars += 1;
-                    }
-                    (true, "quot") => {
-                        out.push('"');
-                        out_chars += 1;
-                    }
-                    (true, "apos") => {
-                        out.push('\'');
-                        out_chars += 1;
-                    }
-                    _ => {
-                        out.push('&');
-                        out_chars += 1 + entity.chars().count();
-                        out.push_str(&entity);
-                        if terminated {
-                            out.push(';');
-                            out_chars += 1;
+                let name_start = j;
+                while chars.get(j).is_some_and(|c| c.is_ascii_alphabetic()) {
+                    j += 1;
+                }
+                let name: String = chars[name_start..j].iter().collect();
+                let known = matches!(name.as_str(), "b" | "i" | "u" | "a" | "img");
+                // Tag ends at the next '>' with no '<' inside;
+                // after the name only '>', '/' or ASCII-space
+                // attributes may follow.
+                let mut k = j;
+                let mut closed = false;
+                if known && chars.get(j).is_some_and(|c| matches!(c, '>' | '/' | ' ')) {
+                    while k < chars.len() && k - i <= 1024 {
+                        match chars[k] {
+                            '>' => {
+                                closed = true;
+                                break;
+                            }
+                            '<' => break,
+                            _ => k += 1,
                         }
                     }
                 }
+                // Non-void tags must be paired: an unclosed
+                // `<b>` is sender text, not markup to strip.
+                let paired = name == "img" || chars[i + 1] == '/' || {
+                    let close: Vec<char> = format!("</{name}>").chars().collect();
+                    chars[k + 1..]
+                        .windows(close.len())
+                        .any(|w| w == close.as_slice())
+                };
+                if closed && paired {
+                    i = k + 1;
+                } else {
+                    out.push('<');
+                    i += 1;
+                }
             }
-            _ if !in_tag => {
-                out.push(ch);
-                out_chars += 1;
+            '&' => {
+                // Entity: `&name;` / `&#65;` / `&#x42;`, bounded.
+                let mut j = i + 1;
+                while j < chars.len()
+                    && j - i <= 10
+                    && (chars[j].is_ascii_alphanumeric() || chars[j] == '#')
+                {
+                    j += 1;
+                }
+                let entity: String = chars[i + 1..j].iter().collect();
+                let terminated = chars.get(j) == Some(&';') && !entity.is_empty();
+                let decoded: Option<char> = if !terminated {
+                    None
+                } else {
+                    match entity.as_str() {
+                        "amp" => Some('&'),
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        _ => {
+                            let num = entity.strip_prefix('#').and_then(|rest| {
+                                if let Some(hex) =
+                                    rest.strip_prefix('x').or_else(|| rest.strip_prefix('X'))
+                                {
+                                    (!hex.is_empty()
+                                        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                                        && !(hex.len() > 1 && hex.starts_with('0')))
+                                    .then(|| u32::from_str_radix(hex, 16).ok())
+                                    .flatten()
+                                } else {
+                                    (!rest.is_empty()
+                                        && rest.bytes().all(|b| b.is_ascii_digit())
+                                        && !(rest.len() > 1 && rest.starts_with('0')))
+                                    .then(|| rest.parse::<u32>().ok())
+                                    .flatten()
+                                }
+                            });
+                            // Never decode into a control/format
+                            // character the sender could not have
+                            // put in the body directly.
+                            num.and_then(char::from_u32)
+                                .filter(|c| sanitize_text(&c.to_string(), 1, true) == c.to_string())
+                        }
+                    }
+                };
+                match decoded {
+                    Some(c) => {
+                        out.push(c);
+                        i = j + 1;
+                    }
+                    None => {
+                        out.push('&');
+                        i += 1;
+                    }
+                }
             }
-            _ => {}
-        }
-        if out_chars >= 8192 {
-            break;
+            c => {
+                out.push(c);
+                i += 1;
+            }
         }
     }
     out
@@ -832,5 +882,32 @@ mod proof108_tests {
             "pct-decoded U+13430 accepted"
         );
         for c in ['x'] {}
+    }
+}
+
+#[cfg(test)]
+mod proof177_tests {
+    use super::*;
+
+    #[test]
+    fn proof177_markup_known_tags_and_numeric_entities() {
+        assert_eq!(strip_markup("<b>hi</b> &amp; bye"), "hi & bye");
+        assert_eq!(strip_markup("<a href=\"https://x\">link</a>"), "link");
+        // Unknown tags and a bare '<' are sender text, not markup
+        // to swallow: math/comparison bodies must survive whole.
+        assert_eq!(strip_markup("a < b > c"), "a < b > c");
+        assert_eq!(
+            strip_markup("<unknown>hi</unknown>"),
+            "<unknown>hi</unknown>"
+        );
+        assert_eq!(strip_markup("<b>hi"), "<b>hi");
+        assert_eq!(strip_markup("x <img src=\"y\""), "x <img src=\"y\"");
+        // Numeric entities decode single-pass, but never into
+        // control/format characters.
+        assert_eq!(strip_markup("&#65;&#x42;"), "AB");
+        assert_eq!(strip_markup("&amp;#65;"), "&#65;");
+        assert_eq!(strip_markup("&#x202e;evil"), "&#x202e;evil");
+        assert_eq!(strip_markup("&#0;"), "&#0;");
+        assert_eq!(strip_markup("&#x110000;"), "&#x110000;");
     }
 }

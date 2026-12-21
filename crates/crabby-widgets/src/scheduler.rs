@@ -99,7 +99,7 @@ fn cap_error(error: &str) -> String {
             }
         })
         .collect();
-    let trimmed = cleaned.trim();
+    let trimmed = cleaned.trim_ascii();
     if trimmed.chars().count() <= MAX_ERROR_CHARS {
         trimmed.to_string()
     } else {
@@ -138,10 +138,24 @@ impl RefreshScheduler {
     /// (previously entries kept their first-seen order).
     pub fn sync_board(&mut self, board: &Board) {
         let old = std::mem::take(&mut self.entries);
-        self.entries = board
-            .widgets
-            .iter()
-            .map(|w| {
+        // A hand-built board with a duplicated id must not
+        // double-due (proof176): identical duplicate collapses
+        // to one entry, differing kind under one id is
+        // ambiguous and neither copy is tracked.
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut poisoned: Vec<u64> = Vec::new();
+        for w in &board.widgets {
+            if poisoned.contains(&w.id) {
+                continue;
+            }
+            if let Some(i) = entries.iter().position(|e| e.widget_id == w.id) {
+                if entries[i].kind != w.kind {
+                    entries.remove(i);
+                    poisoned.push(w.id);
+                }
+                continue;
+            }
+            entries.push(
                 old.iter()
                     .find(|e| e.widget_id == w.id && e.kind == w.kind)
                     .cloned()
@@ -153,9 +167,10 @@ impl RefreshScheduler {
                         last_attempt: None,
                         consecutive_failures: 0,
                         last_error: None,
-                    })
-            })
-            .collect();
+                    }),
+            );
+        }
+        self.entries = entries;
     }
 
     pub fn set_visible(&mut self, visible: bool) {
@@ -508,5 +523,40 @@ mod proof108_tests {
         ] {
             assert_eq!(cap_error(&format!("a{c}b")), "ab", "{c:?} kept");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof176_tests {
+    use super::*;
+    use crate::model::WidgetInstance;
+
+    #[test]
+    fn proof176_duplicate_widget_id_never_double_due() {
+        // Hand-built board with a duplicated id (validate()
+        // refuses it, but the scheduler must not double-due or
+        // record success against only the first copy).
+        let mut board = Board::new();
+        board
+            .widgets
+            .push(WidgetInstance::new(7, WidgetKind::Clock));
+        board
+            .widgets
+            .push(WidgetInstance::new(7, WidgetKind::Clock));
+        board
+            .widgets
+            .push(WidgetInstance::new(8, WidgetKind::Weather));
+        let mut sched = RefreshScheduler::new();
+        sched.max_per_tick = 64;
+        sched.sync_board(&board);
+        assert_eq!(sched.due(0), [7, 8], "identical duplicate id once");
+        // Differing kind under one id is ambiguous: neither copy.
+        board.widgets[1].kind = WidgetKind::System;
+        sched.sync_board(&board);
+        assert_eq!(sched.due(0), [8], "differing duplicate id dropped");
+        assert!(!sched.record_success(7, 0));
+        // Error text: NBSP padding is not ASCII whitespace to trim.
+        assert_eq!(cap_error("\u{a0}boom\u{a0}"), "\u{a0}boom\u{a0}");
+        assert_eq!(cap_error("  boom  "), "boom");
     }
 }

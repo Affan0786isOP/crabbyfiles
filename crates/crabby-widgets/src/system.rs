@@ -99,6 +99,7 @@ pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
         return None;
     }
 
+    let mut found: Option<CpuTimes> = None;
     for line in stat.lines() {
         let Some(parts) = proc_fields(line) else {
             // A cpu line in a non-kernel spelling poisons the
@@ -120,7 +121,7 @@ pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
         if !(8..=10).contains(&nums.len()) {
             return None;
         }
-        return Some(CpuTimes {
+        let times = CpuTimes {
             user: nums[0],
             nice: nums[1],
             system: nums[2],
@@ -129,9 +130,16 @@ pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
             irq: nums[5],
             softirq: nums[6],
             steal: nums[7],
-        });
+        };
+        // Differing duplicate aggregate is ambiguous (proof176);
+        // an identical repeat is the same reading.
+        match found {
+            None => found = Some(times),
+            Some(prev) if prev == times => {}
+            Some(_) => return None,
+        }
     }
-    None
+    found
 }
 
 /// Count `cpuN` lines in `/proc/stat`.
@@ -140,7 +148,8 @@ pub fn parse_cpu_count(stat: &str) -> usize {
         return 0;
     }
 
-    let mut seen: Vec<u64> = Vec::new();
+    let mut seen: Vec<(u64, Vec<u64>)> = Vec::new();
+    let mut poisoned: Vec<u64> = Vec::new();
     for line in stat.lines().take(8192) {
         let Some(parts) = proc_fields(line) else {
             continue;
@@ -156,9 +165,17 @@ pub fn parse_cpu_count(stat: &str) -> usize {
                 Some(c) if (8..=10).contains(&c.len()) => c,
                 _ => continue,
             };
-            let _ = counters;
-            if !seen.contains(&n) {
-                seen.push(n);
+            if poisoned.contains(&n) {
+                continue;
+            }
+            match seen.iter().position(|(id, _)| *id == n) {
+                None => seen.push((n, counters)),
+                Some(i) if seen[i].1 == counters => {}
+                // Differing duplicate cpuN drops that CPU only.
+                Some(i) => {
+                    seen.remove(i);
+                    poisoned.push(n);
+                }
             }
         }
     }
@@ -226,20 +243,31 @@ pub fn parse_meminfo(text: &str) -> Option<MemoryInfo> {
             }
             continue;
         };
-        // First wins; unit must be exactly kB (a `100 MB` line is
-        // not 100 kB); malformed first occurrence poisons the field.
+        // Unit must be exactly kB (a `100 MB` line is not
+        // 100 kB); a malformed or differing duplicate occurrence
+        // poisons the field (proof176), identical repeat is fine.
         match parts.first().copied() {
-            Some("MemTotal:") if total.is_none() => {
-                total = Some(match parts[1..] {
+            Some("MemTotal:") => {
+                let value = match parts[1..] {
                     [v, "kB"] => canonical_u64(v)?,
                     _ => return None,
-                });
+                };
+                match total {
+                    None => total = Some(value),
+                    Some(prev) if prev == value => {}
+                    Some(_) => return None,
+                }
             }
-            Some("MemAvailable:") if available.is_none() => {
-                available = Some(match parts[1..] {
+            Some("MemAvailable:") => {
+                let value = match parts[1..] {
                     [v, "kB"] => canonical_u64(v)?,
                     _ => return None,
-                });
+                };
+                match available {
+                    None => available = Some(value),
+                    Some(prev) if prev == value => {}
+                    Some(_) => return None,
+                }
             }
             _ => {}
         }
@@ -320,7 +348,8 @@ pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
         return Vec::new();
     }
 
-    let mut out: Vec<NetInterface> = Vec::new();
+    let mut out: Vec<(NetInterface, Vec<u64>)> = Vec::new();
+    let mut poisoned: Vec<String> = Vec::new();
     for line in text.lines().take(4096) {
         let Some((name, rest)) = line.split_once(':') else {
             continue;
@@ -339,7 +368,7 @@ pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
             || name
                 .chars()
                 .any(|c| c.is_control() || c.is_whitespace() || is_format_spoof(c))
-            || out.iter().any(|i| i.name == name)
+            || poisoned.iter().any(|n| n == name)
         {
             continue;
         }
@@ -354,15 +383,27 @@ pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
             Some(n) if n.len() == 16 => n,
             _ => continue,
         };
-        out.push(NetInterface {
-            name: name.to_string(),
-            rx_bytes: nums[0],
-            rx_packets: nums[1],
-            tx_bytes: nums[8],
-            tx_packets: nums[9],
-        });
+        // Differing duplicate interface drops both copies
+        // (proof176); identical repeat is the same reading.
+        if let Some(i) = out.iter().position(|(iface, _)| iface.name == name) {
+            if out[i].1 != nums {
+                out.remove(i);
+                poisoned.push(name.to_string());
+            }
+            continue;
+        }
+        out.push((
+            NetInterface {
+                name: name.to_string(),
+                rx_bytes: nums[0],
+                rx_packets: nums[1],
+                tx_bytes: nums[8],
+                tx_packets: nums[9],
+            },
+            nums,
+        ));
     }
-    out
+    out.into_iter().map(|(iface, _)| iface).collect()
 }
 
 impl NetInterface {
@@ -390,10 +431,10 @@ pub struct BatteryInfo {
 
 impl BatteryInfo {
     pub fn is_charging(&self) -> bool {
-        self.status.eq_ignore_ascii_case("charging")
+        self.status == "Charging"
     }
     pub fn is_full(&self) -> bool {
-        self.status.eq_ignore_ascii_case("full")
+        self.status == "Full"
     }
 }
 
@@ -640,10 +681,11 @@ mod proof39_tests {
             parse_meminfo("MemTotal: 100 MB\nMemAvailable: 50 kB\n"),
             None
         );
+        // Differing duplicate MemTotal poisons (proof176;
+        // was first-wins).
         assert_eq!(
-            parse_meminfo("MemTotal: 100 kB\nMemTotal: 200 kB\nMemAvailable: 50 kB\n")
-                .map(|m| m.total_kb),
-            Some(100)
+            parse_meminfo("MemTotal: 100 kB\nMemTotal: 200 kB\nMemAvailable: 50 kB\n"),
+            None
         );
         assert_eq!(
             parse_meminfo("MemTotal: 100 kB\nMemAvailable: 150 kB\n"),
@@ -849,5 +891,82 @@ mod proof137_tests {
         assert!(parse_battery("BAT0", "Battery\n", "50\n", "charging\n").is_none());
         assert!(parse_battery("BAT0", "Battery\n", "50\n", "Plugged in\n").is_none());
         assert!(parse_battery("BAT0", "Battery\n", "50\n", "Not charging\n").is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof176_tests {
+    use super::*;
+    #[test]
+    fn proof176_differing_duplicates_poison_identity() {
+        let agg = "cpu  1000 10 500 8000 200 0 50 20 0 0\n";
+        assert!(parse_cpu_times(agg).is_some());
+        assert!(
+            parse_cpu_times(&format!("{agg}{agg}")).is_some(),
+            "identical dup"
+        );
+        assert_eq!(
+            parse_cpu_times(&format!("{agg}cpu  2000 10 500 8000 200 0 50 20 0 0\n")),
+            None,
+            "differing duplicate aggregate"
+        );
+        let cpu0 = "cpu0 500 5 250 4000 100 0 25 10 0 0\n";
+        let cpu1 = "cpu1 500 5 250 4000 100 0 25 10 0 0\n";
+        assert_eq!(parse_cpu_count(&format!("{cpu0}{cpu0}{cpu1}")), 2);
+        assert_eq!(
+            parse_cpu_count(&format!(
+                "{cpu0}cpu0 900 5 250 4000 100 0 25 10 0 0\n{cpu1}"
+            )),
+            1,
+            "differing duplicate cpu0 drops cpu0 only"
+        );
+        let mem = "MemTotal: 16384000 kB\nMemAvailable: 8192000 kB\n";
+        assert!(parse_meminfo(mem).is_some());
+        assert!(parse_meminfo(&format!("{mem}MemTotal: 16384000 kB\n")).is_some());
+        assert_eq!(
+            parse_meminfo(&format!("{mem}MemTotal: 32768000 kB\n")),
+            None,
+            "differing duplicate MemTotal"
+        );
+        assert_eq!(
+            parse_meminfo(&format!("{mem}MemAvailable: 4096000 kB\n")),
+            None,
+            "differing duplicate MemAvailable"
+        );
+        let counters = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16";
+        let eth = format!("eth0: {counters}\n");
+        let wlan = format!("wlan0: {counters}\n");
+        assert_eq!(parse_net_dev(&format!("{eth}{eth}{wlan}")).len(), 2);
+        let differing = parse_net_dev(&format!(
+            "{eth}eth0: 99 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16\n{wlan}"
+        ));
+        assert_eq!(
+            differing
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect::<Vec<_>>(),
+            ["wlan0"],
+            "differing duplicate interface drops both"
+        );
+        // Hand-built battery: exact sysfs vocabulary only.
+        for (status, charging, full) in [
+            ("Charging", true, false),
+            ("Full", false, true),
+            ("charging", false, false),
+            ("CHARGING", false, false),
+            (" Charging", false, false),
+            ("full ", false, false),
+        ] {
+            let b = BatteryInfo {
+                name: "BAT0".into(),
+                percent: 50,
+                status: status.into(),
+            };
+            assert_eq!(
+                (b.is_charging(), b.is_full()),
+                (charging, full),
+                "{status:?}"
+            );
+        }
     }
 }
