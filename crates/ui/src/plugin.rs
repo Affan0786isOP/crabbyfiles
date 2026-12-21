@@ -349,6 +349,28 @@ impl PluginManifest {
     pub fn parse(text: &str) -> Result<PluginManifest> {
         let config =
             Config::parse(text).map_err(|e| PluginError::InvalidManifest(e.to_string()))?;
+        // Unknown keys poison the manifest: a typo'd `permission=`
+        // or `require=` must not silently drop the declaration it
+        // meant to make while commands still dispatch.
+        for key in config.keys() {
+            if !matches!(key, "plugin" | "command") {
+                return Err(PluginError::InvalidManifest(format!(
+                    "unknown manifest key: {key}"
+                )));
+            }
+        }
+        if let Some(table) = config.get("plugin").and_then(|v| v.as_table()) {
+            for key in table.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "id" | "name" | "version" | "permissions" | "author" | "description" | "entry"
+                ) {
+                    return Err(PluginError::InvalidManifest(format!(
+                        "unknown plugin key: {key}"
+                    )));
+                }
+            }
+        }
         let required = |path: &str| -> Result<String> {
             config
                 .get_string(path)
@@ -427,6 +449,13 @@ impl PluginManifest {
                         "command.{command_id} must be a table"
                     )));
                 };
+                for key in fields.keys() {
+                    if !matches!(key.as_str(), "title" | "shortcut" | "requires") {
+                        return Err(PluginError::InvalidManifest(format!(
+                            "unknown command.{command_id} key: {key}"
+                        )));
+                    }
+                }
                 let title = fields
                     .get("title")
                     .and_then(|v| v.as_str())
@@ -962,5 +991,26 @@ requires = ["ui.notify"]
              [command.a-b]\ntitle=\"A\"\n[command.a_b]\ntitle=\"B\"\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn proof167_manifest_unknown_keys_poison() {
+        let base = "[plugin]\nid=\"x\"\nname=\"X\"\nversion=\"1.0.0\"\n";
+        // A typo'd key must not silently drop the declaration it
+        // meant to make: `permission=` left the plugin with no
+        // requested caps while its commands still dispatched, and
+        // `require=` emptied a command's requirement list.
+        for doc in [
+            format!("{base}permission=[\"fs.read\"]\n"),
+            format!("{base}permissions=[\"fs.read\"]\n[command.c]\ntitle=\"C\"\nrequire=[\"fs.read\"]\n"),
+            format!("{base}[permisions]\nfs=true\n"),
+            format!("{base}entryy=\"x.wasm\"\n"),
+            format!("{base}[command.c]\ntitle=\"C\"\nshortcuts=\"ctrl+c\"\n"),
+            format!("extra=1\n{base}"),
+        ] {
+            assert!(PluginManifest::parse(&doc).is_err(), "{doc:?}");
+        }
+        // The full canonical manifest still parses.
+        assert!(PluginManifest::parse(MANIFEST).is_ok());
     }
 }
