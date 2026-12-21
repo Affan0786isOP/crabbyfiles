@@ -542,11 +542,9 @@ pub fn fontconfig_dirs_from_conf(
         // "<directory", "<dir-foo", "<dir:foo" etc. are not
         // fontconfig dir elements: the tag name must end here.
         let after = &rest[start + 4..];
-        if after
-            .chars()
-            .next()
-            .map_or(false, |c| !(c.is_whitespace() || c == '>' || c == '/'))
-        {
+        if after.chars().next().map_or(false, |c| {
+            !(matches!(c, ' ' | '\t' | '\r' | '\n') || c == '>' || c == '/')
+        }) {
             rest = after;
             continue;
         }
@@ -583,6 +581,12 @@ pub fn fontconfig_dirs_from_conf(
             && !raw
                 .chars()
                 .any(|c| c.is_control() || is_format_char(c) || c == '<')
+            // `.`/`..` components alias the named tree to a
+            // different one (and defeat dedup); refused, never
+            // resolved into a directory the config did not name.
+            && !raw
+                .split('/')
+                .any(|component| matches!(component, "." | ".."))
         {
             Some(PathBuf::from(raw))
         } else {
@@ -606,12 +610,23 @@ fn dir_prefix_is_xdg(attrs: &str) -> bool {
     let mut pos = 0usize;
     let mut seen: Vec<String> = Vec::new();
     let mut is_xdg = false;
-    loop {
-        while chars.get(pos).is_some_and(|c| c.is_whitespace()) {
-            pos += 1;
+    // XML whitespace only: NBSP between attributes or around
+    // '=' is not a separator another XML reader would accept.
+    let skip_ws = |chars: &[char], pos: &mut usize| {
+        while chars
+            .get(*pos)
+            .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+        {
+            *pos += 1;
         }
+    };
+    loop {
+        skip_ws(&chars, &mut pos);
         match chars.get(pos) {
-            None | Some('/') => return is_xdg,
+            None => return is_xdg,
+            // A '/' is only the self-closing marker at the very
+            // end; junk after it poisons the attribute list.
+            Some('/') => return pos + 1 == chars.len() && is_xdg,
             _ => {}
         }
         let start = pos;
@@ -621,7 +636,7 @@ fn dir_prefix_is_xdg(attrs: &str) -> bool {
         {
             pos += 1;
         }
-        if start == pos {
+        if start == pos || !(chars[start].is_ascii_alphabetic() || chars[start] == '_') {
             return false;
         }
         let name: String = chars[start..pos].iter().collect();
@@ -629,16 +644,12 @@ fn dir_prefix_is_xdg(attrs: &str) -> bool {
             return false;
         }
         seen.push(name.clone());
-        while chars.get(pos).is_some_and(|c| c.is_whitespace()) {
-            pos += 1;
-        }
+        skip_ws(&chars, &mut pos);
         if chars.get(pos) != Some(&'=') {
             return false;
         }
         pos += 1;
-        while chars.get(pos).is_some_and(|c| c.is_whitespace()) {
-            pos += 1;
-        }
+        skip_ws(&chars, &mut pos);
         let Some(&quote) = chars.get(pos).filter(|c| **c == '"' || **c == '\'') else {
             return false;
         };
@@ -653,11 +664,11 @@ fn dir_prefix_is_xdg(attrs: &str) -> bool {
         let value: String = chars[value_start..pos].iter().collect();
         pos += 1;
         if name == "prefix" {
-            is_xdg = value == "xdg";
+            // Attribute values entity-decode as XML requires.
+            is_xdg = xml_unescape(&value) == "xdg";
         }
     }
 }
-
 fn is_format_char(c: char) -> bool {
     // Canonical extended set (proof93/94/95 parity): the narrower
     // list let Mongolian separators, Hangul fillers, deprecated
@@ -1469,5 +1480,55 @@ mod proof139_tests {
                 "{xml}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof142_tests {
+    use super::*;
+
+    #[test]
+    fn proof142_fontconfig_dotdot_alias_and_prefix_exact() {
+        let home = Some("/home/u");
+        let xdg = Some("/home/u/.local/share");
+        // `..` / `.` components alias an absolute dir to a
+        // different tree than it names; refused, not resolved.
+        for xml in [
+            "<dir>/usr/share/fonts/../fonts</dir><dir>/good</dir>",
+            "<dir>/usr/./share/fonts</dir><dir>/good</dir>",
+            "<dir>/usr/share/fonts/..</dir><dir>/good</dir>",
+        ] {
+            assert_eq!(
+                fontconfig_dirs_from_conf(xml, home, xdg),
+                vec![PathBuf::from("/good")],
+                "{xml}"
+            );
+        }
+        assert_eq!(
+            fontconfig_dirs_from_conf("<dir>/usr/share/fonts</dir>", home, xdg),
+            vec![PathBuf::from("/usr/share/fonts")],
+            "absolute pin"
+        );
+        // Prefix attribute list is XML: NBSP is not whitespace, a
+        // name cannot start with a digit, and junk after a slash
+        // does not leave a parsed prefix standing.
+        for xml in [
+            "<dir prefix\u{a0}=\"xdg\">fonts</dir><dir>/good</dir>",
+            "<dir\u{a0}prefix=\"xdg\">fonts</dir><dir>/good</dir>",
+            "<dir 1prefix=\"xdg\" prefix=\"xdg\">fonts</dir><dir>/good</dir>",
+            "<dir prefix=\"xdg\" / junk>fonts</dir><dir>/good</dir>",
+        ] {
+            assert_eq!(
+                fontconfig_dirs_from_conf(xml, home, xdg),
+                vec![PathBuf::from("/good")],
+                "{xml:?}"
+            );
+        }
+        // Entity-encoded attribute value decodes as XML requires.
+        assert_eq!(
+            fontconfig_dirs_from_conf("<dir prefix=\"x&#100;g\">fonts</dir>", home, xdg),
+            vec![PathBuf::from("/home/u/.local/share/fonts")],
+            "entity prefix pin"
+        );
     }
 }

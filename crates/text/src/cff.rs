@@ -56,7 +56,10 @@ fn parse_index(data: &[u8], at: usize) -> Result<Index> {
     }
     // Object data follows the offset array; offsets are 1-based.
     let data_at = offsets_at + (count + 1) * off_size - 1;
-    if offsets[0] == 0 || offsets.windows(2).any(|w| w[1] < w[0]) {
+    // Offsets are 1-based from the first data byte: the first
+    // must be exactly 1, or every object is gapped/shifted
+    // relative to a conforming reader.
+    if offsets[0] != 1 || offsets.windows(2).any(|w| w[1] < w[0]) {
         return Err(FontError::Malformed("CFF INDEX count/offset implausible"));
     }
     let mut objects = Vec::with_capacity(count);
@@ -78,7 +81,18 @@ fn u16_at(data: &[u8], at: usize) -> Result<u16> {
 
 /// A parsed DICT: operator -> operands. Two-byte operators are keyed
 /// as `1200 + second_byte` (the conventional encoding).
+#[cfg(test)]
 fn parse_dict(data: &[u8]) -> Vec<(u16, Vec<f32>)> {
+    parse_dict_strict(data).unwrap_or_default()
+}
+
+/// A DICT judged whole: trailing operands with no operator,
+/// reserved bytes, truncated operands/escapes, a malformed real,
+/// or budget overflow poison the entire DICT. Keeping the
+/// entries parsed so far let a hostile tail hide a second
+/// CharStrings/Private operator from this reader while another
+/// reader saw it (or vice versa).
+fn parse_dict_strict(data: &[u8]) -> Option<Vec<(u16, Vec<f32>)>> {
     let mut entries = Vec::new();
     let mut stack: Vec<f32> = Vec::new();
     // A malformed operand poisons its entry: the operator drops it
@@ -90,36 +104,40 @@ fn parse_dict(data: &[u8]) -> Vec<(u16, Vec<f32>)> {
     while i < data.len() {
         budget = budget.saturating_sub(1);
         if budget == 0 || stack.len() > 256 || entries.len() > 256 {
-            break;
+            return None;
         }
         let b = data[i];
         match b {
             0..=21 => {
                 let operands = std::mem::take(&mut stack);
                 if b == 12 {
-                    let Some(&b2) = data.get(i + 1) else { break };
-                    if !poisoned {
-                        entries.push((1200 + b2 as u16, operands));
+                    let Some(&b2) = data.get(i + 1) else {
+                        return None;
+                    };
+                    if poisoned {
+                        return None;
                     }
+                    entries.push((1200 + b2 as u16, operands));
                     i += 2;
                 } else {
-                    if !poisoned {
-                        entries.push((b as u16, operands));
+                    if poisoned {
+                        return None;
                     }
+                    entries.push((b as u16, operands));
                     i += 1;
                 }
                 poisoned = false;
             }
             28 => {
                 let Some(bytes) = data.get(i + 1..i + 3) else {
-                    break;
+                    return None;
                 };
                 stack.push(i16::from_be_bytes([bytes[0], bytes[1]]) as f32);
                 i += 3;
             }
             29 => {
                 let Some(bytes) = data.get(i + 1..i + 5) else {
-                    break;
+                    return None;
                 };
                 stack.push(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32);
                 i += 5;
@@ -163,36 +181,49 @@ fn parse_dict(data: &[u8]) -> Vec<(u16, Vec<f32>)> {
                 i += 1;
             }
             247..=250 => {
-                let Some(&b2) = data.get(i + 1) else { break };
+                let Some(&b2) = data.get(i + 1) else {
+                    return None;
+                };
                 stack.push((b as f32 - 247.0) * 256.0 + b2 as f32 + 108.0);
                 i += 2;
             }
             251..=254 => {
-                let Some(&b2) = data.get(i + 1) else { break };
+                let Some(&b2) = data.get(i + 1) else {
+                    return None;
+                };
                 stack.push(-(b as f32 - 251.0) * 256.0 - b2 as f32 - 108.0);
                 i += 2;
             }
-            _ => break, // 22..=27, 31, 255 are reserved in DICTs
+            _ => return None, // 22..=27, 31, 255 are reserved in DICTs
         }
     }
-    entries
+    if poisoned || !stack.is_empty() {
+        return None;
+    }
+    Some(entries)
 }
 
 /// DICT operand as a byte offset: must be finite, non-negative,
 /// integral-ish and inside the table (negative/huge f32 operands
 /// previously saturated silently to 0 / usize::MAX).
 fn dict_offset(dict: &[(u16, Vec<f32>)], op: u16, len: usize) -> Option<usize> {
-    let v = *dict_get(dict, op)?.first()?;
+    // Exactly one operator entry with exactly one operand: a
+    // duplicate CharStrings/FDArray/FDSelect operator or an
+    // extra operand must not first-win into a different table
+    // than another reader would use.
+    let mut found = dict.iter().filter(|(o, _)| *o == op);
+    let (_, operands) = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    let [v] = operands.as_slice() else {
+        return None;
+    };
+    let v = *v;
     if !v.is_finite() || v < 0.0 || v > len as f32 || v.fract() != 0.0 {
         return None;
     }
     Some(v as usize)
-}
-
-fn dict_get<'a>(dict: &'a [(u16, Vec<f32>)], op: u16) -> Option<&'a [f32]> {
-    dict.iter()
-        .find(|(o, _)| *o == op)
-        .map(|(_, v)| v.as_slice())
 }
 
 /// Subr number bias (TN #5177): depends on the subr count.
@@ -234,12 +265,15 @@ impl Cff {
             return Err(FontError::Malformed("CFF header size"));
         }
         let name_index = parse_index(data, header_size)?;
+        if name_index.objects.len() != 1 {
+            return Err(FontError::Malformed("CFF Name INDEX count"));
+        }
         let top_index = parse_index(data, name_index.end)?;
-        let &(top_start, top_end) = top_index
-            .objects
-            .first()
-            .ok_or(FontError::Malformed("CFF Top DICT missing"))?;
-        let top = parse_dict(&data[top_start..top_end]);
+        let &[(top_start, top_end)] = top_index.objects.as_slice() else {
+            return Err(FontError::Malformed("CFF Top DICT count"));
+        };
+        let top = parse_dict_strict(&data[top_start..top_end])
+            .ok_or(FontError::Malformed("CFF Top DICT malformed"))?;
         // String INDEX, then Global Subr INDEX (sequential layout).
         let string_index = parse_index(data, top_index.end)?;
         let global_index = parse_index(data, string_index.end)?;
@@ -258,7 +292,8 @@ impl Cff {
         if let Some(fd_array_at) = dict_offset(&top, 1236, data.len()) {
             let fd_index = parse_index(data, fd_array_at)?;
             for &(start, end) in &fd_index.objects {
-                let font_dict = parse_dict(&data[start..end]);
+                let font_dict = parse_dict_strict(&data[start..end])
+                    .ok_or(FontError::Malformed("CFF Font DICT malformed"))?;
                 local_subrs.push(private_subrs(data, &font_dict)?);
             }
             if local_subrs.is_empty() {
@@ -361,7 +396,8 @@ fn private_subrs(data: &[u8], dict: &[(u16, Vec<f32>)]) -> Result<Vec<(usize, us
     let Some(private_bytes) = data.get(offset..offset.saturating_add(size)) else {
         return Err(FontError::Malformed("CFF Private DICT out of range"));
     };
-    let private_dict = parse_dict(private_bytes);
+    let private_dict = parse_dict_strict(private_bytes)
+        .ok_or(FontError::Malformed("CFF Private DICT malformed"))?;
     let subrs: Vec<&[f32]> = private_dict
         .iter()
         .filter(|(op, _)| *op == 19)
@@ -1154,6 +1190,115 @@ mod proof139_tests {
         assert!(
             private_subrs(&data, &[(18, vec![4.0, 10.0])]).is_err(),
             "fractional Subrs"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof142_tests {
+    use super::*;
+
+    fn index(objects: &[&[u8]]) -> Vec<u8> {
+        let mut out = (objects.len() as u16).to_be_bytes().to_vec();
+        if objects.is_empty() {
+            return out;
+        }
+        out.push(1); // offSize
+        let mut at = 1u8;
+        out.push(at);
+        for obj in objects {
+            at += obj.len() as u8;
+            out.push(at);
+        }
+        for obj in objects {
+            out.extend_from_slice(obj);
+        }
+        out
+    }
+
+    fn minimal_cff(name: &[&[u8]], top: &[&[u8]]) -> Vec<u8> {
+        // Header + Name/Top/String/Global INDEXes, then CharStrings.
+        // Top DICT operand is a 5-byte i32, so its size is fixed
+        // before the CharStrings offset is known.
+        let top_dict = |charstrings_at: i32| {
+            let mut d = vec![29u8];
+            d.extend_from_slice(&charstrings_at.to_be_bytes());
+            d.push(17);
+            d
+        };
+        let build = |charstrings_at: i32| {
+            let mut data = vec![1u8, 0, 4, 0];
+            data.extend(index(name));
+            let tops: Vec<Vec<u8>> = top
+                .iter()
+                .map(|t| {
+                    if t.is_empty() {
+                        top_dict(charstrings_at)
+                    } else {
+                        t.to_vec()
+                    }
+                })
+                .collect();
+            data.extend(index(
+                &tops.iter().map(|t| t.as_slice()).collect::<Vec<_>>(),
+            ));
+            data.extend(index(&[]));
+            data.extend(index(&[]));
+            data
+        };
+        let mut data = build(0);
+        let charstrings_at = data.len() as i32;
+        data = build(charstrings_at);
+        data.extend(index(&[&[14u8]]));
+        data
+    }
+
+    #[test]
+    fn proof142_cff_dict_and_index_judged_whole() {
+        assert_eq!(dict_offset(&[(17, vec![2.0])], 17, 100), Some(2));
+        assert_eq!(
+            dict_offset(&[(17, vec![2.0, 99.0])], 17, 100),
+            None,
+            "extra operand"
+        );
+        assert_eq!(
+            dict_offset(&[(17, vec![2.0]), (17, vec![3.0])], 17, 100),
+            None,
+            "duplicate operator"
+        );
+        // A DICT is judged whole: trailing operands, reserved
+        // bytes, and truncated operands/escapes poison it instead
+        // of keeping the entries parsed so far.
+        assert_eq!(parse_dict(&[139, 17]), vec![(17, vec![0.0])], "dict pin");
+        for bad in [
+            &[139u8, 17, 139][..],     // trailing operand
+            &[139, 17, 22][..],        // reserved byte after entry
+            &[139, 17, 28, 0][..],     // truncated i16 operand
+            &[139, 17, 12][..],        // truncated escape operator
+            &[30, 0x1B, 0xFF, 17][..], // malformed real (proof40)
+        ] {
+            assert!(parse_dict(bad).is_empty(), "dict judged whole: {bad:?}");
+        }
+        // INDEX offsets are 1-based from the first data byte: a
+        // first offset past 1 gaps/shifts every object.
+        assert!(parse_index(&[0, 1, 1, 1, 2, 14], 0).is_ok(), "index pin");
+        assert!(
+            parse_index(&[0, 1, 1, 2, 3, 99, 14], 0).is_err(),
+            "first offset != 1"
+        );
+        // Exactly one Name and one Top DICT object.
+        assert!(
+            Cff::parse(&minimal_cff(&[b"F"], &[b""])).is_ok(),
+            "minimal pin"
+        );
+        assert!(Cff::parse(&minimal_cff(&[], &[b""])).is_err(), "no Name");
+        assert!(
+            Cff::parse(&minimal_cff(&[b"F", b"G"], &[b""])).is_err(),
+            "two Names"
+        );
+        assert!(
+            Cff::parse(&minimal_cff(&[b"F"], &[b"", b""])).is_err(),
+            "two Top DICTs"
         );
     }
 }

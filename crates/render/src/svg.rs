@@ -53,7 +53,7 @@ impl Color {
 enum Paint {
     None,
     Solid(Color),
-    Gradient(String),
+    Gradient(String, Option<Color>),
 }
 
 #[derive(Clone, Debug)]
@@ -258,7 +258,7 @@ fn parse_xml(text: &str, count: &mut usize) -> Result<Option<Element>> {
     let mut pos = 0usize;
     // The XML declaration is only legal as the very first thing.
     if starts_with(&chars, pos, "<?xml")
-        && matches!(chars.get(5), Some(c) if c.is_whitespace() || *c == '?')
+        && matches!(chars.get(5), Some(c) if matches!(c, ' ' | '\t' | '\r' | '\n') || *c == '?')
     {
         skip_until(&chars, &mut pos, "?>")?;
     }
@@ -284,7 +284,7 @@ fn parse_xml(text: &str, count: &mut usize) -> Result<Option<Element>> {
 fn skip_misc(chars: &[char], pos: &mut usize, allow_doctype: bool) -> Result<()> {
     let mut seen_doctype = false;
     loop {
-        while *pos < chars.len() && chars[*pos].is_whitespace() {
+        while *pos < chars.len() && matches!(chars[*pos], ' ' | '\t' | '\r' | '\n') {
             *pos += 1;
         }
         if starts_with(chars, *pos, "<?") {
@@ -320,7 +320,7 @@ fn skip_misc(chars: &[char], pos: &mut usize, allow_doctype: bool) -> Result<()>
             if !allow_doctype
                 || seen_doctype
                 || !starts_with(chars, *pos, "<!DOCTYPE")
-                || !matches!(chars.get(*pos + 9), Some(c) if c.is_whitespace())
+                || !matches!(chars.get(*pos + 9), Some(c) if matches!(c, ' ' | '\t' | '\r' | '\n'))
             {
                 return Err(ImageError::Corrupt("misplaced SVG declaration"));
             }
@@ -401,7 +401,7 @@ fn parse_element(
     }
     let mut attrs: Vec<(String, String)> = Vec::new();
     loop {
-        while *pos < chars.len() && chars[*pos].is_whitespace() {
+        while *pos < chars.len() && matches!(chars[*pos], ' ' | '\t' | '\r' | '\n') {
             *pos += 1;
         }
         match chars.get(*pos) {
@@ -427,14 +427,14 @@ fn parse_element(
                 if name.is_empty() {
                     return Err(ImageError::Corrupt("bad SVG attribute"));
                 }
-                while *pos < chars.len() && chars[*pos].is_whitespace() {
+                while *pos < chars.len() && matches!(chars[*pos], ' ' | '\t' | '\r' | '\n') {
                     *pos += 1;
                 }
                 if chars.get(*pos) != Some(&'=') {
                     return Err(ImageError::Corrupt("SVG attribute without value"));
                 }
                 *pos += 1;
-                while *pos < chars.len() && chars[*pos].is_whitespace() {
+                while *pos < chars.len() && matches!(chars[*pos], ' ' | '\t' | '\r' | '\n') {
                     *pos += 1;
                 }
                 let quote = chars.get(*pos).copied();
@@ -476,7 +476,7 @@ fn parse_element(
             if closing != tag {
                 return Err(ImageError::Corrupt("mismatched SVG closing tag"));
             }
-            while *pos < chars.len() && chars[*pos].is_whitespace() {
+            while *pos < chars.len() && matches!(chars[*pos], ' ' | '\t' | '\r' | '\n') {
                 *pos += 1;
             }
             if chars.get(*pos) != Some(&'>') {
@@ -511,13 +511,35 @@ fn parse_element(
 }
 
 fn read_name(chars: &[char], pos: &mut usize) -> String {
+    // XML Name (namespace-aware): a letter or '_' start, then
+    // letters/digits/'-'/'_'/'.', with at most one ':' separating
+    // two such names. Digit/'-'/'.'/':' starts, a trailing or
+    // doubled ':', and a second ':' are not names -- returning
+    // empty makes every caller refuse instead of minting an
+    // element/attribute another XML reader would reject.
     let start = *pos;
     while *pos < chars.len()
         && (chars[*pos].is_alphanumeric() || matches!(chars[*pos], '-' | '_' | ':' | '.'))
     {
         *pos += 1;
     }
-    chars[start..*pos].iter().collect()
+    let name: String = chars[start..*pos].iter().collect();
+    let part_ok = |part: &str| {
+        let mut it = part.chars();
+        it.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+            && it.all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let mut parts = name.split(':');
+    let valid = match (parts.next(), parts.next(), parts.next()) {
+        (Some(only), None, None) => part_ok(only),
+        (Some(prefix), Some(local), None) => part_ok(prefix) && part_ok(local),
+        _ => false,
+    };
+    if valid {
+        name
+    } else {
+        String::new()
+    }
 }
 
 fn decode_entities(text: &str) -> Result<String> {
@@ -600,45 +622,85 @@ fn parse_length(text: &str) -> Option<f32> {
     text.parse::<f32>().ok().filter(|n| n.is_finite())
 }
 
-fn parse_numbers(text: &str) -> Vec<f32> {
-    let mut out = Vec::new();
+/// An SVG number list (viewBox, points) judged whole: numbers
+/// separated by XML whitespace and/or a single comma, nothing
+/// else. The old scanner skipped junk bytes and unparseable
+/// tokens, so "0 0 10 junk10" minted a viewBox and a malformed
+/// points list painted a partial polygon.
+fn parse_numbers(text: &str) -> Option<Vec<f32>> {
     let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i].is_ascii_digit()
-            || ((chars[i] == '-' || chars[i] == '+' || chars[i] == '.')
-                && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()))
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let skip_ws = |chars: &[char], i: &mut usize| {
+        while chars
+            .get(*i)
+            .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
         {
-            let start = i;
-            if chars[i] == '-' || chars[i] == '+' {
-                i += 1;
-            }
-            let mut seen_dot = false;
-            while i < chars.len()
-                && (chars[i].is_ascii_digit()
-                    || (chars[i] == '.' && !seen_dot)
-                    || chars[i] == 'e'
-                    || chars[i] == 'E'
-                    || ((chars[i] == '-' || chars[i] == '+') && matches!(chars[i - 1], 'e' | 'E')))
-            {
-                if chars[i] == '.' {
-                    seen_dot = true;
-                }
-                i += 1;
-            }
-            let token: String = chars[start..i].iter().collect();
-            if let Ok(value) = token.parse::<f32>() {
-                if value.is_finite() {
-                    out.push(value);
-                }
-            }
-        } else {
+            *i += 1;
+        }
+    };
+    skip_ws(&chars, &mut i);
+    if i >= chars.len() {
+        return Some(out);
+    }
+    loop {
+        let start = i;
+        if matches!(chars.get(i), Some('-' | '+')) {
             i += 1;
         }
+        let mut digits = 0usize;
+        while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            i += 1;
+            digits += 1;
+        }
+        if chars.get(i) == Some(&'.') {
+            i += 1;
+            while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+                i += 1;
+                digits += 1;
+            }
+        }
+        if digits == 0 {
+            return None;
+        }
+        if matches!(chars.get(i), Some('e' | 'E')) {
+            i += 1;
+            if matches!(chars.get(i), Some('-' | '+')) {
+                i += 1;
+            }
+            let exp_start = i;
+            while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+                i += 1;
+            }
+            if i == exp_start {
+                return None;
+            }
+        }
+        let token: String = chars[start..i].iter().collect();
+        let value: f32 = token.parse().ok()?;
+        if !value.is_finite() {
+            return None;
+        }
+        out.push(value);
+        // Separator: whitespace, one comma (whitespace either
+        // side), a sign/dot starting the next number, or end.
+        let ws_start = i;
+        skip_ws(&chars, &mut i);
+        match chars.get(i) {
+            None => return Some(out),
+            Some(',') => {
+                i += 1;
+                skip_ws(&chars, &mut i);
+                if i >= chars.len() {
+                    return None; // trailing comma
+                }
+            }
+            Some('-' | '+' | '.') => {}
+            Some(c) if c.is_ascii_digit() && i > ws_start => {}
+            _ => return None,
+        }
     }
-    out
 }
-
 fn parse_color(text: &str) -> Option<Color> {
     let text = text.trim().to_ascii_lowercase();
     if text == "none" || text == "transparent" {
@@ -786,18 +848,47 @@ fn parse_paint(text: &str) -> Option<Paint> {
     if text.eq_ignore_ascii_case("none") {
         return Some(Paint::None);
     }
-    if let Some(rest) = text.strip_prefix("url(") {
-        let inner = rest.trim_end_matches(')').trim().trim_matches(['"', '\'']);
-        // Only local fragment references; external paint servers
-        // are never fetched from an image document.
-        if let Some(id) = inner.strip_prefix('#') {
-            return Some(Paint::Gradient(id.to_string()));
+    // url(...) judged whole: exact closing paren, one optional
+    // quoted or bare fragment, then an optional fallback color
+    // separated by whitespace. "url(#g", "url(#g))", doubled
+    // quotes, or trailing junk are malformed declarations and
+    // drop (inherit), never a gradient lookup under a repaired
+    // id. A well-formed external reference is paint-none: it is
+    // never fetched from an image document.
+    if text.len() >= 4 && text[..4].eq_ignore_ascii_case("url(") {
+        let rest = &text[4..];
+        let close = rest.find(')')?;
+        let inner = rest[..close].trim();
+        let tail = rest[close + 1..].trim();
+        let fallback = if tail.is_empty() {
+            None
+        } else if rest[close + 1..].starts_with(|c: char| c.is_whitespace()) {
+            Some(parse_color(tail)?)
+        } else {
+            return None;
+        };
+        let unquoted = match inner.strip_prefix(['"', '\'']) {
+            Some(after) => after.strip_suffix(inner.chars().next().unwrap())?,
+            None => inner,
+        };
+        if unquoted.contains(['"', '\'', '(', ')'])
+            || unquoted
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return None;
         }
-        return Some(Paint::None);
+        return match unquoted.strip_prefix('#') {
+            Some(id) if !id.is_empty() && !id.contains('#') => {
+                Some(Paint::Gradient(id.to_string(), fallback))
+            }
+            Some(_) => None,
+            None if unquoted.is_empty() => None,
+            None => Some(Paint::None),
+        };
     }
     parse_color(text).map(Paint::Solid)
 }
-
 fn parse_transform(text: &str) -> Transform {
     // Exact grammar or nothing: a malformed transform list must
     // not partially apply (missing args defaulted, unknown/junk
@@ -1243,7 +1334,11 @@ fn rounded_rect_points(x: f32, y: f32, w: f32, h: f32, rx: f32, ry: f32) -> Vec<
 }
 
 fn parse_points(text: &str) -> Vec<Point> {
-    parse_numbers(text)
+    // Malformed or odd-count points paint nothing.
+    let Some(numbers) = parse_numbers(text).filter(|n| n.len() % 2 == 0) else {
+        return Vec::new();
+    };
+    numbers
         .chunks_exact(2)
         .map(|pair| (pair[0], pair[1]))
         .collect()
@@ -1660,11 +1755,14 @@ fn paint_color(
     let mut color = match paint {
         Paint::None => return None,
         Paint::Solid(color) => *color,
-        Paint::Gradient(id) => {
-            let gradient = gradients.get(id)?;
-            if gradient.stops.is_empty() {
-                return None;
-            }
+        Paint::Gradient(id, fallback) => {
+            let Some(gradient) = gradients.get(id).filter(|g| !g.stops.is_empty()) else {
+                // Missing/empty paint server: the declared
+                // fallback color, if any, is the paint.
+                let mut color = (*fallback)?;
+                color.a = (color.a * alpha_scale).clamp(0.0, 1.0);
+                return Some(color);
+            };
             // Point in gradient space.
             let point = if gradient.user_space {
                 let inverse = shape.inverse?;
@@ -2034,7 +2132,9 @@ impl<'a> Renderer<'a> {
 }
 
 fn rasterize(root: &Element) -> Result<Image> {
-    let view_box = root.attr("viewBox").map(parse_numbers);
+    let view_box = root
+        .attr("viewBox")
+        .map(|raw| parse_numbers(raw).unwrap_or_default());
     let (vb_x, vb_y, vb_w, vb_h) = match &view_box {
         Some(nums) if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 => {
             (nums[0], nums[1], nums[2], nums[3])
@@ -2425,6 +2525,120 @@ mod proof139_tests {
                 fields(Transform::IDENTITY),
                 "malformed transform must not partially apply: {bad}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof142_tests {
+    use super::*;
+
+    #[test]
+    fn proof142_svg_number_lists_judged_whole() {
+        for vb in [
+            "0 0 10 10",
+            "0,0,10,10",
+            "-5 -5 10 10",
+            "0 0 1e1 10",
+            ".5 .5 9 9",
+        ] {
+            let doc = format!("<svg viewBox=\"{vb}\"><rect width=\"10\" height=\"10\"/></svg>");
+            assert!(decode_svg(doc.as_bytes()).is_ok(), "viewBox pin: {vb}");
+        }
+        for vb in [
+            "0 0 10 junk10",
+            "0 0 10 10junk",
+            "0,,0 10 10",
+            "0 0 10 10,",
+            ",0 0 10 10",
+            "0 0 1e 10",
+            "0 0 10 10;",
+            "0\u{a0}0 10 10",
+            "0 0 10 1e999",
+        ] {
+            let doc = format!("<svg viewBox=\"{vb}\"><rect width=\"10\" height=\"10\"/></svg>");
+            assert!(decode_svg(doc.as_bytes()).is_err(), "viewBox junk: {vb:?}");
+        }
+        // Malformed points paint nothing, never a partial polygon.
+        let alpha = |points: &str| {
+            let doc = format!(
+                "<svg width=\"10\" height=\"10\"><polygon points=\"{points}\" fill=\"red\"/></svg>"
+            );
+            decode_svg(doc.as_bytes()).unwrap().pixels[55] >> 24
+        };
+        assert_eq!(alpha("0,0 10,0 10,10 0,10"), 255, "points pin");
+        for points in [
+            "0,0 10,0 junk 10,10 0,10",
+            "0,0 10,0 10",
+            "0,0 10,0 10,10,",
+            "0,,0 10,0 10,10",
+        ] {
+            assert_eq!(alpha(points), 0, "points junk: {points}");
+        }
+    }
+
+    #[test]
+    fn proof142_svg_paint_url_exact_and_fallback() {
+        for good in [
+            "url(#g)",
+            "url( #g )",
+            "url('#g')",
+            "url(\"#g\")",
+            "URL(#g)",
+        ] {
+            assert!(
+                matches!(parse_paint(good), Some(Paint::Gradient(..))),
+                "paint pin: {good}"
+            );
+        }
+        for bad in [
+            "url(#g",
+            "url(#g))",
+            "url(#g) junk",
+            "url(''#g'')",
+            "url(#)",
+            "url(#g x)",
+            "url(#g')",
+            "url(\"#g')",
+            "url()",
+            "url(#g)red",
+        ] {
+            assert!(parse_paint(bad).is_none(), "malformed paint dropped: {bad}");
+        }
+        // Well-formed external paint server is none, never fetched.
+        assert!(matches!(
+            parse_paint("url(https://example.com/g)"),
+            Some(Paint::None)
+        ));
+        // Fallback color paints when the gradient does not exist.
+        let doc = "<svg width=\"4\" height=\"4\"><rect width=\"4\" height=\"4\" \
+                   fill=\"url(#missing) red\"/></svg>";
+        let img = decode_svg(doc.as_bytes()).unwrap();
+        assert_eq!(img.pixels[5] & 0x00ff_ffff, 0x00ff_0000, "fallback red");
+    }
+
+    #[test]
+    fn proof142_svg_name_and_xml_whitespace_grammar() {
+        for doc in [
+            "<svg width=\"4\" height=\"4\"><g _x=\"1\" data-x=\"2\"/></svg>",
+            "<svg width=\"4\" height=\"4\" xmlns:xlink=\"urn:x\"><use xlink:href=\"#a\"/></svg>",
+        ] {
+            assert!(decode_svg(doc.as_bytes()).is_ok(), "name pin: {doc}");
+        }
+        for doc in [
+            "<svg width=\"4\" height=\"4\"><1rect width=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><-rect width=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><.rect width=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><:rect width=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><rect: width=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><a:b:c/></svg>",
+            "<svg width=\"4\" height=\"4\"><rect 1width=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><rect\u{a0}width=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><rect width\u{a0}=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><rect width=\"4\"></rect\u{a0}></svg>",
+            "\u{a0}<svg width=\"4\" height=\"4\"/>",
+        ] {
+            assert!(decode_svg(doc.as_bytes()).is_err(), "name/ws junk: {doc:?}");
         }
     }
 }
