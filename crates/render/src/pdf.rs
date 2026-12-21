@@ -22,8 +22,12 @@
 //! - Text: simple fonts (Type1/TrueType/MMType1) with WinAnsi,
 //!   MacRoman, Standard, PDFDoc and MacExpert encodings, the
 //!   Symbol/ZapfDingbats built-in encodings, and `/Differences`
-//!   (unknown named bases mint no fallback text), Type0/CIDFontType2 with
-//!   Identity-H, `/ToUnicode` CMaps, `/Widths` and CID `/W` widths,
+//!   (unknown named bases mint no fallback text; a FontDescriptor
+//!   Symbolic claim, an unreadable Flags/descriptor, or a FontName
+//!   naming another face likewise mints no guessed fallback),
+//!   Type0/CIDFontType2 with
+//!   Identity-H, `/ToUnicode` CMaps, `/Widths`/`/MissingWidth` and CID
+//!   `/W` widths,
 //!   embedded TrueType (`FontFile2`) glyphs, and system-font substitution
 //!   for the Base-14 fonts. `Tj`/`TJ`/`'`/`"`, `Tc`/`Tw`/`Tz`/`TL`/`Ts`/`Tr`.
 //!
@@ -3349,6 +3353,12 @@ struct FontInfo {
     /// CID widths by CID.
     cid_widths: HashMap<u32, f32>,
     default_width: f32,
+    /// Simple-font `/MissingWidth` from a trusted
+    /// FontDescriptor: the declared width for codes the
+    /// `/Widths` array does not cover. `Some(0.0)` is also
+    /// a present-but-unreadable MissingWidth, which mints
+    /// no guessed metric. `None` is absent (heuristic).
+    missing_width: Option<f32>,
     embedded: Option<Rc<Font>>,
     /// `None` is absent (or the Identity name, flagged
     /// separately); `Some(empty)` is a present but
@@ -3379,6 +3389,14 @@ impl FontInfo {
             }
         } else if let Some(w) = self.widths.get(&code) {
             return *w;
+        }
+        // The descriptor's declared missing width beats
+        // the glyph face's advance and the 500/600 guess,
+        // the same way a Widths entry does.
+        if !self.cid {
+            if let Some(w) = self.missing_width {
+                return w;
+            }
         }
         if let (Some(font), Some(text)) = (self.glyph_font(), unicode) {
             if let Some(ch) = text.chars().next() {
@@ -4024,12 +4042,23 @@ fn named_base_encoding(name: &str) -> BaseEncoding {
 /// face, by exact BaseFont name with an optional subset
 /// tag (`ABCDEF+Symbol`). Any other name — case variants,
 /// suffixes, lookalikes — claims no built-in table.
-fn builtin_face_encoding(base_font: &str) -> Option<BaseEncoding> {
-    let name = match base_font.split_once('+') {
+/// A font name with a well-formed subset tag
+/// (`ABCDEF+Name`) stripped; any other `+` form is the
+/// name itself, never stripped into a match.
+fn subset_tag_stripped(name: &str) -> &str {
+    match name.split_once('+') {
         Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|c| c.is_ascii_uppercase()) => rest,
-        Some(_) => return None,
-        None => base_font,
-    };
+        _ => name,
+    }
+}
+
+fn builtin_face_encoding(base_font: &str) -> Option<BaseEncoding> {
+    // A `+` that is not a well-formed subset tag claims
+    // no built-in table.
+    if base_font.contains('+') && subset_tag_stripped(base_font) == base_font {
+        return None;
+    }
+    let name = subset_tag_stripped(base_font);
     match name {
         "Symbol" => Some(BaseEncoding::Symbol),
         "ZapfDingbats" => Some(BaseEncoding::ZapfDingbats),
@@ -4736,7 +4765,68 @@ impl<'a> Interp<'a> {
                 .filter(|w| w.is_finite() && *w >= 0.0)
         };
         let subtype = clean_name(unique(dict, "Subtype"));
-        let base_font = clean_name(unique(dict, "BaseFont"));
+        let mut base_font = clean_name(unique(dict, "BaseFont"));
+        let cid = subtype == "Type0";
+        // Font descriptor (direct, or via the descendant
+        // for Type0). DescendantFonts names exactly one
+        // descendant; any other count makes the descendant
+        // untrusted.
+        let mut descendant_dict: Option<Vec<(String, Obj)>> = None;
+        if cid {
+            if let Some(Obj::Array(desc)) = unique(dict, "DescendantFonts") {
+                if desc.len() == 1 {
+                    if let Some(d) = self.doc.resolve(&desc[0]).as_dict().cloned() {
+                        if base_font.is_empty() {
+                            base_font = clean_name(unique(&d, "BaseFont"));
+                        }
+                        descendant_dict = Some(d);
+                    }
+                }
+            }
+        }
+        let width_source = descendant_dict.clone().unwrap_or_else(|| dict.to_vec());
+        // A present but unusable FontDescriptor (wrong-type
+        // or duplicate-differing) could be claiming a
+        // symbolic face; a descriptor whose FontName names
+        // a different face than BaseFont (subset tags
+        // aside), or whose FontName is unreadable, belongs
+        // to some other face. Either way the descriptor is
+        // untrusted: its Flags, MissingWidth and embedded
+        // font are not taken, and the encoding fallback
+        // below is poisoned instead of guessed. An absent
+        // descriptor or FontName keeps the established
+        // lenient reading.
+        let descriptor_present = width_source.iter().any(|(k, _)| k == "FontDescriptor");
+        let (descriptor_dict, descriptor_unusable) = match unique(&width_source, "FontDescriptor") {
+            Some(Obj::Dict(fd)) => (Some(fd), false),
+            Some(_) => (None, true),
+            None => (None, descriptor_present),
+        };
+        let descriptor_mismatch = match &descriptor_dict {
+            Some(fd) if fd.iter().any(|(k, _)| k == "FontName") => {
+                let font_name = clean_name(unique(fd, "FontName"));
+                font_name.is_empty()
+                    || (!base_font.is_empty()
+                        && subset_tag_stripped(&font_name) != subset_tag_stripped(&base_font))
+            }
+            _ => false,
+        };
+        let descriptor_trusted = descriptor_dict.is_some() && !descriptor_mismatch;
+        // FontDescriptor Flags: bit 3 (value 4) Symbolic,
+        // bit 6 (value 32) Nonsymbolic. A present Flags
+        // that is not an unsigned 32-bit integer (a real, a
+        // name, a negative, a differing duplicate) could
+        // be claiming Symbolic and is unreadable, never
+        // "not symbolic".
+        let (flags, flags_unusable) = match &descriptor_dict {
+            Some(fd) if descriptor_trusted && fd.iter().any(|(k, _)| k == "Flags") => {
+                match unique(fd, "Flags") {
+                    Some(Obj::Int(i)) if (0..=0xFFFF_FFFF).contains(&i) => (Some(i as u32), false),
+                    _ => (None, true),
+                }
+            }
+            _ => (None, false),
+        };
         // With no Encoding (or a Differences-only dict) the
         // base is the face's built-in encoding: Symbol and
         // ZapfDingbats carry theirs, other faces keep the
@@ -4744,16 +4834,41 @@ impl<'a> Interp<'a> {
         // unidentifiable BaseFont (wrong-type, spoofing or
         // duplicate-differing) could be a symbol face, so
         // it poisons the fallback instead of guessing Latin;
-        // an explicit Encoding below still overrides.
+        // an explicit Encoding below still overrides. The
+        // descriptor refines the claim: a Symbolic face
+        // whose built-in table we do not carry mints no
+        // guessed Latin, a Nonsymbolic claim over a
+        // Symbol/ZapfDingbats face and a both-bits claim
+        // are contradictions that guess neither table, and
+        // an unusable descriptor/Flags claim poisons the
+        // fallback. No descriptor, no Flags, or neither
+        // bit keeps the lenient fallback above.
         let base_font_present = dict.iter().any(|(k, _)| k == "BaseFont");
-        let default_encoding = match builtin_face_encoding(&base_font) {
-            Some(enc) => enc,
-            None if base_font_present && base_font.is_empty() => BaseEncoding::Unsupported,
-            None => BaseEncoding::WinAnsi,
+        let builtin = builtin_face_encoding(&base_font);
+        let symbolic = flags.map_or(false, |f| f & 4 != 0);
+        let nonsymbolic = flags.map_or(false, |f| f & 32 != 0);
+        let default_encoding = if descriptor_unusable || descriptor_mismatch || flags_unusable {
+            BaseEncoding::Unsupported
+        } else if symbolic && nonsymbolic {
+            BaseEncoding::Unsupported
+        } else if symbolic {
+            builtin.unwrap_or(BaseEncoding::Unsupported)
+        } else if nonsymbolic {
+            if builtin.is_some() {
+                BaseEncoding::Unsupported
+            } else {
+                BaseEncoding::WinAnsi
+            }
+        } else {
+            match builtin {
+                Some(enc) => enc,
+                None if base_font_present && base_font.is_empty() => BaseEncoding::Unsupported,
+                None => BaseEncoding::WinAnsi,
+            }
         };
         let mut info = FontInfo {
             base_font,
-            cid: subtype == "Type0",
+            cid,
             base_encoding: default_encoding,
             to_unicode: HashMap::new(),
             to_unicode_poisoned: HashSet::new(),
@@ -4763,6 +4878,7 @@ impl<'a> Interp<'a> {
             widths: HashMap::new(),
             cid_widths: HashMap::new(),
             default_width: 1000.0,
+            missing_width: None,
             embedded: None,
             cid_to_gid: None,
             cid_to_gid_identity: false,
@@ -4906,43 +5022,41 @@ impl<'a> Interp<'a> {
                 }
             }
         }
-        // Font descriptor (direct or via descendant for Type0).
-        // DescendantFonts names exactly one descendant; any
-        // other count makes the descendant untrusted.
-        let mut descriptor_dict: Option<Vec<(String, Obj)>> = None;
-        let mut descendant_dict: Option<Vec<(String, Obj)>> = None;
-        if info.cid {
-            if let Some(Obj::Array(desc)) = unique(dict, "DescendantFonts") {
-                if desc.len() == 1 {
-                    if let Some(d) = self.doc.resolve(&desc[0]).as_dict().cloned() {
-                        if info.base_font.is_empty() {
-                            info.base_font = clean_name(unique(&d, "BaseFont"));
-                        }
-                        descendant_dict = Some(d);
-                    }
-                }
-            }
-        }
-        let width_source = descendant_dict.clone().unwrap_or_else(|| dict.to_vec());
         if let Some(dw) = unique(&width_source, "DW").and_then(|o| valid_width(&o)) {
             info.default_width = dw;
         }
         if let Some(Obj::Array(w)) = unique(&width_source, "W") {
             parse_cid_widths(&w, self.doc, &mut info.cid_widths);
         }
-        if let Some(Obj::Dict(fd)) = unique(&width_source, "FontDescriptor") {
-            descriptor_dict = Some(fd);
-        }
-        if let Some(fd) = descriptor_dict {
-            if let Some(Obj::Stream(d, raw)) = unique(&fd, "FontFile2") {
-                if let Ok(bytes) = self.doc.decode_stream(&d, &raw) {
-                    if let Ok(font) = Font::load(bytes) {
-                        info.embedded = Some(Rc::new(font));
+        // Only a trusted descriptor (readable, FontName
+        // matching BaseFont) contributes its MissingWidth
+        // and embedded font; an unusable or mismatched one
+        // was already refused above.
+        if descriptor_trusted {
+            if let Some(fd) = &descriptor_dict {
+                // MissingWidth: the declared width for codes
+                // Widths does not cover. A present but
+                // unreadable value (wrong-type, negative,
+                // infinite-after-cast, differing duplicate)
+                // mints no guessed metric: uncovered codes
+                // advance zero, covered Widths stay exact.
+                if fd.iter().any(|(k, _)| k == "MissingWidth") {
+                    info.missing_width = Some(
+                        unique(fd, "MissingWidth")
+                            .and_then(|o| valid_width(&o))
+                            .unwrap_or(0.0),
+                    );
+                }
+                if let Some(Obj::Stream(d, raw)) = unique(fd, "FontFile2") {
+                    if let Ok(bytes) = self.doc.decode_stream(&d, &raw) {
+                        if let Ok(font) = Font::load(bytes) {
+                            info.embedded = Some(Rc::new(font));
+                        }
                     }
                 }
+                // FontFile3 (CFF) outlines are not decoded; system substitution
+                // by name/unicode is used instead.
             }
-            // FontFile3 (CFF) outlines are not decoded; system substitution
-            // by name/unicode is used instead.
         }
         if let Some(dd) = &descendant_dict {
             // A present but unusable map (odd-length /
@@ -9233,6 +9347,454 @@ mod tests {
         assert_eq!(info.unicode_of(66), None, "short array resurrected");
         assert_eq!(info.unicode_of(67), None, "short array resurrected");
         assert_eq!(info.unicode_of(68).as_deref(), Some("D"));
+    }
+
+    fn proof183_fd(entries: Vec<(String, Obj)>) -> Obj {
+        Obj::Dict(entries)
+    }
+
+    fn proof183_font(base_font: &str, descriptor: Obj) -> FontInfo {
+        proof180_font(vec![
+            proof180_kv("Subtype", Obj::Name("Type1".into())),
+            proof180_kv("BaseFont", Obj::Name(base_font.into())),
+            proof180_kv("FontDescriptor", descriptor),
+        ])
+    }
+
+    fn proof183_flags(base_font: &str, flags: Obj) -> FontInfo {
+        proof183_font(base_font, proof183_fd(vec![proof180_kv("Flags", flags)]))
+    }
+
+    #[test]
+    fn proof183_symbolic_flag_no_winansi_guess() {
+        // Flags bit 3 (value 4) is Symbolic: with no
+        // /Encoding the codes are the face's built-in
+        // encoding, which we do not carry for an arbitrary
+        // face. Guessing WinAnsi mints Latin text the
+        // glyphs never said.
+        let info = proof183_flags("Wingdings", Obj::Int(4));
+        assert_eq!(info.unicode_of(0x61), None, "symbolic guessed WinAnsi");
+        assert_eq!(info.unicode_of(0x41), None, "symbolic guessed WinAnsi");
+        // Other flag bits alongside Symbolic do not change it.
+        let info = proof183_flags("CustomIcons", Obj::Int(4 | 2 | 64));
+        assert_eq!(info.unicode_of(0x61), None, "symbolic+bits guessed");
+        // The two faces whose built-in table we carry stay
+        // exact when the descriptor agrees they are symbolic.
+        let info = proof183_flags("Symbol", Obj::Int(4));
+        assert_eq!(info.unicode_of(0x61).as_deref(), Some("\u{03b1}"));
+        let info = proof183_flags("ABCDEF+ZapfDingbats", Obj::Int(4));
+        assert_eq!(info.unicode_of(0x33).as_deref(), Some("\u{2713}"));
+        // No descriptor / no Flags / neither bit keeps the
+        // established fallback (standard faces routinely
+        // omit the descriptor, and producers set Flags 0).
+        assert_eq!(
+            proof182_base("Helvetica").unicode_of(0x61).as_deref(),
+            Some("a")
+        );
+        let info = proof183_font("Helvetica", proof183_fd(Vec::new()));
+        assert_eq!(info.unicode_of(0x61).as_deref(), Some("a"));
+        for flags in [0, 2, 64] {
+            let info = proof183_flags("Helvetica", Obj::Int(flags));
+            assert_eq!(
+                info.unicode_of(0x61).as_deref(),
+                Some("a"),
+                "Flags {flags} broke the lenient fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn proof183_nonsymbolic_and_contradictory_flags() {
+        // Bit 6 (value 32) is Nonsymbolic: the WinAnsi-ish
+        // fallback is the declared reading for a Latin face.
+        let info = proof183_flags("Helvetica", Obj::Int(32));
+        assert_eq!(info.unicode_of(0x61).as_deref(), Some("a"));
+        assert_eq!(info.unicode_of(0x80).as_deref(), Some("\u{20ac}"));
+        // But a Symbol/ZapfDingbats face declared
+        // nonsymbolic is a contradiction: neither its
+        // built-in table nor WinAnsi may be guessed.
+        for base in ["Symbol", "ZapfDingbats", "ABCDEF+Symbol"] {
+            let info = proof183_flags(base, Obj::Int(32));
+            assert_eq!(
+                info.unicode_of(0x61),
+                None,
+                "{base} nonsymbolic guessed a table"
+            );
+        }
+        // Both bits set is contradictory for any face.
+        for base in ["Helvetica", "Symbol", "Wingdings"] {
+            let info = proof183_flags(base, Obj::Int(4 | 32));
+            assert_eq!(info.unicode_of(0x61), None, "{base} both-bits guessed");
+            assert_eq!(info.unicode_of(0x41), None, "{base} both-bits guessed");
+        }
+    }
+
+    #[test]
+    fn proof183_flags_wrong_type_and_duplicates() {
+        // A present Flags that cannot be read as the
+        // unsigned integer it is declared to be could be
+        // claiming Symbolic: the fallback is poisoned,
+        // never read as "not symbolic".
+        for bad in [
+            Obj::Real(4.0),
+            Obj::Real(32.0),
+            Obj::Str(b"4".to_vec()),
+            Obj::Name("Symbolic".into()),
+            Obj::Bool(true),
+            Obj::Null,
+            Obj::Array(vec![Obj::Int(4)]),
+            Obj::Dict(Vec::new()),
+            Obj::Int(-4),
+            Obj::Int(-32),
+            Obj::Int(0x1_0000_0000),
+        ] {
+            let info = proof183_flags("Helvetica", bad);
+            assert_eq!(info.unicode_of(0x61), None, "unreadable Flags guessed");
+        }
+        // Differing duplicate Flags are ambiguous identity;
+        // identical duplicates keep.
+        let info = proof183_font(
+            "Helvetica",
+            proof183_fd(vec![
+                proof180_kv("Flags", Obj::Int(32)),
+                proof180_kv("Flags", Obj::Int(4)),
+            ]),
+        );
+        assert_eq!(info.unicode_of(0x61), None, "duplicate Flags last-won");
+        let info = proof183_font(
+            "Helvetica",
+            proof183_fd(vec![
+                proof180_kv("Flags", Obj::Int(32)),
+                proof180_kv("Flags", Obj::Int(32)),
+            ]),
+        );
+        assert_eq!(info.unicode_of(0x61).as_deref(), Some("a"));
+        // An explicit Encoding is still exact over an
+        // unreadable Flags claim.
+        let info = proof180_font(vec![
+            proof180_kv("BaseFont", Obj::Name("Helvetica".into())),
+            proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
+            proof180_kv(
+                "FontDescriptor",
+                proof183_fd(vec![proof180_kv("Flags", Obj::Real(4.0))]),
+            ),
+        ]);
+        assert_eq!(info.unicode_of(0x61).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn proof183_fontdescriptor_unusable_and_fontname_mismatch() {
+        // A present but unusable FontDescriptor could be
+        // claiming Symbolic for another face: no guessed
+        // Latin, and no embedded font is taken from it.
+        for bad in [
+            Obj::Int(4),
+            Obj::Name("Symbolic".into()),
+            Obj::Str(b"Symbolic".to_vec()),
+            Obj::Bool(true),
+            Obj::Null,
+            Obj::Array(vec![Obj::Int(4)]),
+            Obj::Stream(vec![proof180_kv("Flags", Obj::Int(32))], Vec::new()),
+        ] {
+            let info = proof183_font("Helvetica", bad);
+            assert_eq!(
+                info.unicode_of(0x61),
+                None,
+                "unusable FontDescriptor guessed"
+            );
+        }
+        // Differing duplicate descriptors: one symbolic,
+        // one not. Neither may win.
+        let info = proof180_font(vec![
+            proof180_kv("BaseFont", Obj::Name("Helvetica".into())),
+            proof180_kv(
+                "FontDescriptor",
+                proof183_fd(vec![proof180_kv("Flags", Obj::Int(4))]),
+            ),
+            proof180_kv(
+                "FontDescriptor",
+                proof183_fd(vec![proof180_kv("Flags", Obj::Int(32))]),
+            ),
+        ]);
+        assert_eq!(info.unicode_of(0x61), None, "duplicate descriptor won");
+        // FontName naming a different face than BaseFont:
+        // the descriptor (its Flags, its embedded font)
+        // belongs to some other face, so the identity is
+        // ambiguous and nothing is guessed from either.
+        let embedded =
+            || proof181_stream(include_bytes!("../../text/assets/crabby-fallback-sans.ttf"));
+        let info = proof183_font(
+            "Helvetica",
+            proof183_fd(vec![
+                proof180_kv("FontName", Obj::Name("Symbol".into())),
+                proof180_kv("Flags", Obj::Int(32)),
+                proof180_kv("FontFile2", embedded()),
+            ]),
+        );
+        assert_eq!(info.unicode_of(0x61), None, "FontName mismatch guessed");
+        assert!(info.embedded.is_none(), "mismatched FontFile2 loaded");
+        let info = proof183_font(
+            "Symbol",
+            proof183_fd(vec![
+                proof180_kv("FontName", Obj::Name("Helvetica".into())),
+                proof180_kv("Flags", Obj::Int(4)),
+            ]),
+        );
+        assert_eq!(
+            info.unicode_of(0x61),
+            None,
+            "mismatch claimed the Symbol table"
+        );
+        // An unreadable FontName (wrong-type, differing
+        // duplicate, spoofing) is a mismatch claim too.
+        for fd in [
+            proof183_fd(vec![proof180_kv("FontName", Obj::Int(1))]),
+            proof183_fd(vec![
+                proof180_kv("FontName", Obj::Name("Helvetica".into())),
+                proof180_kv("FontName", Obj::Name("Symbol".into())),
+            ]),
+            proof183_fd(vec![proof180_kv(
+                "FontName",
+                Obj::Name("Helvetica\u{202e}evil".into()),
+            )]),
+        ] {
+            let info = proof183_font("Helvetica", fd);
+            assert_eq!(info.unicode_of(0x61), None, "unreadable FontName kept");
+        }
+        // Matching FontName, with the subset tag on either
+        // side or both, keeps the descriptor trusted,
+        // embedded font included.
+        for (base, font_name) in [
+            ("Helvetica", "Helvetica"),
+            ("ABCDEF+Helvetica", "Helvetica"),
+            ("Helvetica", "ABCDEF+Helvetica"),
+            ("ABCDEF+Helvetica", "ABCDEF+Helvetica"),
+        ] {
+            let info = proof183_font(
+                base,
+                proof183_fd(vec![
+                    proof180_kv("FontName", Obj::Name(font_name.into())),
+                    proof180_kv("Flags", Obj::Int(32)),
+                    proof180_kv("FontFile2", embedded()),
+                ]),
+            );
+            assert_eq!(
+                info.unicode_of(0x61).as_deref(),
+                Some("a"),
+                "{base} / {font_name} should match"
+            );
+            assert!(info.embedded.is_some(), "{base} embedded refused");
+        }
+        // A bad subset tag is not stripped into a match.
+        let info = proof183_font(
+            "Helvetica",
+            proof183_fd(vec![
+                proof180_kv("FontName", Obj::Name("ABCDE+Helvetica".into())),
+                proof180_kv("Flags", Obj::Int(32)),
+            ]),
+        );
+        assert_eq!(info.unicode_of(0x61), None, "bad tag stripped to match");
+    }
+
+    #[test]
+    fn proof183_missing_width_metrics() {
+        // MissingWidth is the declared width for codes the
+        // Widths array does not cover; dropping it for the
+        // 500/600 guess lays text out at invented metrics.
+        let info = proof183_font(
+            "Helvetica",
+            proof183_fd(vec![
+                proof180_kv("Flags", Obj::Int(32)),
+                proof180_kv("MissingWidth", Obj::Int(250)),
+            ]),
+        );
+        assert_eq!(info.width_of(0x61, None), 250.0);
+        // A declared zero is exact, not "absent".
+        let info = proof183_font(
+            "Courier",
+            proof183_fd(vec![proof180_kv("MissingWidth", Obj::Int(0))]),
+        );
+        assert_eq!(info.width_of(0x61, None), 0.0);
+        // Widths entries still win over MissingWidth; codes
+        // outside FirstChar..LastChar and codes whose Widths
+        // entry was invalid fall to MissingWidth.
+        let info = proof180_font(vec![
+            proof180_kv("BaseFont", Obj::Name("Helvetica".into())),
+            proof180_kv("FirstChar", Obj::Int(65)),
+            proof180_kv("LastChar", Obj::Int(67)),
+            proof180_kv(
+                "Widths",
+                Obj::Array(vec![Obj::Int(700), Obj::Int(-5), Obj::Real(1e39)]),
+            ),
+            proof180_kv(
+                "FontDescriptor",
+                proof183_fd(vec![proof180_kv("MissingWidth", Obj::Int(250))]),
+            ),
+        ]);
+        assert_eq!(info.width_of(65, None), 700.0);
+        assert_eq!(info.width_of(66, None), 250.0, "invalid Widths entry");
+        assert_eq!(info.width_of(67, None), 250.0, "infinite Widths entry");
+        assert_eq!(info.width_of(68, None), 250.0, "past LastChar");
+        assert_eq!(info.width_of(64, None), 250.0, "before FirstChar");
+        // MissingWidth beats the embedded face's advance:
+        // the descriptor metric is the layout claim, the
+        // same way a Widths entry beats it.
+        let info = proof183_font(
+            "Helvetica",
+            proof183_fd(vec![
+                proof180_kv("FontName", Obj::Name("Helvetica".into())),
+                proof180_kv("MissingWidth", Obj::Int(123)),
+                proof180_kv(
+                    "FontFile2",
+                    proof181_stream(include_bytes!("../../text/assets/crabby-fallback-sans.ttf")),
+                ),
+            ]),
+        );
+        assert!(info.embedded.is_some());
+        assert_eq!(info.width_of(0x61, Some("a")), 123.0);
+        // A present but unreadable MissingWidth (wrong-type,
+        // negative, infinite-after-cast, differing
+        // duplicate) mints no guessed metric: uncovered
+        // codes advance zero rather than an invented 500,
+        // while covered Widths entries stay exact.
+        for bad in [
+            Obj::Int(-250),
+            Obj::Real(1e39),
+            Obj::Str(b"250".to_vec()),
+            Obj::Name("Wide".into()),
+            Obj::Bool(true),
+            Obj::Null,
+        ] {
+            let info = proof183_font(
+                "Helvetica",
+                proof183_fd(vec![proof180_kv("MissingWidth", bad)]),
+            );
+            assert_eq!(info.width_of(0x61, None), 0.0, "hostile MissingWidth");
+        }
+        let info = proof180_font(vec![
+            proof180_kv("BaseFont", Obj::Name("Helvetica".into())),
+            proof180_kv("FirstChar", Obj::Int(65)),
+            proof180_kv("Widths", Obj::Array(vec![Obj::Int(700)])),
+            proof180_kv(
+                "FontDescriptor",
+                proof183_fd(vec![
+                    proof180_kv("MissingWidth", Obj::Int(250)),
+                    proof180_kv("MissingWidth", Obj::Int(900)),
+                ]),
+            ),
+        ]);
+        assert_eq!(info.width_of(65, None), 700.0);
+        assert_eq!(info.width_of(66, None), 0.0, "duplicate MissingWidth won");
+        // Identical duplicates keep; absent MissingWidth
+        // keeps the established heuristic.
+        let info = proof183_font(
+            "Helvetica",
+            proof183_fd(vec![
+                proof180_kv("MissingWidth", Obj::Int(250)),
+                proof180_kv("MissingWidth", Obj::Int(250)),
+            ]),
+        );
+        assert_eq!(info.width_of(0x61, None), 250.0);
+        assert_eq!(proof182_base("Helvetica").width_of(0x61, None), 500.0);
+        assert_eq!(proof182_base("Courier").width_of(0x61, None), 600.0);
+    }
+
+    #[test]
+    fn proof183_symbolic_explicit_overrides_still_work() {
+        // Exact claims still apply over a symbolic face
+        // whose built-in table we do not carry: Differences
+        // entries, ToUnicode entries, and an explicit named
+        // Encoding. Neighbours of the exact entries mint
+        // nothing instead of falling back to WinAnsi.
+        let symbolic_fd = || proof183_fd(vec![proof180_kv("Flags", Obj::Int(4))]);
+        let info = proof180_font(vec![
+            proof180_kv("BaseFont", Obj::Name("Wingdings".into())),
+            proof180_kv("FontDescriptor", symbolic_fd()),
+            proof180_kv(
+                "Encoding",
+                Obj::Dict(vec![proof180_kv(
+                    "Differences",
+                    Obj::Array(vec![Obj::Int(65), Obj::Name("Alpha".into())]),
+                )]),
+            ),
+        ]);
+        assert_eq!(info.unicode_of(65).as_deref(), Some("\u{0391}"));
+        assert_eq!(info.unicode_of(66), None, "symbolic neighbour guessed");
+        let info = proof180_font(vec![
+            proof180_kv("BaseFont", Obj::Name("Wingdings".into())),
+            proof180_kv("FontDescriptor", symbolic_fd()),
+            proof180_kv(
+                "ToUnicode",
+                proof181_stream(b"1 beginbfchar\n<41> <03B1>\nendbfchar"),
+            ),
+        ]);
+        assert_eq!(info.unicode_of(65).as_deref(), Some("\u{03b1}"));
+        assert_eq!(info.unicode_of(66), None, "symbolic neighbour guessed");
+        let info = proof180_font(vec![
+            proof180_kv("BaseFont", Obj::Name("Wingdings".into())),
+            proof180_kv("FontDescriptor", symbolic_fd()),
+            proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
+        ]);
+        assert_eq!(info.unicode_of(0x61).as_deref(), Some("a"));
+        // A Differences-only dict over a nonsymbolic Symbol
+        // claim does not resurrect the Symbol table for
+        // neighbours.
+        let info = proof180_font(vec![
+            proof180_kv("BaseFont", Obj::Name("Symbol".into())),
+            proof180_kv(
+                "FontDescriptor",
+                proof183_fd(vec![proof180_kv("Flags", Obj::Int(32))]),
+            ),
+            proof180_kv(
+                "Encoding",
+                Obj::Dict(vec![proof180_kv(
+                    "Differences",
+                    Obj::Array(vec![Obj::Int(65), Obj::Name("B".into())]),
+                )]),
+            ),
+        ]);
+        assert_eq!(info.unicode_of(65).as_deref(), Some("B"));
+        assert_eq!(info.unicode_of(0x61), None, "Symbol table resurrected");
+        // CID fonts: Flags live in the descendant descriptor
+        // and do not gate ToUnicode text, but a descendant
+        // FontName naming another face still refuses the
+        // embedded font.
+        let descendant = |fd: Obj| {
+            proof180_font(vec![
+                proof180_kv("Subtype", Obj::Name("Type0".into())),
+                proof180_kv("BaseFont", Obj::Name("ABCDEF+Custom".into())),
+                proof180_kv(
+                    "ToUnicode",
+                    proof181_stream(b"1 beginbfchar\n<0041> <03B1>\nendbfchar"),
+                ),
+                proof180_kv(
+                    "DescendantFonts",
+                    Obj::Array(vec![Obj::Dict(vec![
+                        proof180_kv("Subtype", Obj::Name("CIDFontType2".into())),
+                        proof180_kv("BaseFont", Obj::Name("ABCDEF+Custom".into())),
+                        proof180_kv("FontDescriptor", fd),
+                    ])]),
+                ),
+            ])
+        };
+        let info = descendant(proof183_fd(vec![proof180_kv("Flags", Obj::Int(4))]));
+        assert_eq!(info.unicode_of(65).as_deref(), Some("\u{03b1}"));
+        let info = descendant(proof183_fd(vec![
+            proof180_kv("FontName", Obj::Name("Other".into())),
+            proof180_kv(
+                "FontFile2",
+                proof181_stream(include_bytes!("../../text/assets/crabby-fallback-sans.ttf")),
+            ),
+        ]));
+        assert!(info.embedded.is_none(), "CID mismatched FontFile2 loaded");
+        let info = descendant(proof183_fd(vec![
+            proof180_kv("FontName", Obj::Name("Custom".into())),
+            proof180_kv(
+                "FontFile2",
+                proof181_stream(include_bytes!("../../text/assets/crabby-fallback-sans.ttf")),
+            ),
+        ]));
+        assert!(info.embedded.is_some(), "CID matching FontFile2 refused");
     }
 
     fn proof181_cid_font(map: Option<Obj>) -> FontInfo {
