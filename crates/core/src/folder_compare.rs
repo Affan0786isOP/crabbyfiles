@@ -1084,6 +1084,36 @@ fn join_rel(root: &Path, rel: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+/// Refuse when any existing intermediate component of `path`
+/// below `root` is a symlink (chief1541). The scan never
+/// descends into symlinked directories, so a symlinked
+/// intermediate at apply time is a swap or a crafted plan, and
+/// following it would read/write/delete outside the root. The
+/// final component is exempt: deleting or replacing a link
+/// itself is a legitimate sync action.
+fn refuse_symlinked_intermediates(root: &Path, path: &Path) -> io::Result<()> {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is outside its sync root; refusing",
+        ));
+    };
+    let comps: Vec<_> = rel.components().collect();
+    let mut cur = root.to_path_buf();
+    for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "intermediate folder is a link; refusing to follow it outside the sync root",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn roots_overlap(left: &Path, right: &Path) -> bool {
     let l = fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
     let r = fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
@@ -1092,16 +1122,37 @@ fn roots_overlap(left: &Path, right: &Path) -> bool {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn copy_file_atomic(src: &Path, dst: &Path, verify: bool, cancel: &AtomicBool) -> io::Result<u64> {
+fn copy_file_atomic(
+    src_root: &Path,
+    src: &Path,
+    dst_root: &Path,
+    dst: &Path,
+    verify: bool,
+    cancel: &AtomicBool,
+) -> io::Result<u64> {
+    // A file action whose source became a link (or whose path
+    // now crosses one) must not copy outside content in
+    // (chief1541).
+    refuse_symlinked_intermediates(src_root, src)?;
+    match fs::symlink_metadata(src) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "source is no longer a regular file; refusing to copy it",
+            ));
+        }
+        Err(e) => return Err(e),
+    }
     let parent = dst
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent folder"))?;
+    // Check before creating (create_dir_all would follow a
+    // symlinked ancestor and create folders outside), then
+    // again after, in case the chain changed under us.
+    refuse_symlinked_intermediates(dst_root, dst)?;
     fs::create_dir_all(parent)?;
-    // Never write through a symlinked parent that escapes: the
-    // parent chain under the root was created/checked by us, but
-    // a pre-existing symlinked dir inside the destination would
-    // redirect the write. Refuse if the immediate parent is a
-    // symlink.
+    refuse_symlinked_intermediates(dst_root, dst)?;
     if let Ok(meta) = fs::symlink_metadata(parent) {
         if meta.file_type().is_symlink() {
             return Err(io::Error::new(
@@ -1110,12 +1161,34 @@ fn copy_file_atomic(src: &Path, dst: &Path, verify: bool, cancel: &AtomicBool) -
             ));
         }
     }
-    let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let tmp = parent.join(format!(".crabby-sync-{}-{}.tmp", std::process::id(), n));
+    // Exclusive-create the temp sibling (chief1541): a
+    // pre-planted symlink at the predictable temp name must
+    // never be truncated/written through.
+    let (tmp, tmp_file) = {
+        let mut attempt = None;
+        for _ in 0..100 {
+            let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+            let candidate = parent.join(format!(".crabby-sync-{}-{}.tmp", std::process::id(), n));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    attempt = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        attempt
+            .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "no free sync temp name"))?
+    };
     let result = (|| -> io::Result<u64> {
         let mut input = fs::File::open(src)?;
         let src_meta = input.metadata()?;
-        let mut output = fs::File::create(&tmp)?;
+        let mut output = tmp_file;
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
         let mut total: u64 = 0;
@@ -1179,11 +1252,14 @@ fn remove_path(path: &Path) -> io::Result<()> {
     }
 }
 
-fn copy_link(src: &Path, dst: &Path) -> io::Result<()> {
+fn copy_link(src_root: &Path, src: &Path, dst_root: &Path, dst: &Path) -> io::Result<()> {
+    refuse_symlinked_intermediates(src_root, src)?;
     let target = fs::read_link(src)?;
+    refuse_symlinked_intermediates(dst_root, dst)?;
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
+    refuse_symlinked_intermediates(dst_root, dst)?;
     if fs::symlink_metadata(dst).is_ok() {
         remove_path(dst)?;
     }
@@ -1258,6 +1334,18 @@ pub fn apply_folder_sync_plan(
             );
             continue;
         };
+        // Containment is judged even for a dry run, so its
+        // counts never promise an escaping action (chief1541).
+        if let Err(e) = refuse_symlinked_intermediates(dst_root, &dst) {
+            record_failure(
+                &mut report.failures,
+                &mut report.total_failures,
+                "apply",
+                &action.rel,
+                e.to_string(),
+            );
+            continue;
+        }
         if opts.dry_run {
             match action.kind {
                 FolderSyncActionKind::CopyLeftToRight | FolderSyncActionKind::CopyRightToLeft => {
@@ -1290,11 +1378,15 @@ pub fn apply_folder_sync_plan(
                             }
                             _ => Ok(()),
                         };
-                        prep.and_then(|_| fs::create_dir_all(&dst)).map(|_| 0)
+                        prep.and_then(|_| refuse_symlinked_intermediates(dst_root, &dst))
+                            .and_then(|_| fs::create_dir_all(&dst))
+                            .map(|_| 0)
                     }
-                    FolderCompareKind::Symlink => copy_link(&src, &dst).map(|_| 0),
+                    FolderCompareKind::Symlink => {
+                        copy_link(src_root, &src, dst_root, &dst).map(|_| 0)
+                    }
                     FolderCompareKind::File => {
-                        copy_file_atomic(&src, &dst, opts.verify_copies, cancel)
+                        copy_file_atomic(src_root, &src, dst_root, &dst, opts.verify_copies, cancel)
                     }
                     FolderCompareKind::Other => Err(io::Error::new(
                         io::ErrorKind::Unsupported,
@@ -2006,9 +2098,13 @@ mod chief1725_tests {
         let report = FolderCompareReport {
             left_root: PathBuf::from("/tmp/evil\u{13430}left"),
             right_root: PathBuf::from("/tmp/right\u{fdd0}"),
-            entries: vec![], summary: FolderCompareSummary::default(),
-            failures: vec![], total_failures: 0, truncated: false,
-            cancelled: false, case_collisions: vec![("left", vec!["a\u{202e}txt".into(), "b\u{10ffff}".into()])],
+            entries: vec![],
+            summary: FolderCompareSummary::default(),
+            failures: vec![],
+            total_failures: 0,
+            truncated: false,
+            cancelled: false,
+            case_collisions: vec![("left", vec!["a\u{202e}txt".into(), "b\u{10ffff}".into()])],
         };
         let text = format_folder_compare_report(&report, 10);
         for c in ['\u{13430}', '\u{fdd0}', '\u{202e}', '\u{10ffff}'] {
@@ -2017,3 +2113,146 @@ mod chief1725_tests {
     }
 }
 
+#[cfg(test)]
+mod chief1541_tests {
+    use super::*;
+
+    fn base(tag: &str) -> PathBuf {
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-compare-1541-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn plan(
+        left: &Path,
+        right: &Path,
+        kind: FolderSyncActionKind,
+        entry_kind: FolderCompareKind,
+        rel: &str,
+    ) -> FolderSyncPlan {
+        FolderSyncPlan {
+            mode: FolderSyncMode::MirrorLeftToRight,
+            left_root: left.to_path_buf(),
+            right_root: right.to_path_buf(),
+            actions: vec![FolderSyncAction {
+                rel: rel.to_string(),
+                kind,
+                entry_kind,
+                bytes: 0,
+                reason: "seeded".into(),
+            }],
+            summary: FolderSyncSummary::default(),
+            from_partial_scan: false,
+        }
+    }
+
+    fn apply(p: &FolderSyncPlan) -> FolderSyncApplyReport {
+        apply_folder_sync_plan(
+            p,
+            &FolderSyncApplyOptions::default(),
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief1541_delete_refuses_symlinked_parent_escape() {
+        let dir = base("delete-escape");
+        let (left, right, outside) = (dir.join("left"), dir.join("right"), dir.join("outside"));
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("victim.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, right.join("link")).unwrap();
+        let report = apply(&plan(
+            &left,
+            &right,
+            FolderSyncActionKind::DeleteRight,
+            FolderCompareKind::File,
+            "link/victim.txt",
+        ));
+        assert_eq!(report.deleted, 0, "{report:?}");
+        assert_eq!(report.total_failures, 1, "{report:?}");
+        assert!(outside.join("victim.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief1541_copy_refuses_symlinked_ancestor_escape() {
+        let dir = base("copy-escape");
+        let (left, right, outside) = (dir.join("left"), dir.join("right"), dir.join("outside"));
+        fs::create_dir_all(left.join("link/sub")).unwrap();
+        fs::write(left.join("link/sub/file.txt"), b"data").unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, right.join("link")).unwrap();
+        let report = apply(&plan(
+            &left,
+            &right,
+            FolderSyncActionKind::CopyLeftToRight,
+            FolderCompareKind::File,
+            "link/sub/file.txt",
+        ));
+        assert_eq!(report.copied, 0, "{report:?}");
+        assert_eq!(report.total_failures, 1, "{report:?}");
+        assert!(
+            !outside.join("sub/file.txt").exists(),
+            "copy must not write outside the destination root"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief1541_copy_refuses_symlink_source_swap() {
+        let dir = base("src-swap");
+        let (left, right) = (dir.join("left"), dir.join("right"));
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        let secret = dir.join("secret.txt");
+        fs::write(&secret, b"secret").unwrap();
+        std::os::unix::fs::symlink(&secret, left.join("file.txt")).unwrap();
+        let report = apply(&plan(
+            &left,
+            &right,
+            FolderSyncActionKind::CopyLeftToRight,
+            FolderCompareKind::File,
+            "file.txt",
+        ));
+        assert_eq!(report.copied, 0, "{report:?}");
+        assert_eq!(report.total_failures, 1, "{report:?}");
+        assert!(!right.join("file.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chief1541_copy_link_refuses_symlinked_parent_escape() {
+        let dir = base("link-escape");
+        let (left, right, outside) = (dir.join("left"), dir.join("right"), dir.join("outside"));
+        fs::create_dir_all(left.join("link")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", left.join("link/evil")).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, right.join("link")).unwrap();
+        let report = apply(&plan(
+            &left,
+            &right,
+            FolderSyncActionKind::CopyLeftToRight,
+            FolderCompareKind::Symlink,
+            "link/evil",
+        ));
+        assert_eq!(report.copied, 0, "{report:?}");
+        assert_eq!(report.total_failures, 1, "{report:?}");
+        assert!(!outside.join("evil").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
