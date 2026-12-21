@@ -308,6 +308,29 @@ impl Manifest {
     }
 }
 
+/// Re-validate a (possibly hand-built) manifest: fields
+/// are public, so `Manifest::new`'s duplicate/key/device
+/// checks cannot be trusted. A duplicate key whose first
+/// copy is sensitive and second is not previously planned
+/// a push of the sensitive entry (last-wins map).
+fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
+    validate_device_id(&manifest.device)?;
+    if manifest.entries.len() > MAX_MANIFEST_ENTRIES {
+        return Err(format!(
+            "manifest has {} entries, cap is {MAX_MANIFEST_ENTRIES}",
+            manifest.entries.len()
+        ));
+    }
+    let mut seen = HashSet::new();
+    for entry in &manifest.entries {
+        validate_key(&entry.key)?;
+        if !seen.insert(entry.key.as_str()) {
+            return Err(format!("duplicate sync key {}", entry.key));
+        }
+    }
+    Ok(())
+}
+
 /// Build a manifest from history. Sensitive entries are
 /// excluded entirely. Keys are entry ids rendered as
 /// `e<id>`; the version clock ticks this device once
@@ -320,13 +343,18 @@ pub fn manifest_from_history(
     now_unix: i64,
 ) -> Result<Manifest, String> {
     validate_device_id(device)?;
+    // Refuse rather than truncate: a truncated manifest
+    // makes the missing tail look deleted remotely, so
+    // the delta planner would plan pull-deletes for
+    // entries that still exist.
+    let visible = history.entries.iter().filter(|e| !e.is_sensitive()).count();
+    if visible > MAX_MANIFEST_ENTRIES {
+        return Err(format!(
+            "history has {visible} syncable entries, manifest cap is {MAX_MANIFEST_ENTRIES}; refusing a truncated manifest"
+        ));
+    }
     let mut entries = Vec::new();
-    for entry in history
-        .entries
-        .iter()
-        .filter(|e| !e.is_sensitive())
-        .take(MAX_MANIFEST_ENTRIES)
-    {
+    for entry in history.entries.iter().filter(|e| !e.is_sensitive()) {
         let mut version = VectorClock::new();
         // tick in bulk: set the counter directly.
         version
@@ -612,6 +640,8 @@ pub fn plan_delta(
     if config.tombstone_gc_after_secs < 0 {
         return Err("tombstone GC horizon must not be negative".into());
     }
+    validate_manifest(local)?;
+    validate_manifest(remote)?;
     let skew = assess_clock_skew(
         local.generated_unix,
         remote.generated_unix,
@@ -791,6 +821,23 @@ pub fn plan_conflict_resolutions(
     remote: &Manifest,
     strategy: ConflictStrategy,
 ) -> Vec<ConflictResolution> {
+    // Hand-built manifests/plan: a duplicated key is
+    // ambiguous (and may shadow a sensitive copy), so it
+    // gets no resolution rather than a last-wins one.
+    fn dup_keys<'a>(m: &'a Manifest) -> HashSet<&'a str> {
+        let mut seen = HashSet::new();
+        let mut dups = HashSet::new();
+        for e in &m.entries {
+            if !seen.insert(e.key.as_str()) {
+                dups.insert(e.key.as_str());
+            }
+        }
+        dups
+    }
+    let dups = dup_keys(local)
+        .union(&dup_keys(remote))
+        .copied()
+        .collect::<HashSet<_>>();
     let local_by_key: HashMap<&str, &ManifestEntry> =
         local.entries.iter().map(|e| (e.key.as_str(), e)).collect();
     let remote_by_key: HashMap<&str, &ManifestEntry> =
@@ -807,7 +854,7 @@ pub fn plan_conflict_resolutions(
         ) else {
             continue;
         };
-        if l.sensitive || r.sensitive {
+        if l.sensitive || r.sensitive || dups.contains(step.key.as_str()) {
             continue;
         }
         let resolution = match strategy {
@@ -834,12 +881,17 @@ pub fn plan_conflict_resolutions(
                     } else {
                         &remote.device
                     };
-                    let renamed = format!("{}-from-{loser_device}", step.key);
-                    let renamed = if renamed.len() > MAX_SYNC_KEY_BYTES {
-                        renamed[..MAX_SYNC_KEY_BYTES].to_string()
-                    } else {
-                        renamed
-                    };
+                    // Truncate the key part on a char
+                    // boundary so the device suffix fits:
+                    // slicing at the byte cap panicked when
+                    // a multibyte character straddled it.
+                    let suffix = format!("-from-{loser_device}");
+                    let mut budget = MAX_SYNC_KEY_BYTES.saturating_sub(suffix.len());
+                    while budget > 0 && !step.key.is_char_boundary(budget) {
+                        budget -= 1;
+                    }
+                    let head = &step.key[..budget.min(step.key.len())];
+                    let renamed = format!("{head}{suffix}");
                     ConflictResolution {
                         key: step.key.clone(),
                         winner: "both",
