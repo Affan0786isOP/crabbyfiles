@@ -637,19 +637,70 @@ fn path_bytes(path: &Path) -> Vec<u8> {
     }
 }
 
-/// Characters that must never reach a rendered name: C0/C1
-/// controls, DEL, bidi overrides/embeddings/isolates, directional
-/// marks, zero-width and BOM characters.
-fn is_hostile_char(c: char) -> bool {
-    matches!(c,
-        '\u{0000}'..='\u{001f}'
-        | '\u{007f}'..='\u{009f}'
-        | '\u{061c}'
-        | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{2069}'
-        | '\u{feff}')
+/// Characters that must never reach a rendered name or a newly
+/// created one: C0/C1 controls, DEL, and the canonical
+/// format/bidi/invisible set (soft hyphen, combining grapheme
+/// joiner, Arabic letter mark, Hangul fillers, Khmer inherent
+/// vowels, Mongolian free variation selectors, zero-width and
+/// directional marks, line/paragraph separators and bidi
+/// overrides, word joiner and invisible operators, braille
+/// blank, Hangul filler, variation selectors, BOM, halfwidth
+/// filler, interlinear annotation anchors, object replacement,
+/// shorthand/musical format controls, language tags and tag
+/// characters, Egyptian format controls, noncharacters, and
+/// specials). This is the one canonical definition for
+/// crabby-core; validators and report renderers in sibling
+/// modules call it instead of keeping hand lists that drift.
+pub(crate) fn is_hostile_char(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
+            '\u{0000}'..='\u{001f}'
+            | '\u{007f}'..='\u{009f}'
+            | '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffc}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{fdd0}'..='\u{fdef}'
+            | '\u{fff0}'..='\u{fff8}')
+}
+
+/// Render-safe text for reports and plan serialization: hostile
+/// characters are escaped as `\u{XXXX}` instead of replaced, so
+/// two paths differing only by an invisible character stay
+/// distinct in the text (and in any fingerprint hashed from it),
+/// and a newline in a name cannot forge a report line. A literal
+/// backslash starting a `\u{...}` sequence is doubled so it
+/// cannot collide with an escaped character; ordinary Windows
+/// path separators pass through unchanged.
+pub(crate) fn escape_display_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if is_hostile_char(c) {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else if c == '\\' && chars.peek() == Some(&'u') {
+            out.push_str("\\\\");
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Whether a name carries control/bidi characters.
@@ -907,7 +958,10 @@ pub fn plan_duplicate_detection(
             continue;
         }
         let bytes = path_bytes(&candidate.path);
-        let reason = if bytes.contains(&0) {
+        // Not bytes.contains(&0): on Windows path_bytes is
+        // UTF-16LE, where every ASCII char carries a zero high
+        // byte and that check excluded every candidate.
+        let reason = if candidate.path.to_string_lossy().contains('\0') {
             Some(ExcludeReason::NulInPath)
         } else if bytes.len() > MAX_DETECT_PATH_BYTES {
             Some(ExcludeReason::PathTooLong)
@@ -2122,3 +2176,56 @@ mod tests {
         assert!(format!("{result:?}").len() < 100_000);
     }
 }
+
+#[cfg(test)]
+mod proof112_tests {
+    use super::*;
+    #[test]
+    fn proof112_canonical_format_set() {
+        for c in [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{115f}',
+            '\u{17b4}',
+            '\u{180e}',
+            '\u{206a}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0041}',
+            '\u{e0100}',
+            '\u{13430}',
+            '\u{fdd0}',
+            '\u{fff0}',
+            '\u{fffe}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(has_hostile_chars(&format!("a{c}b")), "{c:?}");
+            assert_eq!(
+                sanitize_display_name(&format!("a{c}b")),
+                "a\u{fffd}b",
+                "{c:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod chief1725_tests {
+    use super::*;
+    #[test]
+    fn chief1725_canonical_format_set_sanitized() {
+        for c in ['\u{00ad}','\u{034f}','\u{061c}','\u{115f}','\u{1160}','\u{17b4}','\u{180b}','\u{180f}','\u{200b}','\u{2028}','\u{202e}','\u{2065}','\u{2800}','\u{3164}','\u{fe0f}','\u{feff}','\u{ffa0}','\u{fff9}','\u{fffc}','\u{1bca0}','\u{1d173}','\u{e0001}','\u{e0100}','\u{13430}','\u{1343f}','\u{fdd0}','\u{fdef}','\u{fff0}','\u{fff8}','\u{fffe}','\u{ffff}','\u{1fffe}','\u{10ffff}'] {
+            assert!(has_hostile_chars(&format!("a{c}b")), "{c:?} not hostile");
+            assert_eq!(sanitize_display_name(&format!("a{c}b")), "a\u{fffd}b", "{c:?}");
+            assert_eq!(normalize_name(&format!("report{c}.txt")), "report.txt", "{c:?}");
+        }
+    }
+}
+

@@ -171,6 +171,10 @@ pub fn detect_delimiter(text: &str) -> Delimiter {
 /// quotes and stray quotes are errors.
 pub fn parse_delimited(text: &str, delimiter: Delimiter) -> Result<Table, String> {
     check_input(text)?;
+    // A UTF-8 BOM is an encoding marker, not part of the
+    // first header cell (it also hid a `password` header
+    // from secret-column detection).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let delim = delimiter.ch();
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
@@ -270,7 +274,46 @@ pub fn parse_table(text: &str) -> Result<(Table, Delimiter), String> {
     Ok((parse_delimited(text, delimiter)?, delimiter))
 }
 
+/// Spreadsheet formula injection: a cell a spreadsheet
+/// would evaluate (`=cmd|...`, `+2+2`, `-2+2`, `@SUM(...)`,
+/// optionally after tab/CR/space padding) is prefixed with
+/// a single quote so it opens as text. Plain signed
+/// numbers (`-2`, `+3.5`) are data, not formulas, and
+/// round-trip untouched. Mirrors the exchange export
+/// guard; the structured table export was missing it.
+fn formula_guard(field: &str) -> String {
+    let trimmed = field.trim_start_matches([' ', '\t', '\r', '\u{b}', '\u{c}', '\u{feff}']);
+    let plain_number = {
+        let body = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+        !body.is_empty()
+            && body
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
+            && body.parse::<f64>().is_ok()
+    };
+    let dangerous = !plain_number
+        && trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'));
+    // Also guard an already-guarded cell so a second export
+    // does not strip the protection by ambiguity.
+    let already = field.starts_with('\'')
+        && field[1..]
+            .trim_start_matches([' ', '\t', '\r', '\u{b}', '\u{c}', '\u{feff}'])
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'));
+    if dangerous || already {
+        format!("'{field}")
+    } else {
+        field.to_string()
+    }
+}
+
 fn csv_escape(field: &str, delimiter: char) -> String {
+    let guarded = formula_guard(field);
+    let field = guarded.as_str();
     if field.contains(delimiter)
         || field.contains('"')
         || field.contains('\n')
@@ -651,6 +694,7 @@ fn split_markdown_row(line: &str) -> Vec<String> {
 /// accepted and discarded.
 pub fn markdown_to_table(text: &str) -> Result<Table, String> {
     check_input(text)?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.len() < 2 {
         return Err("markdown table needs a header and separator row".into());

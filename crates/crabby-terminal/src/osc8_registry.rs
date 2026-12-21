@@ -125,7 +125,9 @@ pub fn parse_params(params: &str) -> Osc8Params {
             || !key
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            || value.chars().any(|c| c.is_control())
+            || value
+                .chars()
+                .any(|c| c.is_control() || crate::proof2::is_hidden_format(c))
         {
             out.dropped += 1;
             continue;
@@ -232,7 +234,9 @@ impl Osc8Registry {
             return self.close(row, col);
         }
         if uri.len() > MAX_URI_BYTES
-            || uri.chars().any(|c| c.is_control() || c == '\u{7f}')
+            || uri
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crate::proof2::is_hidden_format(c))
             || self.spans.len() >= MAX_SPANS
         {
             self.rejected = self.rejected.saturating_add(1);

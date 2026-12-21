@@ -259,7 +259,11 @@ pub fn signed_install_blockers(
 }
 
 fn id_ok(id: &str) -> bool {
-    !id.is_empty() && id.chars().count() <= 128 && !id.chars().any(char::is_control)
+    !id.is_empty()
+        && id.chars().count() <= 128
+        && !id
+            .chars()
+            .any(|c| c.is_control() || crate::is_format_char(c))
 }
 
 /// Resolve `requested` against declared `relations`, offered

@@ -208,10 +208,15 @@ fn sentence_ends(text: &str) -> Vec<usize> {
             }
             // Decimal numbers and abbreviations (only for '.').
             if ch == '.' {
+                // Bounded scan (abbreviations <= 6 chars,
+                // initials 1): scanning the whole prefix
+                // per dot made "a.a.a..." quadratic with
+                // an allocation per dot.
                 let prev_word: String = text[..i]
                     .chars()
                     .rev()
                     .take_while(|c| c.is_alphanumeric() || *c == '.')
+                    .take(7)
                     .collect::<Vec<_>>()
                     .into_iter()
                     .rev()
@@ -904,5 +909,14 @@ mod tests {
         }
         assert!(expand_selection(text, (5, usize::MAX)).is_some());
         assert!(expand_selection(text, (usize::MAX, 0)).is_none());
+    }
+
+    #[test]
+    fn proof5_sentence_object_dot_flood_is_linear() {
+        // "a.a.a..." made sentence_ends rescan the whole prefix
+        // for every dot (quadratic + allocation per dot).
+        let text = "a.".repeat(100_000);
+        let obj = text_object(&text, 0, TextObjectKind::Sentence, Scope::Inner);
+        assert!(obj.is_some());
     }
 }

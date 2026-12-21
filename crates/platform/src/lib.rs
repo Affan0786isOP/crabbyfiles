@@ -294,7 +294,7 @@ pub fn valid_scale_factor(scale: f32) -> Option<f32> {
 pub fn sanitize_window_title(title: &str) -> String {
     title
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::dnd::is_format_char(*c))
         .take(MAX_WINDOW_TITLE_CHARS)
         .collect()
 }
@@ -751,5 +751,14 @@ mod tests {
             }
         ));
         assert!(push_bounded(&mut q, Event::Close));
+    }
+}
+
+#[cfg(test)]
+mod proof104_tests {
+    use super::*;
+    #[test]
+    fn proof104_window_title_format_chars_stripped() {
+        assert_eq!(sanitize_window_title("a\u{034f}b\u{202e}c"), "abc");
     }
 }
