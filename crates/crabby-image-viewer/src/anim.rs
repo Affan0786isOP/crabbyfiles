@@ -168,7 +168,15 @@ fn gif_preflight(data: &[u8]) -> Option<(usize, u32, u32)> {
     let mut frames = 0usize;
     while pos < data.len() {
         match data[pos] {
-            0x3B => break,
+            0x3B => {
+                // Trailing bytes after the trailer are
+                // appended data the decoder ignores; claim
+                // no animation from a broken container.
+                if pos + 1 != data.len() {
+                    return Some((MAX_ANIM_FRAMES + 1, w, h));
+                }
+                break;
+            }
             0x21 => {
                 pos = sub_blocks(pos + 2)?;
             }
@@ -215,7 +223,18 @@ fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
     while pos + 8 <= end {
         let kind = &data[pos..pos + 4];
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
-        let body = data.get(pos + 8..pos.checked_add(8)?.checked_add(len)?)?;
+        // A truncated chunk used to return None here, and
+        // the caller fell through to the decoder: appending
+        // a broken chunk header bypassed the whole
+        // pre-allocation budget. Structural failure is
+        // over-budget, never "cannot preflight".
+        let Some(body) = pos
+            .checked_add(8)
+            .and_then(|at| at.checked_add(len))
+            .and_then(|stop| data.get(pos + 8..stop))
+        else {
+            return Some((MAX_ANIM_FRAMES + 1, 1, 1, rect_pixels));
+        };
         if kind == b"VP8X" {
             if seen_vp8x || len < 10 {
                 invalid = true;
@@ -247,9 +266,15 @@ fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
                 return Some((frames, w, h, rect_pixels));
             }
         }
-        pos = pos.checked_add(8 + len + (len & 1))?;
+        let Some(next) = pos.checked_add(8 + len + (len & 1)) else {
+            return Some((MAX_ANIM_FRAMES + 1, 1, 1, rect_pixels));
+        };
+        pos = next;
     }
-    if invalid {
+    if pos != end {
+        invalid = true; // partial trailing chunk
+    }
+    if invalid || (frames > 0 && canvas.is_none()) {
         return Some((MAX_ANIM_FRAMES + 1, 1, 1, rect_pixels));
     }
     let (w, h) = canvas?;
@@ -258,10 +283,14 @@ fn webp_preflight(data: &[u8]) -> Option<(usize, u32, u32, u64)> {
 
 pub fn decode_animation(data: &[u8]) -> Option<Animation> {
     if data.starts_with(b"GIF8") {
-        if let Some((frames, w, h)) = gif_preflight(data) {
-            if frames >= 2 && !within_anim_budget(frames, w, h) {
-                return None;
-            }
+        // Fail closed: a GIF the preflight cannot walk is
+        // not handed to the decoder to allocate frames the
+        // budget never counted.
+        let Some((frames, w, h)) = gif_preflight(data) else {
+            return None;
+        };
+        if frames >= 2 && !within_anim_budget(frames, w, h) {
+            return None;
         }
         let gif = decode_gif_animation(data).ok()?;
         if gif.frames.len() < 2 || !within_anim_budget(gif.frames.len(), gif.width, gif.height) {

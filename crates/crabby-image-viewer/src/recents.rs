@@ -18,6 +18,9 @@ pub struct Recents {
 impl Recents {
     /// Record an opened photo (moves it to the front).
     pub fn record(&mut self, path: PathBuf) {
+        // Forged state could hold an unbounded vec; cap
+        // before the retain scan, not after it.
+        self.paths.truncate(MAX_RECENTS);
         self.paths.retain(|p| p != &path);
         self.paths.insert(0, path);
         self.paths.truncate(MAX_RECENTS);
@@ -89,10 +92,19 @@ impl Recents {
                         Some('n') => bytes.push(b'\n'),
                         Some('r') => bytes.push(b'\r'),
                         Some('x') => {
-                            let hi = chars.next().and_then(|c| c.to_digit(16));
-                            let lo = chars.next().and_then(|c| c.to_digit(16));
+                            // Peek, don't consume: an invalid
+                            // escape (`\xZZ`) used to eat the
+                            // following characters, mangling
+                            // the path instead of keeping it
+                            // literal.
+                            let mut probe = chars.clone();
+                            let hi = probe.next().and_then(|c| c.to_digit(16));
+                            let lo = probe.next().and_then(|c| c.to_digit(16));
                             match (hi, lo) {
-                                (Some(hi), Some(lo)) => bytes.push((hi * 16 + lo) as u8),
+                                (Some(hi), Some(lo)) => {
+                                    chars = probe;
+                                    bytes.push((hi * 16 + lo) as u8);
+                                }
                                 _ => bytes.extend_from_slice(b"\\x"),
                             }
                         }

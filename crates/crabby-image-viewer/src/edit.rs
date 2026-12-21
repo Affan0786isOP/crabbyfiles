@@ -409,6 +409,11 @@ impl EditStack {
     /// The `filter <label>` line the GUI appends is accepted
     /// here (its label is validated by the filter owner).
     pub fn from_sidecar(text: &str) -> Option<EditStack> {
+        // The load cap is 64 KiB; raw-text callers must not
+        // materialize token vectors from unbounded input.
+        if text.len() as u64 > crate::safeio::MAX_EDIT_SIDECAR_BYTES {
+            return None;
+        }
         let mut lines = text.lines();
         if lines.next()?.trim() != "crabby-edit 1" {
             return None;
@@ -500,8 +505,11 @@ impl EditStack {
         let crop = &stack.crop;
         let valid = in_range(crop.x, 0.0, 1.0)
             && in_range(crop.y, 0.0, 1.0)
-            && in_range(crop.w, 0.0, 1.0)
-            && in_range(crop.h, 0.0, 1.0)
+            // Minimum crop size is the clamped() domain
+            // floor: a zero/tiny crop clamped into a
+            // different edit instead of rejecting.
+            && in_range(crop.w, 0.02, 1.0)
+            && in_range(crop.h, 0.02, 1.0)
             && crop.x + crop.w <= 1.001
             && crop.y + crop.h <= 1.001
             && in_range(stack.straighten_deg, -15.0, 15.0)
@@ -887,23 +895,29 @@ impl Histogram {
     /// Fraction of pixels clipped at black (luma <= 2) / white
     /// (luma >= 253): the editor's clipping warnings.
     pub fn clipped(&self) -> (f32, f32) {
-        if self.total == 0 {
+        // Forged bins (public fields) could sum past
+        // `total` and report >100% clipped.
+        let bin_total: u64 = self.luma.iter().map(|&n| n as u64).sum();
+        let total = self.total.max(bin_total);
+        if total == 0 {
             return (0.0, 0.0);
         }
         let black: u64 = self.luma[..=2].iter().map(|&n| n as u64).sum();
         let white: u64 = self.luma[253..].iter().map(|&n| n as u64).sum();
         (
-            black as f32 / self.total as f32,
-            white as f32 / self.total as f32,
+            (black as f64 / total as f64) as f32,
+            (white as f64 / total as f64) as f32,
         )
     }
 
     /// Luma value at a percentile (0..=1), for auto-enhance.
     pub fn luma_percentile(&self, p: f32) -> u8 {
-        if self.total == 0 {
+        let bin_total: u64 = self.luma.iter().map(|&n| n as u64).sum();
+        let total = self.total.max(bin_total);
+        if total == 0 || !p.is_finite() {
             return 0;
         }
-        let target = (self.total as f64 * p.clamp(0.0, 1.0) as f64) as u64;
+        let target = (total as f64 * p.clamp(0.0, 1.0) as f64) as u64;
         let mut acc = 0u64;
         for (i, &n) in self.luma.iter().enumerate() {
             acc += n as u64;
@@ -935,7 +949,7 @@ impl Histogram {
         let raw: [Vec<u32>; 3] = [&self.r, &self.g, &self.b].map(|bins| {
             let mut out = vec![0u32; bars];
             for (i, &n) in bins.iter().enumerate() {
-                out[i * bars / 256] += n;
+                out[i * bars / 256] = out[i * bars / 256].saturating_add(n);
             }
             out
         });
@@ -959,7 +973,7 @@ impl Histogram {
         }
         let mut out = vec![0u32; bars];
         for (i, &n) in bins.iter().enumerate() {
-            out[i * bars / 256] += n;
+            out[i * bars / 256] = out[i * bars / 256].saturating_add(n);
         }
         let max = *out.iter().max().unwrap_or(&1) as f32;
         out.iter()
@@ -974,11 +988,16 @@ impl Histogram {
             return [0.0; 3];
         }
         [&self.r, &self.g, &self.b].map(|bins| {
-            bins.iter()
+            // Denominator at least the bin sum, so forged
+            // bins cannot report a mean past 255.
+            let bin_total: u64 = bins.iter().map(|&n| n as u64).sum();
+            let total = self.total.max(bin_total).max(1) as f64;
+            (bins
+                .iter()
                 .enumerate()
                 .map(|(v, &n)| v as f64 * n as f64)
-                .sum::<f64>() as f32
-                / self.total as f32
+                .sum::<f64>()
+                / total) as f32
         })
     }
 }
