@@ -546,9 +546,11 @@ app, the testing still owed before the app can be called done.
       unit-covered, not benchmarked at 2M+ records); oversize
       manifest/history refusal at the real caps (512 MiB /
       4 MiB tail unit-covered at reduced scale)
-- [ ] Restore fidelity: mode/mtime, hard links, symlinks,
+- [x] Restore fidelity: mode/mtime, hard links, symlinks,
       path-aware excludes, directory metadata — restore onto a
-      clean tree and diff
+      clean tree and diff (2026-12-21, #771: Linux tree-diff
+      test covers all five plus anchored/dir-only/negated
+      excludes; Windows/Mac semantics remain the item below)
 - [ ] Signed manifests / daemon / cloud destination if
       implemented; interrupted-backup resume
 - [ ] Real Windows/Mac filesystem semantics (ACLs, reparse
@@ -582,6 +584,13 @@ app, the testing still owed before the app can be called done.
       images, tracked changes if claimed)
 
 ### Store (chief)
+
+- [x] Dependency resolver vs brute-force model (#823,
+      2026-12-21): 400 seeded catalogs agree on
+      satisfiable/unsatisfiable, chosen versions satisfy every
+      range/minimum, conflicts name both packages, cyclic and
+      600-deep graphs terminate with named blockers; gaps found
+      fixed in the same change (see CHANGELOG)
 
 - [x] Standard end gate for the completed app (2026-12-17
       whole-app run: fmt clean for touched crates, one

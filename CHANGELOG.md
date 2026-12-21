@@ -82,6 +82,32 @@ version (currently 0.2.0, pre-release; packaging prep on
   AST/action shapes, every-prefix truncation + seeded mutation
   sweep, and nesting/string/script bombs plus unsupported
   extension commands/tests/tags failing explicitly.
+### Store resolver vs brute-force model (#823) + Backup restore-fidelity diff (#771)
+- **Store:** 400 seeded generated catalogs (cycles, diamonds,
+  conflicts, prerelease-only satisfiers, revoked offers) now
+  check `resolve_install_full` against brute-force enumeration
+  of every installed/offered assignment. Real gaps the model
+  found and fixed: two required ranges could pin the installed
+  build and block instead of updating to the offered build
+  satisfying both; a prerelease-only app could not be requested
+  (the synthetic any-range applied the `*` prerelease gate);
+  a plain-pulled app's own ranged relations were unexamined
+  (mixed plain/ranged cycles invisible, required ranges
+  unchecked); a conflict declared only by an installed app did
+  not block; a revoked offered build blocked a dependency the
+  installed build already satisfied, while a revoked installed
+  build counted as satisfied; duplicate installed records were
+  last-wins in the batch resolver; a recommended inclusion
+  could block a later required conflict instead of dropping;
+  and `plan_optional` recursed without a depth bound
+  (`MAX_OPTIONAL_DEPTH` 128 now refuses by name). Range
+  semantics themselves are unchanged (`*` still excludes
+  prereleases for declared relations).
+- **Backup:** restore onto a clean tree is now diffed entry by
+  entry against the source (kind, bytes/link target, mode,
+  mtime, empty dirs, hard-link inode sharing, anchored /
+  dir-only / negated excludes) on Linux. No fidelity gap
+  found; symlink mtimes remain the documented unrecorded limit.
 
 ### Community contributors: ezherulutas third round + ItsYoshiSaikono (2026-12-21)
 - **Seven more PRs merged from [ezherulutas](https://github.com/ezherulutas)**
