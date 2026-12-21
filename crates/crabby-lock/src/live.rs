@@ -198,17 +198,48 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         return Vec::new();
     }
     let mut rows: Vec<(u32, UserAccount)> = Vec::new();
-    for line in content.lines() {
+    // Identity signatures (excluding GECOS) parallel to rows,
+    // plus poisoned names/uids (proof171, login parity).
+    type Sig = (String, String, u32, String, String, String);
+    let mut sig_by_name: HashMap<String, Sig> = HashMap::new();
+    let mut sig_by_uid: HashMap<u32, Sig> = HashMap::new();
+    let mut poisoned_names: HashSet<String> = HashSet::new();
+    let mut poisoned_uids: HashSet<u32> = HashSet::new();
+    for line in content.split('\n') {
         // No trimming: passwd fields are exact, and a
         // whitespace-padded username/uid/shell is a different
         // (unresolvable) identity, not this user. The cap is
         // applied after sorting so filler rows cannot push
         // the current user out of the list.
-        if line.is_empty() || line.starts_with('#') || line.chars().count() > 4096 {
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.contains('\r')
+            || line.chars().count() > 4096
+        {
             continue;
         }
         let f: Vec<&str> = line.split(':').collect();
         if f.len() != 7 {
+            continue;
+        }
+        // Login parity: locked/passwordless rows and a non-clean
+        // home are not sign-in targets, even for the current uid.
+        if f[1].is_empty()
+            || f[1].starts_with('!')
+            || f[1].starts_with('*')
+            || f[1]
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crabby_auth::is_format_spoof(c))
+            || !f[5].starts_with('/')
+            || f[5].len() > 256
+            || f[5]
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || crabby_auth::is_format_spoof(c))
+            || f[5]
+                .split('/')
+                .skip(1)
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
             continue;
         }
         // No trim-canonicalisation: " alice :x:+1000:...:/bin/bash "
@@ -223,18 +254,34 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         {
             continue;
         }
-        if rows.len() >= MAX_USERS && current != Some(uid) {
+        if poisoned_names.contains(username) || poisoned_uids.contains(&uid) {
             continue;
         }
-        // One row per username *and* per uid: a second row/name
-        // for the same (e.g. current) uid must not also be marked
-        // signed-in/current.
-        if rows
-            .iter()
-            .any(|(seen_uid, u)| u.id == username || *seen_uid == uid)
-        {
+        let signature = (
+            username.to_string(),
+            f[1].to_string(),
+            uid,
+            f[3].to_string(),
+            f[5].to_string(),
+            shell.to_string(),
+        );
+        // A differing duplicate name/uid is ambiguous identity
+        // evidence: remove both rows instead of first-wins
+        // marking one signed-in/current. Identical/GECOS-only
+        // duplicates keep the first row.
+        let prior = sig_by_name.get(username).or_else(|| sig_by_uid.get(&uid));
+        if let Some(prior) = prior {
+            if *prior == signature {
+                continue;
+            }
+            poisoned_names.insert(prior.0.clone());
+            poisoned_uids.insert(prior.2);
+            poisoned_names.insert(username.to_string());
+            poisoned_uids.insert(uid);
             continue;
         }
+        sig_by_name.insert(username.to_string(), signature.clone());
+        sig_by_uid.insert(uid, signature);
         let gecos = sanitize_display_text(f[4].split(',').next().unwrap_or(""), 64);
         let display = if gecos.is_empty() {
             username.to_string()
@@ -256,6 +303,7 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
             ),
         ));
     }
+    rows.retain(|(uid, u)| !poisoned_names.contains(&u.id) && !poisoned_uids.contains(uid));
     rows.sort_by(|a, b| {
         b.1.signed_in
             .cmp(&a.1.signed_in)
@@ -286,7 +334,7 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
     // ambiguity.
     let login_range = (1000..=59999).contains(&uid);
     let mut found: Option<&str> = None;
-    for line in content.lines() {
+    for line in content.split('\n') {
         // Same row eligibility as parse_passwd_users (char cap
         // only): an extra byte cap here hid a multibyte-padded
         // alias row, making UID ambiguity order-dependent.
@@ -295,6 +343,11 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
         }
         let f: Vec<&str> = line.split(':').collect();
         if f.len() == 7
+            && !line.contains('\r')
+            && !f[1].is_empty()
+            && !f[1].starts_with('!')
+            && !f[1].starts_with('*')
+            && f[5].starts_with('/')
             && parse_canonical_id(f[2]) == Some(uid)
             && parse_canonical_id(f[3]).is_some()
             && is_valid_username(f[0])
@@ -329,8 +382,9 @@ fn current_username(
     match (content, uid) {
         (Some(content), Some(uid)) => username_for_uid(content, uid),
         (_, Some(_)) => None,
+        // Exact $USER only: padded env is not an identity to
+        // trim-launder into the current user.
         (_, None) => env_user
-            .map(str::trim)
             .filter(|u| is_valid_username(u))
             .map(str::to_string),
     }
@@ -724,7 +778,7 @@ pub fn parse_wireless(content: &str) -> Vec<(String, f64)> {
             || !fields[0].bytes().all(|b| b.is_ascii_hexdigit())
             || dotted(fields[2], true).is_none()
             || dotted(fields[3], true).is_none()
-            || fields[4..7].iter().any(|v| !canonical_int(v, false))
+            || fields[4..].iter().any(|v| !canonical_int(v, false))
         {
             continue;
         }
@@ -813,8 +867,14 @@ pub fn network_status(
     };
     // Missing operstate (truncated listing, read failure) is
     // unknown, not online; present-and-down is offline.
-    match operstates.iter().find(|(name, _)| name == &iface) {
-        Some((_, state)) if matches!(state.as_str(), "up" | "unknown") => {}
+    // Every operstate row for the iface must agree it is up:
+    // a conflicting duplicate is unknown, not first-up online.
+    let mut states = operstates
+        .iter()
+        .filter(|(name, _)| name == &iface)
+        .map(|(_, state)| state.as_str());
+    match states.next() {
+        Some(state @ ("up" | "unknown")) if states.all(|s| s == state) => {}
         _ => return offline,
     }
     if let Some((_, link)) = wifi.iter().find(|(n, _)| *n == iface) {
@@ -950,7 +1010,9 @@ pub fn parse_notifications(content: &str) -> Vec<LockNotification> {
 /// rows created beyond small clock skew are hostile/stale
 /// and must not crowd real notifications out of the cap.
 pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotification> {
-    if content.len() as u64 > MAX_NOTIFICATION_BYTES {
+    if content.len() as u64 > MAX_NOTIFICATION_BYTES || content.contains('\r') {
+        // LF writer grammar only: lines() stripping CR would
+        // launder a CRLF history into writer shape.
         return Vec::new();
     }
     let mut lines = content.lines();
@@ -964,6 +1026,7 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
     // set/index, not Vec scans: rows are pub-input content,
     // so per-row linear search made parsing O(rows^2).
     let mut seen_ids: HashSet<u64> = HashSet::new();
+    let mut conflicted_ids: HashSet<u64> = HashSet::new();
     let mut out_index: HashMap<u64, usize> = HashMap::new();
     // Pre-scan every line (content is byte-bounded) for read-row
     // id claims: a read twin past the display cap, future-dated,
@@ -1068,9 +1131,23 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             at_unix: created,
             sensitive,
         };
+        if conflicted_ids.contains(&id) {
+            continue;
+        }
         if let Some(&slot) = out_index.get(&id) {
-            if created >= out[slot].at_unix {
+            if created > out[slot].at_unix {
                 out[slot] = note;
+            } else if created == out[slot].at_unix
+                && (note.app != out[slot].app
+                    || note.title != out[slot].title
+                    || note.body != out[slot].body
+                    || note.sensitive != out[slot].sensitive)
+            {
+                // Equal-time conflicting duplicates are a splice:
+                // drop the id rather than last-wins content.
+                conflicted_ids.insert(id);
+                out.remove(slot);
+                out_index = out.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
             }
         } else if seen_ids.contains(&id) {
             continue; // a read row already claimed this id
@@ -1232,11 +1309,19 @@ impl SecureAuthenticator for UnixChkpwdAuthenticator {
 // ---------- MPRIS media over the session bus ----------
 
 fn dict_get<'a>(items: &'a [Value], key: &str) -> Option<&'a Value> {
-    for item in items.iter().take(128) {
+    // Duplicate keys are ambiguous evidence, not first-wins:
+    // a second PlaybackStatus/CanControl/title must not be
+    // ignored into the first value's claim. (Callers that treat
+    // absence as a default check `dict_has_duplicate` first.)
+    let mut found: Option<&Value> = None;
+    for item in items.iter() {
         if let Value::DictEntry(k, v) = item {
             if let Value::String(name) = k.as_ref() {
                 if name == key {
-                    return Some(match v.as_ref() {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(match v.as_ref() {
                         Value::Variant { value, .. } => value.as_ref(),
                         other => other,
                     });
@@ -1244,7 +1329,17 @@ fn dict_get<'a>(items: &'a [Value], key: &str) -> Option<&'a Value> {
             }
         }
     }
-    None
+    found
+}
+
+fn dict_has_duplicate(items: &[Value], key: &str) -> bool {
+    items
+        .iter()
+        .filter(|item| {
+            matches!(item, Value::DictEntry(k, _) if matches!(k.as_ref(), Value::String(name) if name == key))
+        })
+        .count()
+        > 1
 }
 
 fn as_str(v: Option<&Value>) -> Option<String> {
@@ -1279,10 +1374,13 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
     };
     // Missing/invalid status is not a session at all; never
     // fabricate "Stopped" for a player we could not read.
-    let state = match as_str(dict_get(items, "PlaybackStatus")).as_deref() {
-        Some("Playing") => PlaybackState::Playing,
-        Some("Paused") => PlaybackState::Paused,
-        Some("Stopped") => PlaybackState::Stopped,
+    // Exact status vocabulary, judged on the raw string:
+    // sanitising first would trim/format-launder " Playing"
+    // into a playing claim.
+    let state = match dict_get(items, "PlaybackStatus") {
+        Some(Value::String(s)) if s == "Playing" => PlaybackState::Playing,
+        Some(Value::String(s)) if s == "Paused" => PlaybackState::Paused,
+        Some(Value::String(s)) if s == "Stopped" => PlaybackState::Stopped,
         _ => return None,
     };
     let metadata = match dict_get(items, "Metadata") {
@@ -1337,10 +1435,14 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
     // Capabilities are granted only when advertised, and
     // CanControl=false (or a wrong-typed CanControl) disables
     // transport entirely; absent defaults true per MPRIS.
-    let can_control = match dict_get(items, "CanControl") {
-        None => true,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => false,
+    let can_control = if dict_has_duplicate(items, "CanControl") {
+        false
+    } else {
+        match dict_get(items, "CanControl") {
+            None => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => false,
+        }
     };
     let cap = |key: &str| can_control && as_bool(dict_get(items, key)).unwrap_or(false);
     // PlayPause needs the transition away from the current
@@ -1685,14 +1787,13 @@ roshan:x:1000:1000:Dup:/home/roshan:/bin/bash
         assert!(!format!("{users:?}").contains("/home/"));
         assert_eq!(username_for_uid(PASSWD, 1000).as_deref(), Some("roshan"));
         assert_eq!(username_for_uid(PASSWD, 4242), None);
-        // A second name for the same uid must not also list
-        // (and must not also claim to be the signed-in user).
+        // A second name for the same uid is ambiguous identity
+        // evidence (proof171): neither lists as signed-in.
         let alias = parse_passwd_users(
             "roshan:x:1000:1000:R:/home/r:/bin/bash\nalias:x:1000:1000:A:/home/a:/bin/bash\n",
             Some(1000),
         );
-        assert_eq!(alias.len(), 1);
-        assert_eq!(alias[0].id, "roshan");
+        assert!(alias.is_empty(), "{alias:?}");
     }
 
     #[test]
@@ -2266,9 +2367,10 @@ mallory:x:1000:1000:Alice:/home/mallory:/bin/bash
 bob:x:1001:1001:Bob:/home/bob:/bin/bash
 ";
         let users = parse_passwd_users(content, Some(1000));
-        assert_eq!(users.iter().filter(|u| u.signed_in).count(), 1);
-        assert_eq!(users.len(), 2, "duplicate uid rows: {users:?}");
-        assert_eq!(users[0].id, "alice");
+        // Differing duplicate uid poisons both (proof171).
+        assert_eq!(users.iter().filter(|u| u.signed_in).count(), 0);
+        assert_eq!(users.len(), 1, "duplicate uid rows: {users:?}");
+        assert_eq!(users[0].id, "bob");
     }
 
     #[test]
@@ -2926,5 +3028,167 @@ mod proof134_tests {
             network_status(&good, "", &[("eth0".into(), "up".into())]).kind,
             NetworkKind::Ethernet
         );
+    }
+}
+
+#[cfg(test)]
+mod proof171_tests {
+    use super::*;
+
+    #[test]
+    fn proof171_passwd_parity_duplicate_poison_and_env_exact() {
+        // Locked/passwordless/traversing-home/CRLF rows are not
+        // sign-in targets (login parity), even for current uid.
+        let content = "\
+good:x:1000:1000:Good:/home/good:/bin/bash\n\
+locked:!:1001:1001:Locked:/home/locked:/bin/bash\n\
+nopass::1002:1002:NP:/home/np:/bin/bash\n\
+star:*:1003:1003:Star:/home/star:/bin/bash\n\
+dotdot:x:1004:1004:DD:/home/../etc:/bin/bash\n\
+crlf:x:1005:1005:CR:/home/cr:/bin/bash\r\n";
+        let users = parse_passwd_users(content, Some(1001));
+        assert_eq!(
+            users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(),
+            ["good"]
+        );
+        assert_eq!(username_for_uid(content, 1001), None);
+        // Differing duplicate name/uid poisons both identities;
+        // identical duplicate keeps one.
+        let dup = "\
+alice:x:1000:1000:Alice:/home/alice:/bin/bash\n\
+alice:x:1001:1001:Alice2:/home/alice2:/bin/zsh\n\
+bob:x:1002:1002:Bob:/home/bob:/bin/bash\n\
+carol:x:1002:1002:Carol:/home/carol:/bin/bash\n\
+dave:x:1003:1003:Dave:/home/dave:/bin/bash\n\
+dave:x:1003:1003:Dave:/home/dave:/bin/bash\n";
+        let users = parse_passwd_users(dup, Some(1000));
+        assert_eq!(
+            users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(),
+            ["dave"]
+        );
+        // $USER fallback is exact, never trim-laundered.
+        assert_eq!(
+            current_username(None, None, Some("alice")).as_deref(),
+            Some("alice")
+        );
+        for env in [" alice", "alice ", "\u{a0}alice", "alice\n"] {
+            assert_eq!(current_username(None, None, Some(env)), None, "{env:?}");
+        }
+    }
+
+    #[test]
+    fn proof171_network_and_notifications_exact() {
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\neth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n";
+        // Conflicting duplicate operstate is unknown, not first-up.
+        assert_eq!(
+            network_status(
+                route,
+                "",
+                &[("eth0".into(), "up".into()), ("eth0".into(), "down".into())]
+            )
+            .kind,
+            NetworkKind::Offline
+        );
+        assert_eq!(
+            network_status(
+                route,
+                "",
+                &[("eth0".into(), "up".into()), ("eth0".into(), "up".into())]
+            )
+            .kind,
+            NetworkKind::Ethernet
+        );
+        // Wireless trailing fields are judged, not ignored junk.
+        assert!(parse_wireless("wlan0: 0000 49. -61. -256 0 0 0 junk\n").is_empty());
+        assert!(parse_wireless("wlan0: 0000 49. -61. -256 0 0 0 +1\n").is_empty());
+        assert_eq!(
+            parse_wireless("wlan0: 0000 49. -61. -256 0 0 0 0 0 0\n"),
+            vec![("wlan0".to_string(), 49.0)]
+        );
+        // Notification history is LF writer grammar; CRLF refuses
+        // whole instead of lines() laundering the last field.
+        let row = "1\t100\t1\t0\t0\tMail\tHi\tthere\t\t\t\n";
+        let lf = format!("crabby-shell-notifications 1\n{row}");
+        assert_eq!(parse_notifications_at(&lf, 1000).len(), 1);
+        assert!(parse_notifications_at(&lf.replace('\n', "\r\n"), 1000).is_empty());
+        // Equal-time conflicting unread duplicates drop the id;
+        // identical duplicate keeps one, newer still wins.
+        let conflict = format!(
+            "crabby-shell-notifications 1\n{row}1\t100\t1\t0\t0\tMail\tSpoofed\tthere\t\t\t\n2\t100\t1\t0\t0\tMail\tYo\tthere\t\t\t\n"
+        );
+        let out = parse_notifications_at(&conflict, 1000);
+        assert_eq!(out.iter().map(|n| n.id).collect::<Vec<_>>(), [2]);
+        let same = format!("crabby-shell-notifications 1\n{row}{row}");
+        assert_eq!(parse_notifications_at(&same, 1000).len(), 1);
+    }
+
+    #[test]
+    fn proof171_mpris_duplicate_and_exact_status() {
+        let dict = |pairs: Vec<(&str, Value)>| {
+            vec![Value::dict(
+                "s",
+                "v",
+                pairs
+                    .into_iter()
+                    .map(|(k, v)| (Value::String(k.to_string()), Value::variant(v).unwrap()))
+                    .collect(),
+            )]
+        };
+        // Exact status vocabulary: padding/format is not Playing.
+        for status in [" Playing", "Playing ", "\u{a0}Playing", "Play\u{200b}ing"] {
+            assert!(
+                extract_mpris(
+                    &dict(vec![("PlaybackStatus", Value::String(status.into()))]),
+                    None
+                )
+                .is_none(),
+                "{status:?}"
+            );
+        }
+        // Duplicate status is ambiguous evidence, not first-wins.
+        assert!(extract_mpris(
+            &dict(vec![
+                ("PlaybackStatus", Value::String("Playing".into())),
+                ("PlaybackStatus", Value::String("Stopped".into())),
+            ]),
+            None
+        )
+        .is_none());
+        // Duplicate CanControl true/false must not grant control.
+        let m = extract_mpris(
+            &dict(vec![
+                ("PlaybackStatus", Value::String("Paused".into())),
+                ("CanControl", Value::Bool(true)),
+                ("CanControl", Value::Bool(false)),
+                ("CanPlay", Value::Bool(true)),
+            ]),
+            None,
+        )
+        .unwrap();
+        assert!(!m.can_control && !m.can_play_pause);
+        // Duplicate metadata title poisons that field only.
+        let metadata = Value::dict(
+            "s",
+            "v",
+            vec![
+                (
+                    Value::String("xesam:title".into()),
+                    Value::variant(Value::String("Real".into())).unwrap(),
+                ),
+                (
+                    Value::String("xesam:title".into()),
+                    Value::variant(Value::String("Spoofed".into())).unwrap(),
+                ),
+            ],
+        );
+        let m = extract_mpris(
+            &dict(vec![
+                ("PlaybackStatus", Value::String("Paused".into())),
+                ("Metadata", metadata),
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(m.title, "Unknown title");
     }
 }
