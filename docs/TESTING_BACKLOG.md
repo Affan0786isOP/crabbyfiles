@@ -5475,3 +5475,18 @@ app, the testing still owed before the app can be called done.
       high-DPI; Windows/macOS/Linux real-host equivalents
       for every leg above. Previews and stored prefs here
       claim none of it.
+
+## Files compare/duplicates naive-model bundle (2026-12-21, chief/1641-lane1, #826)
+- [x] Offline targeted tests: `cargo test -p crabby-core --offline
+      -- chief1641 folder_compare dup cleanup` — 110 passed,
+      0 failed (16 new chief1641 tests: 120 generated compare
+      tree pairs x 3 hash modes, 150 generated dup-candidate
+      sets, 25 generated finder trees, plus pinned symlink /
+      case-collision / hash-failure / non-UTF-8 / cap /
+      saturation cases). Permission-based fixtures (unreadable
+      file/folder) self-skip under a privileged runner.
+- [ ] Real-host proof still owed: case-insensitive volume
+      behavior (Windows/macOS default) for the new sync
+      conflicts, non-UTF-8 names on Windows, symlink mtime
+      granularity on real Windows/macOS, and large-tree
+      compare/duplicate scans on real hardware.
