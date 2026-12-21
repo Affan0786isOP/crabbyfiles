@@ -7,6 +7,24 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Browser TLS on Windows: native ROOT certificate store
+- Fix for the v0.2.0 real-Windows failure where every HTTPS page
+  (e.g. google.com) failed with "no system CA bundle found (set
+  SSL_CERT_FILE)": `foundation::tls_client::RootStore::from_system`
+  only looked at `$SSL_CERT_FILE` and Unix PEM bundle paths, none
+  of which exist on Windows. On Windows it now loads trust
+  anchors from the OS `ROOT` certificate store (local-machine +
+  current-user, merged and deduplicated) via hand-declared
+  CryptoAPI (`crypt32`) FFI — no new dependency, no embedded
+  roots. `$SSL_CERT_FILE` still wins on every platform; Unix
+  bundle paths remain a later fallback. Because browser, mail,
+  calendar, widgets, and the quarantined rustls prototype all
+  load roots through this one path, they all gain the fix.
+  Honest limit: a Microsoft Trusted Root Program root Windows
+  has not yet cached in `ROOT` (it downloads some on demand
+  during its own chain building) is not enumerated until cached.
+  Real-Windows verification still owed.
+
 ### Community contributors: ezherulutas third round + ItsYoshiSaikono (2026-12-21)
 - **Seven more PRs merged from [ezherulutas](https://github.com/ezherulutas)**
   (with Claude / Claude Code, human-reviewed), detailed below:

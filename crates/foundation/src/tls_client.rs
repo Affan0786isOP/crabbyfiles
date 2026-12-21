@@ -4,9 +4,11 @@
 //! store, CertificateVerify + Finished verification, application-data
 //! `Read`/`Write`, KeyUpdate, alerts, and `close_notify`.
 //!
-//! Trust roots are loaded from the system PEM bundle
-//! (`/etc/ssl/certs/ca-certificates.crt` and friends, or
-//! `$SSL_CERT_FILE`); no roots are embedded. Chain building checks
+//! Trust roots are loaded from the operating system: the Windows
+//! `ROOT` certificate store on Windows, the system PEM bundle
+//! (`/etc/ssl/certs/ca-certificates.crt` and friends) elsewhere,
+//! or `$SSL_CERT_FILE` when set (which wins on every platform);
+//! no roots are embedded. Chain building checks
 //! signatures, validity at connect time, basicConstraints CA flag and
 //! path length, keyUsage `keyCertSign` when present, leaf
 //! extendedKeyUsage `serverAuth` when present (leaf and issuers),
@@ -143,6 +145,50 @@ const SYSTEM_BUNDLE_PATHS: &[&str] = &[
     "/etc/ssl/certs/ca-bundle.crt",
 ];
 
+/// Bounds for DER roots handed over by an OS store (the Windows
+/// `ROOT` store): a real root is a few KiB and a real store holds
+/// a few hundred, so anything past these is refused by count in
+/// the skipped tally, never silently clamped into the store.
+const MAX_ROOT_DER_BYTES: usize = 64 * 1024;
+const MAX_SYSTEM_ROOTS: usize = 1024;
+
+/// Where system trust roots may come from, in the order
+/// [`root_load_plan`] tries them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RootSource {
+    /// `$SSL_CERT_FILE`: explicit operator choice, authoritative.
+    ExplicitPem(String),
+    /// Windows `ROOT` certificate store (CryptoAPI, `crypt32`).
+    WindowsSystemStore,
+    /// A well-known Unix PEM bundle path.
+    UnixBundle(&'static str),
+}
+
+/// Decide where to load system roots from. Pure, so the Windows
+/// ordering is testable on any host: an explicit `$SSL_CERT_FILE`
+/// wins everywhere; otherwise Windows uses its native `ROOT`
+/// store first (Unix bundle paths do not exist there — that was
+/// the v0.2.0 "no system CA bundle found" failure on real
+/// Windows) with the Unix paths kept as a later fallback, and
+/// other platforms use the Unix paths only.
+fn root_load_plan(ssl_cert_file: Option<&str>, is_windows: bool) -> Vec<RootSource> {
+    if let Some(path) = ssl_cert_file {
+        if !path.is_empty() {
+            return vec![RootSource::ExplicitPem(path.to_string())];
+        }
+    }
+    let mut plan = Vec::new();
+    if is_windows {
+        plan.push(RootSource::WindowsSystemStore);
+    }
+    plan.extend(
+        SYSTEM_BUNDLE_PATHS
+            .iter()
+            .map(|p| RootSource::UnixBundle(p)),
+    );
+    plan
+}
+
 impl RootStore {
     pub fn new() -> Self {
         Self::default()
@@ -189,34 +235,88 @@ impl RootStore {
         (store, skipped)
     }
 
-    /// Load the system bundle: `$SSL_CERT_FILE` if set, else the first
-    /// existing well-known path.
-    pub fn from_system() -> Result<Self> {
-        if let Ok(path) = std::env::var("SSL_CERT_FILE") {
-            if !path.is_empty() {
-                let pem = std::fs::read(&path)?;
-                let (store, _) = Self::from_pem_bundle(&pem);
-                if store.is_empty() {
-                    return protocol(format!("no certificates parsed from {path}"));
+    /// Ingest DER certificates (the form an OS store hands over),
+    /// mirroring [`Self::from_pem_bundle`]: parseable, in-bounds
+    /// certificates become roots, duplicates collapse to one
+    /// anchor, and everything else is counted as skipped.
+    fn from_der_certificates<'a>(ders: impl IntoIterator<Item = &'a [u8]>) -> (Self, usize) {
+        let mut store = Self::new();
+        let mut skipped = 0;
+        for der in ders {
+            if der.is_empty() || der.len() > MAX_ROOT_DER_BYTES {
+                skipped += 1;
+                continue;
+            }
+            match crate::tls::parse_certificate(der) {
+                Ok(cert) => {
+                    if store.certs.iter().any(|c| c.raw == cert.raw) {
+                        // Same anchor twice is one anchor, not a skip.
+                    } else if store.len() >= MAX_SYSTEM_ROOTS {
+                        skipped += 1;
+                    } else {
+                        store.certs.push(cert);
+                    }
                 }
-                return Ok(store);
+                Err(_) => skipped += 1,
             }
         }
-        for path in SYSTEM_BUNDLE_PATHS {
-            if let Ok(pem) = std::fs::read(path) {
-                let (store, _) = Self::from_pem_bundle(&pem);
-                if !store.is_empty() {
+        (store, skipped)
+    }
+
+    /// Load the system trust roots: `$SSL_CERT_FILE` if set (an
+    /// explicit choice, authoritative on every platform), else
+    /// the Windows `ROOT` certificate store on Windows, else the
+    /// first existing well-known Unix PEM bundle path. This is
+    /// the single root source for every caller (browser, mail,
+    /// calendar, widgets, the rustls prototype), so they all
+    /// trust exactly the same anchors.
+    pub fn from_system() -> Result<Self> {
+        let ssl_cert_file = std::env::var("SSL_CERT_FILE").ok();
+        Self::from_plan(&root_load_plan(ssl_cert_file.as_deref(), cfg!(windows)))
+    }
+
+    fn from_plan(plan: &[RootSource]) -> Result<Self> {
+        let mut failures: Vec<String> = Vec::new();
+        for source in plan {
+            match source {
+                RootSource::ExplicitPem(path) => {
+                    // Explicit means authoritative: a bad path is
+                    // an error, never a silent fall-through to a
+                    // different trust set than the operator named.
+                    let pem = std::fs::read(path)?;
+                    let (store, _) = Self::from_pem_bundle(&pem);
+                    if store.is_empty() {
+                        return protocol(format!("no certificates parsed from {path}"));
+                    }
                     return Ok(store);
                 }
+                RootSource::WindowsSystemStore => match load_windows_system_roots() {
+                    Ok(store) if !store.is_empty() => return Ok(store),
+                    Ok(_) => failures.push("Windows ROOT store was empty".to_string()),
+                    Err(e) => failures.push(e.to_string()),
+                },
+                RootSource::UnixBundle(path) => {
+                    if let Ok(pem) = std::fs::read(path) {
+                        let (store, _) = Self::from_pem_bundle(&pem);
+                        if !store.is_empty() {
+                            return Ok(store);
+                        }
+                    }
+                }
             }
         }
+        let tried = if failures.is_empty() {
+            String::new()
+        } else {
+            format!("; tried: {}", failures.join("; "))
+        };
         Err(TlsClientError::Io(io::Error::new(
             io::ErrorKind::NotFound,
-            "no system CA bundle found (set SSL_CERT_FILE)",
+            format!("no system CA bundle found (set SSL_CERT_FILE){tried}"),
         )))
     }
 
-    /// System bundle, parsed once per process and cloned on demand.
+    /// System roots, parsed once per process and cloned on demand.
     pub fn system_cached() -> Result<Self> {
         static CACHE: OnceLock<std::result::Result<RootStore, String>> = OnceLock::new();
         let cached = CACHE.get_or_init(|| Self::from_system().map_err(|e| e.to_string()));
@@ -227,6 +327,221 @@ impl RootStore {
                 m.clone(),
             ))),
         }
+    }
+}
+
+/// Load trust anchors from the Windows `ROOT` certificate store.
+/// Off Windows this fails closed by name; the load plan only asks
+/// for it on Windows, so reaching the stub means a caller bug.
+fn load_windows_system_roots() -> Result<RootStore> {
+    #[cfg(windows)]
+    {
+        windows_roots::load()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(TlsClientError::Unsupported(
+            "Windows ROOT certificate store is only available on Windows",
+        ))
+    }
+}
+
+/// Windows native root loading via CryptoAPI (`crypt32.dll`),
+/// hand-declared like the other OS FFI in this tree (Credential
+/// Manager in `crabby-mail::keychain`, Win32 windowing in
+/// `platform::windows`): no new dependency, no C framework, the
+/// OS store is the trust source exactly as it is for Edge/Chrome.
+///
+/// Both the local-machine and current-user `ROOT` stores are read
+/// (enterprise roots are usually deployed machine-wide, per-user
+/// roots exist too) and merged; duplicates collapse in
+/// [`RootStore::from_der_certificates`]. Honest limit: Windows
+/// can also download Microsoft Trusted Root Program roots on
+/// demand during its own chain building; a root it has not yet
+/// cached in `ROOT` will not be enumerated here until an
+/// OS-verified application triggers that download.
+#[cfg(windows)]
+mod windows_roots {
+    use super::{protocol, Result, RootStore, TlsClientError, MAX_ROOT_DER_BYTES};
+    use std::ffi::c_void;
+    use std::io;
+
+    /// `CERT_CONTEXT` (wincrypt.h). Only the encoding type and
+    /// the encoded-certificate pointer/length are read; the
+    /// trailing fields are declared so the layout matches.
+    #[repr(C)]
+    struct CertContext {
+        dw_cert_encoding_type: u32,
+        pb_cert_encoded: *const u8,
+        cb_cert_encoded: u32,
+        p_cert_info: *mut c_void,
+        h_cert_store: *mut c_void,
+    }
+
+    const X509_ASN_ENCODING: u32 = 0x0000_0001;
+    /// `CERT_STORE_PROV_SYSTEM_W`, passed as a pointer-sized
+    /// integer provider id, per wincrypt.h.
+    const CERT_STORE_PROV_SYSTEM_W: usize = 10;
+    const CERT_STORE_READONLY_FLAG: u32 = 0x0000_8000;
+    const CERT_SYSTEM_STORE_CURRENT_USER: u32 = 1 << 16;
+    const CERT_SYSTEM_STORE_LOCAL_MACHINE: u32 = 2 << 16;
+    /// Enumeration bounds: a store claiming more contexts or
+    /// bytes than this is refused by name, not truncated.
+    const MAX_STORE_CONTEXTS: usize = 8192;
+    const MAX_STORE_BYTES: usize = 16 * 1024 * 1024;
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CertOpenStore(
+            store_provider: usize,
+            encoding_type: u32,
+            crypt_prov: *mut c_void,
+            flags: u32,
+            para: *const c_void,
+        ) -> *mut c_void;
+        fn CertEnumCertificatesInStore(
+            store: *mut c_void,
+            prev_context: *const CertContext,
+        ) -> *const CertContext;
+        fn CertFreeCertificateContext(context: *const CertContext) -> i32;
+        fn CertCloseStore(store: *mut c_void, flags: u32) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+    }
+
+    pub(super) fn load() -> Result<RootStore> {
+        let mut ders: Vec<Vec<u8>> = Vec::new();
+        let mut skipped = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+        for (label, location) in [
+            ("local-machine", CERT_SYSTEM_STORE_LOCAL_MACHINE),
+            ("current-user", CERT_SYSTEM_STORE_CURRENT_USER),
+        ] {
+            match load_store(location) {
+                Ok((mut store_ders, store_skipped)) => {
+                    ders.append(&mut store_ders);
+                    skipped += store_skipped;
+                }
+                Err(e) => failures.push(format!("{label} ROOT store: {e}")),
+            }
+        }
+        if ders.is_empty() {
+            return Err(TlsClientError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Windows ROOT certificate store contained no usable \
+                     certificates ({skipped} skipped; {})",
+                    failures.join("; ")
+                ),
+            )));
+        }
+        let (store, unparseable) =
+            RootStore::from_der_certificates(ders.iter().map(|d| d.as_slice()));
+        if store.is_empty() {
+            return protocol(format!(
+                "no certificates parsed from Windows ROOT store \
+                 ({} skipped)",
+                skipped + unparseable
+            ));
+        }
+        // A store that yielded roots is success even if the other
+        // location was unreadable; the merged anchors are what
+        // the OS itself would trust from the readable store.
+        Ok(store)
+    }
+
+    /// Enumerate one `ROOT` store location, copying each X.509
+    /// certificate's DER out before the context is freed.
+    /// Returns the DER blobs and how many contexts were skipped
+    /// as non-X.509 / null / out-of-bounds.
+    fn load_store(location: u32) -> std::result::Result<(Vec<Vec<u8>>, usize), String> {
+        let store_name: Vec<u16> = "ROOT\0".encode_utf16().collect();
+        // SAFETY: store_name is a live NUL-terminated wide string
+        // for the call; a null return is checked before use.
+        let store = unsafe {
+            CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W,
+                0,
+                std::ptr::null_mut(),
+                location | CERT_STORE_READONLY_FLAG,
+                store_name.as_ptr() as *const c_void,
+            )
+        };
+        if store.is_null() {
+            // SAFETY: GetLastError takes no arguments.
+            let code = unsafe { GetLastError() };
+            return Err(format!("CertOpenStore failed (Windows error {code})"));
+        }
+        let result = enumerate(store);
+        // SAFETY: store came from CertOpenStore and is closed
+        // exactly once, after enumeration freed its contexts.
+        unsafe { CertCloseStore(store, 0) };
+        result
+    }
+
+    fn enumerate(store: *mut c_void) -> std::result::Result<(Vec<Vec<u8>>, usize), String> {
+        let mut ders: Vec<Vec<u8>> = Vec::new();
+        let mut skipped = 0usize;
+        let mut total_bytes = 0usize;
+        let mut contexts = 0usize;
+        let mut prev: *const CertContext = std::ptr::null();
+        loop {
+            // SAFETY: store is open; prev is null first, then the
+            // context the previous call returned, which this call
+            // frees (documented CertEnumCertificatesInStore
+            // behavior) — so prev is never freed by us on the
+            // normal path, and the final null return means the
+            // last context was already freed.
+            let context = unsafe { CertEnumCertificatesInStore(store, prev) };
+            if context.is_null() {
+                break;
+            }
+            prev = context;
+            contexts += 1;
+            if contexts > MAX_STORE_CONTEXTS {
+                // SAFETY: context is live and not yet freed; we
+                // are abandoning enumeration, so free it here.
+                unsafe { CertFreeCertificateContext(context) };
+                return Err(format!(
+                    "ROOT store enumeration exceeded {MAX_STORE_CONTEXTS} certificates"
+                ));
+            }
+            // SAFETY: context is a live CERT_CONTEXT owned by the
+            // enumeration until the next call; fields are read
+            // (not written) while it is live.
+            let (encoding, encoded, encoded_len) = unsafe {
+                (
+                    (*context).dw_cert_encoding_type,
+                    (*context).pb_cert_encoded,
+                    (*context).cb_cert_encoded as usize,
+                )
+            };
+            if encoding & X509_ASN_ENCODING == 0
+                || encoded.is_null()
+                || encoded_len == 0
+                || encoded_len > MAX_ROOT_DER_BYTES
+            {
+                skipped += 1;
+                continue;
+            }
+            total_bytes += encoded_len;
+            if total_bytes > MAX_STORE_BYTES {
+                // SAFETY: as above, free the live context before
+                // abandoning enumeration.
+                unsafe { CertFreeCertificateContext(context) };
+                return Err(format!(
+                    "ROOT store enumeration exceeded {MAX_STORE_BYTES} bytes"
+                ));
+            }
+            // SAFETY: encoded/encoded_len describe the context's
+            // DER buffer, live until the next enumeration call;
+            // the bytes are copied out now.
+            ders.push(unsafe { std::slice::from_raw_parts(encoded, encoded_len) }.to_vec());
+        }
+        Ok((ders, skipped))
     }
 }
 
@@ -1706,6 +2021,69 @@ mod tests {
             let cached = RootStore::system_cached().unwrap();
             assert_eq!(cached.len(), store.len());
         }
+    }
+
+    #[test]
+    fn windows_root_plan_without_env_uses_windows_store_first() {
+        // Regression (v0.2.0 on real Windows): with no
+        // SSL_CERT_FILE the plan was Unix PEM paths only, none of
+        // which exist on Windows, so every HTTPS connect failed
+        // with "no system CA bundle found (set SSL_CERT_FILE)".
+        let plan = root_load_plan(None, true);
+        assert_eq!(plan.first(), Some(&RootSource::WindowsSystemStore));
+        // Empty env var is unset, not an explicit empty path.
+        assert_eq!(root_load_plan(Some(""), true), plan);
+        // Unix bundle paths stay as a later fallback (e.g. an
+        // MSYS/Git-for-Windows bundle), never the only hope.
+        assert!(plan.iter().any(|s| matches!(s, RootSource::UnixBundle(_))));
+    }
+
+    #[test]
+    fn explicit_ssl_cert_file_wins_on_every_platform() {
+        for is_windows in [true, false] {
+            assert_eq!(
+                root_load_plan(Some("/custom/roots.pem"), is_windows),
+                vec![RootSource::ExplicitPem("/custom/roots.pem".to_string())]
+            );
+        }
+    }
+
+    #[test]
+    fn non_windows_root_plan_is_unix_bundles_only() {
+        let plan = root_load_plan(None, false);
+        assert_eq!(plan.len(), SYSTEM_BUNDLE_PATHS.len());
+        assert!(plan.iter().all(|s| matches!(s, RootSource::UnixBundle(_))));
+    }
+
+    #[test]
+    fn der_certificates_ingest_like_pem() {
+        // The Windows store hands over DER, not PEM; ingestion
+        // must parse, deduplicate, and count skips exactly like
+        // the PEM path does.
+        let root_der = pem_blocks(ROOT_PEM.as_bytes(), "CERTIFICATE");
+        let other_der = pem_blocks(OTHER_ROOT_PEM.as_bytes(), "CERTIFICATE");
+        assert_eq!(root_der.len(), 1);
+        assert_eq!(other_der.len(), 1);
+        let oversized = vec![0u8; MAX_ROOT_DER_BYTES + 1];
+        let (store, skipped) = RootStore::from_der_certificates([
+            root_der[0].as_slice(),
+            root_der[0].as_slice(), // duplicate: one anchor, not a skip
+            other_der[0].as_slice(),
+            b"not a certificate".as_slice(),
+            oversized.as_slice(),
+            b"".as_slice(),
+        ]);
+        assert_eq!(store.len(), 2);
+        assert_eq!(skipped, 3);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn windows_store_loader_refuses_off_windows() {
+        // The cfg(not(windows)) stub must fail closed by name,
+        // never panic or return an empty store as success.
+        let err = load_windows_system_roots().unwrap_err();
+        assert!(matches!(err, TlsClientError::Unsupported(_)), "{err}");
     }
 
     #[test]
