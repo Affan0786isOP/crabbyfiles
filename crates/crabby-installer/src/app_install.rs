@@ -146,7 +146,20 @@ impl SilentOptions {
                 .or_else(|| arg.strip_prefix("--"))
                 .ok_or_else(|| format!("unexpected argument {arg:?} (switches start with /)"))?;
             let (name, value) = match body.split_once('=') {
-                Some((n, v)) => (n, Some(v.trim_matches('"').to_string())),
+                // Exactly one wrapping quote pair is the Inno
+                // spelling; trim_matches('"') repaired any
+                // number of quotes on either end into a value.
+                Some((n, v)) => {
+                    let v = if v.contains('"') {
+                        v.strip_prefix('"')
+                            .and_then(|v| v.strip_suffix('"'))
+                            .filter(|inner| !inner.contains('"'))
+                            .ok_or_else(|| format!("malformed quoted value in /{n} (see --help)"))?
+                    } else {
+                        v
+                    };
+                    (n, Some(v.to_string()))
+                }
                 None => (body, None),
             };
             // Canonical name for repeat detection (aliases share one).
@@ -242,7 +255,8 @@ impl SilentOptions {
                     if matches!(o.install_type, Some(t) if t != InstallType::Custom) {
                         return Err("/COMPONENTS needs /TYPE=custom (or no /TYPE)".into());
                     }
-                    let list = split_list(&need(&value)?);
+                    let list = split_list(&need(&value)?)
+                        .ok_or("/COMPONENTS list is malformed (see --help)")?;
                     if list.is_empty() {
                         return Err("/COMPONENTS needs at least one component".into());
                     }
@@ -255,7 +269,8 @@ impl SilentOptions {
                     }
                 }
                 "TASKS" => {
-                    let list = split_list(&need(&value)?);
+                    let list = split_list(&need(&value)?)
+                        .ok_or("/TASKS list is malformed (see --help)")?;
                     if list.is_empty() {
                         return Err("/TASKS needs at least one task".into());
                     }
@@ -315,15 +330,24 @@ impl SilentOptions {
 }
 
 fn has_duplicate(list: &[String]) -> bool {
+    // Component/task ids are case-insensitive identities on
+    // the Windows side: "core,CORE" is one component twice.
     let mut seen = BTreeSet::new();
-    list.iter().any(|x| !seen.insert(x.as_str()))
+    list.iter().any(|x| !seen.insert(x.to_ascii_lowercase()))
 }
 
-fn split_list(s: &str) -> Vec<String> {
-    s.split(',')
-        .map(|x| x.trim().trim_matches('"').to_string())
-        .filter(|x| !x.is_empty())
-        .collect()
+/// Exact comma list: an empty, padded or quoted item is
+/// malformed, never trimmed/filtered into a selection the
+/// caller did not spell.
+fn split_list(s: &str) -> Option<Vec<String>> {
+    let items: Vec<String> = s.split(',').map(str::to_string).collect();
+    if items
+        .iter()
+        .any(|x| x.is_empty() || x.trim() != x || x.contains('"'))
+    {
+        return None;
+    }
+    Some(items)
 }
 
 // ---------------------------------------------------------------- catalog
@@ -476,6 +500,8 @@ impl AppManifest {
                     && v.bytes()
                         .next()
                         .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    && !v.ends_with('-')
+                    && !v.contains("--")
                     && v.bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
             };
@@ -507,6 +533,7 @@ impl AppManifest {
                 || display.ends_with('.')
                 || display.chars().any(|c| {
                     c.is_control()
+                        || crate::model::is_format_char(c)
                         || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
                 })
                 || matches!(
@@ -534,7 +561,9 @@ impl AppManifest {
                         | "LPT8"
                         | "LPT9"
                 )
-                || get("comment").chars().any(|c| c.is_control())
+                || get("comment")
+                    .chars()
+                    .any(|c| c.is_control() || crate::model::is_format_char(c))
             {
                 return Err(format!("catalog row {id}: unsafe display name"));
             }
@@ -2189,7 +2218,8 @@ pub fn read_uninstall_manifest(dest: &Path) -> Result<UninstallManifest, String>
                 }
                 m.components = split_list(
                     &unesc(v).ok_or_else(|| corrupt("non-canonical escape in components"))?,
-                );
+                )
+                .ok_or_else(|| corrupt("malformed components list"))?;
                 if has_duplicate(&m.components) {
                     return Err(corrupt("duplicate component"));
                 }
@@ -3195,5 +3225,55 @@ mod tests {
         fs::write(meta.join(MANIFEST_FILE), manifest).unwrap();
         assert!(read_uninstall_manifest(&dst).is_err());
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof144_tests {
+    use super::*;
+
+    #[test]
+    fn proof144_silent_options_no_quote_or_list_repair() {
+        // trim_matches('"') stripped any number of quotes from
+        // either end, and split_list trimmed/filtered items:
+        // spellings Inno Setup never emits were repaired into a
+        // retargeted install instead of refused.
+        for args in [
+            vec!["/DIR=\"\"\"C:\\App\"\"\""],
+            vec!["/DIR=C:\\App\""],
+            vec!["/DIR=\"C:\\App"],
+            vec!["/COMPONENTS=core,,shell"],
+            vec!["/COMPONENTS=core,"],
+            vec!["/COMPONENTS= core , shell"],
+            vec!["/TASKS=\"desktopicon\",folderassoc"],
+            vec!["/TASKS=desktopicon,DESKTOPICON"],
+            vec!["/COMPONENTS=core,CORE"],
+        ] {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            assert!(SilentOptions::parse(&args).is_err(), "{args:?}");
+        }
+        // One exact quote pair (the Inno spelling) still parses.
+        let o = SilentOptions::parse(&["/DIR=\"C:\\My App\"".into()]).unwrap();
+        assert_eq!(o.dir.as_deref(), Some(std::path::Path::new("C:\\My App")));
+    }
+
+    #[test]
+    fn proof144_catalog_display_comment_format_chars_refuse() {
+        // Display/comment become shortcut name/text: bidi and
+        // zero-width format chars spoof the shortcut identity
+        // and were accepted (only control chars refused). A
+        // trailing/double hyphen is not a catalog slug either.
+        let header = "id\tbinary\tdisplay\tgroup\tnodisplay\tcomment\n";
+        for tsv in [
+            format!("{header}ok\tcrabby-ok\tEvil\u{202e}gpj\tapps\tfalse\tc\n"),
+            format!("{header}ok\tcrabby-ok\tX\tapps\tfalse\tsee\u{200b}me\n"),
+            format!("{header}ok-\tcrabby-ok\tX\tapps\tfalse\tc\n"),
+            format!("{header}ok\tcrabby--ok\tX\tapps\tfalse\tc\n"),
+        ] {
+            assert!(
+                AppManifest::from_catalog_tsv(&tsv, TargetOs::Linux).is_err(),
+                "{tsv:?}"
+            );
+        }
     }
 }
