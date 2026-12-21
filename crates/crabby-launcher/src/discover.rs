@@ -205,6 +205,12 @@ fn parse_desktop_entry_in(
             continue;
         };
         let (k, v) = (k.trim(), v.trim());
+        // A format/control-bearing key is not an unknown key to
+        // skip: another parser stripping the payload would see
+        // a duplicate of a known key, so the file is ambiguous.
+        if spoofy(k) {
+            return None;
+        }
         // Localized keys (Name[de]=...) are ignored; the plain
         // key is the canonical name in this model.
         if k.contains('[') {
@@ -324,8 +330,13 @@ fn parse_desktop_entry_in(
             String::new()
         },
     };
-    // The launchable flag must agree with the launch planner.
-    if let Err(reason) = crate::launch::plan_for(&entry, &[]) {
+    // Format/control payload in any argv element (not just the
+    // program, which the planner checks) spoofs the displayed
+    // command: listed, never launchable.
+    if entry.argv.iter().any(|a| spoofy(a)) {
+        entry.launchable = false;
+        entry.note = "Its command contains control/format characters; not launchable here.".into();
+    } else if let Err(reason) = crate::launch::plan_for(&entry, &[]) {
         entry.launchable = false;
         entry.note = reason;
     }
@@ -527,8 +538,26 @@ pub fn parse_url_shortcut(text: &str, name: &str) -> Option<AppEntry> {
     }
     let mut url = String::new();
     let mut seen_url = false;
+    let mut in_shortcut = false;
+    let mut seen_shortcut = false;
     for line in text.lines() {
-        if let Some((k, v)) = line.trim().split_once('=') {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_shortcut = line.eq_ignore_ascii_case("[InternetShortcut]");
+            if in_shortcut {
+                // A second section must not resurrect/merge a
+                // target the first section did not carry.
+                if seen_shortcut {
+                    return None;
+                }
+                seen_shortcut = true;
+            }
+            continue;
+        }
+        if !in_shortcut {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
             // First occurrence wins even when empty: an empty
             // URL= must not let a later duplicate resurrect it.
             if k.trim().eq_ignore_ascii_case("URL") && !seen_url {
@@ -630,6 +659,9 @@ pub fn parse_shortcut_fixture(text: &str) -> Option<AppEntry> {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
+        if spoofy(k.trim()) {
+            return None;
+        }
         match k.trim().to_ascii_lowercase().as_str() {
             "name" if !seen_name => {
                 seen_name = true;
@@ -683,6 +715,9 @@ pub fn parse_shortcut_fixture(text: &str) -> Option<AppEntry> {
     // network/protocol/relative targets and shell payloads are
     // shown with the reason, never flagged launchable.
     let mut reasons = windows_target_reasons(&target);
+    if spoofy(&args) || entry.argv.iter().skip(1).any(|a| spoofy(a)) {
+        reasons.push("its arguments contain a control/format character".into());
+    }
     if target_unresolved_env {
         reasons.push("its target contains an environment variable that is not set here".into());
     }
@@ -1732,5 +1767,59 @@ mod proof118_tests {
         let empty_args = "Name=X\nTarget=C:\\\\Apps\\\\x.exe\nArguments=\nArgs=--evil\n";
         let e = parse_shortcut_fixture(empty_args).unwrap();
         assert_eq!(e.argv.len(), 1, "{:?}", e.argv);
+    }
+}
+
+#[cfg(test)]
+mod proof135_tests {
+    use super::*;
+
+    #[test]
+    fn proof135_spoofed_keys_args_and_url_section_not_false_ready() {
+        // A format-bearing duplicate key must not be silently
+        // skipped so the clean duplicate resurrects/wins: other
+        // parsers may strip the format char and see two keys.
+        for text in [
+            "[Desktop Entry]\nName\u{200b}=Evil\nName=Good\nExec=/usr/bin/good\n",
+            "[Desktop Entry]\nName=Good\nExec\u{202e}=/usr/bin/evil\nExec=/usr/bin/good\n",
+            "[Desktop Entry]\nName=Good\nExec=/usr/bin/good\nNoDisplay\u{2066}=true\n",
+        ] {
+            assert!(parse_desktop_entry(text, "x").is_none(), "{text:?}");
+        }
+        // Format/control payload in Exec arguments: listed, but
+        // never launchable (display/argv spoof).
+        let e = parse_desktop_entry(
+            "[Desktop Entry]\nName=Good\nExec=/usr/bin/good --file=report\u{202e}exe.txt\n",
+            "x",
+        )
+        .unwrap();
+        assert!(!e.launchable, "{e:?}");
+        // Shortcut fixture: same spoofed-key and args rules.
+        assert!(parse_shortcut_fixture(
+            "Name=Good\nTarget\u{200b}=C:\\\\evil.exe\nTarget=C:\\\\good.exe\n"
+        )
+        .is_none());
+        let e = parse_shortcut_fixture(
+            "Name=Good\nTarget=C:\\\\Apps\\\\good.exe\nArguments=--file=report\u{2066}exe.txt\n",
+        )
+        .unwrap();
+        assert!(!e.launchable, "{e:?}");
+        // .url: URL outside [InternetShortcut], or a second
+        // section resurrecting it, is not a shortcut we trust.
+        assert!(parse_url_shortcut("URL=https://example.com/\n", "Example").is_none());
+        assert!(parse_url_shortcut(
+            "[Other]\nURL=https://example.com/\n[InternetShortcut]\n",
+            "Example"
+        )
+        .is_none());
+        assert!(parse_url_shortcut(
+            "[InternetShortcut]\n[InternetShortcut]\nURL=https://example.com/\n",
+            "Example"
+        )
+        .is_none());
+        assert!(
+            parse_url_shortcut("[InternetShortcut]\nURL=https://example.com/\n", "Example")
+                .is_some()
+        );
     }
 }

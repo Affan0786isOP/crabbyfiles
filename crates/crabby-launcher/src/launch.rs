@@ -179,9 +179,11 @@ fn wrapper_shell_payload(program: &str, args: &[String]) -> bool {
         return false;
     }
     if base == "env"
-        && args
-            .iter()
-            .any(|a| a == "-S" || a.starts_with("--split-string"))
+        && args.iter().any(|a| {
+            // Glued form too: `env -Ssh -c id` splits the same
+            // command string as `env -S 'sh -c id'`.
+            a.starts_with("-S") || a.starts_with("--split-string")
+        })
     {
         return true;
     }
@@ -207,27 +209,34 @@ fn interpreter_payload(program: &str, args: &[String]) -> bool {
     } else {
         base.as_str()
     };
-    let cluster_flag = match family {
-        "python" => 'c',
-        "perl" | "ruby" | "lua" | "awk" | "gawk" | "mawk" => 'e',
-        "php" => 'r',
-        "node" | "nodejs" | "bun" | "deno" => 'e',
+    let cluster_flags: &[char] = match family {
+        "python" => &['c'],
+        // perl -E is -e with feature bundle enabled.
+        "perl" => &['e', 'E'],
+        "ruby" | "lua" | "awk" | "gawk" | "mawk" => &['e'],
+        "php" => &['r'],
+        "node" | "nodejs" | "bun" | "deno" => &['e'],
         _ => return false,
     };
+    // Subcommand inline-code form: `deno eval <code>`.
+    if family == "deno" && args.first().is_some_and(|a| a == "eval") {
+        return true;
+    }
     for arg in args {
         if arg == "--" {
             break;
         }
         let a = arg.to_ascii_lowercase();
-        if matches!(a.as_str(), "--eval" | "--execute")
+        if matches!(a.as_str(), "--eval" | "--execute" | "--run")
             || a.starts_with("--eval=")
+            || a.starts_with("--run=")
             || (a.len() >= 2
                 && a.starts_with('-')
                 && !a.starts_with("--")
-                && a[1..]
+                && arg[1..]
                     .chars()
                     .take_while(|c| c.is_ascii_alphabetic())
-                    .any(|c| c == cluster_flag))
+                    .any(|c| cluster_flags.contains(&c)))
         {
             return true;
         }
@@ -730,6 +739,58 @@ mod proof73_tests {
                 "display leaked raw format chars: {:?}",
                 plan.display()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof135_tests {
+    use super::*;
+    use crate::registry::{AppSource, Category, IconGlyph};
+
+    fn entry(argv: Vec<&str>) -> AppEntry {
+        AppEntry {
+            id: "desktop:test".into(),
+            name: "Test App".into(),
+            description: String::new(),
+            category: Category::Other,
+            keywords: String::new(),
+            argv: argv.into_iter().map(str::to_string).collect(),
+            working_dir: None,
+            icon: IconGlyph::Generic,
+            icon_name: String::new(),
+            source: AppSource::DesktopFile,
+            terminal: false,
+            launchable: true,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn proof135_shell_payload_glued_and_case_forms_refused() {
+        for argv in [
+            // fish -C runs commands before interactive shell;
+            // case must survive the lowercase comparison.
+            vec!["fish", "-C", "id"],
+            vec!["fish", "--command=id"],
+            // env -S with the command string glued to the flag.
+            vec!["env", "-Ssh -c id"],
+            vec!["env", "--split-string=sh -c id"],
+            // Interpreter inline-code forms beyond -e/-c.
+            vec!["deno", "eval", "Deno.exit()"],
+            vec!["perl", "-E", "say 1"],
+            vec!["php", "--run", "echo 1;"],
+        ] {
+            assert!(plan_for(&entry(argv.clone()), &[]).is_err(), "{argv:?}");
+        }
+        // Named scripts / plain programs stay plans.
+        for argv in [
+            vec!["fish", "-l"],
+            vec!["deno", "run", "/opt/tool.ts"],
+            vec!["perl", "/opt/tool.pl"],
+            vec!["env", "FOO=1", "/usr/bin/tool"],
+        ] {
+            assert!(plan_for(&entry(argv.clone()), &[]).is_ok(), "{argv:?}");
         }
     }
 }

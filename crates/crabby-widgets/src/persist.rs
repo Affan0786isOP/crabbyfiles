@@ -172,7 +172,9 @@ pub fn serialize_board(board: &Board) -> String {
 enum Json {
     Null,
     Bool(bool),
-    Num(f64),
+    /// Value plus whether the token was a canonical integer
+    /// (no fraction/exponent/-0), as integer fields require.
+    Num(f64, bool),
     Str(String),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
@@ -202,7 +204,7 @@ impl Json {
             // Only exactly-representable integers: a hostile
             // 9007199254740993 must not silently round to a
             // different id than the file claims.
-            Json::Num(n)
+            Json::Num(n, true)
                 if *n >= 0.0
                     && n.fract() == 0.0
                     && *n <= (crate::model::MAX_WIDGET_ID + 1) as f64 =>
@@ -415,7 +417,8 @@ impl<'a> Parser<'a> {
         if !value.is_finite() {
             return Err(self.error("number out of range"));
         }
-        Ok(Json::Num(value))
+        let canonical_int = !text.contains(['.', 'e', 'E']) && text != "-0";
+        Ok(Json::Num(value, canonical_int))
     }
 
     fn value(&mut self, depth: usize) -> Result<Json, String> {
@@ -1123,5 +1126,32 @@ mod tests {
         assert!(!path.exists(), "nothing written for an invalid board");
         assert!(save_board(&Board::starter(), Path::new("..")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof135_tests {
+    use super::*;
+
+    #[test]
+    fn proof135_board_integer_fields_canonical() {
+        // Integer fields as the writer emits them: no fraction,
+        // exponent or negative-zero forms that other JSON
+        // readers may round/reject differently.
+        for text in [
+            r#"{"format":"crabby-widgets-board","version":1.0,"widgets":[]}"#,
+            r#"{"format":"crabby-widgets-board","version":1e0,"widgets":[]}"#,
+            r#"{"format":"crabby-widgets-board","version":1,"next_id":2.0,"widgets":[]}"#,
+            r#"{"format":"crabby-widgets-board","version":1,"widgets":[{"id":1e1,"kind":"clock"}]}"#,
+            r#"{"format":"crabby-widgets-board","version":1,"widgets":[{"id":1.0,"kind":"clock"}]}"#,
+        ] {
+            assert!(deserialize_board(text).is_err(), "{text}");
+        }
+        // Canonical integers and a float in an unknown
+        // (forward-compat) field still load.
+        assert!(deserialize_board(
+            r#"{"format":"crabby-widgets-board","version":1,"next_id":2,"future":1.5,"widgets":[{"id":1,"kind":"clock"}]}"#
+        )
+        .is_ok());
     }
 }
