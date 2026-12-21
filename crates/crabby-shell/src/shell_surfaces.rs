@@ -151,17 +151,9 @@ impl SurfaceOutcome {
 /// Atomic replace write, 0600 on Unix. Used for every surface
 /// store so a crash mid-write never leaves a torn file.
 pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path)
+    // Shared hardened writer: unpredictable create_new temp
+    // at 0600, never a planted predictable temp symlink.
+    crate::atomic_write_private(path, text.as_bytes())
 }
 
 /// (weekday 0=Monday..6=Sunday, minute of day) for a unix time in
@@ -4736,8 +4728,18 @@ impl FamilySurface {
                     .iter_mut()
                     .find(|c| &c.name == name)
                     .ok_or_else(|| SurfaceOutcome::refused(format!("no child profile {name:?}")))?;
-                if window.is_none() && child.bedtime.is_some() && !allow_loosen {
-                    return Err(loosening("bedtime"));
+                if !allow_loosen {
+                    // Agent may only widen (or keep) the
+                    // covered hours: a shrunk, shifted, or
+                    // empty (start == end) window drops hours
+                    // the child was previously in bed for.
+                    let covers =
+                        |w: Option<BedtimeWindow>, hour: u8| w.is_some_and(|w| w.is_within(hour));
+                    let drops_hour =
+                        (0..24u8).any(|hour| covers(child.bedtime, hour) && !covers(*window, hour));
+                    if drops_hour {
+                        return Err(loosening("bedtime"));
+                    }
                 }
                 child.bedtime = *window;
                 Ok(format!(
@@ -4929,7 +4931,10 @@ impl PolicySurface {
                         "unknown policy {id:?}: only policies Crabby honours are listed"
                     ));
                 };
-                if !allow_loosen && !policy_tightening(id, state) {
+                if !allow_loosen
+                    && (!policy_tightening(id, state)
+                        || policy_write_loosens(&self.settings.set, *scope, id, state))
+                {
                     return SurfaceOutcome::refused(format!(
                         "policy {id} refused: agents may only tighten policy; loosening needs the confirmed user in Settings"
                     ));
@@ -4969,6 +4974,86 @@ impl PolicySurface {
 /// (NotConfigured) is tightening only for allow-style policies
 /// whose Enabled loosens; for require-style policies Enabled
 /// tightens and clearing would loosen, so it refuses.
+/// Looseness rank of an effective policy state (higher =
+/// looser), for stateful agent-write checks. The stateless
+/// [`policy_tightening`] gate alone is not enough: clearing a
+/// Computer entry can reveal a looser shadowed User entry,
+/// and a lock timeout can be raised while staying
+/// `Enabled`. Choice policies rank by their choice order
+/// (location off < apps-only < system-wide; channel stable
+/// < preview); number policies rank by value, with lock
+/// timeout inverted (no timeout is loosest) and active
+/// hours direct (more protected hours is tighter).
+fn policy_looseness(id: &str, state: &PolicyState) -> i64 {
+    const ALLOW_STYLE: &[&str] = &["agent.access", "privacy.telemetry", "apps.install-unknown"];
+    const REQUIRE_STYLE: &[&str] = &[
+        "agent.confirm-sensitive",
+        "security.require-signin-wake",
+        "network.metered-default",
+    ];
+    match state {
+        PolicyState::NotConfigured => {
+            if id == "security.lock-timeout" {
+                i64::MAX / 2
+            } else {
+                1
+            }
+        }
+        PolicyState::Disabled => {
+            if REQUIRE_STYLE.contains(&id) {
+                2
+            } else if id == "security.lock-timeout" {
+                i64::MAX / 2
+            } else {
+                0
+            }
+        }
+        PolicyState::Enabled(value) => {
+            if REQUIRE_STYLE.contains(&id) {
+                0
+            } else if ALLOW_STYLE.contains(&id) {
+                2
+            } else {
+                match (id, value.as_deref()) {
+                    ("privacy.location", Some("off")) => 0,
+                    ("privacy.location", Some("apps-only")) => 2,
+                    ("privacy.location", Some(_)) => 3,
+                    ("update.channel", Some("stable")) => 0,
+                    ("update.channel", Some(_)) => 2,
+                    ("security.lock-timeout", Some(v)) => v.parse::<i64>().unwrap_or(i64::MAX / 2),
+                    ("update.active-hours", Some(v)) => -v.parse::<i64>().unwrap_or(0),
+                    _ => 2,
+                }
+            }
+        }
+    }
+}
+
+/// Whether an agent policy write would loosen anything: the
+/// effective state (Computer wins over User, so clearing a
+/// Computer entry can reveal a looser User entry), or the
+/// written scope's own entry (a shadowed looser entry must
+/// not be plantable for later revelation).
+fn policy_write_loosens(
+    set: &crate::settings_policy::PolicySet,
+    scope: PolicyScope,
+    id: &str,
+    state: &PolicyState,
+) -> bool {
+    let mut next = set.clone();
+    if next.set(scope, id, state.clone()).is_err() {
+        return true;
+    }
+    policy_looseness(id, &next.effective(id).0) > policy_looseness(id, &set.effective(id).0)
+        || policy_looseness(id, &next.get(scope, id)) > policy_looseness(id, &set.get(scope, id))
+        // A configured entry looser than the current
+        // effective state must not be planted in a shadowed
+        // scope for later revelation (e.g. a 240-minute
+        // User lock timeout under a 5-minute Computer one).
+        || (state.is_configured()
+            && policy_looseness(id, state) > policy_looseness(id, &set.effective(id).0))
+}
+
 fn policy_tightening(id: &str, state: &PolicyState) -> bool {
     // Enabled loosens these; Disabled / clearing tightens.
     const ALLOW_STYLE: &[&str] = &[
@@ -5071,8 +5156,8 @@ const SEARCH_BOOL_PREFS: &[(&str, &str, bool)] = &[
 
 const SEARCH_NUMBER_PREFS: &[(&str, &str, u64, u64)] = &[
     ("history.retention_days", "History retention days", 0, 3650),
-    ("history.max_entries", "History max entries", 0, 100_000),
-    ("index.cpu_limit_pct", "Indexer CPU limit percent", 1, 100),
+    ("history.max_entries", "History max entries", 10, 100_000),
+    ("index.cpu_limit_pct", "Indexer CPU limit percent", 5, 100),
     ("index.max_file_size_mb", "Index max file size MB", 1, 1024),
     ("file_search.max_results", "Max search results", 1, 10_000),
 ];
@@ -5136,6 +5221,17 @@ impl SearchSurface {
             "file_search.include_hidden" => s.file_search.include_hidden,
             "file_search.include_system_files" => s.file_search.include_system_files,
             _ => false,
+        }
+    }
+    fn number_value(&self, key: &str) -> u64 {
+        let s = &self.settings;
+        match key {
+            "history.retention_days" => u64::from(s.history.retention_days),
+            "history.max_entries" => u64::from(s.history.max_entries),
+            "index.cpu_limit_pct" => u64::from(s.index.cpu_limit_pct),
+            "index.max_file_size_mb" => u64::from(s.index.max_file_size_mb),
+            "file_search.max_results" => u64::from(s.file_search.max_results),
+            _ => 0,
         }
     }
     fn set_bool_value(&mut self, key: &str, on: bool) {
@@ -5259,6 +5355,15 @@ impl SearchSurface {
                 if value < min || value > max {
                     return SurfaceOutcome::refused(format!(
                         "{label} must be {min}..={max}, not {value} (refused, not clamped)"
+                    ));
+                }
+                // Every numeric pref is smaller-is-tighter
+                // (retention, entries, indexer CPU/file size,
+                // result count): agents may only lower it,
+                // mirroring the bool guard above.
+                if !allow_loosen && *value > self.number_value(key) {
+                    return SurfaceOutcome::refused(format!(
+                        "search pref {key} refused: agents may only tighten search privacy; loosening needs the confirmed user in Settings"
                     ));
                 }
                 (key.clone(), value.to_string(), format!("{label}: {value}"))
@@ -6849,10 +6954,27 @@ impl FocusSurface {
                         "no focus profile {id:?}; add one first"
                     )));
                 }
+                let ends = now_unix
+                    .checked_add(i64::from(*minutes) * 60)
+                    .ok_or_else(|| {
+                        SurfaceOutcome::refused("focus session end overflows the clock")
+                    })?;
+                // Replacing an active session with one that
+                // ends sooner is ending it early: loosening.
+                if !allow_loosen
+                    && next
+                        .focus
+                        .active_session
+                        .as_ref()
+                        .and_then(|s| s.ends_unix)
+                        .is_some_and(|old_end| ends < old_end)
+                {
+                    return Err(refuse_loosen("focus", "focus session shorten"));
+                }
                 next.focus.active_session = Some(FocusSession {
                     profile_id: id.trim().to_ascii_lowercase(),
                     started_unix: *now_unix,
-                    ends_unix: Some(now_unix + i64::from(*minutes) * 60),
+                    ends_unix: Some(ends),
                 });
                 Ok(format!(
                     "focus session stored: {id} for {minutes} min (daemon enforcement leg owed)"
@@ -6872,7 +6994,20 @@ impl FocusSurface {
                             "do-not-disturb {m} min refused: bound is 1..=1440 (never clamped)"
                         )));
                     }
-                    next.focus.manual_dnd_until_unix = Some(now_unix + i64::from(*m) * 60);
+                    let until = now_unix.checked_add(i64::from(*m) * 60).ok_or_else(|| {
+                        SurfaceOutcome::refused("do-not-disturb end overflows the clock")
+                    })?;
+                    // Shortening an active DND is clearing it
+                    // early: loosening, same as turning it off.
+                    if !allow_loosen
+                        && next
+                            .focus
+                            .manual_dnd_until_unix
+                            .is_some_and(|old_until| until < old_until)
+                    {
+                        return Err(refuse_loosen("focus", "do-not-disturb shorten"));
+                    }
+                    next.focus.manual_dnd_until_unix = Some(until);
                     Ok(format!("do not disturb stored: {m} min"))
                 }
                 None => {
@@ -7974,7 +8109,22 @@ impl UpdateSurface {
                         "active hours {start}-{end} refused: span must be 1..=18 hours"
                     )));
                 }
-                if len < next.settings.update.active_hours_len() && !allow_loosen {
+                // Same-length shifts drop previously
+                // protected hours too: only a superset of
+                // the current window is agent-tightening.
+                let covered = |s: u8, e: u8, hour: u8| {
+                    let span = (i32::from(e) - i32::from(s)).rem_euclid(24);
+                    (i32::from(hour) - i32::from(s)).rem_euclid(24) < span
+                };
+                let (old_start, old_end) = (
+                    next.settings.update.active_hours_start,
+                    next.settings.update.active_hours_end,
+                );
+                if !allow_loosen
+                    && (0..24u8).any(|hour| {
+                        covered(old_start, old_end, hour) && !covered(*start, *end, hour)
+                    })
+                {
                     return Err(refuse_loosen("update", "active hours shrink"));
                 }
                 next.settings.update.active_hours_start = *start;
@@ -7982,6 +8132,13 @@ impl UpdateSurface {
                 Ok(format!("active hours stored: {start}-{end}"))
             }
             UpdateAction::SetRestartPolicy { policy } => {
+                // Leaving Schedule clears a pending restart:
+                // that is CancelRestart by another name and
+                // needs the same confirmed user.
+                if *policy != RestartPolicy::Schedule && next.restart_at.is_some() && !allow_loosen
+                {
+                    return Err(refuse_loosen("update", "pending restart cancel"));
+                }
                 next.settings.update.restart_policy = *policy;
                 if *policy != RestartPolicy::Schedule {
                     next.restart_at = None;
@@ -8001,7 +8158,9 @@ impl UpdateSurface {
                         "pause {days} days refused: bound is 1..=35 (never clamped)"
                     )));
                 }
-                let until = now_unix + *days as i64 * 86_400;
+                let until = now_unix
+                    .checked_add(i64::from(*days) * 86_400)
+                    .ok_or_else(|| SurfaceOutcome::refused("pause end overflows the clock"))?;
                 if next.pause_until.is_some_and(|p| until < p) && !allow_loosen {
                     return Err(refuse_loosen("update", "pause shorten"));
                 }
@@ -12251,6 +12410,18 @@ impl NetworkSurface {
                         "proxy bypass refused: at most 32 entries of 1..=128 characters",
                     ));
                 }
+                // Adding a bypass entry routes traffic around
+                // the proxy, and dropping use-for-all narrows
+                // its coverage: both loosen. Removing entries
+                // is tightening and stays agent-allowed.
+                let adds_entry = bypass
+                    .iter()
+                    .any(|b| !next.settings.proxy.bypass.contains(b));
+                if !allow_loosen
+                    && (adds_entry || (!*use_for_all && next.settings.proxy.use_for_all))
+                {
+                    return Err(refuse_loosen("network", "proxy bypass widen"));
+                }
                 next.settings.proxy.bypass = bypass.clone();
                 next.settings.proxy.use_for_all = *use_for_all;
                 Ok(format!("proxy bypass stored: {} entries", bypass.len()))
@@ -12324,6 +12495,9 @@ impl NetworkSurface {
                 let loosen = (!*enabled && next.settings.firewall.enabled)
                     || (*inbound == FirewallDefault::Allow
                         && next.settings.firewall.inbound_default == FirewallDefault::Deny)
+                    || (*outbound == FirewallDefault::Allow
+                        && next.settings.firewall.outbound_default == FirewallDefault::Deny)
+                    || (!*notify && next.settings.firewall.notify_blocked)
                     || (*profile != FirewallProfile::Public
                         && next.settings.firewall.profile == FirewallProfile::Public);
                 if loosen && !allow_loosen {
@@ -13497,6 +13671,53 @@ pub enum PrivacyAction {
     },
 }
 
+fn privacy_decision_rank(decision: PrivacyDecision) -> u8 {
+    match decision {
+        PrivacyDecision::Deny => 0,
+        PrivacyDecision::Ask => 1,
+        PrivacyDecision::Allow => 2,
+    }
+}
+
+/// Default decision for a kind when no per-app row is stored.
+fn default_privacy_decision(state: &PrivacyState, kind: &str) -> PrivacyDecision {
+    match PermissionKind::from_key(kind) {
+        Some(k) => match state.settings.default_policy(k) {
+            DefaultPolicy::Deny => PrivacyDecision::Deny,
+            DefaultPolicy::Ask => PrivacyDecision::Ask,
+        },
+        None if kind == "contacts" => {
+            PrivacyDecision::from_key(&state.contacts_default).unwrap_or(PrivacyDecision::Ask)
+        }
+        None if kind == "calendar" => {
+            PrivacyDecision::from_key(&state.calendar_default).unwrap_or(PrivacyDecision::Ask)
+        }
+        None => PrivacyDecision::Ask,
+    }
+}
+
+/// The decision currently in force for one app/kind: the
+/// stored row when present, else the kind default. (The
+/// model's `app_decision` alone would report Ask for an
+/// absent row even under a deny default.)
+fn stored_privacy_decision(state: &PrivacyState, app_id: &str, kind: &str) -> PrivacyDecision {
+    match PermissionKind::from_key(kind) {
+        Some(k) => state
+            .settings
+            .app_grants()
+            .iter()
+            .find(|g| g.app_id == app_id && g.kind == k)
+            .map(|g| g.decision)
+            .unwrap_or_else(|| default_privacy_decision(state, kind)),
+        None => state
+            .extra_decisions
+            .iter()
+            .find(|(a, k, _)| a == app_id && k == kind)
+            .and_then(|(_, _, d)| PrivacyDecision::from_key(d))
+            .unwrap_or_else(|| default_privacy_decision(state, kind)),
+    }
+}
+
 pub struct PrivacySurface {
     roots: Option<BackendRoots>,
     pub state: PrivacyState,
@@ -13717,8 +13938,43 @@ impl PrivacySurface {
                         "decision {decision:?} refused: use deny, ask or allow"
                     ))
                 })?;
-                if parsed == PrivacyDecision::Allow && !allow_loosen {
+                // Rank deny < ask < allow against the
+                // *stored* decision (absent counts as the
+                // default the app would get): weakening a
+                // denial to ask is loosening exactly like
+                // granting allow.
+                if !allow_loosen
+                    && privacy_decision_rank(parsed)
+                        > privacy_decision_rank(stored_privacy_decision(&next, app_id, kind))
+                {
                     return Err(refuse_loosen("privacy", "app permission grant"));
+                }
+                // Widening an existing Files allow scope
+                // (Documents -> Home -> FullDisk) loosens
+                // even though the decision stays Allow.
+                if !allow_loosen && parsed == PrivacyDecision::Allow {
+                    let scope_rank = |s: Option<FileScope>| match s {
+                        None => 0,
+                        Some(FileScope::Documents)
+                        | Some(FileScope::Downloads)
+                        | Some(FileScope::Pictures) => 1,
+                        Some(FileScope::Home) => 2,
+                        Some(FileScope::FullDisk) => 3,
+                    };
+                    let new_scope = scope.as_deref().and_then(FileScope::from_key);
+                    let old_scope = next
+                        .settings
+                        .app_grants()
+                        .iter()
+                        .find(|g| {
+                            &g.app_id == app_id && PermissionKind::from_key(kind) == Some(g.kind)
+                        })
+                        .and_then(|g| g.scope);
+                    if scope_rank(new_scope) > scope_rank(old_scope)
+                        && stored_privacy_decision(&next, app_id, kind) == PrivacyDecision::Allow
+                    {
+                        return Err(refuse_loosen("privacy", "app permission scope widen"));
+                    }
                 }
                 if !valid_privacy_app_id(app_id) {
                     return Err(SurfaceOutcome::refused(format!(
@@ -13766,6 +14022,16 @@ impl PrivacySurface {
                 ))
             }
             PrivacyAction::RemoveAppDecision { app_id, kind } => {
+                // Removing a deny/ask row falls back to the
+                // default (ask), loosening a denial exactly
+                // like ResetAppPermissions would; removing
+                // an allow is tightening and stays allowed.
+                if !allow_loosen
+                    && privacy_decision_rank(default_privacy_decision(&next, kind))
+                        > privacy_decision_rank(stored_privacy_decision(&next, app_id, kind))
+                {
+                    return Err(refuse_loosen("privacy", "app permission removal"));
+                }
                 let removed = match PermissionKind::from_key(kind) {
                     Some(k) => next.settings.revoke_app_permission(app_id, k),
                     None if matches!(kind.as_str(), "contacts" | "calendar") => {
@@ -18657,6 +18923,7 @@ mod tests {
             title: format!("{app} {id}"),
             app: app.into(),
             workspace: Some(0),
+            sticky: false,
             minimized: false,
             urgent: false,
         };
@@ -20359,5 +20626,463 @@ mod proof4_tests {
         assert!(out.is_applied(), "{}", out.message);
         assert_eq!(p.seam_text().lines().count(), 1, "{}", p.seam_text());
         assert_eq!(p.seam_text().matches('\t').count(), 6, "{}", p.seam_text());
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::*;
+
+    fn refused(out: &SurfaceOutcome) -> bool {
+        out.status == SurfaceStatus::Refused
+    }
+
+    #[test]
+    fn proof6_policy_clearing_cannot_reveal_looser_scope() {
+        let mut p = PolicySurface::in_memory();
+        // Confirmed user: Computer disables agent access, User
+        // entry (shadowed) enables it.
+        for (scope, state) in [
+            (PolicyScope::Computer, PolicyState::Disabled),
+            (PolicyScope::User, PolicyState::Enabled(None)),
+        ] {
+            assert!(p
+                .apply(
+                    PolicyAction::Set {
+                        scope,
+                        id: "agent.access".into(),
+                        state,
+                    },
+                    true,
+                )
+                .is_applied());
+        }
+        // Agent clearing the Computer entry would flip the
+        // effective policy Disabled -> Enabled: refuse.
+        let out = p.apply(
+            PolicyAction::Set {
+                scope: PolicyScope::Computer,
+                id: "agent.access".into(),
+                state: PolicyState::NotConfigured,
+            },
+            false,
+        );
+        assert!(refused(&out), "{}", out.message);
+        assert_eq!(
+            p.settings.set.effective("agent.access").0,
+            PolicyState::Disabled
+        );
+        // Clearing the shadowed User entry only tightens.
+        assert!(p
+            .apply(
+                PolicyAction::Set {
+                    scope: PolicyScope::User,
+                    id: "agent.access".into(),
+                    state: PolicyState::NotConfigured,
+                },
+                false,
+            )
+            .is_applied());
+        // Lock timeout: agent may lower, never raise.
+        assert!(p
+            .apply(
+                PolicyAction::Set {
+                    scope: PolicyScope::Computer,
+                    id: "security.lock-timeout".into(),
+                    state: PolicyState::Enabled(Some("15".into())),
+                },
+                true,
+            )
+            .is_applied());
+        let out = p.apply(
+            PolicyAction::Set {
+                scope: PolicyScope::Computer,
+                id: "security.lock-timeout".into(),
+                state: PolicyState::Enabled(Some("240".into())),
+            },
+            false,
+        );
+        assert!(refused(&out), "{}", out.message);
+        assert!(p
+            .apply(
+                PolicyAction::Set {
+                    scope: PolicyScope::Computer,
+                    id: "security.lock-timeout".into(),
+                    state: PolicyState::Enabled(Some("5".into())),
+                },
+                false,
+            )
+            .is_applied());
+        // Shadowed-scope plant: User lock timeout above the
+        // Computer value must not be plantable either (it
+        // would surface if the user later clears Computer).
+        let out = p.apply(
+            PolicyAction::Set {
+                scope: PolicyScope::User,
+                id: "security.lock-timeout".into(),
+                state: PolicyState::Enabled(Some("240".into())),
+            },
+            false,
+        );
+        assert!(refused(&out), "{}", out.message);
+    }
+
+    #[test]
+    fn proof6_privacy_deny_cannot_be_weakened_or_removed_by_agent() {
+        let mut s = PrivacySurface::in_memory();
+        let set = |s: &mut PrivacySurface, kind: &str, decision: &str, allow: bool| {
+            s.apply(
+                PrivacyAction::SetAppDecision {
+                    app_id: "org.example.App".into(),
+                    kind: kind.into(),
+                    decision: decision.into(),
+                    scope: None,
+                },
+                allow,
+            )
+        };
+        assert!(set(&mut s, "camera", "deny", true).is_applied());
+        assert!(refused(&set(&mut s, "camera", "ask", false)));
+        let out = s.apply(
+            PrivacyAction::RemoveAppDecision {
+                app_id: "org.example.App".into(),
+                kind: "camera".into(),
+            },
+            false,
+        );
+        assert!(refused(&out), "{}", out.message);
+        assert!(s
+            .state
+            .decide_preview("org.example.App", "camera")
+            .contains("false"));
+        // Contacts/calendar extra rows get the same guard.
+        assert!(set(&mut s, "contacts", "deny", true).is_applied());
+        assert!(refused(&set(&mut s, "contacts", "ask", false)));
+        assert!(refused(&s.apply(
+            PrivacyAction::RemoveAppDecision {
+                app_id: "org.example.App".into(),
+                kind: "contacts".into(),
+            },
+            false,
+        )));
+        // Removing an Allow is tightening: agent-allowed.
+        for kind in ["microphone", "files"] {
+            assert!(s
+                .apply(
+                    PrivacyAction::SetMaster {
+                        kind: kind.into(),
+                        on: true,
+                    },
+                    true,
+                )
+                .is_applied());
+        }
+        assert!(set(&mut s, "microphone", "allow", true).is_applied());
+        assert!(s
+            .apply(
+                PrivacyAction::RemoveAppDecision {
+                    app_id: "org.example.App".into(),
+                    kind: "microphone".into(),
+                },
+                false,
+            )
+            .is_applied());
+        // Widening a Files allow scope is loosening even
+        // though the decision stays Allow.
+        let files = |s: &mut PrivacySurface, scope: &str, allow: bool| {
+            s.apply(
+                PrivacyAction::SetAppDecision {
+                    app_id: "org.example.App".into(),
+                    kind: "files".into(),
+                    decision: "allow".into(),
+                    scope: Some(scope.into()),
+                },
+                allow,
+            )
+        };
+        assert!(files(&mut s, "documents", true).is_applied());
+        assert!(refused(&files(&mut s, "full_disk", false)));
+        assert!(files(&mut s, "documents", false).is_applied());
+        // Tightening ask -> deny stays agent-allowed.
+        assert!(set(&mut s, "location", "ask", true).is_applied());
+        assert!(set(&mut s, "location", "deny", false).is_applied());
+    }
+
+    #[test]
+    fn proof6_network_firewall_outbound_notify_and_proxy_bypass() {
+        let mut n = NetworkSurface::in_memory();
+        let fw = |outbound: FirewallDefault, notify: bool| NetworkAction::SetFirewall {
+            enabled: true,
+            profile: FirewallProfile::Public,
+            inbound: FirewallDefault::Deny,
+            outbound,
+            notify,
+        };
+        // Seed strict firewall as the confirmed user.
+        assert!(n.apply(fw(FirewallDefault::Deny, true), true).is_applied());
+        assert!(refused(&n.apply(fw(FirewallDefault::Allow, true), false)));
+        assert!(refused(&n.apply(fw(FirewallDefault::Deny, false), false)));
+        assert_eq!(
+            n.state.settings.firewall.outbound_default,
+            FirewallDefault::Deny
+        );
+        assert!(n.state.settings.firewall.notify_blocked);
+        // Proxy bypass: adding entries routes around the proxy.
+        assert!(n
+            .apply(
+                NetworkAction::SetProxyBypass {
+                    bypass: vec!["localhost".into()],
+                    use_for_all: true,
+                },
+                true,
+            )
+            .is_applied());
+        assert!(refused(&n.apply(
+            NetworkAction::SetProxyBypass {
+                bypass: vec!["localhost".into(), "*.corp.example".into()],
+                use_for_all: true,
+            },
+            false,
+        )));
+        // Dropping use-for-all narrows proxy coverage: loosen.
+        assert!(refused(&n.apply(
+            NetworkAction::SetProxyBypass {
+                bypass: vec!["localhost".into()],
+                use_for_all: false,
+            },
+            false,
+        )));
+        // Removing bypass entries is tightening.
+        assert!(n
+            .apply(
+                NetworkAction::SetProxyBypass {
+                    bypass: vec![],
+                    use_for_all: true,
+                },
+                false,
+            )
+            .is_applied());
+    }
+
+    #[test]
+    fn proof6_family_bedtime_must_stay_a_superset() {
+        let mut f = FamilySurface::in_memory();
+        assert!(f
+            .apply(
+                FamilyAction::AddChild {
+                    name: "Sam".into(),
+                    age_band: AgeBand::Teen,
+                },
+                true,
+            )
+            .is_applied());
+        let bedtime = |f: &mut FamilySurface, start: u8, end: u8, allow: bool| {
+            f.apply(
+                FamilyAction::SetBedtime {
+                    name: "Sam".into(),
+                    window: BedtimeWindow::new(start, end).ok(),
+                },
+                allow,
+            )
+        };
+        assert!(bedtime(&mut f, 21, 7, true).is_applied());
+        for (start, end) in [(23, 0), (21, 21), (3, 11), (22, 7), (21, 6)] {
+            assert!(
+                refused(&bedtime(&mut f, start, end, false)),
+                "{start}-{end} must refuse"
+            );
+        }
+        // Widening (superset) and identical stay agent-allowed.
+        assert!(bedtime(&mut f, 20, 8, false).is_applied());
+        assert!(bedtime(&mut f, 20, 8, false).is_applied());
+        assert_eq!(
+            f.settings.child("Sam").unwrap().bedtime,
+            BedtimeWindow::new(20, 8).ok()
+        );
+    }
+
+    #[test]
+    fn proof6_update_restart_policy_and_active_hours_shift() {
+        let mut u = UpdateSurface::in_memory();
+        u.state.settings.update.restart_policy = RestartPolicy::Schedule;
+        u.state.restart_at = Some(2_000_000_000);
+        let out = u.apply(
+            UpdateAction::SetRestartPolicy {
+                policy: RestartPolicy::NotifyOnly,
+            },
+            false,
+        );
+        assert!(refused(&out), "{}", out.message);
+        assert_eq!(u.state.restart_at, Some(2_000_000_000));
+        // Active hours 8-17: same-length shift drops covered
+        // hours; only a superset is agent-tightening.
+        u.state.settings.update.active_hours_start = 8;
+        u.state.settings.update.active_hours_end = 17;
+        assert!(refused(&u.apply(
+            UpdateAction::SetActiveHours { start: 9, end: 18 },
+            false,
+        )));
+        assert!(u
+            .apply(UpdateAction::SetActiveHours { start: 7, end: 18 }, false)
+            .is_applied());
+        // Pause overflow at the i64 edge refuses, never wraps.
+        let out = u.apply(
+            UpdateAction::Pause {
+                days: 35,
+                now_unix: i64::MAX - 10,
+            },
+            true,
+        );
+        assert!(refused(&out), "{}", out.message);
+    }
+
+    #[test]
+    fn proof6_search_numbers_only_tighten_for_agents() {
+        let mut s = SearchSurface::in_memory();
+        for (key, low, high) in [
+            ("history.retention_days", 1_u64, 3650_u64),
+            ("history.max_entries", 10, 100_000),
+            ("index.cpu_limit_pct", 5, 100),
+            ("index.max_file_size_mb", 1, 1024),
+            ("file_search.max_results", 1, 10_000),
+        ] {
+            assert!(
+                s.apply(
+                    SearchAction::SetNumber {
+                        key: key.into(),
+                        value: low,
+                    },
+                    true,
+                )
+                .is_applied(),
+                "{key}"
+            );
+            let out = s.apply(
+                SearchAction::SetNumber {
+                    key: key.into(),
+                    value: high,
+                },
+                false,
+            );
+            assert!(refused(&out), "{key}: {}", out.message);
+            // Equal / lower stays agent-allowed.
+            assert!(s
+                .apply(
+                    SearchAction::SetNumber {
+                        key: key.into(),
+                        value: low,
+                    },
+                    false,
+                )
+                .is_applied());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof6_write_atomic_never_follows_planted_temp_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-proof6-atomic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "victim\n").unwrap();
+        let target = dir.join("state.txt");
+        std::os::unix::fs::symlink(&victim, dir.join("state.tmp")).unwrap();
+        write_atomic(&target, "new state\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim\n");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new state\n");
+        assert!(!std::fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof6_focus_dnd_and_session_cannot_be_shortened_by_agent() {
+        let mut f = FocusSurface::in_memory();
+        assert!(f
+            .apply(
+                FocusAction::AddFocusProfile {
+                    id: "work".into(),
+                    kind: FocusKind::DoNotDisturb,
+                },
+                true,
+            )
+            .is_applied());
+        assert!(f
+            .apply(
+                FocusAction::SetManualDnd {
+                    minutes: Some(120),
+                    now_unix: 1_000,
+                },
+                true,
+            )
+            .is_applied());
+        // Shortening the active DND is loosening.
+        assert!(refused(&f.apply(
+            FocusAction::SetManualDnd {
+                minutes: Some(1),
+                now_unix: 1_000,
+            },
+            false,
+        )));
+        assert_eq!(f.settings.focus.manual_dnd_until_unix, Some(1_000 + 7_200));
+        // Extending is tightening.
+        assert!(f
+            .apply(
+                FocusAction::SetManualDnd {
+                    minutes: Some(180),
+                    now_unix: 1_000,
+                },
+                false,
+            )
+            .is_applied());
+        // Session replace with an earlier end is loosening.
+        assert!(f
+            .apply(
+                FocusAction::StartFocusSession {
+                    id: "work".into(),
+                    minutes: 120,
+                    now_unix: 1_000,
+                },
+                true,
+            )
+            .is_applied());
+        assert!(refused(&f.apply(
+            FocusAction::StartFocusSession {
+                id: "work".into(),
+                minutes: 1,
+                now_unix: 1_000,
+            },
+            false,
+        )));
+        // Overflow at the i64 edge refuses, never wraps/panics.
+        assert!(refused(&f.apply(
+            FocusAction::SetManualDnd {
+                minutes: Some(1440),
+                now_unix: i64::MAX - 10,
+            },
+            true,
+        )));
+        assert!(refused(&f.apply(
+            FocusAction::StartFocusSession {
+                id: "work".into(),
+                minutes: 1440,
+                now_unix: i64::MAX - 10,
+            },
+            true,
+        )));
     }
 }

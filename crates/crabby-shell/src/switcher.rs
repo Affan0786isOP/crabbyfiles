@@ -261,12 +261,7 @@ impl SwitcherPrefs {
     /// Atomic-ish save (temp + rename) so a crash mid-write
     /// keeps the previous prefs.
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("txt.tmp");
-        std::fs::write(&tmp, self.to_text())?;
-        std::fs::rename(&tmp, path)
+        crate::atomic_write_private(path, self.to_text().as_bytes())
     }
 }
 
@@ -813,7 +808,7 @@ impl SwitcherSession {
         match self.scope {
             SwitcherScope::All => true,
             SwitcherScope::CurrentWorkspace => {
-                w.workspace.is_none() || w.workspace == Some(self.current_workspace)
+                w.sticky || w.workspace == Some(self.current_workspace)
             }
             SwitcherScope::App => self.scope_app.as_deref() == Some(w.app.as_str()),
         }
@@ -1542,6 +1537,7 @@ mod tests {
             title: title.into(),
             app: app.into(),
             workspace: ws,
+            sticky: ws.is_none(),
             minimized: false,
             urgent: false,
         }

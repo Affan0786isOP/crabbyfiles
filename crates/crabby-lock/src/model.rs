@@ -224,6 +224,96 @@ fn fold_for_sensitivity(text: &str) -> String {
             '\u{a9f0}'..='\u{a9f9}' => char::from_u32('0' as u32 + c as u32 - 0xa9f0).unwrap_or(c),
             '\u{aa50}'..='\u{aa59}' => char::from_u32('0' as u32 + c as u32 - 0xaa50).unwrap_or(c),
             '\u{abf0}'..='\u{abf9}' => char::from_u32('0' as u32 + c as u32 - 0xabf0).unwrap_or(c),
+            // Remaining Nd blocks (proof6: Osmanya, Hanifi,
+            // Brahmi, Sora, Chakma, Sharada, Khudawadi, Newa,
+            // Tirhuta, Modi, Takri, Ahom, Warang, Dives,
+            // Bhaiksuki, Masaram, Kawi, Mro, Tangsa, Pahaw,
+            // Nyiakeng, Wancho, Adlam, segmented). Mathematical
+            // digit styles are folded in the next match.
+            '\u{104a0}'..='\u{104a9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x104a0).unwrap_or(c)
+            }
+            '\u{10d30}'..='\u{10d39}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x10d30).unwrap_or(c)
+            }
+            '\u{11066}'..='\u{1106f}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11066).unwrap_or(c)
+            }
+            '\u{110f0}'..='\u{110f9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x110f0).unwrap_or(c)
+            }
+            '\u{11136}'..='\u{1113f}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11136).unwrap_or(c)
+            }
+            '\u{111d0}'..='\u{111d9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x111d0).unwrap_or(c)
+            }
+            '\u{112f0}'..='\u{112f9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x112f0).unwrap_or(c)
+            }
+            '\u{11450}'..='\u{11459}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11450).unwrap_or(c)
+            }
+            '\u{114d0}'..='\u{114d9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x114d0).unwrap_or(c)
+            }
+            '\u{11650}'..='\u{11659}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11650).unwrap_or(c)
+            }
+            '\u{116c0}'..='\u{116c9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x116c0).unwrap_or(c)
+            }
+            '\u{11730}'..='\u{11739}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11730).unwrap_or(c)
+            }
+            '\u{118e0}'..='\u{118e9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x118e0).unwrap_or(c)
+            }
+            '\u{11950}'..='\u{11959}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11950).unwrap_or(c)
+            }
+            '\u{11c50}'..='\u{11c59}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11c50).unwrap_or(c)
+            }
+            '\u{11da0}'..='\u{11da9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11da0).unwrap_or(c)
+            }
+            '\u{11f50}'..='\u{11f59}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x11f50).unwrap_or(c)
+            }
+            '\u{16a60}'..='\u{16a69}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x16a60).unwrap_or(c)
+            }
+            '\u{16ac0}'..='\u{16ac9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x16ac0).unwrap_or(c)
+            }
+            '\u{16b50}'..='\u{16b59}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x16b50).unwrap_or(c)
+            }
+            '\u{1e140}'..='\u{1e149}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x1e140).unwrap_or(c)
+            }
+            '\u{1e2f0}'..='\u{1e2f9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x1e2f0).unwrap_or(c)
+            }
+            '\u{1e950}'..='\u{1e959}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x1e950).unwrap_or(c)
+            }
+            '\u{1fbf0}'..='\u{1fbf9}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x1fbf0).unwrap_or(c)
+            }
+            // No-form digits a bare code can be written in
+            // (proof6): circled, parenthesised, superscript,
+            // subscript.
+            '\u{24ea}' => '0',
+            '\u{2460}'..='\u{2468}' => char::from_u32('1' as u32 + c as u32 - 0x2460).unwrap_or(c),
+            '\u{2474}'..='\u{247c}' => char::from_u32('1' as u32 + c as u32 - 0x2474).unwrap_or(c),
+            '\u{2070}' => '0',
+            '\u{b9}' => '1',
+            '\u{b2}' => '2',
+            '\u{b3}' => '3',
+            '\u{2074}'..='\u{2079}' => char::from_u32('4' as u32 + c as u32 - 0x2074).unwrap_or(c),
+            '\u{2080}'..='\u{2089}' => char::from_u32('0' as u32 + c as u32 - 0x2080).unwrap_or(c),
             _ => c,
         };
         // Mathematical alphanumeric, circled/parenthesised
@@ -2799,6 +2889,26 @@ mod proof154_tests {
         }
         for body in ["the author spoke", "codec updated", "shipping today"] {
             assert!(!notification_is_sensitive("app", "", body, ""), "{body:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::*;
+    #[test]
+    fn proof6_unicode_digit_forms_are_sensitive() {
+        for body in [
+            "\u{1d7cf}\u{1d7d0}\u{1d7d1}\u{1d7d2}\u{1d7d3}\u{1d7d4}", // mathematical bold
+            "\u{2460}\u{2461}\u{2462}\u{2463}\u{2464}\u{2465}",       // circled
+            "\u{b9}\u{b2}\u{b3}\u{2074}\u{2075}\u{2076}",             // superscript
+            "\u{2081}\u{2082}\u{2083}\u{2084}\u{2085}\u{2086}",       // subscript
+            "\u{104a1}\u{104a2}\u{104a3}\u{104a4}\u{104a5}\u{104a6}", // Osmanya Nd
+        ] {
+            assert!(
+                notification_is_sensitive("Chat", "Hi", body, ""),
+                "code form {body:?} must be sensitive"
+            );
         }
     }
 }
