@@ -1092,11 +1092,16 @@ pub fn draw_glyph(p: &mut Painter, glyph: IconGlyph, c: Point, s: f32, color: Co
 /// `suite:<slug>`, `crabby-<slug>`, bare `<slug>`, and the
 /// explorer's binary name `crabbyfiles`.
 pub fn suite_icon_for_app_id(app_id: &str) -> Option<&'static SuiteIcon> {
+    // Exact forms only (proof175): the crabbyfiles alias does
+    // not chain through a prefix (crabby-crabbyfiles /
+    // suite:crabby-mail are identities no writer emits).
+    if app_id == "crabbyfiles" {
+        return SUITE_ICONS.iter().find(|i| i.slug == "files");
+    }
     let slug = app_id
         .strip_prefix("suite:")
         .or_else(|| app_id.strip_prefix("crabby-"))
         .unwrap_or(app_id);
-    let slug = if slug == "crabbyfiles" { "files" } else { slug };
     SUITE_ICONS.iter().find(|i| i.slug == slug)
 }
 
@@ -1178,7 +1183,13 @@ pub fn svg_icon(glyph: IconGlyph, tint: u32, title: &str) -> String {
             c => escaped.push(c),
         }
     }
-    let title = escaped;
+    // A spoof/whitespace-only title must not ship a blank
+    // accessible name (proof175).
+    let title = if escaped.trim().is_empty() {
+        "Crabby icon".to_string()
+    } else {
+        escaped
+    };
     let tint = tint & 0x00ff_ffff;
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\" role=\"img\" aria-label=\"{title}\">\n\
@@ -1369,5 +1380,30 @@ mod proof124_tests {
         for bad in [" Folder ", "FOLDER", "folder\n", "fol\u{202e}der", ""] {
             assert_eq!(IconGlyph::from_name(bad), IconGlyph::Generic, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof175_tests {
+    use super::*;
+    #[test]
+    fn proof175_app_id_alias_not_chained_and_svg_title_never_blank() {
+        // Exact forms only: chaining crabby- + crabbyfiles alias
+        // minted a suite identity no writer emits.
+        assert!(suite_icon_for_app_id("crabby-crabbyfiles").is_none());
+        assert!(suite_icon_for_app_id("suite:crabby-mail").is_none());
+        assert_eq!(suite_icon_for_app_id("crabbyfiles").unwrap().slug, "files");
+        assert_eq!(suite_icon_for_app_id("crabby-mail").unwrap().slug, "mail");
+        // A spoof/whitespace-only title must not ship a blank
+        // accessible name.
+        for title in ["", "   ", "\u{202e}\u{200b}", "\u{a0}"] {
+            let svg = svg_icon(IconGlyph::Mail, 0x123456, title);
+            assert!(
+                svg.contains("aria-label=\"Crabby icon\""),
+                "{title:?}: {svg}"
+            );
+            assert!(svg.contains("<title>Crabby icon</title>"), "{title:?}");
+        }
+        assert!(svg_icon(IconGlyph::Mail, 0, "Mail").contains("aria-label=\"Mail\""));
     }
 }

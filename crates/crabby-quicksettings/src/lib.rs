@@ -80,7 +80,11 @@ pub fn now_unix() -> i64 {
 /// the system `date +%z`, else UTC. (Same approach as
 /// crabby-clock; no timezone database, fixed offset only.)
 pub(crate) fn parse_offset_hhmm(s: &str) -> Option<i32> {
-    let s = s.trim();
+    // Exact `date +%z` shape (proof175): one optional trailing
+    // LF, no trim-repair of padded/CRLF spellings. Real offsets
+    // run -12:00..=+14:00 (crabby-auth parity); -13/-14 mint no
+    // false local time.
+    let s = s.strip_suffix('\n').unwrap_or(s);
     let b = s.as_bytes();
     if b.len() != 5 || !(b[0] == b'+' || b[0] == b'-') || !b[1..].iter().all(|c| c.is_ascii_digit())
     {
@@ -88,7 +92,10 @@ pub(crate) fn parse_offset_hhmm(s: &str) -> Option<i32> {
     }
     let h = i32::from(b[1] - b'0') * 10 + i32::from(b[2] - b'0');
     let m = i32::from(b[3] - b'0') * 10 + i32::from(b[4] - b'0');
-    if h > 14 || m > 59 || (h == 14 && m > 0) || (b[0] == b'-' && h == 0 && m == 0) {
+    if m > 59
+        || (b[0] == b'+' && (h > 14 || (h == 14 && m > 0)))
+        || (b[0] == b'-' && (h > 12 || (h == 12 && m > 0) || (h == 0 && m == 0)))
+    {
         return None;
     }
     let sign = if b[0] == b'-' { -1 } else { 1 };
@@ -109,7 +116,7 @@ pub(crate) fn parse_offset_secs(s: &str) -> Option<i32> {
         return None;
     }
     let secs: i64 = s.parse().ok()?;
-    if !(-14 * 3600..=14 * 3600).contains(&secs) || secs % 60 != 0 {
+    if !(-12 * 3600..=14 * 3600).contains(&secs) || secs % 60 != 0 {
         return None;
     }
     Some((secs / 60) as i32)
@@ -165,6 +172,36 @@ mod tests {
             "50401",
         ] {
             assert_eq!(super::parse_offset_secs(bad), None, "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof175_tests {
+    use super::{parse_offset_hhmm, parse_offset_secs};
+    #[test]
+    fn proof175_offset_asymmetric_range_and_exact_shape() {
+        // Real offsets run -12:00..=+14:00 (crabby-auth parity,
+        // proof173): -13/-14 must not mint a false local time.
+        assert_eq!(parse_offset_hhmm("-1200"), Some(-720));
+        assert_eq!(parse_offset_hhmm("+1400"), Some(840));
+        assert_eq!(parse_offset_hhmm("+0500\n"), Some(300));
+        for bad in [
+            "-1201",
+            "-1300",
+            "-1400",
+            " +0500",
+            "+0500 ",
+            "+0500\n\n",
+            "\u{a0}+0500",
+            "+0500\r\n",
+        ] {
+            assert_eq!(parse_offset_hhmm(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_offset_secs("-43200"), Some(-720));
+        assert_eq!(parse_offset_secs("50400"), Some(840));
+        for bad in ["-43260", "-46800", "-50400"] {
+            assert_eq!(parse_offset_secs(bad), None, "{bad}");
         }
     }
 }
