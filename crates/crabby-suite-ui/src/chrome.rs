@@ -324,17 +324,23 @@ impl Text {
         if self.width("…", size) > max {
             return String::new();
         }
+        // Incremental widths: re-measuring the whole trial
+        // string per char made fit O(n^2) cmap lookups, and
+        // fit runs per row label per frame. Advance widths
+        // sum (no kerning in `measure`), so this matches.
+        // Account for the candidate char too: checking only
+        // `out + ellipsis` let the fitted string overflow its
+        // box by one glyph (visual QA, v0.2 prep).
+        let ellipsis_w = self.width("…", size);
         let mut out = String::new();
+        let mut out_w = 0.0f32;
         for ch in s.chars() {
-            // Account for the candidate char too: checking only
-            // `out + ellipsis` let the fitted string overflow its
-            // box by one glyph (visual QA, v0.2 prep).
-            let mut trial = out.clone();
-            trial.push(ch);
-            trial.push('…');
-            if self.width(&trial, size) > max {
+            let mut buf = [0u8; 4];
+            let ch_w = self.width(ch.encode_utf8(&mut buf), size);
+            if out_w + ch_w + ellipsis_w > max {
                 break;
             }
+            out_w += ch_w;
             out.push(ch);
         }
         out.push('…');
