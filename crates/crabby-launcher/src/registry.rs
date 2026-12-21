@@ -87,32 +87,32 @@ impl Category {
     }
 
     pub fn from_label(s: &str) -> Option<Category> {
-        Category::ALL
-            .into_iter()
-            .find(|c| c.label().eq_ignore_ascii_case(s.trim()))
+        Category::ALL.into_iter().find(|c| c.label() == s)
     }
 
-    /// Map one freedesktop category token onto a launcher category.
+    /// Map one freedesktop category token onto a launcher
+    /// category. Exact registered spelling only (proof170):
+    /// no trim or case-fold repair.
     pub fn from_desktop_token(token: &str) -> Option<Category> {
-        Some(match token.trim().to_ascii_lowercase().as_str() {
-            "office" | "calendar" | "contactmanagement" | "email" | "finance"
-            | "projectmanagement" | "presentation" | "spreadsheet" | "wordprocessor"
-            | "texteditor" | "documentation" | "pda" => Category::Productivity,
-            "network" | "webbrowser" | "chat" | "instantmessaging" | "news" | "feed"
-            | "remoteaccess" | "telephony" => Category::Internet,
-            "audiovideo" | "audio" | "video" | "player" | "recorder" | "music" => Category::Media,
-            "graphics" | "photography" | "rastergraphics" | "vectorgraphics" | "2dgraphics"
-            | "3dgraphics" | "scanning" | "ocr" => Category::Graphics,
-            "filemanager" | "filetools" | "archiving" | "compression" | "filesystem" => {
+        Some(match token {
+            "Office" | "Calendar" | "ContactManagement" | "Email" | "Finance"
+            | "ProjectManagement" | "Presentation" | "Spreadsheet" | "WordProcessor"
+            | "TextEditor" | "Documentation" | "PDA" => Category::Productivity,
+            "Network" | "WebBrowser" | "Chat" | "InstantMessaging" | "News" | "Feed"
+            | "RemoteAccess" | "Telephony" => Category::Internet,
+            "AudioVideo" | "Audio" | "Video" | "Player" | "Recorder" | "Music" => Category::Media,
+            "Graphics" | "Photography" | "RasterGraphics" | "VectorGraphics" | "2DGraphics"
+            | "3DGraphics" | "Scanning" | "OCR" => Category::Graphics,
+            "FileManager" | "FileTools" | "Archiving" | "Compression" | "Filesystem" => {
                 Category::Files
             }
-            "system" | "settings" | "hardwaresettings" | "packagemanager" | "monitor"
-            | "terminalemulator" | "shell" => Category::System,
-            "security" | "firewall" | "antivirus" => Category::Security,
-            "utility" | "accessories" | "calculator" | "clock" | "texttools" | "viewer"
-            | "accessibility" | "amusement" | "game" => Category::Utilities,
-            "development" | "ide" | "debugger" | "revisioncontrol" | "database"
-            | "webdevelopment" => Category::Development,
+            "System" | "Settings" | "HardwareSettings" | "PackageManager" | "Monitor"
+            | "TerminalEmulator" | "Shell" => Category::System,
+            "Security" | "Firewall" | "Antivirus" => Category::Security,
+            "Utility" | "Accessories" | "Calculator" | "Clock" | "TextTools" | "Viewer"
+            | "Accessibility" | "Amusement" | "Game" => Category::Utilities,
+            "Development" | "IDE" | "Debugger" | "RevisionControl" | "Database"
+            | "WebDevelopment" => Category::Development,
             _ => return None,
         })
     }
@@ -120,8 +120,28 @@ impl Category {
     /// Best category for a freedesktop `Categories=` value
     /// (semicolon separated); `Other` when nothing maps.
     pub fn from_desktop_categories(categories: &str) -> Category {
-        categories
-            .split(';')
+        // Exact list grammar (proof170): semicolon-terminated,
+        // no empty/padded/duplicate tokens; a malformed list
+        // is Other whole, never partially repaired.
+        if categories.is_empty() {
+            return Category::Other;
+        }
+        let Some(body) = categories.strip_suffix(';') else {
+            return Category::Other;
+        };
+        let tokens: Vec<&str> = body.split(';').collect();
+        if tokens
+            .iter()
+            .any(|t| t.is_empty() || t.chars().any(|c| c.is_whitespace() || c.is_control()))
+            || tokens
+                .iter()
+                .enumerate()
+                .any(|(i, t)| tokens[..i].contains(t))
+        {
+            return Category::Other;
+        }
+        tokens
+            .into_iter()
             .filter_map(Category::from_desktop_token)
             .next()
             .unwrap_or(Category::Other)
@@ -1319,6 +1339,41 @@ mod proof61_tests {
             pos("desktop:tm-custom") < pos("desktop:other"),
             "{:?}",
             hits.iter().map(|a| &a.id).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_category_label_and_desktop_token_exact() {
+        for bad in ["productivity", " Productivity", "Productivity "] {
+            assert_eq!(Category::from_label(bad), None, "{bad:?}");
+        }
+        for bad in ["office", " Office", "webbrowser"] {
+            assert_eq!(Category::from_desktop_token(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            Category::from_desktop_token("Office"),
+            Some(Category::Productivity)
+        );
+        for bad in [
+            "office;",
+            "Office;Office;",
+            "Office",
+            "Network; WebBrowser;",
+            "Network;;WebBrowser;",
+        ] {
+            assert_eq!(
+                Category::from_desktop_categories(bad),
+                Category::Other,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            Category::from_desktop_categories("Network;WebBrowser;"),
+            Category::Internet
         );
     }
 }

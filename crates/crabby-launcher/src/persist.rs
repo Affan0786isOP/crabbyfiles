@@ -133,10 +133,10 @@ impl StartStyle {
     }
 
     pub fn from_slug(s: &str) -> Option<StartStyle> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "windows" | "win" => Some(StartStyle::Windows),
+        match s {
+            "windows" => Some(StartStyle::Windows),
             "linux" => Some(StartStyle::Linux),
-            "crabby" | "crab" => Some(StartStyle::Crabby),
+            "crabby" => Some(StartStyle::Crabby),
             _ => None,
         }
     }
@@ -650,7 +650,7 @@ mod tests {
         for style in StartStyle::ALL {
             assert_eq!(StartStyle::from_slug(style.slug()), Some(style));
         }
-        assert_eq!(StartStyle::from_slug("crab"), Some(StartStyle::Crabby));
+        assert_eq!(StartStyle::from_slug("crab"), None); // proof170: exact slug only
         assert_eq!(StartStyle::from_slug("nope"), None);
         // Host default is a convention style, never Crabby.
         assert_ne!(StartStyle::host_default(), StartStyle::Crabby);
@@ -890,5 +890,19 @@ mod proof155_tests {
         }
         let prefs = LauncherPrefs::deserialize("crabby-launcher 1\nstyle crabby\n").unwrap();
         assert_eq!(prefs.style, StartStyle::Crabby);
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_start_style_slug_exact() {
+        for bad in ["win", "crab", "WINDOWS", " windows", "linux "] {
+            assert_eq!(StartStyle::from_slug(bad), None, "{bad:?}");
+        }
+        for s in StartStyle::ALL {
+            assert_eq!(StartStyle::from_slug(s.slug()), Some(s));
+        }
     }
 }

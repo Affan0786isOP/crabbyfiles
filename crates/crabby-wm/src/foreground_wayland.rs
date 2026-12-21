@@ -194,8 +194,14 @@ pub fn select_source(
     if explicit_display.is_some() {
         return ForegroundSource::X11;
     }
-    let wayland_named = wayland_display.is_some_and(|d| !d.trim().is_empty());
-    let wayland_session = session_type.is_some_and(|s| s.trim().eq_ignore_ascii_case("wayland"));
+    let wayland_named = wayland_display.is_some_and(|d| {
+        !d.is_empty()
+            && d.trim() == d
+            && !d.chars().any(|c| {
+                c.is_control() || crate::rules::is_format_char(c) || (c.is_whitespace() && c != ' ')
+            })
+    });
+    let wayland_session = session_type == Some("wayland");
     if wayland_named || wayland_session {
         ForegroundSource::Wayland
     } else {
@@ -213,7 +219,18 @@ pub fn resolve_socket(
     display: Option<&str>,
     runtime_dir: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let display = display.map(str::trim).filter(|d| !d.is_empty());
+    // Exact display name (proof170): a set-but-empty/padded/
+    // NBSP-bearing value is refused, not trimmed or defaulted.
+    if let Some(d) = display {
+        if d.is_empty()
+            || d.trim() != d
+            || d.chars().any(|c| {
+                c.is_control() || crate::rules::is_format_char(c) || (c.is_whitespace() && c != ' ')
+            })
+        {
+            return Err(format!("WAYLAND_DISPLAY {d:?} is not an exact socket name"));
+        }
+    }
     let display = display.unwrap_or("wayland-0");
     let path = Path::new(display);
     // Rooted, not is_absolute: a Wayland socket path is a Unix
@@ -235,7 +252,7 @@ pub fn resolve_socket(
         }
         return Ok(path.to_path_buf());
     }
-    if display.contains(['/', '\\']) || display == "." || display == ".." {
+    if display.contains(['/', '\\', ' ']) || display == "." || display == ".." {
         return Err(format!(
             "WAYLAND_DISPLAY {display:?} is not a plain socket name"
         ));
@@ -1598,9 +1615,10 @@ mod tests {
             select_source(None, None, Some("wayland")),
             ForegroundSource::Wayland
         );
+        // Case-variant session type is not exact (proof170).
         assert_eq!(
             select_source(None, Some(""), Some("Wayland")),
-            ForegroundSource::Wayland
+            ForegroundSource::X11
         );
         // Plain X11 / headless: historical path.
         assert_eq!(
@@ -1844,6 +1862,40 @@ mod tests {
                 .any(|w| w == MANAGER_INTERFACE.as_bytes()));
             drop(conn);
             let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_session_and_socket_exact() {
+        assert_eq!(
+            select_source(None, None, Some("Wayland")),
+            ForegroundSource::X11
+        );
+        assert_eq!(
+            select_source(None, None, Some(" wayland")),
+            ForegroundSource::X11
+        );
+        assert_eq!(
+            select_source(None, Some(" wayland-1 "), None),
+            ForegroundSource::X11
+        );
+        assert_eq!(
+            select_source(None, Some("wayland-1"), None),
+            ForegroundSource::Wayland
+        );
+        let runtime = Path::new("/run/user/1000");
+        for bad in [
+            " wayland-1",
+            "wayland-1 ",
+            "",
+            "\u{a0}wayland-1",
+            "wayland\u{a0}1",
+        ] {
+            assert!(resolve_socket(Some(bad), Some(runtime)).is_err(), "{bad:?}");
         }
     }
 }

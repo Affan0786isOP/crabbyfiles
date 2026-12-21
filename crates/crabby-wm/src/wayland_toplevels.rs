@@ -264,18 +264,27 @@ impl WaylandGate {
             return Err("Wayland control spec is implausibly long".into());
         }
         let mut gate = WaylandGate::default();
-        for token in spec.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-            match token.to_ascii_lowercase().as_str() {
-                "focus" => gate.focus = true,
-                "state" => gate.state = true,
-                "workspace" | "desktop" => gate.workspace = true,
-                "close" => gate.close = true,
+        if spec.is_empty() {
+            return Ok(gate);
+        }
+        // Exact tokens only (proof170): empty/duplicate/padded/
+        // case-folded/alias tokens poison the whole gate spec.
+        for token in spec.split(',') {
+            let slot = match token {
+                "focus" => &mut gate.focus,
+                "state" => &mut gate.state,
+                "workspace" => &mut gate.workspace,
+                "close" => &mut gate.close,
                 "all" => {
+                    if gate.focus || gate.state || gate.workspace {
+                        return Err("duplicate Wayland control capability \"all\"".into());
+                    }
                     gate.focus = true;
                     gate.state = true;
                     gate.workspace = true;
+                    continue;
                 }
-                "move" | "move_resize" | "moveresize" => {
+                "move" => {
                     return Err("Wayland foreign-toplevel has no move/resize request; \
                          there is no move capability to grant"
                         .into())
@@ -287,7 +296,11 @@ impl WaylandGate {
                          (focus|state|workspace|close|all)"
                     ));
                 }
+            };
+            if *slot {
+                return Err(format!("duplicate Wayland control capability {token:?}"));
             }
+            *slot = true;
         }
         Ok(gate)
     }
@@ -614,10 +627,13 @@ pub fn parse_cli_spec(spec: &str) -> Result<WaylandControlRequest, String> {
     // Split a trailing :output:N off fullscreen specs; an
     // app_id selector may itself contain no ':' beyond the
     // app: prefix, so this stays unambiguous.
-    let action_lc = action.to_ascii_lowercase();
+    let action_lc = action;
     let (selector_spec, output) = match rest.rsplit_once(":output:") {
         Some((sel, n)) => {
-            if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+            if n.is_empty()
+                || !n.bytes().all(|b| b.is_ascii_digit())
+                || (n.len() > 1 && n.starts_with('0'))
+            {
                 return Err(err());
             }
             let n: usize = n.parse().map_err(|_| err())?;
@@ -639,7 +655,10 @@ pub fn parse_cli_spec(spec: &str) -> Result<WaylandControlRequest, String> {
         }
         ToplevelSelector::AppId(app.to_string())
     } else {
-        if selector_spec.is_empty() || !selector_spec.bytes().all(|b| b.is_ascii_digit()) {
+        if selector_spec.is_empty()
+            || !selector_spec.bytes().all(|b| b.is_ascii_digit())
+            || (selector_spec.len() > 1 && selector_spec.starts_with('0'))
+        {
             return Err(err());
         }
         let index: usize = selector_spec.parse().map_err(|_| err())?;
@@ -648,8 +667,8 @@ pub fn parse_cli_spec(spec: &str) -> Result<WaylandControlRequest, String> {
     if output.is_some() && action_lc != "fullscreen" {
         return Err(err());
     }
-    match action_lc.as_str() {
-        "activate" | "focus" => Ok(WaylandControlRequest::Activate(selector)),
+    match action_lc {
+        "activate" => Ok(WaylandControlRequest::Activate(selector)),
         "close" => Ok(WaylandControlRequest::Close(selector)),
         "maximize" => Ok(WaylandControlRequest::SetMaximized { selector, on: true }),
         "unmaximize" => Ok(WaylandControlRequest::SetMaximized {
@@ -657,7 +676,7 @@ pub fn parse_cli_spec(spec: &str) -> Result<WaylandControlRequest, String> {
             on: false,
         }),
         "minimize" => Ok(WaylandControlRequest::SetMinimized { selector, on: true }),
-        "unminimize" | "restore" => Ok(WaylandControlRequest::SetMinimized {
+        "unminimize" => Ok(WaylandControlRequest::SetMinimized {
             selector,
             on: false,
         }),
@@ -704,6 +723,9 @@ impl WorkspaceSelector {
             return Err(bad(spec));
         }
         if spec.bytes().all(|b| b.is_ascii_digit()) {
+            if spec.len() > 1 && spec.starts_with('0') {
+                return Err(bad(spec));
+            }
             let index: usize = spec.parse().map_err(|_| bad(spec))?;
             return Ok(WorkspaceSelector::Index(index));
         }
@@ -3224,9 +3246,10 @@ mod proof_tests {
 
     #[test]
     fn specs_are_bounded_and_case_consistent() {
-        // Fullscreen action case must not break :output: parsing.
+        // Exact action grammar (proof170): case variants refused.
+        assert!(parse_cli_spec("FULLSCREEN:0:output:1").is_err());
         assert_eq!(
-            parse_cli_spec("FULLSCREEN:0:output:1").unwrap(),
+            parse_cli_spec("fullscreen:0:output:1").unwrap(),
             WaylandControlRequest::SetFullscreen {
                 selector: ToplevelSelector::Index(0),
                 on: true,
@@ -3243,7 +3266,7 @@ mod proof_tests {
         // Signed / padded indices are not enumeration indices.
         assert!(parse_cli_spec("activate:+1").is_err());
         assert!(parse_cli_spec("activate: 1").is_err());
-        assert!(parse_cli_spec("activate:01").is_ok());
+        assert!(parse_cli_spec("activate:01").is_err()); // proof170 canonical index
     }
 
     #[test]
@@ -3655,5 +3678,40 @@ mod proof105_tests {
         assert!(WorkspaceSelector::parse("wo\u{2800}rk").is_err());
         assert!(parse_cli_spec("activate:app:org.example.App").is_ok());
         assert!(WorkspaceSelector::parse("work").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_wayland_gate_cli_selector_exact() {
+        for bad in [
+            " focus",
+            "FOCUS",
+            "desktop",
+            "focus,,close",
+            "focus,focus",
+            "all,focus",
+            "focus,all",
+            ",focus",
+            "focus,",
+            "focus, close",
+        ] {
+            assert!(WaylandGate::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(WaylandGate::parse("all,close").is_ok());
+        for bad in [
+            "FULLSCREEN:0",
+            "focus:0",
+            "restore:0",
+            "activate:01",
+            "fullscreen:0:output:01",
+        ] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad:?}");
+        }
+        for bad in ["01", "00"] {
+            assert!(WorkspaceSelector::parse(bad).is_err(), "{bad:?}");
+        }
     }
 }

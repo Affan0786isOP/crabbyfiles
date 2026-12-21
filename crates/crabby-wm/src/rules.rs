@@ -113,10 +113,7 @@ impl MatchKind {
         MatchKind::Glob,
     ];
     pub fn from_label(s: &str) -> Option<MatchKind> {
-        MatchKind::ALL
-            .iter()
-            .find(|k| k.label().eq_ignore_ascii_case(s))
-            .copied()
+        MatchKind::ALL.iter().find(|k| k.label() == s).copied()
     }
 }
 
@@ -644,11 +641,15 @@ fn merge_rule(out: &mut ResolvedPlacement, rule: &WindowRule) {
 /// surface the miss, not invent a workspace silently).
 pub fn resolve_workspace(wm: &Wm, target: &WorkspaceTarget, monitor: u64) -> Option<u64> {
     match target {
-        WorkspaceTarget::Name(name) => wm
-            .workspaces
-            .iter()
-            .find(|w| w.name.eq_ignore_ascii_case(name.trim()))
-            .map(|w| w.id),
+        WorkspaceTarget::Name(name) => {
+            // Exact name only; duplicate names are ambiguous
+            // and resolve to nothing (proof170).
+            let mut hits = wm.workspaces.iter().filter(|w| &w.name == name);
+            match (hits.next(), hits.next()) {
+                (Some(w), None) => Some(w.id),
+                _ => None,
+            }
+        }
         WorkspaceTarget::Index(n) => {
             if *n == 0 {
                 None
@@ -970,7 +971,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_by_name_case_insensitive() {
+    fn workspace_by_name_exact_only() {
         let wm = demo_wm();
         let name = wm.workspaces[1].name.clone();
         let got = resolve_workspace(
@@ -978,7 +979,11 @@ mod tests {
             &WorkspaceTarget::Name(name.to_uppercase()),
             wm.monitors[0].id,
         );
-        assert_eq!(got, Some(wm.workspaces[1].id));
+        assert_eq!(got, None); // proof170: exact name only
+        assert_eq!(
+            resolve_workspace(&wm, &WorkspaceTarget::Name(name), wm.monitors[0].id),
+            Some(wm.workspaces[1].id)
+        );
     }
 
     #[test]
@@ -1176,5 +1181,38 @@ mod proof110_tests {
         ] {
             assert!(is_format_char(c), "{c:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    use crate::model::demo_wm;
+    #[test]
+    fn proof170_match_kind_and_workspace_name_exact() {
+        for bad in ["Exact", "EXACT", " exact"] {
+            assert_eq!(MatchKind::from_label(bad), None, "{bad:?}");
+        }
+        let mut wm = demo_wm();
+        let name = wm.workspaces[1].name.clone();
+        let mon = wm.monitors[0].id;
+        assert_eq!(
+            resolve_workspace(&wm, &WorkspaceTarget::Name(name.clone()), mon),
+            Some(wm.workspaces[1].id)
+        );
+        assert_eq!(
+            resolve_workspace(&wm, &WorkspaceTarget::Name(name.to_uppercase()), mon),
+            None
+        );
+        assert_eq!(
+            resolve_workspace(&wm, &WorkspaceTarget::Name(format!(" {name}")), mon),
+            None
+        );
+        wm.workspaces[0].name = name.clone();
+        assert_eq!(
+            resolve_workspace(&wm, &WorkspaceTarget::Name(name), mon),
+            None,
+            "duplicate names are ambiguous"
+        );
     }
 }

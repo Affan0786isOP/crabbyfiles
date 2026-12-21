@@ -52,8 +52,8 @@ impl Chord {
         }
     }
 
-    /// Parse "Super+Shift+1", "Alt+Tab", "Ctrl+Alt+T".
-    /// "Win"/"Meta"/"Cmd" are accepted aliases for Super.
+    /// Parse the exact `format()` grammar: "Super+Shift+1",
+    /// "Alt+Tab", "Ctrl+Alt+T" (proof170: no aliases/case).
     pub fn parse(s: &str) -> Result<Chord, String> {
         let mut chord = Chord::new("");
         if s.len() > 64 {
@@ -69,14 +69,19 @@ impl Chord {
         if parts.iter().any(|p| p.is_empty()) {
             return Err("empty chord segment".into());
         }
+        let mut last_rank: Option<usize> = None;
         for part in &parts[..parts.len() - 1] {
-            let slot = match part.to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => &mut chord.ctrl,
-                "alt" => &mut chord.alt,
-                "shift" => &mut chord.shift,
-                "super" | "win" | "meta" | "cmd" | "command" => &mut chord.sup,
+            let (rank, slot) = match *part {
+                "Ctrl" => (0, &mut chord.ctrl),
+                "Alt" => (1, &mut chord.alt),
+                "Super" => (2, &mut chord.sup),
+                "Shift" => (3, &mut chord.shift),
                 other => return Err(format!("unknown modifier {other:?}")),
             };
+            if last_rank.is_some_and(|r| rank <= r) {
+                return Err(format!("modifier out of order {part:?}"));
+            }
+            last_rank = Some(rank);
             if *slot {
                 return Err(format!("duplicate modifier {part:?}"));
             }
@@ -85,10 +90,9 @@ impl Chord {
         let raw_key = parts[parts.len() - 1];
         // A modifier alone is not a key, and the key must be a
         // plain name: no spaces, controls or format chars.
-        if matches!(
-            raw_key.to_ascii_lowercase().as_str(),
-            "ctrl" | "control" | "alt" | "shift" | "super" | "win" | "meta" | "cmd" | "command"
-        ) || !valid_key_name(raw_key)
+        if matches!(raw_key, "Ctrl" | "Alt" | "Shift" | "Super")
+            || !valid_key_name(raw_key)
+            || canonical_key(raw_key) != raw_key
         {
             return Err(format!("bad chord key {raw_key:?}"));
         }
@@ -379,8 +383,9 @@ mod tests {
         ] {
             assert_eq!(Chord::parse(s).unwrap().format(), s);
         }
-        assert_eq!(Chord::parse("win+left").unwrap(), Chord::sup("Left"));
-        assert_eq!(Chord::parse("meta+esc").unwrap().key, "Escape");
+        // Aliases/case are not the writer grammar (proof170).
+        assert!(Chord::parse("win+left").is_err());
+        assert!(Chord::parse("meta+esc").is_err());
         assert!(Chord::parse("Hyper+X").is_err());
         assert!(Chord::parse("").is_err());
     }
@@ -460,10 +465,41 @@ mod tests {
         }
         // Real named/function keys canonicalize (pins).
         assert_eq!(Chord::parse("Ctrl+PageUp").unwrap().key, "PageUp");
-        assert_eq!(Chord::parse("ctrl+pagedown").unwrap().key, "PageDown");
+        assert!(Chord::parse("ctrl+pagedown").is_err()); // proof170
         assert_eq!(Chord::parse("Ctrl+F12").unwrap().key, "F12");
         assert_eq!(Chord::parse("Ctrl+Delete").unwrap().key, "Delete");
         assert_eq!(Chord::new("Banana").key, "");
         assert_eq!(Chord::new("\u{202e}").key, "");
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_chord_exact_writer_grammar() {
+        for bad in [
+            "win+Left",
+            "Super+left",
+            "ctrl+T",
+            "Control+T",
+            "Shift+Super+1",
+            "Super+Shift+esc",
+            "Ctrl+return",
+            "Ctrl+f12",
+            "Ctrl+t",
+            "Alt+Shift+Tab ",
+        ] {
+            assert!(Chord::parse(bad).is_err(), "{bad:?}");
+        }
+        for ok in [
+            "Ctrl+Alt+Super+Shift+T",
+            "Alt+Shift+Tab",
+            "Super+Shift+1",
+            "Ctrl+F12",
+            "Ctrl+Escape",
+        ] {
+            assert_eq!(Chord::parse(ok).unwrap().format(), ok);
+        }
     }
 }

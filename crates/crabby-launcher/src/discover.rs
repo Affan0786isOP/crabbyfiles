@@ -109,6 +109,14 @@ fn spoofy(s: &str) -> bool {
         .any(|c| c.is_control() || crate::is_format_spoof(c))
 }
 
+/// Unicode whitespace (NBSP and friends) is not a separator
+/// any of these grammars write; trim() repairing it would
+/// split identity between parsers (proof170).
+fn has_unicode_whitespace(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_whitespace() && !matches!(c, ' ' | '\t' | '\n' | '\r'))
+}
+
 /// `TryExec=` availability: an absolute/relative path must be
 /// an existing file; a bare name must resolve on `PATH`. A
 /// desktop file whose program is not installed is hidden, the
@@ -139,12 +147,34 @@ fn try_exec_available(try_exec: &str) -> bool {
     std::env::split_paths(&path_var).any(|dir| is_exec_file(&dir.join(try_exec)))
 }
 
+/// Exact semicolon list (`OnlyShowIn`/`NotShowIn`): empty or
+/// `;` is the empty list; otherwise semicolon-terminated with
+/// no empty/padded/duplicate tokens (proof170).
+fn parse_desktop_list(v: &str) -> Option<Vec<String>> {
+    if v.is_empty() || v == ";" {
+        return Some(Vec::new());
+    }
+    let body = v.strip_suffix(';')?;
+    let tokens: Vec<&str> = body.split(';').collect();
+    if tokens
+        .iter()
+        .any(|t| t.is_empty() || t.chars().any(|c| c.is_whitespace() || c.is_control()))
+        || tokens
+            .iter()
+            .enumerate()
+            .any(|(i, t)| tokens[..i].contains(t))
+    {
+        return None;
+    }
+    Some(tokens.into_iter().map(str::to_string).collect())
+}
+
 /// Parse one `.desktop` file's `[Desktop Entry]` group into a
 /// registry entry. `id_stem` is the file stem (desktop-file id).
 /// Returns `None` for non-Application entries, `NoDisplay` /
 /// `Hidden` entries, entries missing `Name` or `Exec`, a
-/// `TryExec` program that is not installed, duplicate-key
-/// resurrection attempts (the first occurrence of a key wins),
+/// `TryExec` program that is not installed, duplicate keys
+/// (poison whole, proof170),
 /// malformed booleans, and spoofed display names. An entry
 /// whose argv the launch planner would refuse (shell payload,
 /// relative program, URL) is listed with `launchable == false`
@@ -167,6 +197,9 @@ fn parse_desktop_entry_in(
     id_stem: &str,
     current_desktop: Option<&str>,
 ) -> Option<AppEntry> {
+    if has_unicode_whitespace(text) {
+        return None;
+    }
     let mut in_entry = false;
     let (mut name, mut exec, mut icon, mut comment, mut cats, mut keywords) = (
         String::new(),
@@ -185,8 +218,11 @@ fn parse_desktop_entry_in(
     let mut seen: Vec<String> = Vec::new();
     let mut seen_entry_group = false;
     for raw in text.lines() {
-        let line = raw.trim();
+        let line = raw.trim_matches([' ', '\t']);
         if line.starts_with('[') {
+            if line.eq_ignore_ascii_case("[Desktop Entry]") && line != "[Desktop Entry]" {
+                return None;
+            }
             in_entry = line == "[Desktop Entry]";
             if in_entry {
                 // A second [Desktop Entry] group must not merge
@@ -204,21 +240,26 @@ fn parse_desktop_entry_in(
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        let (k, v) = (k.trim(), v.trim());
+        let (k, v) = (k.trim_matches([' ', '\t']), v.trim_matches([' ', '\t']));
         // A format/control-bearing key is not an unknown key to
         // skip: another parser stripping the payload would see
         // a duplicate of a known key, so the file is ambiguous.
         if spoofy(k) {
             return None;
         }
+        // Any duplicate key (localized included) or a
+        // case-variant of a known key makes the file
+        // ambiguous between parsers: poison whole (proof170),
+        // never first-wins.
+        if seen.iter().any(|s| s == k) {
+            return None;
+        }
+        seen.push(k.to_string());
         // Localized keys (Name[de]=...) are ignored; the plain
         // key is the canonical name in this model.
         if k.contains('[') {
             continue;
         }
-        // First occurrence wins for every known key: a later
-        // duplicate must not resurrect a hidden entry or swap
-        // the program after the fact.
         const KNOWN: &[&str] = &[
             "Name",
             "Exec",
@@ -235,11 +276,8 @@ fn parse_desktop_entry_in(
             "OnlyShowIn",
             "NotShowIn",
         ];
-        if KNOWN.contains(&k) {
-            if seen.iter().any(|s| s == k) {
-                continue;
-            }
-            seen.push(k.to_string());
+        if !KNOWN.contains(&k) && KNOWN.iter().any(|known| known.eq_ignore_ascii_case(k)) {
+            return None;
         }
         let parse_bool = |v: &str| -> Option<bool> {
             match v {
@@ -261,23 +299,8 @@ fn parse_desktop_entry_in(
             "NoDisplay" => nodisplay = parse_bool(v)?,
             "Hidden" => hidden = parse_bool(v)?,
             "Terminal" => terminal = parse_bool(v)?,
-            "OnlyShowIn" => {
-                only_show_in = Some(
-                    v.split(';')
-                        .map(str::trim)
-                        .filter(|x| !x.is_empty())
-                        .map(str::to_string)
-                        .collect(),
-                )
-            }
-            "NotShowIn" => {
-                not_show_in = v
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|x| !x.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            }
+            "OnlyShowIn" => only_show_in = Some(parse_desktop_list(v)?),
+            "NotShowIn" => not_show_in = parse_desktop_list(v)?,
             _ => {}
         }
     }
@@ -287,8 +310,8 @@ fn parse_desktop_entry_in(
     if only_show_in.as_ref().is_some_and(|l| l.is_empty()) {
         return None;
     }
-    if let Some(desktop) = current_desktop.filter(|d| !d.trim().is_empty()) {
-        let current: Vec<&str> = desktop.split(':').map(str::trim).collect();
+    if let Some(desktop) = current_desktop.filter(|d| !d.is_empty()) {
+        let current: Vec<&str> = desktop.split(':').collect();
         if only_show_in
             .as_ref()
             .is_some_and(|l| !l.iter().any(|d| current.contains(&d.as_str())))
@@ -530,9 +553,10 @@ pub fn parse_url_shortcut(text: &str, name: &str) -> Option<AppEntry> {
     // Any format/control spoof anywhere in the file refuses
     // whole: per-line trim() would silently strip trailing
     // separators and repair the target into a clean URL.
-    if text
-        .chars()
-        .any(|c| crate::is_format_spoof(c) || (c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+    if has_unicode_whitespace(text)
+        || text.chars().any(|c| {
+            crate::is_format_spoof(c) || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        })
     {
         return None;
     }
@@ -541,9 +565,16 @@ pub fn parse_url_shortcut(text: &str, name: &str) -> Option<AppEntry> {
     let mut in_shortcut = false;
     let mut seen_shortcut = false;
     for line in text.lines() {
-        let line = line.trim();
+        // Exact lines (proof170): no padded section/key/value
+        // repair, no case-folded section or key.
+        if line != line.trim_matches([' ', '\t']) {
+            return None;
+        }
         if line.starts_with('[') {
-            in_shortcut = line.eq_ignore_ascii_case("[InternetShortcut]");
+            if line.eq_ignore_ascii_case("[InternetShortcut]") && line != "[InternetShortcut]" {
+                return None;
+            }
+            in_shortcut = line == "[InternetShortcut]";
             if in_shortcut {
                 // A second section must not resurrect/merge a
                 // target the first section did not carry.
@@ -558,22 +589,24 @@ pub fn parse_url_shortcut(text: &str, name: &str) -> Option<AppEntry> {
             continue;
         }
         if let Some((k, v)) = line.split_once('=') {
-            // First occurrence wins even when empty: an empty
-            // URL= must not let a later duplicate resurrect it.
-            if k.trim().eq_ignore_ascii_case("URL") && !seen_url {
+            if k.eq_ignore_ascii_case("URL") {
+                // Duplicate or case-variant URL key poisons
+                // whole (proof170), never first-wins.
+                if k != "URL" || seen_url || v != v.trim_matches([' ', '\t']) {
+                    return None;
+                }
                 seen_url = true;
-                // Refuse before trim: trim() silently strips
-                // trailing line/paragraph separators, repairing
-                // a spoofed URL into a clean-looking one.
                 if spoofy(v) {
                     return None;
                 }
-                url = v.trim().into();
+                url = v.into();
             }
         }
     }
     if url.is_empty()
-        || name.trim().is_empty()
+        || name.is_empty()
+        || name != name.trim_matches([' ', '\t'])
+        || has_unicode_whitespace(name)
         || spoofy(name)
         || url.chars().any(|c| c.is_whitespace() || c.is_control())
         || spoofy(&url)
@@ -582,7 +615,7 @@ pub fn parse_url_shortcut(text: &str, name: &str) -> Option<AppEntry> {
     }
     Some(AppEntry {
         id: format!("startmenu:{}", slugify(name)),
-        name: name.trim().to_string(),
+        name: name.to_string(),
         description: url.clone(),
         category: Category::Internet,
         keywords: "web link url".into(),
@@ -646,43 +679,45 @@ pub fn parse_shortcut_fixture(text: &str) -> Option<AppEntry> {
         String::new(),
         String::new(),
     );
-    // First occurrence wins per field (aliases share a slot),
-    // even when empty, as in the desktop parser: an empty
-    // Target= must not let TargetPath= resurrect the entry.
-    let (mut seen_name, mut seen_target, mut seen_args, mut seen_comment, mut seen_folder) =
-        (false, false, false, false, false);
+    // Exact keys only (proof170): duplicates, aliases
+    // (TargetPath/Args/Description), case variants and padded
+    // lines/values poison whole, never first-wins or repair.
+    if has_unicode_whitespace(text) {
+        return None;
+    }
+    let mut seen: Vec<&str> = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
             continue;
+        }
+        if line != line.trim_matches([' ', '\t']) {
+            return None;
         }
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        if spoofy(k.trim()) {
+        if spoofy(k) || v != v.trim_matches([' ', '\t']) {
             return None;
         }
-        match k.trim().to_ascii_lowercase().as_str() {
-            "name" if !seen_name => {
-                seen_name = true;
-                name = v.trim().into();
+        const KNOWN: &[&str] = &["Name", "Target", "Arguments", "Comment", "Folder"];
+        const ALIASES: &[&str] = &["TargetPath", "Args", "Description"];
+        if ALIASES.iter().any(|a| a.eq_ignore_ascii_case(k))
+            || (!KNOWN.contains(&k) && KNOWN.iter().any(|known| known.eq_ignore_ascii_case(k)))
+        {
+            return None;
+        }
+        if KNOWN.contains(&k) {
+            if seen.contains(&k) {
+                return None;
             }
-            "target" | "targetpath" if !seen_target => {
-                seen_target = true;
-                target = v.trim().into();
-            }
-            "arguments" | "args" if !seen_args => {
-                seen_args = true;
-                args = v.trim().into();
-            }
-            "comment" | "description" if !seen_comment => {
-                seen_comment = true;
-                comment = v.trim().into();
-            }
-            "folder" if !seen_folder => {
-                seen_folder = true;
-                folder = v.trim().into();
-            }
+            seen.push(k);
+        }
+        match k {
+            "Name" => name = v.into(),
+            "Target" => target = v.into(),
+            "Arguments" => args = v.into(),
+            "Comment" => comment = v.into(),
+            "Folder" => folder = v.into(),
             _ => {}
         }
     }
@@ -1752,10 +1787,9 @@ mod proof118_tests {
     fn proof118_url_empty_first_duplicate_not_resurrected() {
         let text = "[InternetShortcut]\nURL=\nURL=https://example.com/\n";
         assert!(parse_url_shortcut(text, "Example").is_none());
-        // Non-empty first still wins (pin).
+        // Duplicate poisons whole (proof170, was first-wins).
         let ok = "[InternetShortcut]\nURL=https://example.com/\nURL=https://evil.example/\n";
-        let e = parse_url_shortcut(ok, "Example").unwrap();
-        assert_eq!(e.argv, vec!["https://example.com/".to_string()]);
+        assert!(parse_url_shortcut(ok, "Example").is_none());
     }
 
     #[test]
@@ -1764,9 +1798,9 @@ mod proof118_tests {
         assert!(parse_shortcut_fixture(empty_name).is_none());
         let empty_target = "Name=X\nTarget=\nTargetPath=C:\\\\Apps\\\\evil.exe\n";
         assert!(parse_shortcut_fixture(empty_target).is_none());
+        // Alias key poisons whole (proof170, was ignored).
         let empty_args = "Name=X\nTarget=C:\\\\Apps\\\\x.exe\nArguments=\nArgs=--evil\n";
-        let e = parse_shortcut_fixture(empty_args).unwrap();
-        assert_eq!(e.argv.len(), 1, "{:?}", e.argv);
+        assert!(parse_shortcut_fixture(empty_args).is_none());
     }
 }
 
@@ -1821,5 +1855,51 @@ mod proof135_tests {
             parse_url_shortcut("[InternetShortcut]\nURL=https://example.com/\n", "Example")
                 .is_some()
         );
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_desktop_duplicates_and_padded_lists_poison() {
+        for text in [
+            "[Desktop Entry]\nName=X\nName=Y\nExec=/usr/bin/x\n",
+            "[Desktop Entry]\nName=X\nExec=/usr/bin/x\nExec=/usr/bin/y\n",
+            "[Desktop Entry]\nName=X\nExec=/usr/bin/x\nNoDisplay=false\nNoDisplay=false\n",
+            "[Desktop Entry]\nName=X\nExec=/usr/bin/x\nCategories=Network;\nCategories=Utility;\n",
+            "[Desktop Entry]\nName=Fire\u{a0}fox\nExec=/usr/bin/x\n",
+            "[Desktop Entry]\nName=X\nExec=/usr/bin/x\u{a0}--flag\n",
+        ] {
+            assert!(parse_desktop_entry(text, "x").is_none(), "{text:?}");
+        }
+        let only = "[Desktop Entry]\nName=X\nExec=/usr/bin/x\nOnlyShowIn=KDE ;\n";
+        assert!(parse_desktop_entry_in(only, "x", Some("KDE")).is_none());
+        let cats = parse_desktop_entry(
+            "[Desktop Entry]\nName=X\nExec=/usr/bin/x\nCategories=network;webbrowser;\n",
+            "x",
+        )
+        .unwrap();
+        assert_eq!(cats.category, Category::Other);
+    }
+    #[test]
+    fn proof170_url_and_fixture_duplicates_alias_case_poison() {
+        for text in [
+            "[InternetShortcut]\nURL=https://example.com/\nURL=https://evil.example/\n",
+            "[internetshortcut]\nURL=https://example.com/\n",
+            "[InternetShortcut]\nurl=https://example.com/\n",
+            "[InternetShortcut]\n URL = https://example.com/ \n",
+        ] {
+            assert!(parse_url_shortcut(text, "Example").is_none(), "{text:?}");
+        }
+        for text in [
+            "Name=X\nName=Y\nTarget=C:\\\\Apps\\\\x.exe\n",
+            "Name=X\nTarget=C:\\\\Apps\\\\x.exe\nTargetPath=C:\\\\Apps\\\\y.exe\n",
+            "name=X\ntarget=C:\\\\Apps\\\\x.exe\n",
+            "Name=X\nTarget=C:\\\\Apps\\\\x.exe\nArgs=--evil\n",
+            " Name = X \nTarget=C:\\\\Apps\\\\x.exe\n",
+        ] {
+            assert!(parse_shortcut_fixture(text).is_none(), "{text:?}");
+        }
     }
 }

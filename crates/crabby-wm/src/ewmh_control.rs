@@ -51,17 +51,19 @@ impl ControlGate {
         if spec.is_empty() {
             return Ok(gate);
         }
-        for token in spec.split(',').map(str::trim) {
+        for token in spec.split(',') {
             // Empty/duplicate tokens are malformed gate specs,
             // not silently normalised away.
-            let slot = match token.to_ascii_lowercase().as_str() {
+            // Exact tokens only (proof170): no trim, case-fold
+            // or alias repair on a capability gate.
+            let slot = match token {
                 "focus" => &mut gate.focus,
-                "move" | "move_resize" | "moveresize" => &mut gate.move_resize,
+                "move" => &mut gate.move_resize,
                 "state" => &mut gate.state,
-                "workspace" | "desktop" => &mut gate.workspace,
+                "workspace" => &mut gate.workspace,
                 "close" => &mut gate.close,
                 "all" => {
-                    if gate.focus && gate.move_resize && gate.state && gate.workspace {
+                    if gate.focus || gate.move_resize || gate.state || gate.workspace {
                         return Err("duplicate EWMH control capability \"all\"".into());
                     }
                     gate.focus = true;
@@ -133,9 +135,9 @@ impl StateAction {
         }
     }
     pub fn parse(s: &str) -> Option<StateAction> {
-        match s.to_ascii_lowercase().as_str() {
-            "remove" | "off" => Some(StateAction::Remove),
-            "add" | "on" => Some(StateAction::Add),
+        match s {
+            "remove" => Some(StateAction::Remove),
+            "add" => Some(StateAction::Add),
             "toggle" => Some(StateAction::Toggle),
             _ => None,
         }
@@ -169,13 +171,13 @@ impl WmState {
         }
     }
     pub fn parse(s: &str) -> Option<WmState> {
-        match s.to_ascii_lowercase().as_str() {
-            "maximized" | "maximize" => Some(WmState::Maximized),
+        match s {
+            "maximized" => Some(WmState::Maximized),
             "fullscreen" => Some(WmState::Fullscreen),
-            "above" | "always-on-top" => Some(WmState::Above),
+            "above" => Some(WmState::Above),
             "below" => Some(WmState::Below),
             "sticky" => Some(WmState::Sticky),
-            "urgent" | "demands-attention" => Some(WmState::DemandsAttention),
+            "demands-attention" => Some(WmState::DemandsAttention),
             _ => None,
         }
     }
@@ -500,7 +502,7 @@ pub fn parse_cli_spec(spec: &str) -> Result<ControlRequest, String> {
         }),
         ["desktop", id, d] => Ok(ControlRequest::MoveToDesktop {
             window: parse_window_id(id)?,
-            desktop: if d.eq_ignore_ascii_case("sticky") || d.eq_ignore_ascii_case("all") {
+            desktop: if *d == "sticky" {
                 None
             } else {
                 Some(desktop_1based(d)?)
@@ -511,7 +513,7 @@ pub fn parse_cli_spec(spec: &str) -> Result<ControlRequest, String> {
             action: StateAction::parse(action)
                 .ok_or_else(|| format!("bad state action {action:?} (add|remove|toggle)"))?,
             state: WmState::parse(state).ok_or_else(|| {
-                format!("bad state {state:?} (maximized|fullscreen|above|below|sticky|urgent)")
+                format!("bad state {state:?} (maximized|fullscreen|above|below|sticky|demands-attention)")
             })?,
         }),
         ["moveresize", id, rect] => {
@@ -967,5 +969,53 @@ mod tests {
         assert!(ControlGate::parse("focus,,close").is_err());
         assert!(ControlGate::parse("focus,focus").is_err());
         assert!(ControlGate::parse(",focus").is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    #[test]
+    fn proof170_ewmh_gate_state_and_cli_exact_grammar() {
+        for bad in [
+            " focus",
+            "focus ",
+            "FOCUS",
+            "move_resize",
+            "moveresize",
+            "desktop",
+            "focus,all",
+            "all,focus",
+            "focus,\u{a0}close",
+            "focus, close",
+        ] {
+            assert!(ControlGate::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(ControlGate::parse("focus,move,state,workspace,close").is_ok());
+        assert!(ControlGate::parse("all,close").is_ok());
+        for bad in ["on", "off", "Add", "ADD", " add"] {
+            assert_eq!(StateAction::parse(bad), None, "{bad:?}");
+        }
+        for bad in [
+            "maximize",
+            "always-on-top",
+            "urgent",
+            "Fullscreen",
+            "demands_attention",
+        ] {
+            assert_eq!(WmState::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            WmState::parse("demands-attention"),
+            Some(WmState::DemandsAttention)
+        );
+        for bad in [
+            "desktop:512:all",
+            "desktop:512:STICKY",
+            "state:512:on:fullscreen",
+            "state:512:add:urgent",
+        ] {
+            assert!(parse_cli_spec(bad).is_err(), "{bad:?}");
+        }
     }
 }

@@ -337,6 +337,14 @@ impl RestoreReport {
 /// counting the input as dropped (never a half-applied file).
 pub fn deserialize_wm(text: &str) -> (Wm, RestoreReport) {
     let mut report = RestoreReport::default();
+    // Exact writer framing (proof170): LF lines, final LF, no
+    // blank lines. CRLF/blank/truncated framing is a second
+    // spelling; refuse whole instead of lines() repairing it
+    // into a clean restore.
+    if !text.is_empty() && (text.contains('\r') || !text.ends_with('\n') || text.contains("\n\n")) {
+        report.dropped_lines = text.lines().count();
+        return (Wm::new(), report);
+    }
     let mut lines = text.lines();
     match lines.next() {
         Some(h) if h == WM_SESSION_HEADER => {}
@@ -1005,5 +1013,31 @@ mod proof3_tests {
         assert_eq!(unesc("%a\u{e9}"), None);
         assert_eq!(unesc("caf%C3%A9"), None);
         assert_eq!(unesc("%25%09").as_deref(), Some("%\t"));
+    }
+}
+
+#[cfg(test)]
+mod proof170_tests {
+    use super::*;
+    use crate::model::demo_wm;
+    #[test]
+    fn proof170_session_framing_exact_writer_form() {
+        let text = serialize_wm(&demo_wm());
+        for bad in [
+            text.replace('\n', "\r\n"),
+            text.trim_end_matches('\n').to_string(),
+            text.replacen('\n', "\n\n", 1),
+        ] {
+            let (wm, report) = deserialize_wm(&bad);
+            assert!(!report.is_clean(), "{report:?}");
+            assert!(
+                wm.windows.is_empty(),
+                "framing violation must not half-apply"
+            );
+        }
+        let alias = format!("{WM_SESSION_HEADER}\nworkspace\t10\tCode\tgrid\n");
+        let (wm, report) = deserialize_wm(&alias);
+        assert!(!report.is_clean());
+        assert!(!wm.workspaces.iter().any(|w| w.id == 10));
     }
 }
