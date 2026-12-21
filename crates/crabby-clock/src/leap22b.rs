@@ -1011,7 +1011,7 @@ pub fn first_order_step22(tau_secs: f64, t_secs: f64) -> Option<f64> {
     if !positive22b(tau_secs, 1.0e12) || !nonnegative22b(t_secs, 1.0e12) {
         return None;
     }
-    ok22b(1.0 - (-t_secs / tau_secs).exp())
+    ok22b(-(-t_secs / tau_secs).exp_m1())
 }
 
 /// Time for a first-order step to reach a fraction of final

@@ -1101,6 +1101,8 @@ impl Pawukon18 {
             || self.pancawara >= 5
             || self.wuku != (self.position / 7) as usize
             || self.saptawara != (self.position % 7) as usize
+            || self.pancawara != ((self.position + 1) % 5) as usize
+            || self.neptu != SAPTA_NEPTU18[self.saptawara] + PANCA_NEPTU18[self.pancawara]
         {
             return None;
         }
@@ -1349,11 +1351,20 @@ pub fn transits_between18(
     }
     let mut epoch = nearest_epoch18(eph, start_unix)?;
     // Step back while the previous transit is still inside.
-    while let Some(t) = transit_time18(eph, epoch - 1) {
-        if t >= start_unix {
-            epoch -= 1;
-        } else {
-            break;
+    // Bounded: with a period below the f64 spacing at t0,
+    // transit_time rounds to the same instant for ~1e9
+    // epochs and an unbounded scan is amplification.
+    let mut stepped = 0usize;
+    while let Some(prev) = epoch.checked_sub(1) {
+        match transit_time18(eph, prev) {
+            Some(t) if t >= start_unix => {
+                epoch = prev;
+                stepped += 1;
+                if stepped > MAX_TRANSITS18 {
+                    return None;
+                }
+            }
+            _ => break,
         }
     }
     let mut out = Vec::new();
@@ -1380,7 +1391,7 @@ pub fn transit_phase18(eph: &TransitEphemeris18, unix: f64) -> Option<f64> {
         return None;
     }
     let p = ((unix - eph.t0_unix) / eph.period_secs).rem_euclid(1.0);
-    Some(p)
+    (p.is_finite() && (0.0..1.0).contains(&p)).then_some(p)
 }
 
 /// Signed seconds from `unix` to the nearest mid-transit
@@ -2259,10 +2270,6 @@ fn valid_flow_jobs18(jobs: &[FlowJob18]) -> Option<usize> {
     Some(machines)
 }
 
-fn job_index18(jobs: &[FlowJob18], id: u32) -> Option<usize> {
-    jobs.iter().position(|j| j.id == id)
-}
-
 /// Completion-time matrix for a permutation order (job ids
 /// in sequence): `result[i][m]` is when the i-th job
 /// finishes on machine m. The order must be a permutation
@@ -2277,9 +2284,11 @@ pub fn flowshop_completion18(jobs: &[FlowJob18], order: &[u32]) -> Option<Vec<Ve
     if seen.windows(2).any(|w| w[0] == w[1]) {
         return None;
     }
+    let index_map: std::collections::HashMap<u32, usize> =
+        jobs.iter().enumerate().map(|(i, j)| (j.id, i)).collect();
     let mut rows: Vec<Vec<i64>> = Vec::with_capacity(order.len());
     for (i, &id) in order.iter().enumerate() {
-        let job = &jobs[job_index18(jobs, id)?];
+        let job = &jobs[*index_map.get(&id)?];
         let mut row = vec![0i64; machines];
         for m in 0..machines {
             let prev_job = if i == 0 { 0 } else { rows[i - 1][m] };
@@ -2523,6 +2532,11 @@ pub fn pert_analyse18(tasks: &[PertTask18]) -> Option<PertResult18> {
         if edges > MAX_PERT_EDGES18 {
             return None;
         }
+        let mut preds = t.predecessors.clone();
+        preds.sort_unstable();
+        if preds.windows(2).any(|w| w[0] == w[1]) {
+            return None;
+        }
         for &p in &t.predecessors {
             if p == t.id || ids.binary_search(&p).is_err() {
                 return None;
@@ -2530,7 +2544,12 @@ pub fn pert_analyse18(tasks: &[PertTask18]) -> Option<PertResult18> {
         }
     }
     let n = tasks.len();
-    let index_of = |id: u32| tasks.iter().position(|t| t.id == id);
+    // Id -> index map: a linear position() per edge is
+    // quadratic on a hostile network (1024 tasks x 16384
+    // edges). Ids are already proven unique above.
+    let index_map: std::collections::HashMap<u32, usize> =
+        tasks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+    let index_of = |id: u32| index_map.get(&id).copied();
     // Kahn topological sort.
     let mut indegree: Vec<usize> = tasks.iter().map(|t| t.predecessors.len()).collect();
     let mut successors: Vec<Vec<usize>> = vec![Vec::new(); n];
