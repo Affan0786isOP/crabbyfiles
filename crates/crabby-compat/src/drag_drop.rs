@@ -86,19 +86,31 @@ pub fn drag_received_path(dir: &Path) -> PathBuf {
     dir.join(DRAG_RECEIVED_FILE)
 }
 
-/// Parse a seam name list: one base name per line, blank
-/// lines skipped, CRLF tolerated. A name starting with `#`
+/// Parse a seam name list: one base name per LF-terminated
+/// line, exact writer grammar. A name starting with `#`
 /// is a real file name, not a comment, so there is no
 /// comment syntax. Every name must pass the protocol
 /// drag-drop name rule; duplicates and lists over the
 /// protocol cap refuse whole — a torn or hostile list is
 /// never partially announced.
 pub fn parse_drag_names(text: &str) -> Result<Vec<String>, String> {
+    // Exact writer grammar (`format_drag_names`: one name per
+    // LF-terminated line, empty file = no offer). Blank lines,
+    // CRLF, and a torn unterminated final line refuse whole
+    // instead of being repaired into an offer.
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !text.ends_with('\n') {
+        return Err("drag-drop seam list is not LF-terminated; refusing whole".into());
+    }
     let mut names: Vec<String> = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
+    for (index, line) in text[..text.len() - 1].split('\n').enumerate() {
+        if line.is_empty() || line.contains('\r') {
+            return Err(format!(
+                "drag-drop seam line {}: blank or CR-carrying line; refusing whole",
+                index + 1
+            ));
         }
         if names.iter().any(|n| n == line) {
             return Err(format!(
@@ -426,10 +438,8 @@ mod tests {
         assert_eq!(text, "report.pdf\n#notes.txt\nphoto 1.png\n");
         assert_eq!(parse_drag_names(&text).unwrap(), list);
         assert_eq!(parse_drag_names("").unwrap().len(), 0);
-        assert_eq!(
-            parse_drag_names("\n\na.txt\r\n\n").unwrap(),
-            names(&["a.txt"])
-        );
+        // proof162: blank/CRLF lines are not repaired (see
+        // proof162_drag_names_exact_writer_grammar).
         assert_eq!(format_drag_names(&[]).unwrap(), "");
     }
 
@@ -745,5 +755,21 @@ mod tests {
         assert!(!missing_seam.exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proof162_drag_names_exact_writer_grammar() {
+        for bad in [
+            "\n\na.txt\n",
+            "a.txt\r\n",
+            "a.txt\r\r\n",
+            "a.txt",
+            "a.txt\n\n",
+            "a.txt\nb.txt",
+        ] {
+            assert!(parse_drag_names(bad).is_err(), "must refuse {bad:?}");
+        }
+        assert_eq!(parse_drag_names("").unwrap().len(), 0);
+        assert_eq!(parse_drag_names("a.txt\n").unwrap(), names(&["a.txt"]));
     }
 }

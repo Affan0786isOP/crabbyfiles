@@ -424,26 +424,61 @@ fn is_desktop_id(id: &str) -> bool {
 }
 
 pub fn parse_mimeapps(text: &str) -> Vec<(String, Vec<String>)> {
-    let mut out = Vec::new();
+    // Exact LF grammar, no trim-repair: a padded/CRLF section,
+    // key, or handler segment is not the entry it resembles,
+    // a duplicate key or second [Default Applications] section
+    // is ambiguous and mints no default, and an empty/invalid
+    // handler segment poisons its entry whole instead of
+    // silently promoting the next handler to default.
+    fn valid_mime(mime: &str) -> bool {
+        let Some((kind, subtype)) = mime.split_once('/') else {
+            return false;
+        };
+        !kind.is_empty()
+            && !subtype.is_empty()
+            && !subtype.contains('/')
+            && mime.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-' | b'/'
+                    )
+            })
+    }
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
     let mut in_section = false;
-    for line in text.lines() {
-        let line = line.trim();
+    let mut seen_default = false;
+    for line in text.split('\n') {
         if line.starts_with('[') {
-            in_section = line == "[Default Applications]";
+            in_section = line == "[Default Applications]" && !seen_default;
+            if line == "[Default Applications]" {
+                seen_default = true;
+            }
             continue;
         }
         if !in_section || line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some((mime, ids)) = line.split_once('=') {
-            out.push((
-                mime.trim().to_string(),
-                ids.split(';')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| is_desktop_id(s))
-                    .collect(),
-            ));
+        let Some((mime, ids)) = line.split_once('=') else {
+            continue;
+        };
+        if !valid_mime(mime) {
+            continue;
         }
+        if let Some((_, existing)) = out.iter_mut().find(|(m, _)| m == mime) {
+            existing.clear(); // duplicate key: ambiguous, no default
+            continue;
+        }
+        let mut segments: Vec<&str> = ids.split(';').collect();
+        if segments.last() == Some(&"") {
+            segments.pop(); // writer trailing ';'
+        }
+        let parsed: Vec<String> = if segments.iter().all(|s| is_desktop_id(s)) {
+            segments.iter().map(|s| s.to_string()).collect()
+        } else {
+            Vec::new() // empty/invalid segment poisons whole
+        };
+        out.push((mime.to_string(), parsed));
     }
     out
 }
@@ -621,8 +656,9 @@ fn parse_our_desktop_entry(text: &str) -> (bool, Option<String>) {
     let mut in_group = false;
     let mut seen_group = false;
     let mut fields: Vec<(&str, &str)> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
+    // Exact LF writer grammar: padded/CRLF lines are not the
+    // entry install writes and never count as ours.
+    for line in text.split('\n') {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -635,7 +671,9 @@ fn parse_our_desktop_entry(text: &str) -> (bool, Option<String>) {
         }
         if in_group {
             if let Some((key, value)) = line.split_once('=') {
-                fields.push((key.trim(), value.trim()));
+                if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                    fields.push((key, value));
+                }
             }
         }
     }
@@ -648,21 +686,30 @@ fn parse_our_desktop_entry(text: &str) -> (bool, Option<String>) {
     };
     let exec_line = get("Exec").map(str::to_string);
     let mimes_ok = get("MimeType").is_some_and(|list| {
-        let listed: Vec<&str> = list.split(';').map(str::trim).collect();
-        ASSOCIATED_EXTENSIONS
-            .iter()
-            .all(|(_, mime)| listed.contains(mime))
+        let mut listed: Vec<&str> = list.split(';').collect();
+        if listed.last() != Some(&"") {
+            return false; // writer list ends with ';'
+        }
+        listed.pop();
+        !listed.is_empty()
+            && listed.iter().all(|m| !m.is_empty())
+            && listed
+                .iter()
+                .enumerate()
+                .all(|(i, m)| !listed[..i].contains(m))
+            && ASSOCIATED_EXTENSIONS
+                .iter()
+                .all(|(_, mime)| listed.contains(mime))
     });
     // Our rendered entry never carries Hidden (the spec's
     // "treat as deleted"), DBusActivatable, or TryExec, and
     // always quotes the program: `"<path>" open %f`. An entry
     // with any of those, or an unquoted Exec, is not the shape
     // install writes, however the other fields match.
-    let any_true = |key: &str| {
-        fields
-            .iter()
-            .any(|(k, v)| *k == key && v.eq_ignore_ascii_case("true"))
-    };
+    // The writer never emits these keys at all; any presence
+    // (Hidden=1, NoDisplay, DBusActivatable=false, TryExec)
+    // is a foreign shape, whatever value it carries.
+    let any_true = |key: &str| fields.iter().any(|(k, _)| *k == key);
     let exec_shape_ok = exec_line.as_deref().is_some_and(|exec| {
         exec.strip_suffix("\" open %f")
             .and_then(|head| head.strip_prefix('"'))
@@ -677,8 +724,9 @@ fn parse_our_desktop_entry(text: &str) -> (bool, Option<String>) {
         && get("Name") == Some("Crabby Compatibility")
         && exec_shape_ok
         && !any_true("Hidden")
+        && !any_true("NoDisplay")
         && !any_true("DBusActivatable")
-        && !fields.iter().any(|(k, _)| *k == "TryExec")
+        && !any_true("TryExec")
         && mimes_ok;
     (is_ours, exec_line)
 }
@@ -1435,7 +1483,72 @@ mod proof89_tests {
             application/x-msi=../evil.desktop;good.desktop;\n\
             text/plain=notadesktop;also/bad.desktop;fine.desktop;\n";
         let parsed = parse_mimeapps(text);
-        assert_eq!(parsed[0].1, vec!["good.desktop".to_string()]);
-        assert_eq!(parsed[1].1, vec!["fine.desktop".to_string()]);
+        // proof162: an invalid segment poisons the entry whole;
+        // the next handler is not silently promoted to default.
+        assert!(parsed[0].1.is_empty(), "{parsed:?}");
+        assert!(parsed[1].1.is_empty(), "{parsed:?}");
+    }
+
+    #[test]
+    fn proof162_mimeapps_exact_grammar() {
+        // Exact LF grammar: no trim-repair of section/key/value,
+        // CRLF is not repaired, duplicate key/section ambiguous,
+        // empty/invalid handler segment poisons the entry whole.
+        for bad in [
+            " [Default Applications]\napplication/x-msi=crabby-compat.desktop;\n",
+            "[Default Applications] \napplication/x-msi=crabby-compat.desktop;\n",
+            "[Default Applications]\r\napplication/x-msi=crabby-compat.desktop;\r\n",
+            "[Default Applications]\napplication/x-msi =crabby-compat.desktop;\n",
+            "[Default Applications]\napplication/x-msi= crabby-compat.desktop;\n",
+            "[Default Applications]\napplication/x-msi=crabby-compat.desktop ;\n",
+            "[Default Applications]\napplication/x-msi=\u{a0}crabby-compat.desktop;\n",
+            "[Default Applications]\napplication/x-msi=;crabby-compat.desktop;\n",
+            "[Default Applications]\napplication/x-msi=crabby-compat.desktop;;other.desktop;\n",
+            "[Default Applications]\napplication/x-msi=../evil.desktop;crabby-compat.desktop;\n",
+            "[Default Applications]\napplication/x-msi=first.desktop;\napplication/x-msi=crabby-compat.desktop;\n",
+            "[Default Applications]\ntext/plain=editor.desktop;\n[Default Applications]\napplication/x-msi=crabby-compat.desktop;\n",
+        ] {
+            let parsed = parse_mimeapps(bad);
+            assert!(
+                !parsed.iter().any(|(m, ids)| m == "application/x-msi"
+                    && ids.first().map(String::as_str) == Some("crabby-compat.desktop")),
+                "must not mint default from {bad:?}: {parsed:?}"
+            );
+        }
+        // Pins: exact writer shape and empty explicit no-default.
+        assert_eq!(
+            parse_mimeapps("[Default Applications]\napplication/x-msi=crabby-compat.desktop;\n"),
+            vec![(
+                "application/x-msi".to_string(),
+                vec!["crabby-compat.desktop".to_string()]
+            )]
+        );
+        assert_eq!(
+            parse_mimeapps("[Default Applications]\napplication/x-msi=;\n")[0]
+                .1
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn proof162_desktop_entry_exact_grammar() {
+        let good = try_render_desktop_entry(Path::new("/opt/crabby-compat")).unwrap();
+        assert!(parse_our_desktop_entry(&good).0);
+        for bad in [
+            good.replace("Type=Application", "Type =Application"),
+            good.replace("Type=Application", "Type= Application"),
+            good.replace('\n', "\r\n"),
+            format!("{good}Hidden=1\n"),
+            format!("{good}NoDisplay=true\n"),
+            format!("{good}DBusActivatable=false\n"),
+            good.replace("MimeType=", "MimeType= "),
+            format!(" {good}"),
+        ] {
+            assert!(
+                !parse_our_desktop_entry(&bad).0,
+                "must not be ours: {bad:?}"
+            );
+        }
     }
 }
