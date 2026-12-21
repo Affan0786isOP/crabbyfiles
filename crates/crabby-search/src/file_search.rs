@@ -587,13 +587,15 @@ impl SavedSearchStore {
         }
         // Control characters would corrupt the line format
         // (a newline in a name forges extra saved searches).
-        if name
-            .chars()
-            .any(|c| (c.is_control() && c != '\t') || crate::model::is_format_char(c))
-            || query
-                .chars()
-                .any(|c| (c.is_control() && c != '\t') || crate::model::is_format_char(c))
-        {
+        if name.chars().any(|c| {
+            (c.is_control() && c != '\t')
+                || crate::model::is_format_char(c)
+                || (c.is_whitespace() && c != ' ' && c != '\t')
+        }) || query.chars().any(|c| {
+            (c.is_control() && c != '\t')
+                || crate::model::is_format_char(c)
+                || (c.is_whitespace() && c != ' ' && c != '\t')
+        }) {
             return Err(SavedSearchError::EmptyName);
         }
         let existing = self
@@ -663,7 +665,9 @@ impl SavedSearchStore {
     }
     pub fn deserialize(text: &str) -> SavedSearchStore {
         let mut store = SavedSearchStore::default();
-        let mut lines = text.lines();
+        // split('\n'), not lines(): a CRLF file is foreign,
+        // not the LF writer grammar lines() would repair it to.
+        let mut lines = text.split('\n');
         // Exact v1 header: lines from a foreign file are not
         // saved searches, however well-formed they look.
         if lines.next() != Some("# crabby-search saved searches v1") {
@@ -672,6 +676,7 @@ impl SavedSearchStore {
         // Bounded scan: a hostile store file cannot stall
         // startup, and entries are held to the same limits
         // upsert enforces.
+        let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
         for line in lines.take(MAX_SAVED_SEARCHES * 4) {
             if line.is_empty() {
                 continue;
@@ -702,16 +707,29 @@ impl SavedSearchStore {
                 || query.trim() != query
                 || name.chars().count() > 80
                 || query.chars().count() > 500
-                || name
-                    .chars()
-                    .any(|c| (c.is_control() && c != '\t') || crate::model::is_format_char(c))
-                || query
-                    .chars()
-                    .any(|c| (c.is_control() && c != '\t') || crate::model::is_format_char(c))
+                || name.chars().any(|c| {
+                    (c.is_control() && c != '\t')
+                        || crate::model::is_format_char(c)
+                        || (c.is_whitespace() && c != ' ' && c != '\t')
+                })
+                || query.chars().any(|c| {
+                    (c.is_control() && c != '\t')
+                        || crate::model::is_format_char(c)
+                        || (c.is_whitespace() && c != ' ' && c != '\t')
+                })
             {
                 continue;
             }
+            // Conflicting duplicates poison the name whole:
+            // first-wins would let a planted first line shadow
+            // the real saved query.
+            let key = name.to_lowercase();
+            if poisoned.contains(&key) {
+                continue;
+            }
             if store.get(&name).is_some() {
+                store.searches.retain(|s| s.name.to_lowercase() != key);
+                poisoned.insert(key);
                 continue;
             }
             store.searches.push(SavedSearch {
@@ -1107,5 +1125,30 @@ mod proof82_tests {
         let loaded = SavedSearchStore::load_or_empty(&path).unwrap();
         assert_eq!(loaded.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod chief0025_lane5_tests {
+    use super::*;
+    #[test]
+    fn chief0025_saved_search_duplicate_poison_crlf_space_spoof() {
+        // Conflicting duplicate names: first-wins lets a planted
+        // first line shadow the real saved query. Poison both.
+        let text = "# crabby-search saved searches v1\n\
+            Recent\tquery:planted\t1\t0\t0\n\
+            recent\tquery:real\t2\t0\t0\n\
+            Other\tquery:ok\t3\t0\t0\n";
+        let store = SavedSearchStore::deserialize(text);
+        assert!(store.get("recent").is_none());
+        assert!(store.get("other").is_some());
+        // CRLF header is not the LF writer grammar.
+        let crlf = text.replace('\n', "\r\n");
+        assert_eq!(SavedSearchStore::deserialize(&crlf).len(), 0);
+        // Unicode-space spoof names/queries are refused at upsert.
+        let mut store = SavedSearchStore::default();
+        assert!(store.upsert("Recent\u{a0}PDFs", "ext:pdf", 1).is_err());
+        assert!(store.upsert("Recent PDFs", "ext:\u{3000}pdf", 1).is_err());
+        assert!(store.upsert("Recent PDFs", "ext:pdf", 1).is_ok());
     }
 }

@@ -231,41 +231,75 @@ impl Default for MaintenancePolicy {
 /// No other glob syntax: a pattern the user cannot predict
 /// is a privacy bug waiting to happen.
 pub fn pattern_matches(pattern: &str, label: &str) -> bool {
-    // Windows-spelled patterns match like POSIX ones.
-    let pattern_owned = pattern.trim().replace('\\', "/");
-    let pattern = pattern_owned.trim_matches('/');
+    // Component grammar, not string grammar: redundant
+    // separators, `.` components and a trailing slash spell
+    // the same path, and a privacy exclusion must not be
+    // evaded by respelling it. `..` stays a real component
+    // (it changes where the path points). Case folding is
+    // full Unicode lowercase plus ß->ss, matching how the
+    // filesystems this guards fold names.
+    fn fold(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            if matches!(c, 'ß' | 'ẞ') {
+                out.push_str("ss");
+            } else {
+                out.extend(c.to_lowercase());
+            }
+        }
+        out
+    }
+    fn components(s: &str) -> Vec<String> {
+        s.replace('\\', "/")
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .map(fold)
+            .collect()
+    }
+    let pattern = pattern.trim().replace('\\', "/");
+    let pattern = pattern.trim_matches('/');
     if pattern.is_empty() || label.is_empty() {
         return false;
     }
-    let label_norm = label.replace('\\', "/");
-    let label_lower = label_norm.to_ascii_lowercase();
-    let pattern_lower = pattern.to_ascii_lowercase();
-    if let Some(prefix) = pattern_lower.strip_suffix("/**") {
-        let prefix = prefix.trim_matches('/');
-        return label_lower == prefix
-            || label_lower.starts_with(&format!("{prefix}/"))
-            || label_lower.contains(&format!("/{prefix}/"));
+    let label_parts = components(label);
+    if label_parts.is_empty() {
+        return false;
     }
-    if let Some(suffix) = pattern_lower.strip_prefix('*') {
+    if let Some(prefix) = pattern.strip_suffix("/**") {
+        let prefix_parts = components(prefix);
+        if prefix_parts.is_empty() {
+            return false;
+        }
+        // The prefix directory itself (at any depth, with or
+        // without trailing slash) and everything under it.
+        return label_parts
+            .windows(prefix_parts.len())
+            .any(|w| w == prefix_parts.as_slice());
+    }
+    if let Some(suffix) = pattern.strip_prefix('*') {
         // "*.key" style only; a bare "*" matches everything
         // and is almost certainly a mistake, so refuse it.
         if suffix.is_empty() || !suffix.starts_with('.') {
             return false;
         }
-        let file_name = label_lower.rsplit('/').next().unwrap_or(&label_lower);
-        // `*.key` also covers the dotfile literally named
-        // `.key` (suffix == whole name), not just `x.key`.
-        return file_name.ends_with(suffix) && file_name.len() >= suffix.len();
+        let suffix = fold(suffix);
+        // Last real component: `x.key/` and `x.key/.` are the
+        // excluded directory itself. `*.key` also covers the
+        // dotfile literally named `.key`.
+        let file_name = label_parts.last().unwrap();
+        return file_name.ends_with(&suffix);
     }
-    if pattern_lower.contains('/') {
-        return label_lower == pattern_lower
-            || label_lower.starts_with(&format!("{pattern_lower}/"));
+    let pattern_parts = components(pattern);
+    if pattern_parts.is_empty() {
+        return false;
     }
-    label_lower
-        .split('/')
-        .any(|component| component == pattern_lower)
+    if pattern_parts.len() > 1 {
+        // Anchored at the label root, component-wise.
+        return label_parts.len() >= pattern_parts.len()
+            && label_parts[..pattern_parts.len()] == pattern_parts[..];
+    }
+    label_parts.iter().any(|c| c == &pattern_parts[0])
 }
-
 /// First exclusion pattern covering `label`, if any.
 /// Patterns are capped and length-limited before matching.
 pub fn exclusion_for<'a>(patterns: &'a [String], label: &str) -> Option<&'a str> {
@@ -1048,4 +1082,32 @@ mod proof82_tests {
         assert_eq!(plan.planned_files, u64::MAX);
     }
     const NOW: i64 = 1_700_000_000;
+}
+
+#[cfg(test)]
+mod chief0025_lane5_tests {
+    use super::*;
+    #[test]
+    fn chief0025_pattern_component_grammar_privacy() {
+        // Privacy exclusions must not be evaded by spelling the
+        // same path with redundant separators / dot components,
+        // a trailing slash on the excluded directory itself, or
+        // non-ASCII case folding.
+        assert!(pattern_matches("*.key", "certs/x.key/"));
+        assert!(pattern_matches("*.key", "certs/x.key/."));
+        assert!(pattern_matches("private/**", "a/private"));
+        assert!(pattern_matches("private/**", "a/private/"));
+        assert!(pattern_matches("home/secret", "home//secret/id"));
+        assert!(pattern_matches("home/secret", "home/./secret/id"));
+        assert!(pattern_matches("home/secret", "./home/secret/id"));
+        assert!(pattern_matches("straße/**", "STRASSE/id"));
+        assert!(pattern_matches("strasse", "Straße/id"));
+        assert!(pattern_matches("geheim", "GEHEIM/id"));
+        // Anchoring / suffix exactness pins stay.
+        assert!(!pattern_matches("home/secret", "x/home/secret"));
+        assert!(!pattern_matches("*.key", "certs/x.key.bak"));
+        assert!(!pattern_matches("private/**", "privatex/id"));
+        assert!(!pattern_matches("private/**", "a/privatex"));
+        assert!(!pattern_matches("home/secret", "home/../secret/id"));
+    }
 }
