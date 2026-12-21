@@ -247,7 +247,59 @@ pub fn check_from_sshd_config(text: Option<&str>, evidence: &str) -> Check {
     // nonstandard AuthorizedKeysFile moves the key list somewhere
     // unvouched. Their presence bars Protected.
     let standard_key_files = [".ssh/authorized_keys", ".ssh/authorized_keys2"];
+    // Every token of every AuthorizedKeysFile occurrence must
+    // be a standard path, exactly once: a second path (or a
+    // second directive) is another key list never vouched for,
+    // and first-token judging would call it standard.
+    // PermitUserEnvironment likewise must be single-valued.
+    // Unicode whitespace is not sshd grammar (space/tab only):
+    // a NBSP-indented directive is malformed evidence, never
+    // trim-repaired into the judged config.
+    let directive_tokens = |key: &str| -> Vec<Vec<&str>> {
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let line = line.trim_matches([' ', '\t']);
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once(['=', ' ', '\t']) else {
+                continue;
+            };
+            if k.eq_ignore_ascii_case("match") {
+                break;
+            }
+            if k.eq_ignore_ascii_case(key) {
+                out.push(
+                    v.trim_start_matches(['=', ' ', '\t'])
+                        .split([' ', '\t'])
+                        .filter(|t| !t.is_empty())
+                        .collect(),
+                );
+            }
+        }
+        out
+    };
+    let key_file_rows = directive_tokens("AuthorizedKeysFile");
+    let key_files_unverified = key_file_rows.len() > 1
+        || key_file_rows.iter().any(|tokens| {
+            tokens.is_empty()
+                || tokens.iter().any(|t| {
+                    !standard_key_files.contains(t)
+                        && !standard_key_files.iter().any(|f| *t == format!("%h/{f}"))
+                })
+                || tokens
+                    .iter()
+                    .enumerate()
+                    .any(|(i, t)| tokens[..i].contains(t))
+        });
+    let permit_env_rows = directive_tokens("PermitUserEnvironment");
     let auth_deciding_unverified = text.chars().any(format_char)
+        || text
+            .chars()
+            .any(|c| c.is_whitespace() && !matches!(c, ' ' | '\t' | '\n' | '\r'))
+        || key_files_unverified
+        || permit_env_rows.len() > 1
+        || permit_env_rows.iter().any(|tokens| tokens.len() != 1)
         || [
             "AuthorizedKeysCommand",
             "AuthorizedKeysCommandUser",
@@ -259,11 +311,7 @@ pub fn check_from_sshd_config(text: Option<&str>, evidence: &str) -> Check {
         ]
         .iter()
         .any(|k| sshd_value(text, k).is_some())
-        || matches!(sshd_value(text, "PermitUserEnvironment"), Some(v) if !v.eq_ignore_ascii_case("no"))
-        || sshd_value(text, "AuthorizedKeysFile").is_some_and(|v| {
-            !standard_key_files.contains(&v)
-                && !standard_key_files.iter().any(|f| v == format!("%h/{f}"))
-        });
+        || matches!(sshd_value(text, "PermitUserEnvironment"), Some(v) if !v.eq_ignore_ascii_case("no"));
     let explicitly_key_only = !has_match
         && !auth_deciding_unverified
         && alt_auth_off
@@ -599,7 +647,12 @@ pub fn check_from_sudoers(text: &str, evidence: &str) -> Check {
             grants.push(crate::sanitize_display(who, 64));
         }
     }
-    if grants.is_empty() && text.chars().any(|c| c != '\n' && format_char(c)) {
+    if grants.is_empty()
+        && text.chars().any(|c| {
+            (c != '\n' && format_char(c))
+                || (c.is_whitespace() && !matches!(c, ' ' | '\t' | '\n' | '\r'))
+        })
+    {
         // A format/control character can split a tag for the
         // reader while sudo rejects (or reads differently) the
         // line: malformed evidence, not verified absence.
@@ -914,32 +967,29 @@ fn read_state_text(dir: &Path, name: &str, cap: u64) -> Result<Option<String>, S
 /// the original. Refuse instead (the app then runs
 /// session-only and overwrites nothing).
 fn validate_privacy_text(state: &PersistedState, text: &str) -> Result<(), String> {
-    let mut seen: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (id, v) = line.split_once('=').ok_or_else(|| {
-            "corrupt privacy line; refusing to load or overwrite privacy.txt".to_string()
-        })?;
-        if seen.iter().any(|s| s == id.trim()) {
-            return Err(
-                "duplicate privacy toggle in privacy.txt; refusing to load or overwrite it".into(),
-            );
-        }
-        seen.push(id.trim().to_string());
-        let toggle = state.privacy.get(id.trim()).ok_or_else(|| {
-            "unknown privacy toggle in privacy.txt; refusing to load or overwrite it".to_string()
-        })?;
-        let enabled = match v.trim() {
+    // Exact writer grammar only (header, every toggle in
+    // writer order, `id=0|1`, LF endings, one final LF): a
+    // partial/padded/CRLF/reordered file was not written by
+    // save(), and loading it leniently then saving would
+    // silently destroy the original. Refuse instead.
+    let corrupt = || {
+        "corrupt privacy.txt (not exact writer grammar); refusing to load or overwrite it"
+            .to_string()
+    };
+    let mut lines = text.split('\n');
+    if lines.next() != Some("# crabby-security privacy v1") {
+        return Err(corrupt());
+    }
+    for toggle in &state.privacy.toggles {
+        let line = lines.next().ok_or_else(corrupt)?;
+        let value = line
+            .strip_prefix(toggle.id)
+            .and_then(|rest| rest.strip_prefix('='))
+            .ok_or_else(corrupt)?;
+        let enabled = match value {
             "1" => true,
             "0" => false,
-            _other => {
-                return Err(
-                    "bad privacy value in privacy.txt; refusing to load or overwrite it".into(),
-                )
-            }
+            _ => return Err(corrupt()),
         };
         if toggle.locked && enabled != toggle.enabled {
             return Err(
@@ -947,6 +997,9 @@ fn validate_privacy_text(state: &PersistedState, text: &str) -> Result<(), Strin
                     .into(),
             );
         }
+    }
+    if lines.next() != Some("") || lines.next().is_some() {
+        return Err(corrupt());
     }
     Ok(())
 }
@@ -1579,7 +1632,11 @@ mod hostile_tests {
             .audit
             .append("a", "act", "t", &crate::Decision::Allow, "ok2");
         state.save(&dir).unwrap();
-        assert!(PersistedState::load(&dir).is_ok());
+        assert!(
+            PersistedState::load(&dir).is_ok(),
+            "{:?}",
+            PersistedState::load(&dir).err()
+        );
         // Truncate newest audit entry; anchor must catch it.
         let audit_path = dir.join("audit.txt");
         let text = std::fs::read_to_string(&audit_path).unwrap();
@@ -1951,5 +2008,111 @@ mod proof87_tests {
             .unwrap();
         }
         assert!(PersistedState::load(&dir).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof163_tests {
+    use super::*;
+
+    #[test]
+    fn proof163_sshd_multi_token_and_unicode_ws_not_protected() {
+        let hard = "Port 22\nPermitRootLogin prohibit-password\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitEmptyPasswords no\nPubkeyAuthentication yes\n";
+        assert_eq!(
+            check_from_sshd_config(Some(hard), "t").status,
+            Status::Protected
+        );
+        for extra in [
+            // Second AuthorizedKeysFile path is another key list
+            // this check never vouched for; first-token-only
+            // judging must not call it standard.
+            "AuthorizedKeysFile .ssh/authorized_keys /tmp/evil_keys\n",
+            "AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys\n",
+            "AuthorizedKeysFile .ssh/authorized_keys\nAuthorizedKeysFile .ssh/authorized_keys2\n",
+            // Extra token after a judged value: sshd rejects or
+            // reads differently; not verified key-only.
+            "PermitUserEnvironment no extra\n",
+            "AuthorizedKeysCommand /bin/true extra\n",
+            // Unicode whitespace is not sshd grammar; a NBSP-
+            // indented directive must not be trim-repaired into
+            // the judged config.
+            "\u{a0}PermitUserEnvironment yes\n",
+            "PermitUserEnvironment\u{a0}yes\n",
+        ] {
+            let text = format!("{hard}{extra}");
+            assert_ne!(
+                check_from_sshd_config(Some(&text), "t").status,
+                Status::Protected,
+                "{extra:?}"
+            );
+        }
+        // The standard pair together remains standard.
+        let pair = format!("{hard}AuthorizedKeysFile .ssh/authorized_keys .ssh/authorized_keys2\n");
+        assert_eq!(
+            check_from_sshd_config(Some(&pair), "t").status,
+            Status::Protected
+        );
+        // Sudoers: Unicode whitespace around an include makes
+        // the evidence malformed, not verified absence.
+        for text in [
+            "#include\u{a0}/etc/sudoers.d/extra\nroot ALL=(ALL) ALL\n",
+            "root ALL=(ALL) ALL\n\u{2003}alice ALL=(ALL) ALL\n",
+        ] {
+            assert_ne!(
+                check_from_sudoers(text, "t").status,
+                Status::Protected,
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn proof163_privacy_file_exact_writer_grammar() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-security-proof163-privacy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = PersistedState::default().privacy.serialize();
+        let write_private = |text: &str| {
+            std::fs::write(dir.join("privacy.txt"), text).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(
+                    dir.join("privacy.txt"),
+                    std::fs::Permissions::from_mode(0o600),
+                )
+                .unwrap();
+            }
+        };
+        write_private(&good);
+        assert!(
+            PersistedState::load(&dir).is_ok(),
+            "{:?}",
+            PersistedState::load(&dir).err()
+        );
+        let mut lines: Vec<&str> = good.lines().collect();
+        lines.swap(1, 2);
+        let reordered = format!("{}\n", lines.join("\n"));
+        for bad in [
+            good.replace('\n', "\r\n"),
+            good.trim_end().to_string(),
+            format!("{good}\n"),
+            format!("# extra\n{good}"),
+            good.replacen("crash-reports=0", "crash-reports = 0", 1),
+            good.replacen("crash-reports=0\n", "", 1),
+            reordered,
+            "agent-api=1\n".to_string(),
+        ] {
+            write_private(&bad);
+            assert!(PersistedState::load(&dir).is_err(), "{bad:?}");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("privacy.txt")).unwrap(),
+                bad
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

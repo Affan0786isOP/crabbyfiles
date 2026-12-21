@@ -187,10 +187,15 @@ pub fn is_unique_sender_name(name: &str) -> bool {
     let (Some(major), Some(minor), None) = (parts.next(), parts.next(), parts.next()) else {
         return false;
     };
-    !major.is_empty()
-        && !minor.is_empty()
-        && major.bytes().all(|b| b.is_ascii_digit())
-        && minor.bytes().all(|b| b.is_ascii_digit())
+    // Canonical bus spelling only: no leading zeros, and the
+    // major component is never 0 (`:01.042` is not a name the
+    // bus daemon stamps).
+    let canonical = |part: &str| {
+        !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && (part.len() == 1 || !part.starts_with('0'))
+    };
+    canonical(major) && canonical(minor) && major != "0"
 }
 
 fn as_str(v: &Value) -> Option<&str> {
@@ -201,16 +206,13 @@ fn as_str(v: &Value) -> Option<&str> {
 }
 
 fn hint<'a>(hints: &'a [Value], key: &str) -> Option<&'a Value> {
-    hints
-        .iter()
-        .take(MAX_NOTIFY_HINTS)
-        .find_map(|item| match item {
-            Value::DictEntry(k, v) if as_str(k) == Some(key) => match &**v {
-                Value::Variant { value, .. } => Some(&**value),
-                other => Some(other),
-            },
-            _ => None,
-        })
+    hints.iter().find_map(|item| match item {
+        Value::DictEntry(k, v) if as_str(k) == Some(key) => match &**v {
+            Value::Variant { value, .. } => Some(&**value),
+            other => Some(other),
+        },
+        _ => None,
+    })
 }
 
 /// Bus-daemon-reported credentials for one sender connection:
@@ -331,13 +333,24 @@ pub fn classify_sender_identity(
         crate::platform_bridge::slugify_app_id(claimed_app_name),
     ];
     if let Some(entry) = desktop_entry {
-        let entry = entry
-            .trim()
-            .strip_suffix(".desktop")
-            .unwrap_or(entry.trim());
-        if !entry.is_empty() {
-            candidates.push(crate::platform_bridge::slugify_app_id(entry));
-            if let Some(last) = entry.rsplit('.').next() {
+        // Exact desktop-entry id grammar only: padded, path-
+        // like, empty-component, or double-suffix spellings are
+        // not trim-repaired into a verified identity.
+        let stripped = entry.strip_suffix(".desktop").unwrap_or(entry);
+        let well_formed = !stripped.is_empty()
+            && stripped.len() <= 255
+            && !stripped.ends_with(".desktop")
+            && stripped.split('.').all(|segment| {
+                !segment.is_empty()
+                    && !segment.starts_with('-')
+                    && !segment.ends_with('-')
+                    && segment
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            });
+        if well_formed {
+            candidates.push(crate::platform_bridge::slugify_app_id(stripped));
+            if let Some(last) = stripped.rsplit('.').next() {
                 candidates.push(crate::platform_bridge::slugify_app_id(last));
             }
         }
@@ -651,6 +664,37 @@ impl NotificationServer {
             Value::Int32(v) => *v,
             _ => return invalid_args("Notify expire_timeout must be int32"),
         };
+        // The hints argument is a{sv}: non-dict items,
+        // non-string keys, and duplicate *consumed* keys are
+        // InvalidArgs whole. First-wins duplicate handling
+        // would persist a transient notification, downgrade a
+        // critical one, or verify the wrong desktop-entry.
+        // Unknown hints stay extensible and are ignored, but
+        // consumed hints are scanned past the old cap so one
+        // buried after many unknown hints is honored, never
+        // silently defaulted.
+        const CONSUMED_HINTS: [&str; 5] = [
+            "urgency",
+            "category",
+            "desktop-entry",
+            "transient",
+            "resident",
+        ];
+        let mut seen_consumed: Vec<&str> = Vec::new();
+        for item in hints {
+            let Value::DictEntry(k, _) = item else {
+                return invalid_args("Notify hints must be a{sv}");
+            };
+            let Some(key) = as_str(k) else {
+                return invalid_args("Notify hint keys must be strings");
+            };
+            if CONSUMED_HINTS.contains(&key) {
+                if seen_consumed.contains(&key) {
+                    return invalid_args("Notify hints contain a duplicate consumed key");
+                }
+                seen_consumed.push(key);
+            }
+        }
         // Wrong-typed consumed hints are InvalidArgs, never
         // silently defaulted (a string "critical" must not
         // quietly become normal, nor a byte urgency be dropped).
@@ -1147,7 +1191,7 @@ pub mod transport {
 mod tests {
     use super::*;
 
-    fn call(member: &str, args: Vec<Value>) -> Message {
+    pub(super) fn call(member: &str, args: Vec<Value>) -> Message {
         call_from(":1.42", member, args)
     }
 
@@ -1166,7 +1210,7 @@ mod tests {
         msg
     }
 
-    fn notify_args(actions: Vec<&str>, hints: Vec<(Value, Value)>) -> Vec<Value> {
+    pub(super) fn notify_args(actions: Vec<&str>, hints: Vec<(Value, Value)>) -> Vec<Value> {
         vec![
             Value::String("Firefox".into()),
             Value::UInt32(0),
@@ -1185,7 +1229,7 @@ mod tests {
         ]
     }
 
-    fn hint_pair(key: &str, value: Value) -> (Value, Value) {
+    pub(super) fn hint_pair(key: &str, value: Value) -> (Value, Value) {
         (Value::String(key.into()), Value::variant(value).unwrap())
     }
 
@@ -1844,6 +1888,96 @@ mod tests {
             ] {
                 assert_eq!(transport::parse_proc_stat_start_time(&bad), None, "{bad}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof163_tests {
+    use super::tests::{call, hint_pair, notify_args};
+    use super::*;
+
+    fn invalid(reply: &Reply) -> bool {
+        matches!(
+            reply,
+            Reply::Error {
+                name: "org.freedesktop.DBus.Error.InvalidArgs",
+                ..
+            }
+        )
+    }
+
+    #[test]
+    fn proof163_duplicate_or_malformed_hints_refused_whole() {
+        // Duplicate consumed hints are ambiguous: first-wins
+        // would persist a transient notification, downgrade a
+        // critical one, or verify the wrong desktop-entry.
+        for hints in [
+            vec![
+                hint_pair("transient", Value::Bool(false)),
+                hint_pair("transient", Value::Bool(true)),
+            ],
+            vec![
+                hint_pair("urgency", Value::Byte(0)),
+                hint_pair("urgency", Value::Byte(2)),
+            ],
+            vec![
+                hint_pair("desktop-entry", Value::String("org.mozilla.firefox".into())),
+                hint_pair("desktop-entry", Value::String("org.evil.app".into())),
+            ],
+        ] {
+            let mut server = NotificationServer::default();
+            let reply = server.handle_message(&call("Notify", notify_args(vec![], hints)), 1000);
+            assert!(invalid(&reply), "{reply:?}");
+            assert!(server.center.items().is_empty());
+        }
+        // A consumed hint buried past many unknown hints is
+        // honored, never silently defaulted.
+        let mut hints: Vec<(Value, Value)> = (0..MAX_NOTIFY_HINTS)
+            .map(|i| hint_pair(&format!("x-{i}"), Value::Bool(true)))
+            .collect();
+        hints.push(hint_pair("transient", Value::Bool(true)));
+        let mut server = NotificationServer::default();
+        let reply = server.handle_message(&call("Notify", notify_args(vec![], hints)), 1000);
+        assert!(matches!(reply, Reply::Return(_)), "{reply:?}");
+        assert!(server.center.items()[0].transient);
+    }
+
+    #[test]
+    fn proof163_sender_name_and_desktop_entry_canonical() {
+        assert!(is_unique_sender_name(":1.42"));
+        for bad in [":0.42", ":01.42", ":1.042", ":1.0 ", " :1.42"] {
+            assert!(!is_unique_sender_name(bad), "{bad:?}");
+        }
+        let creds = SenderCredentials {
+            pid: 4242,
+            exe_path: Some("/usr/lib/firefox/firefox".into()),
+        };
+        assert_eq!(
+            classify_sender_identity(
+                "firefox",
+                "Firefox",
+                Some("org.mozilla.firefox"),
+                Some(&creds)
+            ),
+            IdentityVerdict::Verified
+        );
+        // Padded / empty-component / path-like desktop-entry
+        // spellings are not repaired into a verified identity.
+        for entry in [
+            " org.mozilla.firefox",
+            "org.mozilla.firefox ",
+            "org..firefox",
+            ".firefox",
+            "org.mozilla.firefox.desktop.desktop",
+            "../firefox",
+            "org.mozilla.firefox\u{a0}",
+        ] {
+            assert_ne!(
+                classify_sender_identity("other", "Other", Some(entry), Some(&creds)),
+                IdentityVerdict::Verified,
+                "{entry:?}"
+            );
         }
     }
 }

@@ -3744,43 +3744,47 @@ impl AgentPolicy {
         if text.len() > 64 * 1024 {
             return Err("agent-policy file is oversized".into());
         }
+        // Exact writer grammar only (header, every scope in
+        // writer order, `id=0|1`, an expiry row only directly
+        // after its granted scope, LF endings, one final LF):
+        // a partial/padded/CRLF/reordered file was not written
+        // by save() and must not widen or reshape agent access.
+        let corrupt = || "corrupt agent-policy file (not exact writer grammar)".to_string();
+        let mut lines = text.split('\n').peekable();
+        if lines.next() != Some("# crabby-security agent-policy v1") {
+            return Err(corrupt());
+        }
         let mut policy = Self::new();
-        let mut expiries: Vec<(AgentScope, i64)> = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let (id, v) = line
-                .split_once('=')
-                .ok_or_else(|| "bad agent-policy line".to_string())?;
-            let id = id.trim();
-            if seen.iter().any(|s| s == id) {
-                return Err("duplicate agent-policy line".into());
-            }
-            seen.push(id.to_string());
-            if let Some(base) = id.strip_suffix(".expires") {
-                let scope =
-                    AgentScope::from_id(base).ok_or_else(|| "unknown agent scope".to_string())?;
-                let expiry: i64 = parse_i64_nonneg_canonical(v.trim())
-                    .ok_or_else(|| "bad expiry value".to_string())?;
-                expiries.push((scope, expiry));
-                continue;
-            }
-            let scope = AgentScope::from_id(id).ok_or_else(|| "unknown agent scope".to_string())?;
-            let granted = match v.trim() {
+        for scope in AgentScope::ALL {
+            let line = lines.next().ok_or_else(corrupt)?;
+            let value = line
+                .strip_prefix(scope.id())
+                .and_then(|rest| rest.strip_prefix('='))
+                .ok_or_else(corrupt)?;
+            let granted = match value {
                 "1" => true,
                 "0" => false,
-                _ => return Err("bad grant value".into()),
+                _ => return Err(corrupt()),
             };
             policy.set_granted(scope, granted)?;
+            let expiry_prefix = format!("{}.expires=", scope.id());
+            if lines
+                .peek()
+                .is_some_and(|next| next.starts_with(&expiry_prefix))
+            {
+                if !granted {
+                    return Err(corrupt());
+                }
+                let expiry_line = lines.next().unwrap_or_default();
+                let expiry: i64 = parse_i64_nonneg_canonical(
+                    expiry_line.strip_prefix(&expiry_prefix).unwrap_or_default(),
+                )
+                .ok_or_else(|| "bad expiry value".to_string())?;
+                policy.set_grant_expiry(scope, Some(expiry))?;
+            }
         }
-        // Expiries apply only to scopes the file also grants;
-        // set_grant_expiry refuses the rest, so a stray expiry
-        // line cannot create access.
-        for (scope, expiry) in expiries {
-            policy.set_grant_expiry(scope, Some(expiry))?;
+        if lines.next() != Some("") || lines.next().is_some() {
+            return Err(corrupt());
         }
         Ok(policy)
     }
@@ -6040,10 +6044,17 @@ mod hostile_tests {
             None
         );
         assert!(backup_jobs_path_from(rel("/x/jobs.txt"), None, None, None).is_some());
-        // Agent-policy expiry is writer-canonical too.
+        // Agent-policy expiry is writer-canonical too (in an
+        // otherwise exact writer file, proof163).
         let scope = AgentScope::ALL.iter().find(|s| s.delegable()).unwrap();
+        let mut policy = AgentPolicy::new();
+        policy.set_granted(*scope, true).unwrap();
+        policy
+            .set_grant_expiry(*scope, Some(9_999_999_999))
+            .unwrap();
+        let good = policy.serialize();
         for exp in ["+9999999999", "09999999999", "-1"] {
-            let text = format!("{0}=1\n{0}.expires={exp}\n", scope.id());
+            let text = good.replacen("9999999999", exp, 1);
             assert!(AgentPolicy::parse_serialized(&text).is_err(), "{exp}");
         }
     }
@@ -6517,5 +6528,43 @@ mod proof106_tests {
             assert!(is_invisible_format_char(c), "{c:?} must be format-spoof");
         }
         assert!(!(is_invisible_format_char('a')));
+    }
+}
+
+#[cfg(test)]
+mod proof163_tests {
+    use super::*;
+
+    #[test]
+    fn proof163_agent_policy_exact_writer_grammar() {
+        let mut policy = AgentPolicy::new();
+        policy.set_granted(AgentScope::ReadStatus, true).unwrap();
+        policy
+            .set_grant_expiry(AgentScope::ReadStatus, Some(2_000))
+            .unwrap();
+        let good = policy.serialize();
+        assert!(AgentPolicy::parse_serialized(&good).is_ok());
+        let mut lines: Vec<&str> = good.lines().collect();
+        lines.swap(1, 3);
+        let reordered = format!("{}\n", lines.join("\n"));
+        // Expiry row moved before its grant row.
+        let expiry_first = good.replacen(
+            "security.status.read=1\nsecurity.status.read.expires=2000\n",
+            "security.status.read.expires=2000\nsecurity.status.read=1\n",
+            1,
+        );
+        for bad in [
+            good.replace('\n', "\r\n"),
+            good.trim_end().to_string(),
+            format!("{good}\n"),
+            format!("# extra\n{good}"),
+            good.replacen("security.status.read=1", "security.status.read = 1", 1),
+            good.replacen("security.checks.list=0\n", "", 1),
+            reordered,
+            expiry_first,
+            "security.status.read=1\n".to_string(),
+        ] {
+            assert!(AgentPolicy::parse_serialized(&bad).is_err(), "{bad:?}");
+        }
     }
 }
