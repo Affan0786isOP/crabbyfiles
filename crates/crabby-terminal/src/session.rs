@@ -125,7 +125,7 @@ fn extract_lines(lines: &[String], start: usize, end: usize) -> ExtractedText {
         .iter()
         .map(|line| {
             line.chars()
-                .filter(|&c| c == '\t' || !c.is_control())
+                .filter(|&c| (c == '\t' || !c.is_control()) && !crate::proof3::is_spoof_format(c))
                 .collect::<String>()
                 .trim_end()
                 .to_string()
@@ -480,6 +480,7 @@ impl TabSession {
             .grid
             .title
             .chars()
+            .filter(|c| !crate::proof3::is_spoof_format(*c))
             .map(|c| if c.is_control() { ' ' } else { c })
             .take(256)
             .collect();
@@ -892,7 +893,13 @@ impl TabSession {
             };
             return;
         }
-        let notification = if let Some(rest) = payload.strip_prefix("99;") {
+        // Shared OSC grammar: `099;…` is the multipart
+        // notification the classifiers say it is and must
+        // reach the assembler, not the single-shot parser.
+        let notification = if let Some(rest) = crate::proof2::split_osc_command(payload)
+            .filter(|(command, _)| *command == 99)
+            .map(|(_, rest)| rest)
+        {
             self.notification_assembler.feed_osc99(rest)
         } else {
             parse_notification(payload)
@@ -962,10 +969,24 @@ impl TabSession {
         }
     }
 
+    /// Whether input can actually reach a child: a PTY
+    /// exists and the child has not exited. Mode negotiation
+    /// alone (feed_output on a missing-profile tab) must not
+    /// make senders report success for bytes that are
+    /// discarded — the UI tells the user "Pasted" on
+    /// paste_text's Some.
+    fn can_send(&self) -> bool {
+        self.pty.is_some() && !self.exited && !self.child_exited
+    }
+
     /// Send one mouse event to the program, encoded under
     /// the modes it requested. False when the program did
-    /// not ask for this class of event.
+    /// not ask for this class of event, or there is no live
+    /// PTY to send it to.
     pub fn send_mouse(&mut self, event: &MouseEvent) -> bool {
+        if !self.can_send() {
+            return false;
+        }
         let Some(bytes) = encode_mouse(&self.input_modes, event) else {
             return false;
         };
@@ -977,6 +998,9 @@ impl TabSession {
     /// Send a focus in/out report when the program enabled
     /// DECSET 1004. False when it did not ask.
     pub fn send_focus(&mut self, focused: bool) -> bool {
+        if !self.can_send() {
+            return false;
+        }
         let Some(bytes) = encode_focus(&self.input_modes, focused) else {
             return false;
         };
@@ -1038,7 +1062,7 @@ impl TabSession {
     /// cannot express releases, so without the flag this
     /// sends nothing and returns false — never a fake press.
     pub fn send_key_release(&mut self, key: Key, mods: Modifiers) -> bool {
-        if mods.meta {
+        if mods.meta || !self.can_send() {
             return false;
         }
         let flags = self.kitty.current();
@@ -1084,6 +1108,9 @@ impl TabSession {
     /// Input past `MAX_PASTE_BYTES` is truncated on a char
     /// boundary rather than queued without bound.
     pub fn paste_text(&mut self, text: &str) -> Option<bool> {
+        if !self.can_send() {
+            return None;
+        }
         let bracketed = self.grid.bracketed_paste;
         let mut end = text.len().min(MAX_PASTE_BYTES);
         while end > 0 && !text.is_char_boundary(end) {
@@ -1126,6 +1153,12 @@ impl TabSession {
                 }
                 _ => {}
             }
+        }
+        // Shift+PageUp/Down above is local scroll and stays
+        // available without a PTY; byte-sending keys do not
+        // report success when there is nowhere to send.
+        if !self.can_send() {
+            return false;
         }
         if let Some(bytes) = self.encode_negotiated_key(key, mods) {
             self.scroll_offset = 0;
@@ -1612,8 +1645,20 @@ fn scan_osc(
 }
 
 fn dispatch_osc(payload: &[u8], line: usize, now_ms: u64, shell: &mut ShellIntegration) {
-    const PREFIXES: &[&[u8]] = &[b"133;", b"7;", b"633;", b"9;9;", b"1337;"];
-    if !PREFIXES.iter().any(|p| payload.starts_with(p)) {
+    // One OSC grammar (proof rounds 2-4): the gate must
+    // accept every spelling the acting parser does.
+    // Exact byte prefixes here silently dropped
+    // leading-zero marks/cwd (`OSC 0133;A`, `07;file://…`,
+    // `09;09;…`) that every classifier recognised.
+    let Some((command, rest)) = crate::proof3::split_osc_bytes(payload) else {
+        return;
+    };
+    let wanted = match command {
+        133 | 633 | 7 | 1337 => true,
+        9 => crate::proof3::rest_is_subcommand(rest, 9),
+        _ => false,
+    };
+    if !wanted {
         return;
     }
     if let Ok(text) = std::str::from_utf8(payload) {
@@ -2510,13 +2555,15 @@ mod tests {
         assert!(tab.input_modes.focus_reporting);
         assert_eq!(tab.kitty.current(), KittyFlags::DISAMBIGUATE);
         assert!(tab.input_summary().contains("kitty-keyboard"));
-        // Mouse/focus senders honour the negotiated modes.
-        assert!(tab.send_mouse(&crate::input::MouseEvent::press(
+        // Mouse/focus modes are negotiated, but this tab has
+        // no PTY (missing profile): senders must not report
+        // success for discarded bytes (proof round 5).
+        assert!(!tab.send_mouse(&crate::input::MouseEvent::press(
             crate::input::MouseButtonKind::Left,
             3,
             2
         )));
-        assert!(tab.send_focus(true));
+        assert!(!tab.send_focus(true));
         tab.feed_output(b"\x1b[?1000l\x1b[?1004l\x1b[<u");
         assert!(!tab.send_mouse(&crate::input::MouseEvent::press(
             crate::input::MouseButtonKind::Left,
@@ -2868,11 +2915,12 @@ mod tests {
         assert!(!tab.wants_alternate_scroll(), "tracking wins");
         tab.feed_output(b"\x1b[?1000l\x1b[?1049l");
         assert!(!tab.wants_alternate_scroll());
-        // Key release only under kitty event-type reporting.
+        // Key release only under kitty event-type reporting,
+        // and never claimed sent without a PTY (proof round 5).
         assert!(!tab.send_key_release(Key::Char('a'), none));
         tab.feed_output(b"\x1b[>2u");
-        assert!(tab.send_key_release(Key::Char('a'), none));
-        assert!(tab.send_key_release(Key::Enter, none));
+        assert!(!tab.send_key_release(Key::Char('a'), none));
+        assert!(!tab.send_key_release(Key::Enter, none));
         tab.feed_output(b"\x1b[<u");
         assert!(!tab.send_key_release(Key::Char('a'), none));
         // Notifications switch reaches the gate.

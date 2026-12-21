@@ -121,10 +121,7 @@ pub(crate) fn name_is_safe(name: &str, max_len: usize, no_separators: bool) -> b
         !c.is_control()
             && c != '\u{7f}'
             && !(no_separators && (c == '/' || c == '\\'))
-            && !matches!(
-                c,
-                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-            )
+            && !crate::proof3::is_spoof_format(c)
     })
 }
 

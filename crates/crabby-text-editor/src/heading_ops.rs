@@ -85,6 +85,23 @@ fn join_lines(lines: &[String], trailing: bool) -> String {
 /// emphasis markers and HTML tags drop.
 pub fn plain_title(title: &str) -> String {
     let chars: Vec<char> = title.chars().collect();
+    // Precompute bracket matches in one stack pass and the
+    // last '>' position: rescanning from every '[' / '<'
+    // is quadratic on bracket/angle floods with no closer.
+    let mut bracket_match: Vec<Option<usize>> = vec![None; chars.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (idx, &ch) in chars.iter().enumerate() {
+        match ch {
+            '[' => stack.push(idx),
+            ']' => {
+                if let Some(open) = stack.pop() {
+                    bracket_match[open] = Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    let last_gt = chars.iter().rposition(|&c| c == '>');
     let mut out = String::new();
     let mut i = 0usize;
     while i < chars.len() {
@@ -125,24 +142,8 @@ pub fn plain_title(title: &str) -> String {
             }
             '[' => {
                 // [text](url) or [text][ref]: keep text.
-                let mut depth = 0usize;
                 let start = i + 1;
-                let mut j = i;
-                let mut close = None;
-                while j < chars.len() {
-                    match chars[j] {
-                        '[' => depth += 1,
-                        ']' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                close = Some(j);
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    j += 1;
-                }
+                let close = bracket_match[i];
                 match close {
                     Some(close) => {
                         out.extend(&chars[start..close]);
@@ -173,8 +174,14 @@ pub fn plain_title(title: &str) -> String {
                 }
             }
             '<' => {
-                // Drop an HTML tag; a lone '<' stays.
-                match chars[i..].iter().position(|&c| c == '>') {
+                // Drop an HTML tag; a lone '<' stays. The
+                // last_gt guard keeps a '<' flood with no
+                // '>' anywhere after it linear.
+                match if last_gt.is_some_and(|gt| gt > i) {
+                    chars[i..].iter().position(|&c| c == '>')
+                } else {
+                    None
+                } {
                     Some(rel) if rel > 1 => {
                         i += rel + 1;
                     }
@@ -1020,5 +1027,17 @@ mod tests {
         let _ = renumber_headings("no headings\n", 6);
         assert!(move_section("", 0, MoveDirection::Down).is_none());
         assert_eq!(generate_toc("", &TocOptions::default()), "");
+    }
+
+    #[test]
+    fn proof5_plain_title_bracket_flood_is_linear() {
+        // Each '[' rescanned for its matching ']' and each '<'
+        // rescanned for '>', both quadratic on floods.
+        let brackets = "[".repeat(100_000);
+        assert_eq!(plain_title(&brackets).len(), 100_000);
+        let angles = "<".repeat(100_000);
+        assert_eq!(plain_title(&angles).len(), 100_000);
+        let ticks = "`a".repeat(50_000);
+        let _ = plain_title(&ticks);
     }
 }

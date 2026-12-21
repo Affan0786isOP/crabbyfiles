@@ -495,7 +495,13 @@ impl WeekdayRule {
         let ordinal = if num.is_empty() {
             None
         } else {
-            Some(num.parse::<i8>().ok()?)
+            Some({
+                let digits = num.strip_prefix('-').unwrap_or(num);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                num.parse::<i8>().ok()?
+            })
         };
         if let Some(o) = ordinal {
             if o == 0 || o.abs() > 53 {
