@@ -150,14 +150,64 @@ impl HostState {
 /// opening their own executable in the app is unaffected.)
 fn is_executable_path(path: &Path) -> bool {
     const EXEC_EXTS: &[&str] = &[
-        "exe", "com", "bat", "cmd", "scr", "msi", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh",
-        "hta", "lnk", "url", "sh", "bash", "zsh", "desktop", "app", "jar", "run", "appimage",
+        "exe",
+        "com",
+        "bat",
+        "cmd",
+        "scr",
+        "msi",
+        "msp",
+        "mst",
+        "ps1",
+        "vbs",
+        "vbe",
+        "js",
+        "jse",
+        "wsf",
+        "wsh",
+        "hta",
+        "lnk",
+        "url",
+        "sh",
+        "bash",
+        "zsh",
+        "desktop",
+        "app",
+        "jar",
+        "run",
+        "appimage",
+        "appx",
+        "appxbundle",
+        "msix",
+        "msixbundle",
+        "dmg",
+        "pkg",
+        "deb",
+        "rpm",
+        "iso",
+        "img",
+        "vhd",
+        "vhdx",
+        "msc",
+        "cpl",
+        "inf",
+        "reg",
+        "pif",
+        "scf",
+        "sct",
+        "wsc",
+        "chm",
+        "gadget",
+        "application",
+        "xbap",
     ];
     // Windows strips trailing dots/spaces and treats
     // `name.exe:stream` as an alternate data stream of
     // `name.exe`; check the name the OS would actually open.
+    // A non-UTF-8 final name (reachable via a symlinked target)
+    // cannot be judged by extension: fail closed.
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
+        return path.file_name().is_some();
     };
     let name = name.split(':').next().unwrap_or(name);
     let name = name.trim_end_matches(['.', ' ']);
@@ -866,8 +916,16 @@ fn load_grants(dir: &Path) -> Option<std::collections::HashMap<String, Permissio
         return None;
     }
     let config = Config::parse(&text).ok()?;
+    // Shape is exact: unknown top-level keys or a non-table
+    // `grants` value is corrupt consent state (None), so a save
+    // refuses to clobber it instead of silently dropping it.
+    // An absent/empty file is simply no recorded decisions.
+    if config.keys().iter().any(|k| *k != "grants") {
+        return None;
+    }
     let mut grants = std::collections::HashMap::new();
-    if let Some(table) = config.get("grants").and_then(|v| v.as_table()) {
+    if let Some(value) = config.get("grants") {
+        let table = value.as_table()?;
         for (id, value) in table {
             // Invalid ids are dropped, never re-emitted on the
             // next save (where a crafted key could inject
@@ -885,8 +943,10 @@ fn load_grants(dir: &Path) -> Option<std::collections::HashMap<String, Permissio
             let mut well_formed = true;
             for item in items {
                 match item.as_str().and_then(Capability::parse) {
-                    Some(cap) => caps.push(cap),
-                    None => {
+                    Some(cap) if !caps.contains(&cap) => caps.push(cap),
+                    // Duplicate or unknown capability: not a
+                    // recorded decision.
+                    _ => {
                         well_formed = false;
                         break;
                     }
@@ -1576,6 +1636,69 @@ title = "Crash"
         state.push_log("x".repeat(MAX_LOG_BYTES + 100));
         assert!(state.logs[0].ends_with('\u{2026}'));
         assert!(state.logs[0].len() <= MAX_LOG_BYTES);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proof167_exec_extensions_and_grants_shape() {
+        for name in [
+            "setup.msi",
+            "patch.msp",
+            "policy.mst",
+            "app.appx",
+            "app.msix",
+            "disk.dmg",
+            "pkg.pkg",
+            "pkg.deb",
+            "pkg.rpm",
+            "image.iso",
+            "image.img",
+            "tool.msc",
+            "panel.cpl",
+            "driver.inf",
+            "keys.reg",
+            "run.pif",
+            "show.scf",
+            "script.sct",
+            "script.wsc",
+            "help.chm",
+        ] {
+            assert!(is_executable_path(Path::new(name)), "{name}");
+        }
+        for name in ["notes.txt", "photo.png", "archive.tar.gz"] {
+            assert!(!is_executable_path(Path::new(name)), "{name}");
+        }
+        // A grants file whose shape is not the writer's shape is
+        // corrupt consent state: load refuses (None) so a save
+        // cannot silently clobber it, and duplicate caps are not
+        // a recorded decision.
+        let root =
+            std::env::temp_dir().join(format!("crabby-proof167-grants-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for grants in ["grants = \"ui.notify\"\n", "[other]\nx = 1\n"] {
+            std::fs::write(root.join("grants.toml"), grants).unwrap();
+            assert!(load_grants(&root).is_none(), "{grants}");
+            assert!(save_plugin_grant(&root, "test-plugin", &PermissionSet::new()).is_err());
+            assert_eq!(
+                std::fs::read_to_string(root.join("grants.toml")).unwrap(),
+                grants
+            );
+        }
+        // Duplicate caps: not a recorded decision (consent stays
+        // pending), like other malformed entries.
+        std::fs::write(
+            root.join("grants.toml"),
+            "[grants]\ntest-plugin = [\"ui.notify\", \"ui.notify\"]\n",
+        )
+        .unwrap();
+        assert!(!load_grants(&root).unwrap().contains_key("test-plugin"));
+        std::fs::write(
+            root.join("grants.toml"),
+            "# CrabbyFiles plugin capability grants (user consent decisions).\n[grants]\n\"test-plugin\" = [\"ui.notify\"]\n",
+        )
+        .unwrap();
+        assert!(load_grants(&root).unwrap()["test-plugin"].allows(Capability::UiNotify));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

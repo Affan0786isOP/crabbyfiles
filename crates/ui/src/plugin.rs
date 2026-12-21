@@ -269,7 +269,10 @@ fn valid_version(v: &str) -> bool {
 /// Display text shown in the consent prompt / menus: bounded,
 /// non-blank, and free of format/bidi/control forgery.
 fn valid_display_text(s: &str, max_len: usize, multiline: bool) -> bool {
-    !s.trim().is_empty()
+    // Exact text only: padding is not trimmed into the consent
+    // prompt, where it could shift/forge the displayed identity.
+    s.trim() == s
+        && !s.is_empty()
         && s.len() <= max_len
         && s.chars().all(|c| {
             !crate::accessibility::is_format_char(c)
@@ -278,13 +281,27 @@ fn valid_display_text(s: &str, max_len: usize, multiline: bool) -> bool {
 }
 
 fn valid_shortcut(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && !s.starts_with('+')
-        && !s.ends_with('+')
-        && !s.contains("++")
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '_'))
+    // Token grammar: `ctrl+shift+m`. Duplicate tokens and a
+    // modifier-only chord are not a shortcut the host can bind,
+    // and a bare `-`/`_` token is punctuation, not a key.
+    const MODIFIERS: &[&str] = &[
+        "ctrl", "control", "shift", "alt", "meta", "cmd", "command", "super", "win", "option",
+    ];
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    let tokens: Vec<String> = s.split('+').map(|t| t.to_ascii_lowercase()).collect();
+    tokens.iter().all(|t| {
+        !t.is_empty()
+            && t.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+            && t.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    }) && tokens
+        .iter()
+        .enumerate()
+        .all(|(i, t)| !tokens[..i].contains(t))
+        && tokens.iter().any(|t| !MODIFIERS.contains(&t.as_str()))
 }
 
 /// Entry wasm: a plain relative `.wasm` path inside the plugin
@@ -299,9 +316,30 @@ fn valid_entry(entry: &str) -> bool {
         && !entry
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || crate::accessibility::is_format_char(c))
+        && entry.split('/').all(|part| {
+            // No hidden segments, no trailing-dot segments
+            // (Windows strips them, aliasing another path), and
+            // no DOS device stems (`con.wasm` is not a file on
+            // Windows).
+            let stem = part.split('.').next().unwrap_or_default();
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.ends_with('.')
+                && !matches!(
+                    stem.to_ascii_uppercase().as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL"
+                )
+                && !(stem.len() == 4
+                    && (stem.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("COM"))
+                        || stem.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("LPT")))
+                    && stem.as_bytes()[3].is_ascii_digit()
+                    && stem.as_bytes()[3] != b'0')
+        })
+        // The final segment needs a real stem before `.wasm`.
         && entry
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
+            .rsplit('/')
+            .next()
+            .is_some_and(|last| last.len() > ".wasm".len())
         && !entry
             .split('/')
             .next()
@@ -323,9 +361,12 @@ fn parse_capability_items(
             let cap = Capability::parse(name).ok_or_else(|| {
                 PluginError::InvalidManifest(format!("unknown capability: {name}"))
             })?;
-            if !caps.contains(&cap) {
-                caps.push(cap);
+            if caps.contains(&cap) {
+                return Err(PluginError::InvalidManifest(format!(
+                    "duplicate capability in {path}: {name}"
+                )));
             }
+            caps.push(cap);
         }
     }
     Ok(caps)
@@ -349,6 +390,33 @@ impl PluginManifest {
     pub fn parse(text: &str) -> Result<PluginManifest> {
         let config =
             Config::parse(text).map_err(|e| PluginError::InvalidManifest(e.to_string()))?;
+        // Unknown keys/sections are refused, never ignored: a
+        // typo'd `permission=`/`require=` would otherwise parse
+        // as a manifest with different consent than spelled.
+        for key in config.keys() {
+            if !matches!(key, "plugin" | "command") {
+                return Err(PluginError::InvalidManifest(format!(
+                    "unknown manifest section: {key}"
+                )));
+            }
+        }
+        if let Some(plugin) = config.get("plugin") {
+            let Some(table) = plugin.as_table() else {
+                return Err(PluginError::InvalidManifest(
+                    "plugin must be a table".into(),
+                ));
+            };
+            for key in table.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "id" | "name" | "version" | "author" | "description" | "entry" | "permissions"
+                ) {
+                    return Err(PluginError::InvalidManifest(format!(
+                        "unknown plugin field: {key}"
+                    )));
+                }
+            }
+        }
         let required = |path: &str| -> Result<String> {
             config
                 .get_string(path)
@@ -427,6 +495,13 @@ impl PluginManifest {
                         "command.{command_id} must be a table"
                     )));
                 };
+                for key in fields.keys() {
+                    if !matches!(key.as_str(), "title" | "shortcut" | "requires") {
+                        return Err(PluginError::InvalidManifest(format!(
+                            "command.{command_id} unknown field: {key}"
+                        )));
+                    }
+                }
                 let title = fields
                     .get("title")
                     .and_then(|v| v.as_str())
@@ -513,7 +588,80 @@ impl PluginManifest {
     }
 
     pub fn command(&self, command_id: &str) -> Option<&PluginCommand> {
-        self.commands.iter().find(|c| c.id == command_id)
+        // Duplicate ids (only possible hand-built; the parser
+        // refuses them) are ambiguous dispatch, not first-wins.
+        let mut found = self.commands.iter().filter(|c| c.id == command_id);
+        match (found.next(), found.next()) {
+            (Some(cmd), None) => Some(cmd),
+            _ => None,
+        }
+    }
+
+    /// Whole-manifest validation, shared by the parser's
+    /// invariants and registry admission of hand-built manifests.
+    fn validate(&self) -> Result<()> {
+        let bad = |what: &str| {
+            Err(PluginError::InvalidManifest(format!(
+                "invalid plugin manifest: {what}"
+            )))
+        };
+        if !valid_id(&self.id) {
+            return bad("plugin id");
+        }
+        if !valid_version(&self.version) {
+            return bad("version");
+        }
+        if !valid_display_text(&self.name, 128, false) {
+            return bad("plugin name");
+        }
+        if self
+            .author
+            .as_deref()
+            .is_some_and(|s| !valid_display_text(s, 128, false))
+        {
+            return bad("plugin author");
+        }
+        if self
+            .description
+            .as_deref()
+            .is_some_and(|s| !valid_display_text(s, 1024, true))
+        {
+            return bad("plugin description");
+        }
+        if self.entry.as_deref().is_some_and(|s| !valid_entry(s)) {
+            return bad("plugin entry");
+        }
+        let mut ids: Vec<&str> = Vec::new();
+        let mut exports: Vec<String> = Vec::new();
+        for cmd in &self.commands {
+            if !valid_id(&cmd.id) || ids.contains(&cmd.id.as_str()) {
+                return bad("command id");
+            }
+            ids.push(&cmd.id);
+            let export: String = cmd
+                .id
+                .chars()
+                .map(|c| if c == '-' || c == '.' { '_' } else { c })
+                .collect();
+            if exports.contains(&export) {
+                return bad("command export collision");
+            }
+            exports.push(export);
+            if !valid_display_text(&cmd.title, 128, false) {
+                return bad("command title");
+            }
+            if cmd.shortcut.as_deref().is_some_and(|s| !valid_shortcut(s)) {
+                return bad("command shortcut");
+            }
+            let mut seen: Vec<Capability> = Vec::new();
+            for cap in &cmd.requires {
+                if seen.contains(cap) || !self.permissions.allows(*cap) {
+                    return bad("command requires");
+                }
+                seen.push(*cap);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -530,6 +678,10 @@ impl CommandRegistry {
     }
 
     pub fn register(&mut self, manifest: PluginManifest) -> Result<()> {
+        // Public fields must not bypass the parser: a slash id
+        // breaks namespaced lookup and duplicate commands would
+        // dispatch ambiguously.
+        manifest.validate()?;
         if self.plugins.contains_key(&manifest.id) {
             return Err(PluginError::DuplicatePlugin(manifest.id.clone()));
         }
@@ -962,5 +1114,72 @@ requires = ["ui.notify"]
              [command.a-b]\ntitle=\"A\"\n[command.a_b]\ntitle=\"B\"\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn proof167_manifest_unknown_fields_and_exact_text() {
+        let base = "[plugin]\nid=\"x\"\nname=\"X\"\nversion=\"1.0.0\"\n";
+        // Unknown keys/sections are not silently ignored: a typo'd
+        // `permission=`/`require=` must not parse as a manifest
+        // with different consent than the author spelled.
+        for text in [
+            format!("{base}permission=[\"fs.read\"]\n"),
+            format!("{base}[extra]\nfoo=1\n"),
+            format!("{base}[command.c]\ntitle=\"C\"\nrequire=[\"fs.read\"]\n"),
+            format!("{base}permissions=[\"fs.read\",\"fs.read\"]\n"),
+            "[plugin]\nid=\"x\"\nname=\" X \"\nversion=\"1.0.0\"\n".to_string(),
+            format!("{base}[command.c]\ntitle=\"C\"\nshortcut=\"ctrl+ctrl+m\"\n"),
+            format!("{base}[command.c]\ntitle=\"C\"\nshortcut=\"ctrl+shift\"\n"),
+            format!("{base}[command.c]\ntitle=\"C\"\nshortcut=\"ctrl+-\"\n"),
+            "[plugin]\nid=\"x\"\nname=\"X\"\nversion=\"1.0.0\"\nentry=\".wasm\"\n".to_string(),
+            "[plugin]\nid=\"x\"\nname=\"X\"\nversion=\"1.0.0\"\nentry=\"con.wasm\"\n".to_string(),
+            "[plugin]\nid=\"x\"\nname=\"X\"\nversion=\"1.0.0\"\nentry=\"dir./plugin.wasm\"\n"
+                .to_string(),
+        ] {
+            assert!(PluginManifest::parse(&text).is_err(), "{text}");
+        }
+        assert!(PluginManifest::parse(MANIFEST).is_ok());
+    }
+
+    #[test]
+    fn proof167_registry_validates_hand_built_manifest() {
+        // Public fields must not bypass the parser: slash ids break
+        // namespaced lookup, duplicate command ids dispatch
+        // first-wins under different requirements.
+        let cmd = |id: &str, requires: Vec<Capability>| PluginCommand {
+            id: id.into(),
+            title: "C".into(),
+            shortcut: None,
+            requires,
+        };
+        let manifest = |id: &str, commands: Vec<PluginCommand>| PluginManifest {
+            id: id.into(),
+            name: "X".into(),
+            version: "1.0.0".into(),
+            author: None,
+            description: None,
+            entry: None,
+            permissions: PermissionSet::from_caps([Capability::FsRead]),
+            commands,
+        };
+        let mut reg = CommandRegistry::new();
+        assert!(reg
+            .register(manifest("a/b", vec![cmd("c", vec![])]))
+            .is_err());
+        assert!(reg
+            .register(manifest(
+                "x",
+                vec![cmd("c", vec![]), cmd("c", vec![Capability::FsRead])],
+            ))
+            .is_err());
+        assert!(reg
+            .register(manifest("x", vec![cmd("c", vec![Capability::Network])]))
+            .is_err());
+        let dup = manifest(
+            "x",
+            vec![cmd("c", vec![]), cmd("c", vec![Capability::FsRead])],
+        );
+        assert!(dup.command("c").is_none(), "ambiguous command is not ready");
+        assert!(reg.register(manifest("x", vec![cmd("c", vec![])])).is_ok());
     }
 }

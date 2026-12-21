@@ -90,13 +90,20 @@ pub struct AtspiConfig {
     pub debug: bool,
 }
 
+fn env_flag_value(v: &str) -> bool {
+    // Exact spellings only: padded/case-repaired values do not
+    // enable force/debug.
+    matches!(v, "1" | "true" | "yes" | "on")
+}
+
 fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+    std::env::var(name).is_ok_and(|v| env_flag_value(&v))
+}
+
+/// Exact bus address or nothing: a padded address is not
+/// trim-repaired into a different endpoint than spelled.
+fn env_address(v: Option<String>) -> Option<String> {
+    v.filter(|s| !s.is_empty() && s.trim() == s)
 }
 
 impl AtspiConfig {
@@ -105,10 +112,7 @@ impl AtspiConfig {
             app_name: app_name.into(),
             toolkit_name: "crabby-ui".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            a11y_address: std::env::var("AT_SPI_BUS_ADDRESS")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+            a11y_address: env_address(std::env::var("AT_SPI_BUS_ADDRESS").ok()),
             session_address: None,
             // Explicitly-off values (`=0`, `=false`, empty) must
             // not enable force/debug by mere presence.
@@ -541,28 +545,52 @@ fn locale() -> String {
 /// or malformed locale (format chars, slashes, controls) falls
 /// back to `en_US` instead of being echoed verbatim.
 fn locale_from(lang: Option<&str>) -> String {
+    // Exact POSIX grammar `lang[_territory][.codeset][@modifier]`
+    // judged whole: a malformed codeset/modifier/segment is not
+    // dropped to repair the rest into a trusted locale.
     let Some(lang) = lang else {
         return "en_US".to_string();
     };
-    let base = lang.split('.').next().unwrap_or_default();
-    if base.is_empty()
-        || base.len() > 35
-        || base == "C"
-        || base == "POSIX"
-        || !base
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'@')
-        || base.starts_with(['_', '@'])
-        || base.ends_with(['_', '@'])
-        || base.contains("__")
-        || base.matches('@').count() > 1
-        || !base.split(['_', '@']).next().is_some_and(|first| {
-            (2..=8).contains(&first.len()) && first.bytes().all(|b| b.is_ascii_alphabetic())
+    let fallback = || "en_US".to_string();
+    let (rest, modifier) = match lang.split_once('@') {
+        Some((rest, modifier)) => (rest, Some(modifier)),
+        None => (lang, None),
+    };
+    if modifier
+        .is_some_and(|m| m.is_empty() || m.len() > 20 || !m.bytes().all(|b| b.is_ascii_lowercase()))
+    {
+        return fallback();
+    }
+    let (base, codeset) = match rest.split_once('.') {
+        Some((base, codeset)) => (base, Some(codeset)),
+        None => (rest, None),
+    };
+    if codeset.is_some_and(|c| {
+        c.is_empty()
+            || c.len() > 20
+            || !c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || c.starts_with('-')
+            || c.ends_with('-')
+    }) {
+        return fallback();
+    }
+    let mut segments = base.split('_');
+    let language = segments.next().unwrap_or_default();
+    let territory = segments.next();
+    if segments.next().is_some()
+        || !(2..=8).contains(&language.len())
+        || !language.bytes().all(|b| b.is_ascii_lowercase())
+        || territory.is_some_and(|t| {
+            !((t.len() == 2 && t.bytes().all(|b| b.is_ascii_uppercase()))
+                || (t.len() == 3 && t.bytes().all(|b| b.is_ascii_digit())))
         })
     {
-        return "en_US".to_string();
+        return fallback();
     }
-    base.replace('@', "_")
+    match modifier {
+        Some(m) => format!("{base}_{m}"),
+        None => base.to_string(),
+    }
 }
 
 /// Answer one method call from a tree snapshot. Pure apart from
@@ -631,8 +659,14 @@ fn machine_id() -> String {
 /// `/etc/machine-id` is 32 hex chars; anything else (extra
 /// lines, format chars) is not echoed to AT peers.
 fn parse_machine_id(text: &str) -> String {
-    let id = text.trim();
-    if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+    // Writer form only: 32 lowercase hex chars, optionally one
+    // trailing LF. Padding/CRLF/uppercase is not repaired.
+    let id = text.strip_suffix('\n').unwrap_or(text);
+    if id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         id.to_string()
     } else {
         String::new()
@@ -2381,5 +2415,61 @@ mod tests {
             None => std::env::remove_var("LANG"),
         }
         assert_eq!(got, "en_US");
+    }
+
+    #[test]
+    fn proof167_locale_and_machine_id_exact_grammar() {
+        for (lang, want) in [
+            ("en_US.UTF-8", "en_US"),
+            ("de_DE.UTF-8@euro", "de_DE_euro"),
+            ("es_419.UTF-8", "es_419"),
+            ("fil_PH.UTF-8", "fil_PH"),
+            ("en_US.utf8", "en_US"),
+        ] {
+            assert_eq!(locale_from(Some(lang)), want, "{lang}");
+        }
+        // Malformed encodings/modifiers/segments are not repaired
+        // into a locale AT peers would trust.
+        for lang in [
+            "en_US.UTF-8/evil",
+            "en_US.",
+            "en_US..UTF-8",
+            "en_@euro",
+            "en_US_foo",
+            "EN_US",
+            "en_us",
+            "e1_US",
+            "en_US@euro@x",
+            "en_US.UTF_8",
+            "en_US@",
+            "en_US.UTF-8@",
+            " en_US.UTF-8",
+            "en_US.UTF-8 ",
+            "C.UTF-8",
+        ] {
+            assert_eq!(locale_from(Some(lang)), "en_US", "{lang}");
+        }
+        assert!(env_flag_value("true"));
+        assert!(!env_flag_value(" TRUE "));
+        assert!(!env_flag_value("True"));
+        assert_eq!(
+            env_address(Some("unix:path=/tmp/x".into())).as_deref(),
+            Some("unix:path=/tmp/x")
+        );
+        assert_eq!(env_address(Some(" unix:path=/tmp/x ".into())), None);
+        assert_eq!(env_address(Some("   ".into())), None);
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(parse_machine_id(&format!("{id}\n")), id);
+        assert_eq!(parse_machine_id(id), id);
+        for bad in [
+            format!(" {id}\n"),
+            format!("{id} \n"),
+            format!("{id}\r\n"),
+            format!("{id}\n\n"),
+            id.to_uppercase(),
+            format!("{id}\n{id}\n"),
+        ] {
+            assert_eq!(parse_machine_id(&bad), "", "{bad:?}");
+        }
     }
 }
