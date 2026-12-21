@@ -141,9 +141,7 @@ impl AgentApi {
             raw.chars()
                 .take(max.saturating_mul(4).saturating_add(64))
                 .map(|c| {
-                    if c.is_control()
-                        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                    {
+                    if crate::tray::is_format_spoof(c) {
                         ' '
                     } else {
                         c
@@ -188,11 +186,11 @@ impl AgentApi {
             dnd: self.state.dnd,
             night_light: self.state.night_light,
             dark_mode: self.state.dark_mode,
-            brightness: self.state.brightness,
-            volume: self.state.volume,
+            brightness: self.state.slider(Slider::Brightness),
+            volume: self.state.slider(Slider::Volume),
             muted: self.state.muted,
             power_profile: self.state.power_profile.id(),
-            battery_percent: self.state.battery.as_ref().map(|b| b.percent),
+            battery_percent: self.state.battery.as_ref().map(|b| b.percent.min(100)),
             battery_label: self.state.battery.as_ref().map(|b| b.label()),
             tray_items: self.tray.len(),
             tray_attention: self.tray.attention_count(),
@@ -283,7 +281,12 @@ impl AgentApi {
                 read,
                 false,
             ),
-            mk("undo", "Undo the last applied change", control, false),
+            mk(
+                "undo",
+                "Undo the last applied change (system changes need confirmation)",
+                control,
+                confirm,
+            ),
         ]
     }
 
@@ -349,7 +352,7 @@ impl AgentApi {
                     action,
                     note.clone(),
                     true,
-                    "undo() runs the inverse through the same backend",
+                    "undo runs the inverse through the same backend (confirmation for system changes)",
                 );
                 Ok(note)
             }
@@ -513,11 +516,33 @@ impl AgentApi {
         Ok(self.state.accessibility_tree())
     }
 
+    /// Undo without confirmation. Reversing a system change
+    /// is itself a system change, so when confirmation is
+    /// required this refuses (keeping the entry) and the
+    /// caller retries via [`AgentApi::undo_confirmed`].
     pub fn undo(&mut self, now: i64) -> Result<String, String> {
+        self.undo_confirmed(now, false)
+    }
+
+    pub fn undo_confirmed(&mut self, now: i64, confirmed: bool) -> Result<String, String> {
         if !self.permissions.can_control {
             let msg = "permission denied: agent may not control quick settings".to_string();
             self.log(now, "undo", String::new(), false, "");
             return Err(msg);
+        }
+        // Confirmation gate, checked against the pending
+        // inverse before popping it: a refused undo changes
+        // no state and keeps its entry for a confirmed retry.
+        if let Some(inverse) = self.undo_stack.last() {
+            let is_system = match inverse {
+                Change::Toggle(t, _) => t.is_system(),
+                _ => true,
+            };
+            if is_system && self.permissions.require_confirmation && !confirmed {
+                let detail = format!("undo of {} - confirmation required", inverse.describe());
+                self.log(now, "undo", detail.clone(), false, "");
+                return Err(detail);
+            }
         }
         match self.undo_stack.pop() {
             Some(inverse) => {
@@ -616,9 +641,11 @@ mod tests {
         assert_eq!(a.state.brightness, 30);
         a.set_power_profile(11, "performance", true).unwrap();
         assert_eq!(a.undo_depth(), 2);
-        a.undo(12).unwrap();
+        // Both inverses reverse system changes, so undoing
+        // them needs the same confirmation applying them did.
+        a.undo_confirmed(12, true).unwrap();
         assert_eq!(a.state.power_profile, PowerProfile::Balanced);
-        a.undo(13).unwrap();
+        a.undo_confirmed(13, true).unwrap();
         assert_eq!(a.state.brightness, 70);
         assert!(a.undo(14).is_err());
         assert_eq!(a.audit().len(), 5);
@@ -728,5 +755,84 @@ mod tests {
         assert_eq!(a.undo_depth(), MAX_UNDO_ENTRIES);
         // Undo still works at the cap.
         assert!(a.undo(9999).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    use crate::tray::demo_registry;
+    struct OkRunner;
+    impl CommandRunner for OkRunner {
+        fn run(&mut self, _argv: &[String]) -> Result<(), crate::backend::RunnerError> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn proof5_agent_undo_of_system_change_needs_confirmation() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut a = AgentApi::new(QuickState::default(), demo_registry(), perms)
+            .with_runner(Box::new(OkRunner), PathBuf::from("/nonexistent-backlight"));
+        a.set_toggle(0, "wifi", false, true).unwrap();
+        assert!(!a.state.wifi);
+        // Undo reverses a system change: unconfirmed undo refuses
+        // and keeps the entry for a confirmed retry.
+        assert!(a.undo(1).is_err(), "unconfirmed system undo must refuse");
+        assert!(!a.state.wifi, "refused undo must not change state");
+        assert_eq!(a.undo_depth(), 1);
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_snapshot_and_audit_coherence() {
+        let mut state = QuickState::default();
+        state.brightness = 200;
+        state.volume = 200;
+        state.battery = Some(crate::model::Battery {
+            percent: 200,
+            charging: false,
+            plugged: false,
+            minutes_left: None,
+            source: "x".into(),
+        });
+        let mut a = AgentApi::new(
+            state,
+            TrayRegistry::new(),
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        let snap = a.get_state().unwrap();
+        assert_eq!(
+            (snap.brightness, snap.volume, snap.battery_percent),
+            (100, 100, Some(100))
+        );
+        // Audit text strips the full invisible-format set, not
+        // only bidi controls.
+        assert!(a
+            .set_tray_pinned(
+                0,
+                "org\u{200b}.example\u{fe0f}.App",
+                "/StatusNotifierItem",
+                true
+            )
+            .is_err());
+        assert!(
+            !a.audit()[0]
+                .detail
+                .chars()
+                .any(|c| matches!(c, '\u{200b}' | '\u{fe0f}')),
+            "{:?}",
+            a.audit()[0].detail
+        );
     }
 }

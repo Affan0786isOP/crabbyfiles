@@ -37,21 +37,61 @@
 //! Honest limits live in `GAPS.md` in this crate.
 
 pub mod agent;
+pub mod array_formulas;
+pub mod autocorrect;
+pub mod bibliography;
+pub mod cf_manager;
+pub mod chart;
 pub mod compare;
+pub mod consolidation;
+pub mod cross_refs;
+pub mod custom_shows;
+pub mod data_connections;
+pub mod defined_names;
+pub mod doc_properties;
+pub mod dv_manager;
+pub mod equations;
 pub mod export;
+pub mod external_links;
+pub mod figures_index;
+pub mod footnote_manager;
+pub mod handouts;
 pub mod history;
 pub mod i18n;
 pub mod import;
+pub mod inspector;
 pub mod lint;
+pub mod mail_merge;
+pub mod master_document;
+pub mod pdf_options;
 pub mod pivot;
+pub mod presenter_view;
+pub mod print;
+pub mod print_titles;
+pub mod readability;
 pub mod regress;
 pub mod sheet;
+pub mod slide_animation;
+pub mod slide_master;
+pub mod slide_transitions;
 pub mod slides;
+pub mod solver;
+pub mod sparklines;
 pub mod spill;
+pub mod subtotals;
+pub mod text_boxes;
+pub mod theme_variants;
+pub mod tracked_changes;
 pub mod ui;
+pub mod what_if;
 pub mod writer;
+pub mod writer_sections;
 
 pub use agent::{Capability, OfficeAction, OfficeAgent, OfficeModels};
+pub use chart::{
+    analyse_chart, series_from_sheet, ChartPoint, ChartReport, ChartSpec, ErrorKind, LabelKind,
+    TrendKind, MAX_CHART_POINTS, MAX_FORECAST, MAX_LABEL_CHARS,
+};
 pub use compare::{
     compare_documents, plan_merge, ChangeKind, CompareReport, CompareRow, MergePlan, MergePolicy,
     MergeRow, MergeRowKind, WordSpan, MAX_COMPARE_BLOCKS, MAX_COMPARE_CHARS,
@@ -68,6 +108,11 @@ pub use lint::{
     lint_all, lint_deck, lint_sheets, lint_writer, LintFinding, LintKind, LintPolicy, LintReport,
     LintSeverity, MAX_LINT_BLOCKS, MAX_LINT_CHARS, MAX_LINT_FINDINGS, MAX_LINT_POLICY_TEXT_BYTES,
 };
+pub use mail_merge::{
+    load_merge_jobs, merge_jobs_path, plan_merge as plan_mail_merge, preview_record,
+    save_merge_jobs, template_fields, FieldMapping, MailMergePlan, MergeJob, MergeJobs,
+    MergeSource,
+};
 pub use pivot::{
     build_pivot, parse_pivot_spec, pivot_from_sheet, sheet_headers, write_pivot_to_sheet,
     CalculatedField, DateGroup, PivotAgg, PivotCell, PivotError, PivotRow, PivotSort, PivotSpec,
@@ -83,7 +128,14 @@ pub use sheet::{
 };
 pub use slides::{Deck, Shape, ShapeKind, Slide, SlideTiming};
 pub use spill::{is_spill_function, ArrayGrid, MAX_SPILL_CELLS};
-pub use writer::{Block, Document, DocumentStats, Paragraph, Run};
+pub use tracked_changes::{
+    load_tracked, save_tracked, tracked_path, ChangeState, TrackedChange, TrackedChanges,
+    TrackedKind,
+};
+pub use writer::{
+    model_text_width_pt, Block, Document, DocumentStats, FieldKind, PageGeometry, PageSpan,
+    Pagination, Paragraph, Run, Table,
+};
 
 /// Escape a field for the line-oriented own formats
 /// (`\` -> `\\`, newline -> `\n`, tab -> `\t`, `|` -> `\|`).
@@ -143,4 +195,89 @@ pub(crate) fn split_fields(line: &str) -> Vec<String> {
     }
     fields.push(unesc(&cur));
     fields
+}
+
+/// Strict own-format record grammar helpers (chief lane 4).
+/// The lenient [`split_fields`]/[`unesc`] pair is shared by many
+/// small sidecar formats, but the primary document formats
+/// (`CRABDOC 1`, `CRABDECK 1`) must fail closed: a present but
+/// malformed record is refused by name instead of being
+/// defaulted, dropped, or spliced into a different document
+/// than the file spells. These helpers accept exactly what the
+/// writers emit (plus the documented older table record).
+
+/// A raw record line is well-formed only if every escape is one
+/// [`esc`] can emit (`\\`, `\n`, `\r`, `\t`, `\|`) and no raw
+/// control character appears (the writer escapes them all, so a
+/// raw one is never canonical).
+pub(crate) fn own_line_ok(line: &str) -> bool {
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\' | 'n' | 'r' | 't' | '|') => {}
+                _ => return false,
+            }
+        } else if c.is_control() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Boolean field: exactly `0` or `1`, as the writers emit.
+pub(crate) fn own_flag(s: &str) -> Option<bool> {
+    match s {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+/// Canonical unsigned count: decimal digits, no sign, no
+/// leading zero unless the value is exactly `0`, at most `max`.
+pub(crate) fn own_count(s: &str, max: usize) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse::<usize>().ok().filter(|v| *v <= max)
+}
+
+/// Plain finite decimal: optional `-`, integer part with no
+/// leading zero unless exactly `0`, optional fraction with at
+/// least one digit. This is the only shape the writers emit
+/// (`{:.0}`/`{:.1}`/`{}` of a finite value); `NaN`, `inf`,
+/// exponents, grouping commas, `+` signs and bare `.5`/`5.`
+/// are refused rather than reinterpreted. Range-checked
+/// against `min..=max` (callers pass the model's real bounds).
+pub(crate) fn own_decimal(s: &str, min: f64, max: f64) -> Option<f64> {
+    let body = s.strip_prefix('-').unwrap_or(s);
+    let (int, frac) = match body.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (body, None),
+    };
+    if int.is_empty()
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || (int.len() > 1 && int.starts_with('0'))
+        || frac.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    s.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= min && *v <= max)
+}
+
+/// Colour field: empty means none; otherwise exactly six hex
+/// digits (`RRGGBB`), never a wider value silently truncated
+/// or reinterpreted.
+pub(crate) fn own_color(s: &str) -> Option<Option<u32>> {
+    if s.is_empty() {
+        return Some(None);
+    }
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(s, 16).ok().map(Some)
 }

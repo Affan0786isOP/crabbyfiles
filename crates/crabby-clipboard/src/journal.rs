@@ -261,9 +261,9 @@ impl JournalOp {
     fn snapshot_bytes(&self) -> usize {
         match self {
             JournalOp::Added { entry, .. } | JournalOp::Removed { entry, .. } => entry.text.len(),
-            JournalOp::ClearedUnpinned { removed } => {
-                removed.iter().map(|(_, e)| e.text.len()).sum()
-            }
+            JournalOp::ClearedUnpinned { removed } => removed
+                .iter()
+                .fold(0usize, |acc, (_, e)| acc.saturating_add(e.text.len())),
             _ => 0,
         }
     }
@@ -282,8 +282,17 @@ impl JournalOp {
         match self {
             JournalOp::Added { entry, .. } | JournalOp::Removed { entry, .. } => check(entry),
             JournalOp::ClearedUnpinned { removed } => {
+                // Duplicate ids would half-apply undo/redo
+                // and wedge the op on the stack forever.
+                let mut seen = std::collections::HashSet::new();
                 for (_, entry) in removed {
                     check(entry)?;
+                    if !seen.insert(entry.id) {
+                        return Err(format!(
+                            "duplicate entry id {} in cleared snapshot",
+                            entry.id
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -422,8 +431,7 @@ impl Journal {
         self.undo_stack
             .iter()
             .chain(self.redo_stack.iter())
-            .map(JournalOp::snapshot_bytes)
-            .sum()
+            .fold(0usize, |acc, op| acc.saturating_add(op.snapshot_bytes()))
     }
 
     /// Record an operation that has just been applied to

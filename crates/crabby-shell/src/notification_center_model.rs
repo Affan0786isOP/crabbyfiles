@@ -248,6 +248,13 @@ impl SnoozeStore {
         tz_offset: i64,
     ) -> i64 {
         let wake = preset.wake_at(now, tz_offset);
+        // At capacity, expired entries must not block a new
+        // snooze: prune the ones already due (only when room
+        // is actually needed, so `take_due` still gets to
+        // report expiries in the normal case).
+        if !self.wake.contains_key(&id) && self.wake.len() >= MAX_SNOOZED {
+            self.wake.retain(|_, w| *w > now);
+        }
         self.snooze(id, wake);
         wake
     }
@@ -347,6 +354,10 @@ pub enum ToastDecision {
     /// Do-not-disturb: stored in center, no banner. Critical
     /// notifications are never suppressed this way.
     SuppressedDnd,
+    /// Queue at cap with nothing sheddable (all critical):
+    /// the banner was dropped, not queued. The notification
+    /// still lives in the center history.
+    Dropped,
 }
 
 /// Bounded toast surface: at most `MAX_TOASTS_VISIBLE` banners,
@@ -411,23 +422,49 @@ impl ToastQueue {
                 .position(|t| t.urgency != Urgency::Critical)
             {
                 let demoted = self.visible.remove(pos);
-                self.queued.insert(0, demoted);
+                // Demotion goes through the same backlog cap
+                // as any enqueue: shed the oldest non-critical
+                // queued toast to make room, or — when the
+                // queue is all critical — shed the demoted
+                // (non-critical) banner itself. Inserting
+                // unchecked let each preemption grow the queue
+                // past MAX_QUEUED_TOASTS.
+                if self.queued.len() >= MAX_QUEUED_TOASTS {
+                    match self
+                        .queued
+                        .iter()
+                        .position(|t| t.urgency != Urgency::Critical)
+                    {
+                        Some(shed) => {
+                            self.queued.remove(shed);
+                            self.queued.insert(0, demoted);
+                        }
+                        None => {} // demoted banner dropped; center keeps it
+                    }
+                } else {
+                    self.queued.insert(0, demoted);
+                }
                 self.visible.push(toast);
                 return ToastDecision::Show;
             }
             self.enqueue_front(toast);
             ToastDecision::Queued
-        } else {
-            self.enqueue_back(toast);
+        } else if self.enqueue_back(toast) {
             ToastDecision::Queued
+        } else {
+            // Shed at the cap: report the drop honestly
+            // instead of claiming it queued.
+            ToastDecision::Dropped
         }
     }
 
     /// Backlog cap: past `MAX_QUEUED_TOASTS` the oldest
     /// non-critical queued toast is dropped (it stays in the
     /// center history; only its banner is shed). A critical
-    /// arrival is never the one dropped.
-    fn enqueue_back(&mut self, toast: Toast) {
+    /// arrival is never the one dropped. Returns whether
+    /// `toast` itself was queued (false when it is the one
+    /// shed, so callers do not report it as queued).
+    fn enqueue_back(&mut self, toast: Toast) -> bool {
         if self.queued.len() >= MAX_QUEUED_TOASTS {
             match self
                 .queued
@@ -437,13 +474,14 @@ impl ToastQueue {
                 Some(pos) => {
                     self.queued.remove(pos);
                 }
-                None if toast.urgency != Urgency::Critical => return,
+                None if toast.urgency != Urgency::Critical => return false,
                 None => {
                     self.queued.remove(0);
                 }
             }
         }
         self.queued.push(toast);
+        true
     }
     fn enqueue_front(&mut self, toast: Toast) {
         if self.queued.len() >= MAX_QUEUED_TOASTS {
@@ -679,6 +717,61 @@ mod tests {
         assert_eq!(
             q2.offer(&notif(2, "mail", "two", Urgency::Normal, 0, false), 0),
             ToastDecision::Show
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    fn n(id: u64, urgency: Urgency) -> Notification {
+        Notification::new(id, &format!("app{id}"), "t", "b", urgency, 0)
+    }
+    #[test]
+    fn proof5_toast_demotion_respects_queue_cap() {
+        let mut q = ToastQueue::new();
+        for id in 0..3 {
+            q.offer(&n(id, Urgency::Normal), 0);
+        }
+        for id in 10..10 + MAX_QUEUED_TOASTS as u64 {
+            q.offer(&n(id, Urgency::Normal), 0);
+        }
+        assert_eq!(q.queued_len(), MAX_QUEUED_TOASTS);
+        for id in 200..203 {
+            q.offer(&n(id, Urgency::Critical), 0);
+            assert!(
+                q.queued_len() <= MAX_QUEUED_TOASTS,
+                "demotion breached cap: {}",
+                q.queued_len()
+            );
+        }
+    }
+    #[test]
+    fn proof5_toast_dropped_at_all_critical_cap_not_reported_queued() {
+        let mut q = ToastQueue::new();
+        for id in 0..3 {
+            q.offer(&n(id, Urgency::Critical), 0);
+        }
+        for id in 10..10 + MAX_QUEUED_TOASTS as u64 {
+            q.offer(&n(id, Urgency::Critical), 0);
+        }
+        let decision = q.offer(&n(999, Urgency::Normal), 0);
+        assert_ne!(
+            decision,
+            ToastDecision::Queued,
+            "dropped toast claimed queued"
+        );
+    }
+    #[test]
+    fn proof5_snooze_preset_prunes_expired_at_cap() {
+        let mut s = SnoozeStore::new();
+        for id in 0..MAX_SNOOZED as u64 {
+            s.snooze(id, 10); // all expired by now=1000
+        }
+        let _ = s.snooze_preset(999_999, SnoozePreset::OneHour, 1_000, 0);
+        assert!(
+            s.is_snoozed(999_999, 1_000),
+            "expired entries blocked a new snooze"
         );
     }
 }

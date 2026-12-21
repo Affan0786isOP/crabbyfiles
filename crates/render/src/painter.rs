@@ -179,6 +179,13 @@ impl<'a> Painter<'a> {
         self.scale.point_to_device(p)
     }
 
+    /// CPU target with no pixel storage (over-cap geometry):
+    /// rasterizing into it is a no-op, and scanning its claimed
+    /// clip would be an unbounded loop/allocation.
+    fn cpu_empty(&self) -> bool {
+        matches!(&self.target, Target::Cpu(fb) if fb.is_empty())
+    }
+
     fn fb(&mut self) -> &mut Framebuffer {
         match &mut self.target {
             Target::Cpu(fb) => fb,
@@ -344,7 +351,8 @@ impl<'a> Painter<'a> {
     /// Rasterize a shape defined by a signed-distance function.
     /// `bounds` is the region to scan; `sdf` returns negative inside.
     fn rasterize<F: Fn(f32, f32) -> f32>(&mut self, bounds: Rect, color: Color, sdf: F) {
-        if color.a == 0
+        if self.cpu_empty()
+            || color.a == 0
             || !(bounds.x().is_finite()
                 && bounds.y().is_finite()
                 && bounds.width().is_finite()
@@ -408,7 +416,7 @@ impl<'a> Painter<'a> {
             scene.fill_rect(rect, color, self.clip);
             return;
         }
-        if rect.is_empty() {
+        if rect.is_empty() || self.cpu_empty() {
             return;
         }
         // Fast path: fully opaque, pixel-aligned, inside clip.
@@ -627,9 +635,12 @@ impl<'a> Painter<'a> {
     /// the nearest edge. Used for vector icons (folder tabs, play
     /// triangles, document folds, chevrons).
     pub fn polygon(&mut self, points: &[Point], color: Color) {
-        // Cap before the scaled copy so a hostile point list is
-        // never fully duplicated either.
-        let points = &points[..points.len().min(4096)];
+        // Past the cap refuse the whole polygon: drawing the
+        // truncated point list would paint a different shape
+        // than the caller asked for.
+        if points.len() > 4096 {
+            return;
+        }
         if self.scale.is_one() {
             self.polygon_phys(points, color);
         } else {
@@ -642,7 +653,9 @@ impl<'a> Painter<'a> {
         // Bounded + finite: the CPU scan is O(bbox * points), so
         // an unbounded/hostile point list is a frame-time DoS.
         const MAX_POLYGON_POINTS: usize = 4096;
-        let points = &points[..points.len().min(MAX_POLYGON_POINTS)];
+        if points.len() > MAX_POLYGON_POINTS {
+            return;
+        }
         if points.iter().any(|p| !(p.x.is_finite() && p.y.is_finite())) {
             return;
         }
@@ -702,7 +715,7 @@ impl<'a> Painter<'a> {
             scene.gradient(rect, radius, top, bottom, self.clip);
             return;
         }
-        if rect.is_empty() || rect.height() <= 0.0 {
+        if rect.is_empty() || rect.height() <= 0.0 || self.cpu_empty() {
             return;
         }
         // True SDF coverage with a per-row color lerp — the same
@@ -773,6 +786,7 @@ impl<'a> Painter<'a> {
             return;
         }
         if rect.is_empty()
+            || self.cpu_empty()
             || !(rect.x().is_finite()
                 && rect.y().is_finite()
                 && rect.width().is_finite()
@@ -908,6 +922,7 @@ impl<'a> Painter<'a> {
             return;
         }
         if rect.is_empty()
+            || self.cpu_empty()
             || !(blur > 0.0)
             || color.a == 0
             || !(offset.x.is_finite() && offset.y.is_finite())
@@ -972,6 +987,9 @@ impl<'a> Painter<'a> {
             scene.glyph(bmp, x, y, color);
             return;
         }
+        if self.cpu_empty() {
+            return;
+        }
         let clip = self.clip;
         let rounded = self.rounded_clips.clone();
         let cx0 = clip.x().floor() as i32;
@@ -979,23 +997,23 @@ impl<'a> Painter<'a> {
         let cx1 = (clip.x() + clip.width()).ceil() as i32;
         let cy1 = (clip.y() + clip.height()).ceil() as i32;
         let fb = self.fb();
-        if fb.is_empty() {
-            return;
-        }
         let fw = fb.width() as i32;
         let fh = fb.height() as i32;
         let x0 = x.max(0).max(cx0);
-        let x1 = (x + bmp.width as i32).min(fw).min(cx1);
+        let x1 = x
+            .saturating_add(bmp.width.min(i32::MAX as u32) as i32)
+            .min(fw)
+            .min(cx1);
         if x1 <= x0 {
             return;
         }
         let pixels = fb.pixels_mut();
-        for row in 0..bmp.height as i32 {
-            let fy = y + row;
+        for row in 0..bmp.height {
+            let fy = y.saturating_add(row.min(i32::MAX as u32) as i32);
             if fy < 0 || fy >= fh || fy < cy0 || fy >= cy1 {
                 continue;
             }
-            let src_row = (row as u32 * bmp.width) as usize;
+            let src_row = (u64::from(row) * u64::from(bmp.width)) as usize;
             let dst_row = (fy * fw) as usize;
             for fx in x0..x1 {
                 let cov = bmp.data[src_row + (fx - x) as usize];
@@ -1088,10 +1106,13 @@ impl<'a> Painter<'a> {
         let fw = fb.width() as i32;
         let fh = fb.height() as i32;
         let pixels = fb.pixels_mut();
-        let dw = (x1 - x0).max(1) as f32;
-        let dh = (y1 - y0).max(1) as f32;
+        // Device size in i64: a rect spanning past both i32
+        // edges saturates x0/x1, and their difference must not
+        // overflow i32.
+        let dw = (i64::from(x1) - i64::from(x0)).max(1) as f32;
+        let dh = (i64::from(y1) - i64::from(y0)).max(1) as f32;
         for fy in y0.max(cy0).max(0)..y1.min(cy1).min(fh) {
-            let v = (fy - y0) as f32;
+            let v = (i64::from(fy) - i64::from(y0)) as f32;
             let sy = ((v + 0.5) / dh) * img.height as f32 - 0.5;
             let sy0 = sy.floor().max(0.0) as u32;
             let sy1 = (sy0 + 1).min(img.height - 1);
@@ -1099,7 +1120,7 @@ impl<'a> Painter<'a> {
             let row0 = (sy0 * img.width) as usize;
             let row1 = (sy1 * img.width) as usize;
             for fx in x0.max(cx0).max(0)..x1.min(cx1).min(fw) {
-                let u = (fx - x0) as f32;
+                let u = (i64::from(fx) - i64::from(x0)) as f32;
                 let sx = ((u + 0.5) / dw) * img.width as f32 - 0.5;
                 let sx0 = sx.floor().max(0.0) as u32;
                 let sx1 = (sx0 + 1).min(img.width - 1);
@@ -1181,7 +1202,7 @@ impl<'a> Painter<'a> {
         let y_ratio = img.height as f32 / dh as f32;
         let pixels = fb.pixels_mut();
         for dy in 0..dh as i32 {
-            let fy = oy + dy;
+            let fy = oy.saturating_add(dy);
             if fy < 0 || fy >= fh {
                 continue;
             }
@@ -1193,7 +1214,7 @@ impl<'a> Painter<'a> {
             let row1 = (y1 * img.width) as usize;
             let dst_row = (fy * fw) as usize;
             for dx in 0..dw as i32 {
-                let fx = ox + dx;
+                let fx = ox.saturating_add(dx);
                 if fx < 0 || fx >= fw {
                     continue;
                 }
@@ -1986,5 +2007,50 @@ mod tests {
         p.fill_rect(Rect::new(0.0, 0.0, 4.0, 4.0), Color::rgb(255, 0, 0));
         drop(p);
         assert_eq!(fb.get_pixel(1, 1), Color::rgb(255, 0, 0));
+    }
+
+    #[test]
+    fn proof77_painter_extreme_coordinates_and_polygon_cap() {
+        let mut fb = fb_with_bg(16, 16);
+        let img = Image::new(2, 2, vec![0xffff_0000; 4]);
+        {
+            let mut p = Painter::new(&mut fb);
+            // Glyph origin at the i32 edge: origin + width must
+            // not overflow.
+            let bmp = AlphaBitmap {
+                width: 2,
+                height: 1,
+                left: 0,
+                top: 0,
+                data: vec![255, 255],
+            };
+            p.glyph(&bmp, i32::MAX, 0, Color::BLACK);
+            p.glyph(&bmp, 0, i32::MAX, Color::BLACK);
+            // Image rect spanning past both i32 edges: the
+            // device-size subtraction must not overflow.
+            p.image_rect(&img, Rect::new(-1e30, 0.0, 2e30, 10.0));
+            // Scaled image at a saturating origin: origin + dy
+            // must not overflow.
+            assert_eq!(p.image_scaled(&img, 1e30, 1e30, 2.0, 2.0), 2.0);
+            // A polygon past the point cap refuses whole instead
+            // of silently drawing the truncated shape (a
+            // different shape than the caller asked for).
+            let mut points = vec![
+                Point::new(0.0, 0.0),
+                Point::new(16.0, 0.0),
+                Point::new(16.0, 16.0),
+                Point::new(0.0, 16.0),
+            ];
+            points.resize(5000, Point::new(0.0, 0.0));
+            p.polygon(&points, Color::BLACK);
+        }
+        // (8,14) is inside the polygon square but below the
+        // image_rect band above, so only the polygon could
+        // have painted it.
+        assert_eq!(
+            fb.get_pixel(8, 14),
+            Color::WHITE,
+            "over-cap polygon must not draw truncated"
+        );
     }
 }

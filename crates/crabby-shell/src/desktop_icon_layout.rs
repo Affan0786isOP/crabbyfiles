@@ -182,11 +182,21 @@ impl DesktopLayout {
         cell.col < self.cols && cell.row < self.rows
     }
 
+    /// Grid dimensions as the search helpers may trust them.
+    /// `cols`/`rows` are pub, so a forged `u32::MAX` must not
+    /// turn a cell search into a near-endless loop; the
+    /// constructor and the parser both clamp to
+    /// `MAX_GRID_DIM`, and searches honour the same bound.
+    fn search_dims(&self) -> (u32, u32) {
+        (self.cols.min(MAX_GRID_DIM), self.rows.min(MAX_GRID_DIM))
+    }
+
     /// First free cell in column-major order.
     pub fn first_free_cell(&self) -> Option<Cell> {
         let occupied: BTreeSet<Cell> = self.cells.values().copied().collect();
-        for col in 0..self.cols {
-            for row in 0..self.rows {
+        let (cols, rows) = self.search_dims();
+        for col in 0..cols {
+            for row in 0..rows {
                 let cell = Cell { col, row };
                 if !occupied.contains(&cell) {
                     return Some(cell);
@@ -202,14 +212,17 @@ impl DesktopLayout {
     /// unexpectedly.
     pub fn nearest_free_cell(&self, want: Cell) -> Option<Cell> {
         let occupied: BTreeSet<Cell> = self.cells.values().copied().collect();
-        let mut best: Option<(u32, Cell)> = None;
-        for col in 0..self.cols {
-            for row in 0..self.rows {
+        // u64 distance: a forged `want` at u32::MAX on both
+        // axes would overflow a u32 Manhattan sum.
+        let mut best: Option<(u64, Cell)> = None;
+        let (cols, rows) = self.search_dims();
+        for col in 0..cols {
+            for row in 0..rows {
                 let cell = Cell { col, row };
                 if occupied.contains(&cell) {
                     continue;
                 }
-                let dist = col.abs_diff(want.col) + row.abs_diff(want.row);
+                let dist = u64::from(col.abs_diff(want.col)) + u64::from(row.abs_diff(want.row));
                 if best.map_or(true, |(d, _)| dist < d) {
                     best = Some((dist, cell));
                 }
@@ -230,7 +243,16 @@ impl DesktopLayout {
         if self.cells.len() >= MAX_ICONS {
             return Err(LayoutError::CapacityFull);
         }
-        let cell = self.first_free_cell().ok_or(LayoutError::CapacityFull)?;
+        // Auto-arrange owns placement and repacks into
+        // overflow columns past the visible grid (reported by
+        // `overflow_count`), so a full visible grid is not a
+        // refusal there — only the MAX_ICONS cap above is.
+        // Snap/free modes still need a real free cell.
+        let cell = if self.mode == ArrangeMode::AutoArrange {
+            Cell { col: 0, row: 0 } // placeholder; repack assigns the real cell
+        } else {
+            self.first_free_cell().ok_or(LayoutError::CapacityFull)?
+        };
         self.meta.insert(meta.name.clone(), meta.clone());
         self.cells.insert(meta.name.clone(), cell);
         if self.mode == ArrangeMode::AutoArrange {
@@ -790,5 +812,39 @@ mod tests {
         small.add(meta("only")).unwrap();
         assert_eq!(small.add(meta("extra")), Err(LayoutError::CapacityFull));
         assert_eq!(small.first_free_cell(), None);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    fn meta(name: &str) -> IconMeta {
+        IconMeta {
+            name: name.to_string(),
+            kind_rank: 9,
+            modified_unix: 0,
+            size_bytes: 0,
+        }
+    }
+    #[test]
+    fn proof5_auto_arrange_overflow_and_forged_dims() {
+        // Auto-arrange repacks into overflow columns, so a 1x1
+        // grid still accepts a second icon (reported overflow).
+        let mut l = DesktopLayout::new(1, 1);
+        l.set_mode(ArrangeMode::AutoArrange);
+        l.add(meta("a")).unwrap();
+        l.add(meta("b")).unwrap();
+        assert_eq!(l.len(), 2);
+        assert_eq!(l.overflow_count(), 1);
+        // Forged pub dimensions must not overflow distance math.
+        let mut l = DesktopLayout::new(2, 2);
+        l.cols = u32::MAX;
+        l.rows = u32::MAX;
+        let cell = l.nearest_free_cell(Cell {
+            col: u32::MAX,
+            row: u32::MAX,
+        });
+        assert!(cell.is_some());
+        assert!(l.first_free_cell().is_some());
     }
 }

@@ -370,7 +370,7 @@ impl LayoutWindowState {
             Self::Fullscreen => "Fullscreen",
         }
     }
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Normal => "normal",
             Self::Minimized => "minimized",
@@ -378,7 +378,7 @@ impl LayoutWindowState {
             Self::Fullscreen => "fullscreen",
         }
     }
-    fn parse(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s {
             "normal" => Some(Self::Normal),
             "minimized" => Some(Self::Minimized),
@@ -1520,22 +1520,32 @@ fn esc(s: &str) -> String {
 }
 
 fn unesc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    // Decode percent-escapes as BYTES, then interpret the
+    // whole result as UTF-8: pushing each byte as a `char`
+    // turned `%C3%A9` into mojibake, and slicing
+    // `s[i + 1..i + 3]` panicked when the bytes after `%`
+    // ended inside a multi-byte char ("%a\u{e9}").
     let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            // Both bytes are ASCII hex, so the slice is on
+            // char boundaries.
             if let Ok(n) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(n as char);
+                out.push(n);
                 i += 3;
                 continue;
             }
         }
-        let len = s[i..].chars().next().map_or(1, char::len_utf8);
-        out.push_str(&s[i..i + len]);
-        i += len;
+        out.push(bytes[i]);
+        i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn bool_str(b: bool) -> &'static str {
@@ -1616,9 +1626,7 @@ impl LayoutStore {
     /// Save the store atomically (write temp + rename in the
     /// same directory) so a crash cannot truncate layouts.
     pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, self.export_text())?;
-        std::fs::rename(&tmp, path)
+        crate::atomic_write_private(path, self.export_text().as_bytes())
     }
 
     /// Load a store file. Missing file = empty store (first
@@ -1957,7 +1965,17 @@ impl LayoutStore {
         }
         for mut layout in prepared {
             if report.replaced.contains(&layout.name) {
-                if let Some(existing) = self.layouts.iter_mut().find(|l| l.name == layout.name) {
+                // Names are unique case-insensitively
+                // everywhere else (`name_taken`, `get_by_name`,
+                // the pre-flight above), so the replace target
+                // must match case-insensitively too: an exact
+                // match here turned importing "work" over
+                // "Work" into a duplicate layout.
+                if let Some(existing) = self
+                    .layouts
+                    .iter_mut()
+                    .find(|l| l.name.eq_ignore_ascii_case(&layout.name))
+                {
                     layout.id = existing.id;
                     *existing = layout;
                     continue;
@@ -2520,5 +2538,39 @@ mod tests {
         std::fs::write(&path, "garbage").unwrap();
         assert!(LayoutStore::load_from_path(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn unesc_percent_before_multibyte_never_panics_and_decodes_utf8() {
+        assert_eq!(unesc("%a\u{e9}"), "%a\u{e9}");
+        // Percent-escaped UTF-8 decodes to one char, not mojibake.
+        assert_eq!(unesc("caf%C3%A9"), "caf\u{e9}");
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_import_replace_case_variant_name_replaces_not_duplicates() {
+        let mut store = LayoutStore::new();
+        let id = store.create("Work", "", Vec::new(), 100).unwrap();
+        let text = store.export_text().replace("Work", "work");
+        let report = store
+            .import_text(
+                &text,
+                ImportOptions {
+                    names: ImportNamePolicy::Replace,
+                    hotkeys: ImportHotkeyPolicy::DropConflicting,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.replaced.len(), 1);
+        assert_eq!(store.len(), 1, "case-variant replace duplicated the layout");
+        assert_eq!(store.get_by_name("WORK").unwrap().id, id, "id retained");
     }
 }

@@ -56,22 +56,16 @@ pub fn sanitize_display_text(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut chars = 0usize;
     let mut pending_space = false;
-    for c in text.chars() {
-        let hostile = c.is_control()
-            || matches!(
-                c,
-                // Bidi embedding/override/isolate controls and
-                // directional marks: classic name-spoofing kit.
-                '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{200E}' | '\u{200F}' | '\u{061C}'
-                    // Zero-width space/joiners, word joiner,
-                    // soft hyphen, Mongolian vowel separator, BOM.
-                    | '\u{200B}'..='\u{200D}'
-                    | '\u{2060}' | '\u{00AD}' | '\u{180E}' | '\u{FEFF}'
-                    // Unicode tag characters (invisible payload).
-                    | '\u{E0000}'..='\u{E007F}'
-            );
+    // Bounded scan: a megabyte of hostile/space characters
+    // past the cap is not walked to find printable text.
+    for c in text
+        .chars()
+        .take(max_chars.saturating_mul(4).saturating_add(64))
+    {
+        // Canonical extended set (proof105): the narrower list
+        // missed Mongolian separators, deprecated formats,
+        // braille blank and shorthand/musical format controls.
+        let hostile = c.is_control() || crate::rules::is_format_char(c);
         if c.is_whitespace() {
             pending_space = !out.is_empty();
             continue;
@@ -1119,5 +1113,15 @@ mod tests {
         let diags = diagnose(&wm);
         assert!(diags.iter().any(|d| d.code == "duplicate-window-id"));
         assert!(diags.iter().any(|d| d.code == "duplicate-id-across-kinds"));
+    }
+}
+
+#[cfg(test)]
+mod proof105_tests {
+    use super::*;
+    #[test]
+    fn proof105_sanitize_display_canonical_set() {
+        let out = sanitize_display_text("A\u{180b}B\u{206a}C\u{2800}D\u{1bca0}E\u{1d173}F", 64);
+        assert_eq!(out, "ABCDEF");
     }
 }
