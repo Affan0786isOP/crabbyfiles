@@ -31,7 +31,7 @@
 //!   (exactly one CIDFontType0/2, matching BaseFont, readable
 //!   CIDSystemInfo) and a carried code-to-CID map (Identity-H,
 //!   Identity-V with exact `/DW2`/`/W2` vertical metrics, or
-//!   a bounded 1-byte/2-byte/mixed-codespace Encoding CMap
+//!   a bounded 1- to 4-byte/mixed-codespace Encoding CMap
 //!   stream with cidchar/cidrange/notdef sections and
 //!   agreeing WMode/CMapName identity; named predefined
 //!   CMap tables are not carried and poison fail-closed) --
@@ -3341,27 +3341,60 @@ enum BaseEncoding {
     Unsupported,
 }
 
-/// Written-code keys (proof187): a 2-byte code keys by
-/// its value (the established keying, so Identity-H/V
-/// codes and 2-byte ToUnicode sources are unchanged); a
-/// 1-byte code is a different written code from the
-/// 2-byte code with the same value, so it keys offset by
-/// this base. A byte that starts no code of the font
-/// (outside every codespace, or a truncated final byte)
-/// keys offset by `INVALID_CODE_BASE`: it mints no
-/// glyph, metric or text, and splitting resynchronises
-/// at the next byte.
-const ONE_BYTE_CODE_BASE: u32 = 0x1_0000;
-const INVALID_CODE_BASE: u32 = 0x2_0000;
+/// Written-code keys (proof187, 3/4-byte proof188): a
+/// 2-byte code keys by its value (the established
+/// keying, so Identity-H/V codes and 2-byte ToUnicode
+/// sources are unchanged); a code of any other carried
+/// length is a different written code from every shorter
+/// or longer code with the same value, so it keys offset
+/// by a per-length base in a 64-bit key (a 4-byte value
+/// alone fills a `u32`, so no `u32` keying can tell
+/// <00000041> from <0041> without truncation). A byte
+/// that starts no code of the font (outside every
+/// codespace, or a truncated final byte) keys offset by
+/// `INVALID_CODE_BASE`: it mints no glyph, metric or
+/// text, and splitting resynchronises at the next byte.
+const ONE_BYTE_CODE_BASE: u64 = 0x1_0000;
+const THREE_BYTE_CODE_BASE: u64 = 0x1_0000_0000;
+const FOUR_BYTE_CODE_BASE: u64 = 0x2_0000_0000;
+const INVALID_CODE_BASE: u64 = 0x3_0000_0000;
 
-/// The key of a written code of 1 or 2 bytes, or `None`
-/// for a length this renderer does not split (0, or 3+
+/// The key of a written code of 1 to 4 bytes, or `None`
+/// for a length this renderer does not split (0, or 5+
 /// bytes: fail-closed, never truncated into a code).
-fn written_code_key(bytes: &[u8]) -> Option<u32> {
-    match bytes {
-        [b] => Some(ONE_BYTE_CODE_BASE | *b as u32),
-        [hi, lo] => Some(((*hi as u32) << 8) | *lo as u32),
+fn written_code_key(bytes: &[u8]) -> Option<u64> {
+    let value = bytes.iter().fold(0u64, |v, &b| (v << 8) | b as u64);
+    match bytes.len() {
+        1 => Some(ONE_BYTE_CODE_BASE | value),
+        2 => Some(value),
+        3 => Some(THREE_BYTE_CODE_BASE | value),
+        4 => Some(FOUR_BYTE_CODE_BASE | value),
         _ => None,
+    }
+}
+
+/// The byte length a written-code key claims, or `None`
+/// for an invalid/resync key or a key no written code
+/// mints (the gaps between the per-length bases).
+fn code_key_len(key: u64) -> Option<usize> {
+    match key {
+        0..=0xFFFF => Some(2),
+        k if (ONE_BYTE_CODE_BASE..=ONE_BYTE_CODE_BASE | 0xFF).contains(&k) => Some(1),
+        k if (THREE_BYTE_CODE_BASE..=THREE_BYTE_CODE_BASE | 0xFF_FFFF).contains(&k) => Some(3),
+        k if (FOUR_BYTE_CODE_BASE..=FOUR_BYTE_CODE_BASE | 0xFFFF_FFFF).contains(&k) => Some(4),
+        _ => None,
+    }
+}
+
+/// The written value of a code key (its bytes as a
+/// big-endian integer), for prefix arithmetic between
+/// codespace ranges of different lengths.
+fn code_key_value(key: u64) -> u64 {
+    match code_key_len(key) {
+        Some(1) => key & 0xFF,
+        Some(3) => key & 0xFF_FFFF,
+        Some(4) => key & 0xFFFF_FFFF,
+        _ => key & 0xFFFF,
     }
 }
 
@@ -3378,11 +3411,11 @@ struct FontInfo {
     vertical: bool,
     base_encoding: BaseEncoding,
     /// code -> unicode string (ToUnicode, else encoding-derived for simple).
-    to_unicode: HashMap<u32, String>,
+    to_unicode: HashMap<u64, String>,
     /// Codes whose ToUnicode entry was malformed or a
     /// differing duplicate: no encoding fallback resurrects
     /// them.
-    to_unicode_poisoned: HashSet<u32>,
+    to_unicode_poisoned: HashSet<u64>,
     /// A `/ToUnicode` was present but undecodable,
     /// wrong-type, duplicate-differing or content-free:
     /// no text is minted for this font at all.
@@ -3433,18 +3466,18 @@ struct FontInfo {
     /// text still extracts.
     cid_unusable: bool,
     /// Written-code -> CID map from an Encoding CMap
-    /// stream, keyed by written-code key (1-byte codes
-    /// offset, see `ONE_BYTE_CODE_BASE`). `None` is
+    /// stream, keyed by written-code key (per-length
+    /// bases, see `ONE_BYTE_CODE_BASE`). `None` is
     /// Identity-H/V (the 2-byte code is the CID).
     /// With a map, an unmapped in-codespace code is
     /// .notdef (CID 0); a code outside the declared
     /// codespace, or in `cid_map_poisoned` (malformed,
     /// differing-duplicate or past-count entry), mints
     /// no metric and no embedded glyph.
-    cid_map: Option<HashMap<u32, u32>>,
-    cid_map_poisoned: HashSet<u32>,
+    cid_map: Option<HashMap<u64, u32>>,
+    cid_map_poisoned: HashSet<u64>,
     /// Declared codespace ranges in written-code keys.
-    cid_codespace: Vec<(u32, u32)>,
+    cid_codespace: Vec<(u64, u64)>,
     /// A trusted descendant's DW or W was present but
     /// unreadable: exact W entries still apply when DW
     /// alone is unreadable, but no code falls back to a
@@ -3489,18 +3522,20 @@ impl FontInfo {
     /// Split shown bytes into written-code keys. A
     /// simple font's codes are its bytes; an Identity
     /// font's are 2-byte codes; an Encoding CMap font's
-    /// follow its declared codespace (1-byte, 2-byte or
+    /// follow its declared codespace (1- to 4-byte or
     /// mixed -- prefix-ambiguous codespaces were refused
-    /// at parse, so the split is deterministic). A byte
-    /// starting no code, and a truncated final byte of
-    /// a 2-byte code, key as invalid: they mint nothing
-    /// and splitting resynchronises at the next byte,
-    /// never reading a lone byte as a 2-byte code.
-    fn split_codes(&self, bytes: &[u8]) -> Vec<u32> {
+    /// at parse, so at most one length at each position
+    /// is in the codespace and the split is
+    /// deterministic). A byte starting no code, and a
+    /// truncated tail of a longer code, key as invalid:
+    /// they mint nothing and splitting resynchronises at
+    /// the next byte, never reading a lone byte as a
+    /// longer code.
+    fn split_codes(&self, bytes: &[u8]) -> Vec<u64> {
         if !self.cid {
-            return bytes.iter().map(|&b| b as u32).collect();
+            return bytes.iter().map(|&b| b as u64).collect();
         }
-        let in_codespace = |key: u32| {
+        let in_codespace = |key: u64| {
             self.cid_codespace
                 .iter()
                 .any(|&(lo, hi)| (lo..=hi).contains(&key))
@@ -3508,22 +3543,31 @@ impl FontInfo {
         let mut codes = Vec::with_capacity(bytes.len());
         let mut i = 0;
         while i < bytes.len() {
-            let one = ONE_BYTE_CODE_BASE | bytes[i] as u32;
-            if self.cid_map.is_some() && in_codespace(one) {
-                codes.push(one);
-                i += 1;
+            let mut split = None;
+            if self.cid_map.is_some() {
+                for len in 1..=4usize {
+                    if i + len > bytes.len() {
+                        break;
+                    }
+                    if let Some(key) = written_code_key(&bytes[i..i + len]) {
+                        if in_codespace(key) {
+                            split = Some((key, len));
+                            break;
+                        }
+                    }
+                }
             } else if i + 1 < bytes.len() {
-                let two = ((bytes[i] as u32) << 8) | bytes[i + 1] as u32;
-                if self.cid_map.is_none() || in_codespace(two) {
-                    codes.push(two);
-                    i += 2;
-                } else {
-                    codes.push(INVALID_CODE_BASE | bytes[i] as u32);
+                split = written_code_key(&bytes[i..i + 2]).map(|key| (key, 2));
+            }
+            match split {
+                Some((key, len)) => {
+                    codes.push(key);
+                    i += len;
+                }
+                None => {
+                    codes.push(INVALID_CODE_BASE | bytes[i] as u64);
                     i += 1;
                 }
-            } else {
-                codes.push(INVALID_CODE_BASE | bytes[i] as u32);
-                i += 1;
             }
         }
         codes
@@ -3535,7 +3579,7 @@ impl FontInfo {
     /// in-codespace code is .notdef (CID 0), and a
     /// poisoned, invalid or outside-codespace code
     /// indexes nothing we may mint from.
-    fn cid_of(&self, code: u32) -> Option<u32> {
+    fn cid_of(&self, code: u64) -> Option<u32> {
         if code >= INVALID_CODE_BASE || self.cid_map_poisoned.contains(&code) {
             return None;
         }
@@ -3550,9 +3594,9 @@ impl FontInfo {
                 }
                 Some(map.get(&code).copied().unwrap_or(0))
             }
-            // Identity codes are 2-byte: a 1-byte key is
-            // not a code of this font.
-            None => (code < ONE_BYTE_CODE_BASE).then_some(code),
+            // Identity codes are 2-byte: a key of any
+            // other length is not a code of this font.
+            None => (code_key_len(code) == Some(2)).then_some(code as u32),
         }
     }
 
@@ -3565,7 +3609,7 @@ impl FontInfo {
     /// unknown), DW2 is unreadable, or the horizontal
     /// width the default `vx` derives from is unknown:
     /// no vertical advance is guessed.
-    fn vertical_of(&self, code: u32) -> Option<(f32, f32, f32)> {
+    fn vertical_of(&self, code: u64) -> Option<(f32, f32, f32)> {
         if !self.cid || self.cid_unusable {
             return None;
         }
@@ -3598,7 +3642,7 @@ impl FontInfo {
         Some((w0 / 2.0, vy, w1y))
     }
 
-    fn width_of(&self, code: u32, unicode: Option<&str>) -> f32 {
+    fn width_of(&self, code: u64, unicode: Option<&str>) -> f32 {
         if self.cid {
             // An unidentifiable descendant/encoding mints
             // no metric at all; a trusted descendant's
@@ -3625,8 +3669,12 @@ impl FontInfo {
             }
             return self.default_width;
         }
-        if let Some(w) = self.widths.get(&code) {
-            return *w;
+        // Simple widths are keyed by byte code; a longer
+        // key must never alias onto one by truncation.
+        if code < 256 {
+            if let Some(w) = self.widths.get(&(code as u32)) {
+                return *w;
+            }
         }
         // The descriptor's declared missing width beats
         // the glyph face's advance and the 500/600 guess,
@@ -3655,13 +3703,14 @@ impl FontInfo {
     }
 
     /// Unicode text for a character code, if known.
-    /// ToUnicode sources are length-exact (proof187):
-    /// a CID code keys as written (1-byte offset, 2-byte
-    /// by value), a simple font's 1-byte code keys its
-    /// exact 1-byte source first and only then a 2-byte
-    /// source claim -- a poisoned exact source is never
-    /// resurrected by the other length's claim.
-    fn unicode_of(&self, code: u32) -> Option<String> {
+    /// ToUnicode sources are length-exact (proof187,
+    /// 3/4-byte proof188): a CID code keys as written
+    /// (per-length bases), a simple font's 1-byte code
+    /// keys its exact 1-byte source first and only then
+    /// a 2-byte source claim -- a poisoned exact source
+    /// is never resurrected by another length's claim,
+    /// and a 3/4-byte source mints no simple-font text.
+    fn unicode_of(&self, code: u64) -> Option<String> {
         if self.to_unicode_unusable {
             return None;
         }
@@ -3674,14 +3723,17 @@ impl FontInfo {
             }
             return None;
         }
-        if code < 256 {
-            let exact = ONE_BYTE_CODE_BASE | code;
-            if let Some(s) = self.to_unicode.get(&exact) {
-                return Some(s.clone());
-            }
-            if self.to_unicode_poisoned.contains(&exact) {
-                return None;
-            }
+        if code >= 256 {
+            // A simple font writes byte codes only; a
+            // longer key is not one of its codes.
+            return None;
+        }
+        let exact = ONE_BYTE_CODE_BASE | code;
+        if let Some(s) = self.to_unicode.get(&exact) {
+            return Some(s.clone());
+        }
+        if self.to_unicode_poisoned.contains(&exact) {
+            return None;
         }
         if let Some(s) = self.to_unicode.get(&code) {
             return Some(s.clone());
@@ -3689,11 +3741,13 @@ impl FontInfo {
         if self.to_unicode_poisoned.contains(&code) {
             return None;
         }
-        if let Some(name) = self.differences.get(&code) {
-            return glyph_name_unicode(name);
-        }
-        if self.differences_poisoned.contains(&code) {
-            return None;
+        if code < 256 {
+            if let Some(name) = self.differences.get(&(code as u32)) {
+                return glyph_name_unicode(name);
+            }
+            if self.differences_poisoned.contains(&(code as u32)) {
+                return None;
+            }
         }
         if code < 256 {
             return base_encoding_char(self.base_encoding, code as u8).map(|c| c.to_string());
@@ -3702,7 +3756,7 @@ impl FontInfo {
     }
 
     /// Glyph id in the glyph font for a code.
-    fn glyph_id(&self, font: &Font, code: u32, unicode: Option<&str>) -> u16 {
+    fn glyph_id(&self, font: &Font, code: u64, unicode: Option<&str>) -> u16 {
         if self.cid && self.embedded.is_some() {
             // Glyph selection is keyed by CID: translate
             // the written code through the Encoding map
@@ -5179,7 +5233,8 @@ impl<'a> Interp<'a> {
         let cid = subtype == "Type0";
         // Type0 identity (proof185, Encoding CMap streams
         // proof186, 1-byte/mixed codespaces and vertical
-        // writing proof187): the descendant and the
+        // writing proof187, 3/4-byte codespaces
+        // proof188): the descendant and the
         // code-to-CID map must both be identifiable
         // before any glyph or metric is minted from them.
         // DescendantFonts names exactly one readable
@@ -5194,7 +5249,7 @@ impl<'a> Interp<'a> {
         // Encoding must be a carried code-to-CID map --
         // Identity-H, Identity-V, or an Encoding CMap
         // stream in the bounded grammar
-        // `parse_encoding_cmap` carries (1-byte, 2-byte
+        // `parse_encoding_cmap` carries (1- to 4-byte
         // or prefix-unambiguous mixed codespaces,
         // cidchar/cidrange/notdef sections, dict/content
         // WMode and CMapName claims agreeing with each
@@ -5233,9 +5288,9 @@ impl<'a> Interp<'a> {
         let mut descendant_subtype = String::new();
         let mut cid_unusable = false;
         let mut vertical = false;
-        let mut cid_map: Option<HashMap<u32, u32>> = None;
-        let mut cid_map_poisoned: HashSet<u32> = HashSet::new();
-        let mut cid_codespace: Vec<(u32, u32)> = Vec::new();
+        let mut cid_map: Option<HashMap<u64, u32>> = None;
+        let mut cid_map_poisoned: HashSet<u64> = HashSet::new();
+        let mut cid_codespace: Vec<(u64, u64)> = Vec::new();
         let mut vertical_unusable = false;
         let mut cid_vertical_default: Option<(f32, f32)> = Some((880.0, -1000.0));
         let mut cid_vertical: Vec<(u32, u32, f32, f32, f32)> = Vec::new();
@@ -5550,10 +5605,20 @@ impl<'a> Interp<'a> {
                                 (Some(w), Some(name)) => match name {
                                     None => true,
                                     Some(name) => {
+                                        // A -h/-v suffix in any
+                                        // case is a writing-mode
+                                        // claim (proof188): it
+                                        // must agree with the
+                                        // WMode, never be read
+                                        // as decoration.
+                                        let lower = name.to_ascii_lowercase();
                                         !predefined_cmap_name(name)
-                                            && !matches!(name.as_str(), "Identity-H" | "Identity-V")
-                                            && !(name.ends_with("-H") && *w != 0)
-                                            && !(name.ends_with("-V") && *w != 1)
+                                            && !matches!(
+                                                lower.as_str(),
+                                                "identity-h" | "identity-v"
+                                            )
+                                            && !(lower.ends_with("-h") && *w != 0)
+                                            && !(lower.ends_with("-v") && *w != 1)
                                     }
                                 },
                                 _ => false,
@@ -6191,110 +6256,159 @@ fn parse_cid_widths(array: &[Obj], doc: &PdfDocument, out: &mut HashMap<u32, f32
     }
 }
 
-/// Known Adobe predefined CMap names (proof187). No
-/// predefined tables are carried: a named Encoding
-/// other than Identity-H/V poisons whole regardless of
-/// this list, and a stream claiming one of these names
-/// claims a table its embedded content cannot be
-/// verified as. The list is the common Adobe set, not
-/// claimed exhaustive -- an unlisted custom name's
-/// stream content is decoded as written, which is the
-/// exact map either way.
+/// Known Adobe predefined CMap names (proof187,
+/// expanded proof188). No predefined tables are
+/// carried: a named Encoding other than Identity-H/V
+/// poisons whole regardless of this list, and a stream
+/// claiming one of these names claims a table its
+/// embedded content cannot be verified as. Matching is
+/// case-insensitive (a case-variant spelling evokes the
+/// same table and is identity confusion, not a custom
+/// name), and the Adobe-<collection>-<supplement> and
+/// Uni<collection>-<encoding> families match by shape,
+/// so a supplement/encoding variant the exact list
+/// misses is still refused. The list is the common
+/// Adobe set, not claimed exhaustive -- an unlisted
+/// custom name's stream content is decoded as written,
+/// which is the exact map either way.
 fn predefined_cmap_name(name: &str) -> bool {
-    matches!(
-        name,
-        "Adobe-CNS1"
-            | "Adobe-GB1"
-            | "Adobe-Japan1"
-            | "Adobe-Korea1"
-            | "B5pc-H"
-            | "B5pc-V"
-            | "CNS-EUC-H"
-            | "CNS-EUC-V"
-            | "ETen-B5-H"
-            | "ETen-B5-V"
-            | "ETenms-B5-H"
-            | "ETenms-B5-V"
-            | "HKscs-B5-H"
-            | "HKscs-B5-V"
-            | "UniCNS-UCS2-H"
-            | "UniCNS-UCS2-V"
-            | "UniCNS-UTF8-H"
-            | "UniCNS-UTF8-V"
-            | "UniCNS-UTF16-H"
-            | "UniCNS-UTF16-V"
-            | "UniCNS-UTF32-H"
-            | "UniCNS-UTF32-V"
-            | "GB-EUC-H"
-            | "GB-EUC-V"
-            | "GBpc-EUC-H"
-            | "GBpc-EUC-V"
-            | "GBK-EUC-H"
-            | "GBK-EUC-V"
-            | "GBKp-EUC-H"
-            | "GBKp-EUC-V"
-            | "GBT-EUC-H"
-            | "GBT-EUC-V"
-            | "GBTpc-EUC-H"
-            | "GBTpc-EUC-V"
-            | "GBK2K-H"
-            | "GBK2K-V"
-            | "UniGB-UCS2-H"
-            | "UniGB-UCS2-V"
-            | "UniGB-UTF8-H"
-            | "UniGB-UTF8-V"
-            | "UniGB-UTF16-H"
-            | "UniGB-UTF16-V"
-            | "UniGB-UTF32-H"
-            | "UniGB-UTF32-V"
-            | "83pv-RKSJ-H"
-            | "90ms-RKSJ-H"
-            | "90ms-RKSJ-V"
-            | "90msp-RKSJ-H"
-            | "90msp-RKSJ-V"
-            | "90pv-RKSJ-H"
-            | "90pv-RKSJ-V"
-            | "Add-RKSJ-H"
-            | "Add-RKSJ-V"
-            | "EUC-H"
-            | "EUC-V"
-            | "Ext-RKSJ-H"
-            | "Ext-RKSJ-V"
-            | "Hankaku"
-            | "Hiragana"
-            | "Katakana"
-            | "Roman"
-            | "WP-Symbol"
-            | "UniJIS-UCS2-H"
-            | "UniJIS-UCS2-V"
-            | "UniJIS-UTF8-H"
-            | "UniJIS-UTF8-V"
-            | "UniJIS-UTF16-H"
-            | "UniJIS-UTF16-V"
-            | "UniJIS-UTF32-H"
-            | "UniJIS-UTF32-V"
-            | "UniJIS2004-UTF8-H"
-            | "UniJIS2004-UTF8-V"
-            | "UniJIS2004-UTF16-H"
-            | "UniJIS2004-UTF16-V"
-            | "UniJIS2004-UTF32-H"
-            | "UniJIS2004-UTF32-V"
-            | "KSC-EUC-H"
-            | "KSC-EUC-V"
-            | "KSCms-UHC-H"
-            | "KSCms-UHC-V"
-            | "KSCms-UHC-HW-H"
-            | "KSCms-UHC-HW-V"
-            | "KSCpc-EUC-H"
-            | "UniKS-UCS2-H"
-            | "UniKS-UCS2-V"
-            | "UniKS-UTF8-H"
-            | "UniKS-UTF8-V"
-            | "UniKS-UTF16-H"
-            | "UniKS-UTF16-V"
-            | "UniKS-UTF32-H"
-            | "UniKS-UTF32-V"
-    )
+    let lower = name.to_ascii_lowercase();
+    // Family shapes: adobe-japan1-6, adobe-identity-0,
+    // unigb-utf32-h and kin.
+    for prefix in [
+        "adobe-cns1-",
+        "adobe-gb1-",
+        "adobe-japan1-",
+        "adobe-korea1-",
+        "adobe-identity-",
+        "unicns-",
+        "unigb-",
+        "unijis-",
+        "unijis2004-",
+        "uniks-",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                return true;
+            }
+        }
+    }
+    matches!(lower.as_str(), |"adobe-cns1"| "adobe-gb1"
+        | "adobe-japan1"
+        | "adobe-korea1"
+        | "adobe-identity"
+        | "b5pc-h"
+        | "b5pc-v"
+        | "cns-euc-h"
+        | "cns-euc-v"
+        | "eten-b5-h"
+        | "eten-b5-v"
+        | "etenms-b5-h"
+        | "etenms-b5-v"
+        | "hkdla-b5-h"
+        | "hkdla-b5-v"
+        | "hkdlb-b5-h"
+        | "hkdlb-b5-v"
+        | "hkgccs-b5-h"
+        | "hkgccs-b5-v"
+        | "hkm314-b5-h"
+        | "hkm314-b5-v"
+        | "hkm471-b5-h"
+        | "hkm471-b5-v"
+        | "hkscs-b5-h"
+        | "hkscs-b5-v"
+        | "unicns-ucs2-h"
+        | "unicns-ucs2-v"
+        | "unicns-utf8-h"
+        | "unicns-utf8-v"
+        | "unicns-utf16-h"
+        | "unicns-utf16-v"
+        | "unicns-utf32-h"
+        | "unicns-utf32-v"
+        | "gb-euc-h"
+        | "gb-euc-v"
+        | "gbpc-euc-h"
+        | "gbpc-euc-v"
+        | "gbk-euc-h"
+        | "gbk-euc-v"
+        | "gbkp-euc-h"
+        | "gbkp-euc-v"
+        | "gbt-euc-h"
+        | "gbt-euc-v"
+        | "gbtpc-euc-h"
+        | "gbtpc-euc-v"
+        | "gbk2k-h"
+        | "gbk2k-v"
+        | "unigb-ucs2-h"
+        | "unigb-ucs2-v"
+        | "unigb-utf8-h"
+        | "unigb-utf8-v"
+        | "unigb-utf16-h"
+        | "unigb-utf16-v"
+        | "unigb-utf32-h"
+        | "unigb-utf32-v"
+        | "h"
+        | "v"
+        | "78-euc-h"
+        | "78-euc-v"
+        | "78-h"
+        | "78-v"
+        | "78-rksj-h"
+        | "78-rksj-v"
+        | "78ms-rksj-h"
+        | "78ms-rksj-v"
+        | "83pv-rksj-h"
+        | "90ms-rksj-h"
+        | "90ms-rksj-v"
+        | "90msp-rksj-h"
+        | "90msp-rksj-v"
+        | "90pv-rksj-h"
+        | "90pv-rksj-v"
+        | "add-rksj-h"
+        | "add-rksj-v"
+        | "euc-h"
+        | "euc-v"
+        | "ext-rksj-h"
+        | "ext-rksj-v"
+        | "hankaku"
+        | "hiragana"
+        | "katakana"
+        | "roman"
+        | "wp-symbol"
+        | "unijis-ucs2-h"
+        | "unijis-ucs2-v"
+        | "unijis-utf8-h"
+        | "unijis-utf8-v"
+        | "unijis-utf16-h"
+        | "unijis-utf16-v"
+        | "unijis-utf32-h"
+        | "unijis-utf32-v"
+        | "unijis2004-utf8-h"
+        | "unijis2004-utf8-v"
+        | "unijis2004-utf16-h"
+        | "unijis2004-utf16-v"
+        | "unijis2004-utf32-h"
+        | "unijis2004-utf32-v"
+        | "ksc-euc-h"
+        | "ksc-euc-v"
+        | "ksc-h"
+        | "ksc-v"
+        | "ksc-johab-h"
+        | "ksc-johab-v"
+        | "kscms-uhc-h"
+        | "kscms-uhc-v"
+        | "kscms-uhc-hw-h"
+        | "kscms-uhc-hw-v"
+        | "kscpc-euc-h"
+        | "kscpc-euc-v"
+        | "uniks-ucs2-h"
+        | "uniks-ucs2-v"
+        | "uniks-utf8-h"
+        | "uniks-utf8-v"
+        | "uniks-utf16-h"
+        | "uniks-utf16-v"
+        | "uniks-utf32-h"
+        | "uniks-utf32-v")
 }
 
 /// A decoded Encoding CMap: written code (keyed by
@@ -6304,9 +6418,9 @@ fn predefined_cmap_name(name: &str) -> bool {
 /// CIDSystemInfo, WMode and CMapName the CMap content
 /// declares, if any.
 struct EncodingCmap {
-    map: HashMap<u32, u32>,
-    poisoned: HashSet<u32>,
-    codespace: Vec<(u32, u32)>,
+    map: HashMap<u64, u32>,
+    poisoned: HashSet<u64>,
+    codespace: Vec<(u64, u64)>,
     system_info: Option<(String, String, i64)>,
     wmode: Option<i64>,
     name: Option<String>,
@@ -6314,21 +6428,26 @@ struct EncodingCmap {
 
 /// Parse an Encoding CMap stream in the bounded grammar
 /// this renderer carries (proof186, 1-byte/mixed
-/// codespaces and WMode 1 proof187), with the same
+/// codespaces and WMode 1 proof187, 3/4-byte codespaces
+/// proof188), with the same
 /// discipline as the ToUnicode parser (proof178/179):
 /// the count prefix is section grammar (`n begincidchar`)
 /// -- a missing/malformed count, an unterminated or
 /// short section, a bfchar/bfrange (unicode) section, a
 /// `usecmap` inheritance, a `/WMode` other than 0/1 or
 /// claimed differing, a differing `/CMapName` claim, a
-/// non-1 `/CMapType`, or a missing begincmap/endcmap
-/// frame makes the whole map unusable (`None`), never a
-/// partial decode. 1-byte, 2-byte and mixed codespaces
-/// are carried; a 3+-byte code, a range whose bounds
-/// differ in length, or a prefix-ambiguous codespace
-/// set (a 1-byte code that is also the first byte of a
-/// 2-byte code, so splitting would be a guess) is
-/// unusable whole. Entries past the declared count
+/// non-1 `/CMapType`, an identity claim without its
+/// `def` or after `endcmap`, or a missing
+/// begincmap/endcmap frame makes the whole map unusable
+/// (`None`), never a partial decode. 1- to 4-byte and
+/// mixed codespaces are carried; a 5+-byte code, a
+/// range whose bounds differ in length, a
+/// prefix-ambiguous codespace set (a shorter code that
+/// is also the prefix of a longer code, so splitting
+/// would be a guess), or a map whose retained
+/// mapped/poisoned codes would pass the entry cap (a
+/// partial map whose remainder fell through to .notdef
+/// would be fabrication) is unusable whole. Entries past the declared count
 /// mint nothing and claim their code; malformed
 /// destinations and differing duplicates poison only
 /// their claimed code(s); an unidentifiable source code
@@ -6512,10 +6631,9 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
         }
     }
 
-    // A written code keyed by length (1-byte offset,
-    // 2-byte by value); any other length claims an
-    // unknown code.
-    fn code_of(tok: Option<&Tok>) -> Option<u32> {
+    // A written code keyed by length (per-length
+    // bases); any other length claims an unknown code.
+    fn code_of(tok: Option<&Tok>) -> Option<u64> {
         match tok {
             Some(Tok::Hex(Some(bytes))) => written_code_key(bytes),
             _ => None,
@@ -6539,9 +6657,9 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
             .filter(|v| *v <= 65_535)
     }
 
-    let mut map: HashMap<u32, u32> = HashMap::new();
-    let mut poisoned: HashSet<u32> = HashSet::new();
-    let mut codespace: Vec<(u32, u32)> = Vec::new();
+    let mut map: HashMap<u64, u32> = HashMap::new();
+    let mut poisoned: HashSet<u64> = HashSet::new();
+    let mut codespace: Vec<(u64, u64)> = Vec::new();
     let mut system_info: Option<(String, String, i64)> = None;
     let mut wmode: Option<i64> = None;
     let mut cmap_name: Option<String> = None;
@@ -6551,20 +6669,42 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
     // ranges must not each iterate a full codespace).
     let mut expansion_budget = MAX_FONT_ENTRIES * 4;
 
-    let insert = |map: &mut HashMap<u32, u32>, poisoned: &mut HashSet<u32>, code: u32, cid: u32| {
+    // Retained mapped+poisoned codes are capped like
+    // every other font table: a claim past the cap makes
+    // the whole map unusable (`false`), never a partial
+    // map whose unretained codes fall through to
+    // .notdef. With 1/2-byte codes the cap is
+    // unreachable; 3/4-byte ranges reach it.
+    let insert =
+        |map: &mut HashMap<u64, u32>, poisoned: &mut HashSet<u64>, code: u64, cid: u32| -> bool {
+            if poisoned.contains(&code) {
+                return true;
+            }
+            match map.get(&code) {
+                Some(existing) if *existing == cid => true,
+                Some(_) => {
+                    map.remove(&code);
+                    poisoned.insert(code);
+                    true
+                }
+                None => {
+                    if map.len() + poisoned.len() >= MAX_FONT_ENTRIES {
+                        return false;
+                    }
+                    map.insert(code, cid);
+                    true
+                }
+            }
+        };
+    let poison = |map: &mut HashMap<u64, u32>, poisoned: &mut HashSet<u64>, code: u64| -> bool {
         if poisoned.contains(&code) {
-            return;
+            return true;
         }
-        match map.get(&code) {
-            Some(existing) if *existing == cid => {}
-            Some(_) => {
-                map.remove(&code);
-                poisoned.insert(code);
-            }
-            None => {
-                map.insert(code, cid);
-            }
+        if map.remove(&code).is_none() && map.len() + poisoned.len() >= MAX_FONT_ENTRIES {
+            return false;
         }
+        poisoned.insert(code);
+        true
     };
 
     let mut i = 0;
@@ -6596,8 +6736,14 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
             "/WMode" | "/CMapType" => {
                 // Code-to-CID only (CMapType 1); WMode 0
                 // horizontal or 1 vertical, claimed once
-                // exactly -- a differing duplicate is
-                // ambiguous writing-mode identity.
+                // exactly, in grammar (`/WMode 1 def`)
+                // and inside the frame -- a differing
+                // duplicate, a claim without its `def`, or
+                // a claim after `endcmap` is ambiguous
+                // writing-mode identity (proof188).
+                if seen_end || toks.get(i + 2) != Some(&Tok::Word("def".into())) {
+                    return None;
+                }
                 let value = count_of(toks.get(i + 1));
                 if word == "/CMapType" {
                     if value != Some(1) {
@@ -6613,13 +6759,18 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
                     }
                     wmode = Some(claim);
                 }
-                i += 2;
+                i += 3;
             }
             "/CMapName" => {
                 // The content's name claim: a readable
-                // name, claimed once exactly. Agreement
-                // with the stream dict and the writing
-                // mode is the caller's identity check.
+                // name, claimed once exactly, in grammar
+                // and inside the frame (proof188).
+                // Agreement with the stream dict and the
+                // writing mode is the caller's identity
+                // check.
+                if seen_end || toks.get(i + 2) != Some(&Tok::Word("def".into())) {
+                    return None;
+                }
                 let claim = match toks.get(i + 1) {
                     Some(Tok::Word(w))
                         if w.len() > 1
@@ -6636,15 +6787,17 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
                     return None;
                 }
                 cmap_name = Some(claim);
-                i += 2;
+                i += 3;
             }
             "/CIDSystemInfo" => {
                 // << /Registry (Adobe) /Ordering
-                // (Identity) /Supplement 0 >> -- the
+                // (Identity) /Supplement 0 >> def -- the
                 // collection the CIDs index; a differing
-                // duplicate or unreadable value is an
-                // ambiguous claim.
-                if toks.get(i + 1) != Some(&Tok::OpenDict) {
+                // duplicate, an unreadable value, a claim
+                // without its `def`, or a claim after
+                // `endcmap` is an ambiguous claim
+                // (proof188).
+                if seen_end || toks.get(i + 1) != Some(&Tok::OpenDict) {
                     return None;
                 }
                 let mut registry: Option<String> = None;
@@ -6701,8 +6854,11 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
                 if system_info.as_ref().is_some_and(|prev| *prev != claim) {
                     return None;
                 }
+                if toks.get(j) != Some(&Tok::Word("def".into())) {
+                    return None;
+                }
                 system_info = Some(claim);
-                i = j;
+                i = j + 1;
             }
             "begincodespacerange"
             | "begincidchar"
@@ -6752,7 +6908,7 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
                     // A range whose bounds differ in
                     // length claims an unidentifiable
                     // span: no section we may read.
-                    if is_range && (lo >= ONE_BYTE_CODE_BASE) != (hi >= ONE_BYTE_CODE_BASE) {
+                    if is_range && code_key_len(lo) != code_key_len(hi) {
                         return None;
                     }
                     seen += 1;
@@ -6794,8 +6950,9 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
                         }
                         expansion_budget -= span;
                         for code in hi..=lo {
-                            map.remove(&code);
-                            poisoned.insert(code);
+                            if !poison(&mut map, &mut poisoned, code) {
+                                return None;
+                            }
                         }
                         continue;
                     }
@@ -6805,7 +6962,7 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
                     }
                     expansion_budget -= span;
                     for (offset, code) in (lo..=hi).enumerate() {
-                        match (within, dst) {
+                        let retained = match (within, dst) {
                             (true, Some(cid)) => {
                                 match cid.checked_add(offset as u32) {
                                     Some(cid) if cid <= 65_535 => {
@@ -6813,19 +6970,16 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
                                     }
                                     // Past the CID space:
                                     // claimed, not minted.
-                                    _ => {
-                                        map.remove(&code);
-                                        poisoned.insert(code);
-                                    }
+                                    _ => poison(&mut map, &mut poisoned, code),
                                 }
                             }
                             // Past-count or malformed
                             // destination: claimed, never
                             // .notdef/identity.
-                            _ => {
-                                map.remove(&code);
-                                poisoned.insert(code);
-                            }
+                            _ => poison(&mut map, &mut poisoned, code),
+                        };
+                        if !retained {
+                            return None;
                         }
                     }
                 }
@@ -6841,19 +6995,26 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
     if !seen_begin || !seen_end || codespace.is_empty() {
         return None;
     }
-    // Prefix ambiguity: a 1-byte code that is also the
-    // first byte of a 2-byte codespace code cannot be
+    // Prefix ambiguity: a shorter code that is also
+    // the prefix of a longer codespace code cannot be
     // split deterministically, so the map is unusable
     // whole rather than longest/shortest-match guessed.
-    for &(lo, hi) in &codespace {
-        if lo < ONE_BYTE_CODE_BASE {
-            continue;
-        }
-        for byte in (lo - ONE_BYTE_CODE_BASE)..=(hi - ONE_BYTE_CODE_BASE) {
-            let first = byte << 8;
-            if codespace.iter().any(|&(lo2, hi2)| {
-                lo2 < ONE_BYTE_CODE_BASE && lo2 <= (first | 0xFF) && first <= hi2
-            }) {
+    // Interval arithmetic per range pair (never
+    // iterating a 3/4-byte span): the shorter range
+    // scaled up by the length difference must not
+    // intersect the longer range.
+    for &(lo_a, hi_a) in &codespace {
+        for &(lo_b, hi_b) in &codespace {
+            let (Some(len_a), Some(len_b)) = (code_key_len(lo_a), code_key_len(lo_b)) else {
+                return None;
+            };
+            if len_a >= len_b {
+                continue;
+            }
+            let shift = 8 * (len_b - len_a) as u32;
+            let scaled_lo = code_key_value(lo_a) << shift;
+            let scaled_hi = ((code_key_value(hi_a) + 1) << shift) - 1;
+            if scaled_lo <= code_key_value(hi_b) && code_key_value(lo_b) <= scaled_hi {
                 return None;
             }
         }
@@ -6861,7 +7022,7 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
     // Entries claiming codes outside the declared
     // codespace mint nothing; those codes are poisoned,
     // not .notdef.
-    let outside: Vec<u32> = map
+    let outside: Vec<u64> = map
         .keys()
         .filter(|code| !codespace.iter().any(|&(lo, hi)| (lo..=hi).contains(code)))
         .copied()
@@ -6896,7 +7057,7 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
 /// neutralised, differing duplicates poison the code, and
 /// total expanded entries are capped.
 #[cfg(test)]
-fn parse_tounicode(data: &[u8]) -> HashMap<u32, String> {
+fn parse_tounicode(data: &[u8]) -> HashMap<u64, String> {
     parse_tounicode_full(data).0
 }
 
@@ -6906,7 +7067,7 @@ fn parse_tounicode(data: &[u8]) -> HashMap<u32, String> {
 /// more codes than can be poisoned selectively — or a
 /// src code that cannot be identified at all, which
 /// could be any code — making the whole CMap unusable.
-fn parse_tounicode_full(data: &[u8]) -> (HashMap<u32, String>, HashSet<u32>, bool) {
+fn parse_tounicode_full(data: &[u8]) -> (HashMap<u64, String>, HashSet<u64>, bool) {
     #[derive(Clone, Debug, PartialEq)]
     enum Tok {
         /// Decoded hex bytes; `None` is a malformed or
@@ -7017,12 +7178,12 @@ fn parse_tounicode_full(data: &[u8]) -> (HashMap<u32, String>, HashSet<u32>, boo
         }
     }
 
-    // Source codes key by length (proof187): <41> and
-    // <0041> are different written codes. A 3+-byte
-    // source claims a code no carried font writes and
-    // would collide by value with a 1/2-byte key, so it
-    // is unidentifiable, like an oversize source.
-    fn code_value(bytes: &[u8]) -> Option<u32> {
+    // Source codes key by length (proof187, 3/4-byte
+    // proof188): <41>, <0041>, <000041> and <00000041>
+    // are different written codes. A 5+-byte source
+    // claims a code no carried font writes, so it is
+    // unidentifiable, like an oversize source.
+    fn code_value(bytes: &[u8]) -> Option<u64> {
         written_code_key(bytes)
     }
     /// UTF-16BE bytes -> units; odd byte count is not
@@ -7052,15 +7213,15 @@ fn parse_tounicode_full(data: &[u8]) -> (HashMap<u32, String>, HashSet<u32>, boo
         units
     }
 
-    let mut map: HashMap<u32, String> = HashMap::new();
-    let mut poisoned: HashSet<u32> = HashSet::new();
+    let mut map: HashMap<u64, String> = HashMap::new();
+    let mut poisoned: HashSet<u64> = HashSet::new();
     // Codes/ranges claimed by malformed entries whose
     // destination never reached `insert`, merged at the
     // end so order cannot resurrect them.
-    let mut extra_poison: Vec<u32> = Vec::new();
-    let mut extra_poison_ranges: Vec<(u32, u32)> = Vec::new();
+    let mut extra_poison: Vec<u64> = Vec::new();
+    let mut extra_poison_ranges: Vec<(u64, u64)> = Vec::new();
     let mut unusable = false;
-    let mut insert = |map: &mut HashMap<u32, String>, code: u32, units: &[u16]| {
+    let mut insert = |map: &mut HashMap<u64, String>, code: u64, units: &[u16]| {
         if units.is_empty() || units.len() > MAX_DST_UNITS {
             // An empty/odd/oversize destination is a
             // malformed claim on this code, not an absent
@@ -7127,17 +7288,19 @@ fn parse_tounicode_full(data: &[u8]) -> (HashMap<u32, String>, HashSet<u32>, boo
     // whole CMap unusable rather than selectively
     // resurrecting the overflow.
     let mut claimed_poison = 0usize;
-    let claim_range = |lo_v: u32,
-                       hi_v: u32,
-                       ranges: &mut Vec<(u32, u32)>,
+    let claim_range = |lo_v: u64,
+                       hi_v: u64,
+                       ranges: &mut Vec<(u64, u64)>,
                        claimed: &mut usize,
                        unusable: &mut bool| {
         if hi_v >= lo_v {
-            let size = (hi_v - lo_v) as usize + 1;
-            if size > MAX_FONT_ENTRIES || *claimed + size > MAX_FONT_ENTRIES {
+            // u64 arithmetic: a 4-byte span does not fit
+            // the entry cap, and must not wrap into it.
+            let size = hi_v - lo_v + 1;
+            if size > MAX_FONT_ENTRIES as u64 || *claimed as u64 + size > MAX_FONT_ENTRIES as u64 {
                 *unusable = true;
             } else {
-                *claimed += size;
+                *claimed += size as usize;
                 ranges.push((lo_v, hi_v));
             }
         }
@@ -7254,9 +7417,7 @@ fn parse_tounicode_full(data: &[u8]) -> (HashMap<u32, String>, HashSet<u32>, boo
                             lo.as_deref().and_then(code_value),
                             hi.as_deref().and_then(code_value),
                         ) {
-                            (Some(a), Some(b))
-                                if (a >= ONE_BYTE_CODE_BASE) == (b >= ONE_BYTE_CODE_BASE) =>
-                            {
+                            (Some(a), Some(b)) if code_key_len(a) == code_key_len(b) => {
                                 claim_range(
                                     a.min(b),
                                     a.max(b),
@@ -7332,17 +7493,13 @@ fn parse_tounicode_full(data: &[u8]) -> (HashMap<u32, String>, HashSet<u32>, boo
                             let take = count.min(room).min(expansion_budget as u64);
                             expansion_budget -= take as usize;
                             for offset in 0..take {
-                                insert(
-                                    &mut map,
-                                    lo_v + offset as u32,
-                                    &dst_plus(&base, offset as u32),
-                                );
+                                insert(&mut map, lo_v + offset, &dst_plus(&base, offset as u32));
                             }
                             if take < count {
                                 // Claimed but unexpanded
                                 // remainder must not fall back.
                                 claim_range(
-                                    lo_v + take as u32,
+                                    lo_v + take,
                                     hi_v,
                                     &mut extra_poison_ranges,
                                     &mut claimed_poison,
@@ -7361,17 +7518,17 @@ fn parse_tounicode_full(data: &[u8]) -> (HashMap<u32, String>, HashSet<u32>, boo
                                     &mut unusable,
                                 );
                             }
-                            let mut code = lo_v as u64;
+                            let mut code = lo_v;
                             while i < toks.len() {
                                 match &toks[i] {
                                     Tok::Hex(dst) => {
-                                        if code <= hi_v as u64 {
+                                        if code <= hi_v {
                                             match dst {
                                                 Some(dst) => {
                                                     let units = utf16_units(dst);
-                                                    insert(&mut map, code as u32, &units);
+                                                    insert(&mut map, code, &units);
                                                 }
-                                                None => extra_poison.push(code as u32),
+                                                None => extra_poison.push(code),
                                             }
                                         }
                                         code += 1;
@@ -7384,12 +7541,12 @@ fn parse_tounicode_full(data: &[u8]) -> (HashMap<u32, String>, HashSet<u32>, boo
                                     _ => break,
                                 }
                             }
-                            if code <= hi_v as u64 {
+                            if code <= hi_v {
                                 // Array shorter than its
                                 // range: the remainder is
                                 // claimed, not absent.
                                 claim_range(
-                                    code as u32,
+                                    code,
                                     hi_v,
                                     &mut extra_poison_ranges,
                                     &mut claimed_poison,
@@ -8110,7 +8267,7 @@ impl<'a> Interp<'a> {
             return;
         };
         // Written codes follow the font's codespace
-        // (1-byte, 2-byte or mixed; proof187), never a
+        // (1- to 4-byte or mixed; proof187/188), never a
         // fixed 2-byte chunking that would read a lone
         // trailing byte as a code.
         let codes = font.split_codes(bytes);
@@ -9954,12 +10111,21 @@ mod tests {
         let map = parse_tounicode(b"1 beginbfrange\n<0001> <0002> <00FF>\nendbfrange");
         assert_eq!(map.get(&1).map(String::as_str), Some("\u{ff}"));
         assert_eq!(map.get(&2).map(String::as_str), Some("\u{100}"));
-        // A 4-byte source claims a code no carried font
-        // writes and would collide by value with a
-        // 1/2-byte key (proof187 tightens the old lenient
-        // pin): unidentifiable, mints nothing.
+        // A 4-byte source is a length-exact code of its
+        // own (carried since proof188, replacing the
+        // unidentifiable pin): it keys apart from every
+        // 1/2-byte code with the same value, never
+        // colliding or truncating. A 5-byte source still
+        // claims a code no carried font writes and mints
+        // nothing.
         let map = parse_tounicode(b"1 beginbfrange\n<FFFFFFFE> <FFFFFFFF> <0041>\nendbfrange");
-        assert!(map.is_empty(), "4-byte source minted: {map:?}");
+        assert_eq!(map.len(), 2, "4-byte source: {map:?}");
+        assert!(
+            !map.contains_key(&0xFFFE) && !map.contains_key(&0xFFFF),
+            "4-byte source collided with 2-byte keys: {map:?}"
+        );
+        let map = parse_tounicode(b"1 beginbfchar\n<0000000041> <0041>\nendbfchar");
+        assert!(map.is_empty(), "5-byte source minted: {map:?}");
         // Total expanded entries are capped across sections.
         let mut data = String::from("5 beginbfrange ");
         for _ in 0..5 {
@@ -10521,7 +10687,7 @@ mod tests {
         // Undefined WinAnsi slots and control codes mint no
         // text; tab is legitimate.
         let info = named("WinAnsiEncoding");
-        for code in [0x00u32, 0x1b, 0x81, 0x8d, 0x8f, 0x90, 0x9d] {
+        for code in [0x00u64, 0x1b, 0x81, 0x8d, 0x8f, 0x90, 0x9d] {
             assert_eq!(info.unicode_of(code), None, "code {code:#x} minted");
         }
         assert_eq!(info.unicode_of(0x09).as_deref(), Some("\t"));
@@ -10597,7 +10763,7 @@ mod tests {
         for (data, poisoned) in [
             (
                 &b"2 beginbfchar\n<41> <ZZZZ>\n<42> <0042>\nendbfchar"[..],
-                65u32,
+                65u64,
             ),
             (b"2 beginbfchar\n<41> <41>\n<42> <0042>\nendbfchar", 65),
             (
@@ -10629,7 +10795,7 @@ mod tests {
             b"1 beginbfrange\n<41> <43> <ZZZZ>\nendbfrange \
               1 beginbfchar\n<44> <0394>\nendbfchar",
         ));
-        for code in [65u32, 66, 67] {
+        for code in [65u64, 66, 67] {
             assert_eq!(info.unicode_of(code), None, "bfrange dst resurrected");
         }
         assert_eq!(info.unicode_of(68).as_deref(), Some("\u{0394}"));
@@ -10656,7 +10822,7 @@ mod tests {
         // A1..FB typographic block, accents and ligatures.
         let info = proof182_named("StandardEncoding");
         for (code, want) in [
-            (0x20u32, " "),
+            (0x20u64, " "),
             (0x27, "\u{2019}"),
             (0x41, "A"),
             (0x60, "\u{2018}"),
@@ -10689,7 +10855,7 @@ mod tests {
         }
         // Undefined and control slots mint nothing.
         for code in [
-            0x00u32, 0x09, 0x1b, 0x7f, 0x80, 0xa0, 0xb0, 0xb5, 0xbe, 0xc0, 0xc9, 0xcc, 0xd1, 0xe0,
+            0x00u64, 0x09, 0x1b, 0x7f, 0x80, 0xa0, 0xb0, 0xb5, 0xbe, 0xc0, 0xc9, 0xcc, 0xd1, 0xe0,
             0xe2, 0xf0, 0xf6, 0xfc, 0xff, 0x100,
         ] {
             assert_eq!(info.unicode_of(code), None, "Standard {code:#x} minted");
@@ -10698,7 +10864,7 @@ mod tests {
         // block at 80..9E, Euro at A0, Latin-1 above.
         let info = proof182_named("PDFDocEncoding");
         for (code, want) in [
-            (0x09u32, "\t"),
+            (0x09u64, "\t"),
             (0x18, "\u{02d8}"),
             (0x19, "\u{02c7}"),
             (0x1f, "\u{02dc}"),
@@ -10725,7 +10891,7 @@ mod tests {
                 "PDFDocEncoding {code:#x}"
             );
         }
-        for code in [0x00u32, 0x17, 0x7f, 0x9f, 0xad, 0x100] {
+        for code in [0x00u64, 0x17, 0x7f, 0x9f, 0xad, 0x100] {
             assert_eq!(info.unicode_of(code), None, "PDFDoc {code:#x} minted");
         }
     }
@@ -10738,7 +10904,7 @@ mod tests {
         // superior/inferior figures to super/subscripts.
         let info = proof182_named("MacExpertEncoding");
         for (code, want) in [
-            (0x20u32, " "),
+            (0x20u64, " "),
             (0x21, "!"),
             (0x23, "\u{00a2}"),
             (0x24, "$"),
@@ -10790,7 +10956,7 @@ mod tests {
         // Unicode (threequartersemdash, onefitted, rupiah),
         // mint nothing rather than a guess.
         for code in [
-            0x00u32, 0x09, 0x3c, 0x3d, 0x3e, 0x40, 0x45, 0x50, 0x55, 0x5c, 0x7c, 0x7d, 0x7f, 0x80,
+            0x00u64, 0x09, 0x3c, 0x3d, 0x3e, 0x40, 0x45, 0x50, 0x55, 0x5c, 0x7c, 0x7d, 0x7f, 0x80,
             0x83, 0xa8, 0xab, 0xb1, 0xc3, 0xd2, 0xe3, 0xfc, 0xff, 0x100,
         ] {
             assert_eq!(info.unicode_of(code), None, "MacExpert {code:#x} minted");
@@ -10803,7 +10969,7 @@ mod tests {
         // never WinAnsi: A is Alpha, a is alpha.
         let info = proof182_base("Symbol");
         for (code, want) in [
-            (0x20u32, " "),
+            (0x20u64, " "),
             (0x22, "\u{2200}"),
             (0x24, "\u{2203}"),
             (0x27, "\u{220b}"),
@@ -10846,7 +11012,7 @@ mod tests {
         // Extension pieces and undefined slots have no
         // Unicode: mint nothing.
         for code in [
-            0x00u32, 0x09, 0x60, 0x7f, 0x80, 0x9f, 0xbd, 0xbe, 0xe6, 0xef, 0xf0, 0xf3, 0xff, 0x100,
+            0x00u64, 0x09, 0x60, 0x7f, 0x80, 0x9f, 0xbd, 0xbe, 0xe6, 0xef, 0xf0, 0xf3, 0xff, 0x100,
         ] {
             assert_eq!(info.unicode_of(code), None, "Symbol {code:#x} minted");
         }
@@ -10856,7 +11022,7 @@ mod tests {
         // ZapfDingbats likewise: ! is scissors, 3 a check.
         let info = proof182_base("ZapfDingbats");
         for (code, want) in [
-            (0x20u32, " "),
+            (0x20u64, " "),
             (0x21, "\u{2701}"),
             (0x22, "\u{2702}"),
             (0x25, "\u{260e}"),
@@ -10890,7 +11056,7 @@ mod tests {
             );
         }
         for code in [
-            0x00u32, 0x09, 0x7f, 0x8e, 0x8f, 0x90, 0x9f, 0xa0, 0xf0, 0xff, 0x100,
+            0x00u64, 0x09, 0x7f, 0x8e, 0x8f, 0x90, 0x9f, 0xa0, 0xf0, 0xff, 0x100,
         ] {
             assert_eq!(info.unicode_of(code), None, "Zapf {code:#x} minted");
         }
@@ -11075,7 +11241,7 @@ mod tests {
             b"1 beginbfrange\n<43> <41> <03B1>\nendbfrange \
               1 beginbfchar\n<44> <0394>\nendbfchar",
         ));
-        for code in [65u32, 66, 67] {
+        for code in [65u64, 66, 67] {
             assert_eq!(info.unicode_of(code), None, "reversed range resurrected");
         }
         assert_eq!(info.unicode_of(68).as_deref(), Some("\u{0394}"));
@@ -12965,13 +13131,16 @@ mod tests {
                 "no codespace",
                 proof186_cmap("begincmap\n1 begincidchar\n<0041> 65\nendcidchar\nendcmap"),
             ),
-            // A 3-byte codespace is not a splitting this
-            // renderer carries (1-byte/mixed are, proof187).
+            // A 5-byte codespace is not a splitting this
+            // renderer carries (1- to 4-byte are,
+            // proof187/188; the 3-byte pin this replaces
+            // is carried since proof188).
             (
-                "3-byte codespace",
+                "5-byte codespace",
                 proof186_cmap(
-                    "begincmap\n1 begincodespacerange\n<000000> <FFFFFF>\nendcodespacerange\n\
-                     1 begincidchar\n<000041> 65\nendcidchar\nendcmap",
+                    "begincmap\n1 begincodespacerange\n<0000000000> <FFFFFFFFFF>\n\
+                     endcodespacerange\n\
+                     1 begincidchar\n<0000000041> 65\nendcidchar\nendcmap",
                 ),
             ),
             (
@@ -13582,7 +13751,7 @@ mod tests {
     /// code keys by its value (the established keying);
     /// a 1-byte code is a different code from the 2-byte
     /// code with the same value, so it keys offset.
-    const PROOF187_1BYTE: u32 = 0x1_0000;
+    const PROOF187_1BYTE: u64 = 0x1_0000;
 
     #[test]
     fn proof187_one_byte_codespace_decodes() {
@@ -13742,12 +13911,13 @@ mod tests {
                 "begincmap\n1 begincodespacerange\n<00> <7FFF>\n\
                  endcodespacerange\n1 begincidchar\n<41> 65\nendcidchar\nendcmap",
             ),
-            // 3-byte codespaces stay uncarried (fail-closed
-            // pin): no splitting we perform reads them.
+            // 5-byte codespaces stay uncarried (fail-closed
+            // pin): no splitting we perform reads them
+            // (3/4-byte are carried since proof188).
             (
-                "3-byte codespace",
-                "begincmap\n1 begincodespacerange\n<000000> <FFFFFF>\n\
-                 endcodespacerange\n1 begincidchar\n<000041> 65\n\
+                "5-byte codespace",
+                "begincmap\n1 begincodespacerange\n<0000000000> <FFFFFFFFFF>\n\
+                 endcodespacerange\n1 begincidchar\n<0000000041> 65\n\
                  endcidchar\nendcmap",
             ),
         ] {
@@ -14124,9 +14294,12 @@ mod tests {
             "1-byte ToUnicode over Identity-H"
         );
         assert_eq!(info.width_of(65, None), 600.0, "exact W lost");
-        // A 3-byte ToUnicode source claims a code no
-        // carried font writes: the whole CMap is
-        // unusable, neighbours do not fall back.
+        // A 3-byte ToUnicode source is a length-exact
+        // claim on a code a simple font does not write
+        // (carried since proof188, replacing the
+        // whole-unusable pin): it mints no text for
+        // <41> -- the encoding fallback stands -- and
+        // exact neighbours keep.
         let info = proof180_font(vec![
             proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
             proof180_kv(
@@ -14134,11 +14307,621 @@ mod tests {
                 proof181_stream(b"2 beginbfchar\n<000041> <03B1>\n<42> <03B2>\nendbfchar"),
             ),
         ]);
-        assert_eq!(info.unicode_of(65), None, "3-byte ToUnicode minted");
         assert_eq!(
-            info.unicode_of(66),
+            info.unicode_of(65).as_deref(),
+            Some("A"),
+            "3-byte ToUnicode minted"
+        );
+        assert_eq!(
+            info.unicode_of(66).as_deref(),
+            Some("\u{03b2}"),
+            "3-byte ToUnicode neighbour lost"
+        );
+    }
+
+    #[test]
+    fn proof188_three_byte_codespace_decodes() {
+        // A 3-byte codespace Encoding CMap is a carried
+        // code-to-CID map (proof187 owed): <000041> indexes
+        // the descendant through the map and is neither
+        // the 1-byte <41> nor the 2-byte <0041>. Keys are
+        // derived through split_codes, never assumed.
+        let key = |info: &FontInfo, bytes: &[u8]| {
+            let codes = info.split_codes(bytes);
+            assert_eq!(codes.len(), 1, "split of {bytes:02X?}");
+            codes[0]
+        };
+        let info = proof180_font(proof186_parent(proof186_cmap(
+            "begincmap\n1 begincodespacerange\n<000000> <FFFFFF>\nendcodespacerange\n\
+             2 begincidchar\n<000041> 65\n<010203> 2\nendcidchar\n\
+             1 begincidrange\n<000050> <000052> 64\nendcidrange\nendcmap",
+        )));
+        assert!(info.embedded.is_some(), "3-byte codespace refused");
+        assert!(info.glyph_font().is_some());
+        let a = key(&info, &[0x00, 0x00, 0x41]);
+        assert_ne!(a, 0x41, "3-byte key conflated with 2-byte");
+        assert_ne!(a, 0x1_0000 | 0x41, "3-byte key conflated with 1-byte");
+        assert_eq!(info.width_of(a, None), 600.0, "3-byte W");
+        assert_eq!(
+            info.width_of(key(&info, &[0x01, 0x02, 0x03]), None),
+            500.0,
+            "3-byte DW"
+        );
+        // cidrange <000050>..<000052> -> CID 64, 65, 66.
+        assert_eq!(info.width_of(key(&info, &[0, 0, 0x50]), None), 500.0);
+        assert_eq!(info.width_of(key(&info, &[0, 0, 0x51]), None), 600.0);
+        assert_eq!(info.width_of(key(&info, &[0, 0, 0x52]), None), 500.0);
+        // Unmapped in-codespace 3-byte code is .notdef;
+        // 1/2-byte codes are not codes of this font.
+        assert_eq!(
+            info.width_of(key(&info, &[0, 0, 0x43]), None),
+            111.0,
+            "3-byte notdef"
+        );
+        assert_eq!(info.width_of(0x41, None), 0.0, "2-byte code in 3-byte font");
+        assert_eq!(
+            info.width_of(0x1_0000 | 0x41, None),
+            0.0,
+            "1-byte code in 3-byte font"
+        );
+        let font = info.embedded.clone().expect("embedded font");
+        assert_eq!(info.glyph_id(&font, a, None), 65, "3-byte mapped glyph");
+        assert_eq!(info.glyph_id(&font, 0x41, None), 0, "2-byte glyph minted");
+        // Splitting is codespace-driven; a truncated tail
+        // (1 or 2 bytes of a 3-byte code) keys invalid,
+        // minting nothing, never a shorter code.
+        assert_eq!(
+            info.split_codes(&[0, 0, 0x41, 0x01, 0x02, 0x03]),
+            vec![a, key(&info, &[0x01, 0x02, 0x03])]
+        );
+        for tail in [&[0x42][..], &[0x00, 0x42][..]] {
+            let mut bytes = vec![0, 0, 0x41];
+            bytes.extend_from_slice(tail);
+            let codes = info.split_codes(&bytes);
+            assert_eq!(codes[0], a, "valid code before truncated tail");
+            for code in &codes[1..] {
+                assert_eq!(info.width_of(*code, None), 0.0, "truncated metric");
+                assert_eq!(info.unicode_of(*code), None, "truncated text");
+            }
+        }
+        // Mixed 1-byte + 3-byte and 2-byte + 3-byte
+        // codespaces whose shorter codes are no prefix of
+        // a longer code split deterministically.
+        let info = proof180_font(proof186_parent(proof186_cmap(
+            "begincmap\n2 begincodespacerange\n<00> <7F>\n<814000> <FEFEFE>\n\
+             endcodespacerange\n\
+             2 begincidchar\n<41> 65\n<814041> 2\nendcidchar\nendcmap",
+        )));
+        assert!(info.embedded.is_some(), "1+3-byte codespace refused");
+        assert_eq!(
+            info.split_codes(&[0x41, 0x81, 0x40, 0x41, 0x42]),
+            vec![
+                0x1_0000 | 0x41,
+                key(&info, &[0x81, 0x40, 0x41]),
+                0x1_0000 | 0x42
+            ]
+        );
+        assert_eq!(info.width_of(0x1_0000 | 0x41, None), 600.0, "mixed 1-byte");
+        assert_eq!(
+            info.width_of(key(&info, &[0x81, 0x40, 0x41]), None),
+            500.0,
+            "mixed 3-byte"
+        );
+        // A byte starting no code resynchronises at the
+        // next byte, never consuming a would-be code.
+        let codes = info.split_codes(&[0x80, 0x41, 0x81, 0x20, 0x41]);
+        assert_eq!(codes[1], 0x1_0000 | 0x41, "resync after invalid");
+        assert_eq!(info.width_of(codes[0], None), 0.0, "invalid metric");
+        let info = proof180_font(proof186_parent(proof186_cmap(
+            "begincmap\n2 begincodespacerange\n<8140> <FEFE>\n<010203> <0102FF>\n\
+             endcodespacerange\n\
+             2 begincidchar\n<8141> 65\n<010241> 2\nendcidchar\nendcmap",
+        )));
+        assert!(info.embedded.is_some(), "2+3-byte codespace refused");
+        assert_eq!(info.width_of(0x8141, None), 600.0, "mixed 2-byte");
+        assert_eq!(
+            info.width_of(key(&info, &[0x01, 0x02, 0x41]), None),
+            500.0,
+            "mixed 3-byte beside 2-byte"
+        );
+        // Prefix-ambiguous length mixes (a shorter code
+        // that is also the prefix of a longer code) cannot
+        // be split deterministically: unusable whole,
+        // never a guessed longest/shortest match. A range
+        // whose bounds differ in length likewise.
+        for (what, body) in [
+            (
+                "1-byte prefix of 3-byte",
+                "begincmap\n2 begincodespacerange\n<00> <FF>\n<814000> <FEFEFE>\n\
+                 endcodespacerange\n1 begincidchar\n<41> 65\nendcidchar\nendcmap",
+            ),
+            (
+                "2-byte prefix of 3-byte",
+                "begincmap\n2 begincodespacerange\n<8140> <FEFE>\n<814000> <FEFEFE>\n\
+                 endcodespacerange\n1 begincidchar\n<8141> 65\nendcidchar\nendcmap",
+            ),
+            (
+                "3-byte prefix of 4-byte",
+                "begincmap\n2 begincodespacerange\n<000000> <FFFFFF>\n\
+                 <00000000> <FFFFFFFF>\nendcodespacerange\n\
+                 1 begincidchar\n<000041> 65\nendcidchar\nendcmap",
+            ),
+            (
+                "codespace bounds differ in length",
+                "begincmap\n1 begincodespacerange\n<0000> <FFFFFF>\n\
+                 endcodespacerange\n1 begincidchar\n<000041> 65\nendcidchar\nendcmap",
+            ),
+            (
+                "cidrange bounds differ in length",
+                "begincmap\n1 begincodespacerange\n<000000> <FFFFFF>\n\
+                 endcodespacerange\n1 begincidrange\n<000041> <42> 65\n\
+                 endcidrange\nendcmap",
+            ),
+            // 5-byte codespaces stay uncarried
+            // (fail-closed pin): no splitting we perform
+            // reads them, and they are never truncated
+            // into a 4-byte code.
+            (
+                "5-byte codespace",
+                "begincmap\n1 begincodespacerange\n<0000000000> <FFFFFFFFFF>\n\
+                 endcodespacerange\n1 begincidchar\n<0000000041> 65\n\
+                 endcidchar\nendcmap",
+            ),
+        ] {
+            let info = proof180_font(proof186_parent(proof186_cmap(body)));
+            proof185_assert_poisoned(&info, what);
+        }
+    }
+
+    #[test]
+    fn proof188_four_byte_codespace_decodes() {
+        // A 4-byte codespace (the UTF-32 shape, and the
+        // full 32-bit space) is a carried code-to-CID
+        // map: values are never truncated into a shorter
+        // code's key.
+        let key = |info: &FontInfo, bytes: &[u8]| {
+            let codes = info.split_codes(bytes);
+            assert_eq!(codes.len(), 1, "split of {bytes:02X?}");
+            codes[0]
+        };
+        let info = proof180_font(proof186_parent(proof186_cmap(
+            "begincmap\n1 begincodespacerange\n<00000000> <0010FFFF>\n\
+             endcodespacerange\n\
+             2 begincidchar\n<00000041> 65\n<0001F600> 2\nendcidchar\n\
+             1 begincidrange\n<00000050> <00000052> 64\nendcidrange\nendcmap",
+        )));
+        assert!(info.embedded.is_some(), "4-byte codespace refused");
+        let a = key(&info, &[0, 0, 0, 0x41]);
+        assert_ne!(a, 0x41, "4-byte key conflated with 2-byte");
+        assert_eq!(info.width_of(a, None), 600.0, "4-byte W");
+        assert_eq!(
+            info.width_of(key(&info, &[0, 0x01, 0xF6, 0x00]), None),
+            500.0,
+            "4-byte DW"
+        );
+        assert_eq!(info.width_of(key(&info, &[0, 0, 0, 0x51]), None), 600.0);
+        assert_eq!(
+            info.width_of(key(&info, &[0, 0, 0, 0x43]), None),
+            111.0,
+            "4-byte notdef"
+        );
+        assert_eq!(info.width_of(0x41, None), 0.0, "2-byte code in 4-byte font");
+        let font = info.embedded.clone().expect("embedded font");
+        assert_eq!(info.glyph_id(&font, a, None), 65, "4-byte mapped glyph");
+        // Outside the codespace and truncated tails key
+        // invalid and resynchronise byte by byte; a valid
+        // code after an invalid byte is read afresh.
+        let codes = info.split_codes(&[0xFF, 0, 0, 0, 0x41]);
+        assert_eq!(codes.len(), 2, "invalid byte then 4-byte code");
+        assert_eq!(info.width_of(codes[0], None), 0.0, "invalid metric");
+        assert_eq!(codes[1], a, "resync into 4-byte code");
+        for tail in [&[0x42][..], &[0, 0x42][..], &[0, 0, 0x42][..]] {
+            let mut bytes = vec![0, 0, 0, 0x41];
+            bytes.extend_from_slice(tail);
+            let codes = info.split_codes(&bytes);
+            assert_eq!(codes[0], a, "valid code before truncated tail");
+            for code in &codes[1..] {
+                assert_eq!(info.width_of(*code, None), 0.0, "truncated metric");
+                assert_eq!(info.unicode_of(*code), None, "truncated text");
+            }
+        }
+        // The full 32-bit codespace: <FFFFFFFF> is its
+        // own code, not a truncated or wrapped key.
+        let info = proof180_font(proof186_parent(proof186_cmap(
+            "begincmap\n1 begincodespacerange\n<00000000> <FFFFFFFF>\n\
+             endcodespacerange\n\
+             2 begincidchar\n<FFFFFFFF> 65\n<00000041> 2\nendcidchar\nendcmap",
+        )));
+        assert!(info.embedded.is_some(), "full 4-byte codespace refused");
+        assert_eq!(
+            info.width_of(key(&info, &[0xFF, 0xFF, 0xFF, 0xFF]), None),
+            600.0,
+            "FFFFFFFF W"
+        );
+        assert_eq!(info.width_of(key(&info, &[0, 0, 0, 0x41]), None), 500.0);
+        assert_ne!(
+            key(&info, &[0xFF, 0xFF, 0xFF, 0xFF]),
+            key(&info, &[0, 0, 0, 0x41]),
+            "4-byte keys collide"
+        );
+        // Mixed 1-byte + 4-byte, prefix-unambiguous.
+        let info = proof180_font(proof186_parent(proof186_cmap(
+            "begincmap\n2 begincodespacerange\n<00> <7F>\n<81000000> <FEFFFFFF>\n\
+             endcodespacerange\n\
+             2 begincidchar\n<41> 65\n<81000041> 2\nendcidchar\nendcmap",
+        )));
+        assert!(info.embedded.is_some(), "1+4-byte codespace refused");
+        assert_eq!(info.width_of(0x1_0000 | 0x41, None), 600.0, "mixed 1-byte");
+        assert_eq!(
+            info.width_of(key(&info, &[0x81, 0, 0, 0x41]), None),
+            500.0,
+            "mixed 4-byte"
+        );
+        // Per-entry malformation in a 3/4-byte map poisons
+        // only its claimed code: differing duplicates,
+        // past-count and malformed destinations never fall
+        // through to .notdef, neighbours keep.
+        let with = |inner: &str| {
+            proof180_font(proof186_parent(proof186_cmap(&format!(
+                "begincmap\n1 begincodespacerange\n<000000> <FFFFFF>\n\
+                 endcodespacerange\n{inner}\nendcmap"
+            ))))
+        };
+        let info = with("3 begincidchar\n<000041> 65\n<000041> 66\n<000042> 65\nendcidchar");
+        assert!(info.embedded.is_some(), "per-code poison refused whole");
+        assert_eq!(
+            info.width_of(key(&info, &[0, 0, 0x41]), None),
+            0.0,
+            "differing duplicate"
+        );
+        assert_eq!(
+            info.width_of(key(&info, &[0, 0, 0x42]), None),
+            600.0,
+            "neighbour lost"
+        );
+        let info = with("1 begincidchar\n<000041> 65\n<000042> 65\nendcidchar");
+        assert_eq!(
+            info.width_of(key(&info, &[0, 0, 0x42]), None),
+            0.0,
+            "past-count entry"
+        );
+        let info = with("2 begincidchar\n<000041> 65536\n<000042> 65\nendcidchar");
+        assert_eq!(
+            info.width_of(key(&info, &[0, 0, 0x41]), None),
+            0.0,
+            "malformed CID"
+        );
+        // A range expansion past the retained-entry cap
+        // is not a partial map whose remainder falls
+        // through to .notdef: the whole map is unusable.
+        for (what, body) in [
+            (
+                "3-byte full-span cidrange",
+                "begincmap\n1 begincodespacerange\n<000000> <FFFFFF>\n\
+                 endcodespacerange\n1 begincidrange\n<000000> <FFFFFF> 0\n\
+                 endcidrange\nendcmap",
+            ),
+            (
+                "4-byte cidrange past entry cap",
+                "begincmap\n1 begincodespacerange\n<00000000> <FFFFFFFF>\n\
+                 endcodespacerange\n1 begincidrange\n<00000000> <0007FFFF> 0\n\
+                 endcidrange\nendcmap",
+            ),
+        ] {
+            let info = proof180_font(proof186_parent(proof186_cmap(body)));
+            proof185_assert_poisoned(&info, what);
+        }
+    }
+
+    #[test]
+    fn proof188_tounicode_three_four_byte_identity() {
+        // ToUnicode sources are length-exact at every
+        // carried length: <41>, <0041>, <000041> and
+        // <00000041> are four different written codes.
+        let key = |info: &FontInfo, bytes: &[u8]| {
+            let codes = info.split_codes(bytes);
+            assert_eq!(codes.len(), 1, "split of {bytes:02X?}");
+            codes[0]
+        };
+        let tounicode = proof181_stream(
+            b"4 beginbfchar\n<41> <03B1>\n<0041> <03B2>\n<000041> <03B3>\n\
+              <00000041> <03B4>\nendbfchar\n\
+              1 beginbfrange\n<000050> <000052> <0391>\nendbfrange\n\
+              1 beginbfrange\n<00000060> <00000061> <03A9>\nendbfrange",
+        );
+        let mut parent = proof186_parent(proof186_cmap(
+            "begincmap\n1 begincodespacerange\n<000000> <FFFFFF>\n\
+             endcodespacerange\n1 begincidchar\n<000041> 65\nendcidchar\nendcmap",
+        ));
+        parent = proof185_set(parent, "ToUnicode", Some(tounicode.clone()));
+        let info = proof180_font(parent);
+        assert_eq!(
+            info.unicode_of(key(&info, &[0, 0, 0x41])).as_deref(),
+            Some("\u{03b3}"),
+            "3-byte ToUnicode"
+        );
+        assert_eq!(
+            info.unicode_of(key(&info, &[0, 0, 0x51])).as_deref(),
+            Some("\u{0392}"),
+            "3-byte bfrange sequential"
+        );
+        let mut parent = proof186_parent(proof186_cmap(
+            "begincmap\n1 begincodespacerange\n<00000000> <0010FFFF>\n\
+             endcodespacerange\n1 begincidchar\n<00000041> 65\nendcidchar\nendcmap",
+        ));
+        parent = proof185_set(parent, "ToUnicode", Some(tounicode));
+        let info = proof180_font(parent);
+        assert_eq!(
+            info.unicode_of(key(&info, &[0, 0, 0, 0x41])).as_deref(),
+            Some("\u{03b4}"),
+            "4-byte ToUnicode"
+        );
+        assert_eq!(
+            info.unicode_of(key(&info, &[0, 0, 0, 0x61])).as_deref(),
+            Some("\u{03aa}"),
+            "4-byte bfrange sequential"
+        );
+        // A simple font writes 1-byte codes: 3/4-byte
+        // ToUnicode entries claim codes it does not write
+        // and mint no text for <41>, but they are now
+        // identifiable claims, so exact neighbours keep
+        // (tightens the proof187 whole-unusable pin).
+        let info = proof180_font(vec![
+            proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
+            proof180_kv(
+                "ToUnicode",
+                proof181_stream(
+                    b"3 beginbfchar\n<000041> <03B1>\n<00000042> <03B2>\n\
+                      <43> <03B3>\nendbfchar",
+                ),
+            ),
+        ]);
+        assert_eq!(info.unicode_of(65).as_deref(), Some("A"), "3-byte minted");
+        assert_eq!(info.unicode_of(66).as_deref(), Some("B"), "4-byte minted");
+        assert_eq!(
+            info.unicode_of(67).as_deref(),
+            Some("\u{03b3}"),
+            "neighbour lost"
+        );
+        // A 5-byte source still claims a code no carried
+        // font writes: the whole CMap is unusable and
+        // neighbours do not fall back (fail-closed pin).
+        // A bfrange whose bounds differ in length claims
+        // an unidentifiable span, likewise whole.
+        for (what, body) in [
+            (
+                "5-byte source",
+                &b"2 beginbfchar\n<0000000041> <03B1>\n<42> <03B2>\nendbfchar"[..],
+            ),
+            (
+                "bfrange mixed lengths",
+                &b"1 beginbfrange\n<000050> <52> <0391>\nendbfrange\n\
+                   1 beginbfchar\n<42> <03B2>\nendbfchar"[..],
+            ),
+        ] {
+            let info = proof180_font(vec![
+                proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
+                proof180_kv("ToUnicode", proof181_stream(body)),
+            ]);
+            assert_eq!(info.unicode_of(65), None, "{what} minted");
+            assert_eq!(info.unicode_of(66), None, "{what} neighbour fell back");
+        }
+    }
+
+    #[test]
+    fn proof188_predefined_cmap_identity_tables() {
+        // Named predefined CMaps beyond the proof187 list
+        // (single-letter, 78/KSC/HK families, the
+        // Adobe-<collection>-<supplement> identities):
+        // no Adobe tables are carried, so a named
+        // Encoding poisons whole (fail-closed pin) and a
+        // stream claiming one of these names claims a
+        // table its embedded content cannot be verified
+        // as, however exact that content is.
+        for name in [
+            "H",
+            "V",
+            "78-RKSJ-H",
+            "78-EUC-V",
+            "78-H",
+            "78ms-RKSJ-V",
+            "KSC-H",
+            "KSC-Johab-V",
+            "KSCpc-EUC-V",
+            "HKdla-B5-H",
+            "HKgccs-B5-V",
+            "HKm471-B5-H",
+            "Adobe-Japan1-6",
+            "Adobe-GB1-5",
+            "Adobe-CNS1-7",
+            "Adobe-Korea1-2",
+            "Adobe-Identity-0",
+        ] {
+            let info = proof180_font(proof186_parent(Obj::Name(name.into())));
+            proof185_assert_poisoned(&info, name);
+            let stream = Obj::Stream(
+                vec![proof180_kv("CMapName", Obj::Name(name.into()))],
+                format!(
+                    "begincmap\n/CMapName /{name} def\n\
+                     1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+                     1 begincidchar\n<0042> 65\nendcidchar\nendcmap"
+                )
+                .into_bytes(),
+            );
+            let info = proof180_font(proof186_parent(stream));
+            proof185_assert_poisoned(&info, &format!("stream claiming {name}"));
+        }
+        // Case-variant spellings of a predefined or
+        // Identity name are identity confusion too, not
+        // a custom name: the content cannot be verified
+        // as the table the spelling evokes.
+        for name in ["unigb-ucs2-h", "UNIGB-UCS2-H", "identity-h", "Identity-v"] {
+            let stream = Obj::Stream(
+                vec![proof180_kv("CMapName", Obj::Name(name.into()))],
+                format!(
+                    "begincmap\n/CMapName /{name} def\n/WMode 0 def\n\
+                     1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+                     1 begincidchar\n<0042> 65\nendcidchar\nendcmap"
+                )
+                .into_bytes(),
+            );
+            let info = proof180_font(proof186_parent(stream));
+            proof185_assert_poisoned(&info, &format!("stream claiming {name}"));
+        }
+        // A genuinely custom name agreeing in dict and
+        // content keeps (pin).
+        let stream = Obj::Stream(
+            vec![proof180_kv("CMapName", Obj::Name("Acme-Custom-H".into()))],
+            b"begincmap\n/CMapName /Acme-Custom-H def\n\
+              1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+              1 begincidchar\n<0042> 65\nendcidchar\nendcmap"
+                .to_vec(),
+        );
+        let info = proof180_font(proof186_parent(stream));
+        assert!(info.embedded.is_some(), "custom name refused");
+        assert_eq!(info.width_of(0x42, None), 600.0);
+    }
+
+    #[test]
+    fn proof188_vertical_identity_edges() {
+        // Writing-mode identity is claimed exactly once,
+        // in grammar, inside the CMap frame: a claim
+        // after endcmap, a claim without its `def`, or a
+        // lowercase -h/-v name suffix contradicting the
+        // WMode is ambiguous identity, never a vertical
+        // (or horizontal) guess.
+        let key = |info: &FontInfo, bytes: &[u8]| {
+            let codes = info.split_codes(bytes);
+            assert_eq!(codes.len(), 1, "split of {bytes:02X?}");
+            codes[0]
+        };
+        let body = |inner: &str| {
+            format!(
+                "begincmap\n{inner}\n\
+                 1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+                 1 begincidchar\n<0042> 65\nendcidchar\nendcmap"
+            )
+        };
+        for (what, text) in [
+            (
+                "WMode after endcmap",
+                format!("{}\n/WMode 1 def", body("/WMode 0 def")),
+            ),
+            (
+                "CMapName after endcmap",
+                format!("{}\n/CMapName /Custom-V def", body("/WMode 0 def")),
+            ),
+            (
+                "WMode repeated after endcmap",
+                format!("{}\n/WMode 1 def", body("/WMode 1 def")),
+            ),
+            (
+                "CMapName repeated after endcmap",
+                format!(
+                    "{}\n/CMapName /Custom-V def",
+                    body("/CMapName /Custom-V def\n/WMode 1 def")
+                ),
+            ),
+            ("WMode without def", body("/WMode 1")),
+            ("CMapName without def", body("/CMapName /Custom-V")),
+            ("CMapType without def", body("/CMapType 1")),
+            (
+                "CIDSystemInfo without def",
+                body(
+                    "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) \
+                     /Supplement 0 >>",
+                ),
+            ),
+            (
+                "lowercase -v with WMode 0",
+                body("/CMapName /Custom-v def\n/WMode 0 def"),
+            ),
+            (
+                "lowercase -h with WMode 1",
+                body("/CMapName /Custom-h def\n/WMode 1 def"),
+            ),
+        ] {
+            let info = proof180_font(proof186_parent(proof186_cmap(&text)));
+            proof185_assert_poisoned(&info, what);
+        }
+        // The dict-side lowercase suffix is checked too.
+        let stream = Obj::Stream(
+            vec![
+                proof180_kv("WMode", Obj::Int(0)),
+                proof180_kv("CMapName", Obj::Name("Custom-v".into())),
+            ],
+            body("/WMode 0 def").into_bytes(),
+        );
+        proof185_assert_poisoned(
+            &proof180_font(proof186_parent(stream)),
+            "dict lowercase -v with WMode 0",
+        );
+        // Agreeing lowercase suffix and WMode keep, as
+        // does an in-grammar claim before begincmap (the
+        // enclosing-dict shape real CMaps use).
+        let info = proof180_font(proof186_parent(proof186_cmap(&body(
+            "/CMapName /Custom-v def\n/WMode 1 def",
+        ))));
+        assert!(info.embedded.is_some(), "agreeing -v/WMode 1 refused");
+        assert!(info.vertical, "agreeing -v not vertical");
+        let info = proof180_font(proof186_parent(proof186_cmap(&format!(
+            "/WMode 1 def\n{}",
+            body("")
+        ))));
+        assert!(info.embedded.is_some(), "pre-begincmap WMode refused");
+        assert!(info.vertical, "pre-begincmap WMode not vertical");
+        // Vertical advance over a 3-byte codespace: the
+        // mapped code and the .notdef code take the DW2
+        // default position/displacement, a poisoned code
+        // mints no vertical metric.
+        let info = proof180_font(proof186_parent(proof186_cmap(
+            "begincmap\n/WMode 1 def\n\
+             1 begincodespacerange\n<000000> <FFFFFF>\nendcodespacerange\n\
+             2 begincidchar\n<000042> 65\n<000043> 65\nendcidchar\n\
+             1 begincidchar\n<000043> 66\nendcidchar\nendcmap",
+        )));
+        assert!(info.embedded.is_some(), "WMode 1 3-byte refused");
+        assert!(info.vertical, "WMode 1 3-byte not vertical");
+        assert_eq!(
+            info.vertical_of(key(&info, &[0, 0, 0x42])),
+            Some((300.0, 880.0, -1000.0)),
+            "3-byte vertical default"
+        );
+        // .notdef CID 0 has exact W 111, so vx is half it.
+        assert_eq!(
+            info.vertical_of(key(&info, &[0, 0, 0x44])),
+            Some((55.5, 880.0, -1000.0)),
+            "3-byte notdef vertical"
+        );
+        assert_eq!(
+            info.vertical_of(key(&info, &[0, 0, 0x43])),
             None,
-            "3-byte ToUnicode neighbour fell back"
+            "poisoned code vertical minted"
+        );
+        // Identity-V: an exact W2 claim for CID 0 is the
+        // .notdef code's vertical metric, not the DW2
+        // default.
+        let mut descendant = proof185_descendant_entries();
+        descendant.push(proof180_kv(
+            "W2",
+            Obj::Array(vec![
+                Obj::Int(0),
+                Obj::Array(vec![Obj::Int(-700), Obj::Int(55), Obj::Int(600)]),
+            ]),
+        ));
+        let info = proof180_font(proof185_set(
+            proof185_set(
+                proof185_parent_entries(),
+                "Encoding",
+                Some(Obj::Name("Identity-V".into())),
+            ),
+            "DescendantFonts",
+            Some(Obj::Array(vec![Obj::Dict(descendant)])),
+        ));
+        assert_eq!(
+            info.vertical_of(0),
+            Some((55.0, 600.0, -700.0)),
+            "Identity-V CID 0 W2"
         );
     }
 
