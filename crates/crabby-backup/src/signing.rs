@@ -70,7 +70,9 @@ pub fn key_id(public_key: &[u8; 32]) -> String {
 }
 
 pub fn parse_hex_32(text: &str, what: &str) -> Result<[u8; 32]> {
-    let t = text.trim();
+    // Exact hex only (proof130): padding is not trimmed into
+    // trust; writers and the CLI emit the bare 64 digits.
+    let t = text;
     if t.len() != 64 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
         return invalid(format!("{what} must be exactly 64 hex characters"));
     }
@@ -104,7 +106,8 @@ fn read_key_file(path: &Path, what: &str) -> Result<[u8; 32]> {
     // file can carry a human label above it.
     let mut key: Option<[u8; 32]> = None;
     for line in text.lines() {
-        let line = line.trim();
+        // Exact lines (proof130): a padded key/comment line
+        // is not trim-repaired into a trusted key.
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -177,13 +180,32 @@ impl ManifestSignature {
         }
         let (mut job, mut snap, mut digest, mut pubkey, mut kid, mut when, mut sig) =
             (None, None, None, None, None, None, None);
+        // Exact writer order, no blank lines, no padded or
+        // tab-bearing values (proof130): a reordered/spliced
+        // sidecar is not a second spelling of a signature.
+        const ORDER: [&str; 7] = [
+            "job",
+            "snapshot",
+            "manifest-sha256",
+            "public-key",
+            "key-id",
+            "signed-unix",
+            "signature",
+        ];
+        let mut next = 0usize;
         for line in lines {
-            if line.is_empty() {
-                continue;
-            }
             let (k, v) = line
                 .split_once('\t')
                 .ok_or_else(|| BackupError::Invalid(format!("bad signature line {line:?}")))?;
+            if ORDER.get(next) != Some(&k) {
+                return invalid(format!(
+                    "signature field {k:?} out of order, duplicate or unknown"
+                ));
+            }
+            next += 1;
+            if v.is_empty() || v.trim() != v || v.contains('\t') {
+                return invalid(format!("signature field {k:?} value is padded or empty"));
+            }
             let slot = match k {
                 "job" => &mut job,
                 "snapshot" => &mut snap,
@@ -191,12 +213,8 @@ impl ManifestSignature {
                 "public-key" => &mut pubkey,
                 "key-id" => &mut kid,
                 "signed-unix" => &mut when,
-                "signature" => &mut sig,
-                other => return invalid(format!("unknown signature field {other:?}")),
+                _ => &mut sig,
             };
-            if slot.is_some() {
-                return invalid(format!("duplicate signature field {k:?}"));
-            }
             *slot = Some(v.to_string());
         }
         let need = |v: Option<String>, name: &str| {
@@ -1202,6 +1220,55 @@ mod tests {
         fs::write(&path, format!("{}\n{}\n", "ab".repeat(32), "cd".repeat(32))).unwrap();
         assert!(load_signing_seed(&path).is_err());
         fs::write(&path, format!("# label\n{}\n# done\n", "ab".repeat(32))).unwrap();
+        assert!(load_signing_seed(&path).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof130_signing_exact_no_trim_repair_or_reorder() {
+        let seed = [7u8; 32];
+        let public_key = ed25519_public_key(&seed);
+        let sig = ManifestSignature {
+            job_id: "j".into(),
+            snapshot_id: "s".into(),
+            manifest_sha256: "ab".repeat(32),
+            public_key,
+            signature: [3u8; 64],
+            signed_unix: 1,
+        };
+        let text = sig.to_text();
+        assert!(ManifestSignature::from_text(&text).is_ok());
+        // Padded identities, blank lines spliced in, and
+        // out-of-order fields are not spellings to_text emits.
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines.swap(1, 2);
+        let reordered = lines.join("\n") + "\n";
+        for bad in [
+            text.replace("job\tj", "job\t j"),
+            text.replace("job\tj", "job\tj "),
+            text.replace("snapshot\ts", "snapshot\ts\t"),
+            text.replacen('\n', "\n\n", 1),
+            reordered,
+        ] {
+            assert!(ManifestSignature::from_text(&bad).is_err(), "{bad:?}");
+        }
+        // Key hex is exact: padding is not trimmed into trust.
+        assert!(parse_hex_32(&format!(" {}", hex(&seed)), "seed").is_err());
+        assert!(parse_hex_32(&format!("{}\n", hex(&seed)), "seed").is_err());
+        let dir = std::env::temp_dir().join(format!("crabby-proof130-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seed.txt");
+        for bad in [
+            format!(" {}\n", "ab".repeat(32)),
+            format!("{} \n", "ab".repeat(32)),
+            format!(" # label\n{}\n", "ab".repeat(32)),
+            format!(" \n{}\n", "ab".repeat(32)),
+        ] {
+            fs::write(&path, &bad).unwrap();
+            assert!(load_signing_seed(&path).is_err(), "{bad:?}");
+        }
+        fs::write(&path, format!("# label\n\n{}\n", "ab".repeat(32))).unwrap();
         assert!(load_signing_seed(&path).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }

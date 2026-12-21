@@ -176,15 +176,24 @@ impl DrillPolicy {
         }
         let mut policy = Self::default();
         let mut seen: Vec<&str> = Vec::new();
-        for raw in text.lines() {
-            let line = raw.trim();
+        for line in text.lines() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
+            // Exact `key=value` only (proof130): writers emit
+            // no padding, and trim-repair would let a spliced
+            // line carry a second spelling past a reader that
+            // compares text. A single CRLF is line ending, not
+            // padding; doubled CR stays in the line and fails.
+            if line.trim() != line {
+                return Err(format!("padded drill policy line {line:?}"));
+            }
             let (key, value) = line
                 .split_once('=')
-                .ok_or_else(|| format!("drill policy line without '=': {line:?}"))?;
-            let (key, value) = (key.trim(), value.trim());
+                .ok_or_else(|| format!("bad drill policy line {line:?}"))?;
+            if key.trim() != key || value.trim() != value {
+                return Err(format!("padded drill policy line {line:?}"));
+            }
             if seen.contains(&key) {
                 return Err(format!("duplicate drill policy key {key:?}"));
             }
@@ -1753,5 +1762,23 @@ mod tests {
         assert!(DrillPolicy::from_text("interval_days=+30\n").is_err());
         assert!(DrillPolicy::from_text("interval_days=030\n").is_err());
         assert!(DrillPolicy::from_text("interval_days=30\n").is_ok());
+    }
+    #[test]
+    fn proof130_policy_text_exact_no_trim_repair() {
+        for bad in [
+            " interval_days=30\n",
+            "interval_days=30 \n",
+            "interval_days =30\n",
+            "interval_days= 30\n",
+            "\tinterval_days=30\n",
+            "interval_days=30\r\r\n",
+            " # comment\ninterval_days=30\n",
+            "\u{feff}interval_days=30\n",
+            "interval_days\u{200b}=30\n",
+            " \ninterval_days=30\n",
+        ] {
+            assert!(DrillPolicy::from_text(bad).is_err(), "{bad:?}");
+        }
+        assert!(DrillPolicy::from_text("# comment\n\ninterval_days=30\n").is_ok());
     }
 }
