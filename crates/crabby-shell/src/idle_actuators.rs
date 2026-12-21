@@ -661,17 +661,50 @@ impl ActuatorExecutor for CommandExecutor {
     }
 }
 
-/// Execute a batch's plans in order, returning one result per
-/// plan. Refusals and coalescing notes are not re-reported;
-/// they are already in the [`BatchPlan`].
+/// Whether a plan's argv is exactly the command the planner
+/// would emit for its action. `ActuatorPlan` fields are pub,
+/// so a hand-built batch can label any argv `Lock` (e.g.
+/// `/bin/true`, which exits 0 without locking anything);
+/// `execute_batch` must not treat the label as proof.
+fn argv_matches_action(plan: &ActuatorPlan) -> bool {
+    let argv: Vec<&str> = plan.argv.iter().map(String::as_str).collect();
+    match plan.action {
+        IdleAction::DisplayOff => match argv.as_slice() {
+            ["xset", "dpms", "force", "off"] => true,
+            ["xset", "-display", display, "dpms", "force", "off"] => {
+                validate_display(display).is_ok()
+            }
+            _ => false,
+        },
+        IdleAction::Lock => match argv.as_slice() {
+            ["loginctl", "lock-session"] => true,
+            ["loginctl", "lock-session", session_id] => validate_session_id(session_id).is_ok(),
+            _ => false,
+        },
+        IdleAction::SleepRequest => argv == ["systemctl", "suspend"],
+        IdleAction::HibernateRequest => argv == ["systemctl", "hibernate"],
+    }
+}
+
+/// Execute a batch's plans, returning one result per plan in
+/// execution order. Refusals and coalescing notes are not
+/// re-reported; they are already in the [`BatchPlan`].
 ///
 /// Fail-closed locking, enforced again here so even a
-/// hand-built batch cannot suspend unlocked: if a lock plan
-/// fails, or the batch records a lock refusal, sleep and
-/// hibernate plans are reported as not attempted and the
-/// executor is never called for them. Other failures (a
-/// display-off error, a failed suspend) do not stop the
-/// remaining plans; each result stands on its own.
+/// hand-built batch cannot suspend unlocked:
+/// - plans run in `IdleAction` declaration order (display,
+///   lock, sleep, hibernate) regardless of the order a
+///   hand-built batch lists them in, so a suspend listed
+///   before the lock still waits for the lock's outcome;
+/// - a plan whose argv is not the planner's command for its
+///   action (see [`argv_matches_action`]) is refused without
+///   running, and a refused/forged lock blocks suspends;
+/// - if a lock plan fails, or the batch records a lock
+///   refusal, sleep and hibernate plans are reported as not
+///   attempted and the executor is never called for them.
+/// Other failures (a display-off error, a failed suspend) do
+/// not stop the remaining plans; each result stands on its
+/// own.
 pub fn execute_batch<E: ActuatorExecutor + ?Sized>(
     executor: &mut E,
     batch: &BatchPlan,
@@ -680,8 +713,13 @@ pub fn execute_batch<E: ActuatorExecutor + ?Sized>(
         .refusals
         .iter()
         .any(|(action, _)| *action == IdleAction::Lock);
-    let mut results = Vec::with_capacity(batch.plans.len());
-    for plan in &batch.plans {
+    // Stable sort: declaration order, input order within an
+    // action. `plan_batch` already emits this order, so its
+    // batches are unaffected.
+    let mut plans: Vec<&ActuatorPlan> = batch.plans.iter().collect();
+    plans.sort_by_key(|plan| plan.action);
+    let mut results = Vec::with_capacity(plans.len());
+    for plan in plans {
         let suspend = matches!(
             plan.action,
             IdleAction::SleepRequest | IdleAction::HibernateRequest
@@ -692,6 +730,20 @@ pub fn execute_batch<E: ActuatorExecutor + ?Sized>(
                 Err("not attempted: locking was requested but did not succeed; \
                      refusing to suspend an unlocked session"
                     .to_string()),
+            ));
+            continue;
+        }
+        if !argv_matches_action(plan) {
+            if plan.action == IdleAction::Lock {
+                lock_blocked = true;
+            }
+            results.push((
+                plan.action,
+                Err(format!(
+                    "not attempted: argv {:?} is not the planned command for {:?}; \
+                     refusing a forged plan",
+                    plan.argv, plan.action
+                )),
             ));
             continue;
         }
@@ -1344,5 +1396,74 @@ mod tests {
             "error not bounded: {} bytes",
             error.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    struct Fake {
+        fail: Vec<IdleAction>,
+        ran: Vec<IdleAction>,
+    }
+    impl ActuatorExecutor for Fake {
+        fn run(&mut self, plan: &ActuatorPlan) -> Result<(), String> {
+            self.ran.push(plan.action);
+            if self.fail.contains(&plan.action) {
+                Err("fake failure".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+    fn plan(action: IdleAction, argv: &[&str]) -> ActuatorPlan {
+        ActuatorPlan {
+            action,
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            description: String::new(),
+        }
+    }
+    #[test]
+    fn proof5_hand_built_batch_cannot_suspend_before_lock() {
+        // Sleep listed before a failing lock: sleep must not run.
+        let batch = BatchPlan {
+            plans: vec![
+                plan(IdleAction::SleepRequest, &["systemctl", "suspend"]),
+                plan(IdleAction::Lock, &["loginctl", "lock-session"]),
+            ],
+            refusals: Vec::new(),
+            coalesced: Vec::new(),
+        };
+        let mut fake = Fake {
+            fail: vec![IdleAction::Lock],
+            ran: Vec::new(),
+        };
+        let results = execute_batch(&mut fake, &batch);
+        assert!(
+            !fake.ran.contains(&IdleAction::SleepRequest),
+            "suspend ran before lock outcome known: {:?}",
+            fake.ran
+        );
+        assert!(results.iter().all(|(_, r)| r.is_err()));
+        // A forged lock plan (/bin/true) is not a lock.
+        let batch = BatchPlan {
+            plans: vec![
+                plan(IdleAction::Lock, &["/bin/true"]),
+                plan(IdleAction::SleepRequest, &["systemctl", "suspend"]),
+            ],
+            refusals: Vec::new(),
+            coalesced: Vec::new(),
+        };
+        let mut fake = Fake {
+            fail: Vec::new(),
+            ran: Vec::new(),
+        };
+        let results = execute_batch(&mut fake, &batch);
+        assert!(
+            !fake.ran.contains(&IdleAction::SleepRequest),
+            "forged lock argv let suspend run: {:?}",
+            fake.ran
+        );
+        assert!(results.iter().all(|(_, r)| r.is_err()), "{results:?}");
     }
 }

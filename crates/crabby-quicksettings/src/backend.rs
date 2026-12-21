@@ -991,10 +991,25 @@ pub fn execute_plan(
                 Ok(written) => {
                     // Verify against actual_brightness when the
                     // driver exposes it (requested can be clamped).
+                    // Drivers quantise: actual may sit a raw step
+                    // off the written value (50% of max 255 writes
+                    // 128, actual 127) while still being the
+                    // requested percent, so exact equality alone
+                    // reported a disagreement and the model never
+                    // folded. Verify when actual is the written
+                    // value or rounds back to the same percent;
+                    // anything further off still disagrees.
+                    let max = read_sysfs_u32(&device.join("max_brightness")).unwrap_or(0);
+                    let want_percent = v.clamp(5, 100) as u64;
                     let verified = read_sysfs_u32(&device.join("actual_brightness"))
                         .or_else(|_| read_sysfs_u32(&device.join("brightness")))
                         .ok()
-                        .map(|actual| actual == written);
+                        .map(|actual| {
+                            actual == written
+                                || (max > 0
+                                    && (actual as u64 * 100 + max as u64 / 2) / max as u64
+                                        == want_percent)
+                        });
                     return BackendOutcome::Applied {
                         argv: vec![format!("sysfs:{}", device.display())],
                         verified,
@@ -1944,5 +1959,37 @@ mod proof156_tests {
             ),
             Some(true)
         );
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    use crate::model::QuickState;
+    #[test]
+    fn proof5_brightness_actual_within_driver_scaling_verifies() {
+        let dir = std::env::temp_dir().join(format!("crabby-qs-proof5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let device = dir.join("intel_backlight");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(device.join("max_brightness"), "255").unwrap();
+        std::fs::write(device.join("brightness"), "10").unwrap();
+        // Driver reports actual one step below the written raw
+        // value (50% of 255 writes 128, actual 127): that is the
+        // requested brightness, not a disagreement.
+        std::fs::write(device.join("actual_brightness"), "127").unwrap();
+        let mut state = QuickState::default();
+        let p = state.plan(Change::Slider(Slider::Brightness, 50)).unwrap();
+        struct OkRunner;
+        impl CommandRunner for OkRunner {
+            fn run(&mut self, _argv: &[String]) -> Result<(), RunnerError> {
+                Ok(())
+            }
+        }
+        let mut runner = OkRunner;
+        let (outcome, inverse) = execute_and_apply(&mut state, &p, &mut runner, &dir, false);
+        assert!(inverse.is_some(), "scaled actual must fold: {outcome:?}");
+        assert_eq!(state.brightness, 50);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

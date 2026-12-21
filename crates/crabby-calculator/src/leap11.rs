@@ -1045,11 +1045,25 @@ pub fn in_core(values: &[f64], players: usize, allocation: &[f64]) -> Option<boo
     Some(true)
 }
 
+/// Coalition values divided by their max magnitude (the
+/// convexity/superadditivity comparisons are homogeneous).
+fn scaled_coalition_values(values: &[f64]) -> Vec<f64> {
+    let scale = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return values.to_vec();
+    }
+    values.iter().map(|v| v / scale).collect()
+}
+
 /// Whether a TU game is convex (supermodular): marginal
 /// contributions grow with the coalition. Convex games have
 /// non-empty cores containing the Shapley value.
 pub fn is_convex_game(values: &[f64], players: usize) -> Option<bool> {
     check_coalition_values(values, players)?;
+    // Scale first: lhs and the tolerance both overflowed to
+    // inf at 1e308 values, and inf > inf is false, certifying
+    // a non-convex game as convex.
+    let values = &scaled_coalition_values(values);
     for s in 0..(1usize << players) {
         for t in 0..(1usize << players) {
             let lhs = values[s] + values[t];
@@ -1066,6 +1080,7 @@ pub fn is_convex_game(values: &[f64], players: usize) -> Option<bool> {
 /// do at least as well merged.
 pub fn is_superadditive_game(values: &[f64], players: usize) -> Option<bool> {
     check_coalition_values(values, players)?;
+    let values = &scaled_coalition_values(values);
     for s in 0..(1usize << players) {
         for t in 0..(1usize << players) {
             if s & t == 0 {

@@ -1021,7 +1021,9 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
     }
     let mut out: Vec<LockNotification> = Vec::new();
     // Ids claimed by a read row or shown unread row: a read
-    // row suppresses a later unread duplicate of the same id,
+    // row suppresses an unread duplicate of the same id in
+    // either order (history appends the read row after the
+    // unread one, so suppression must also reach backwards),
     // and for unread duplicates the newest row wins. Hash
     // set/index, not Vec scans: rows are pub-input content,
     // so per-row linear search made parsing O(rows^2).
@@ -1157,6 +1159,7 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             out.push(note);
         }
     }
+    out.retain(|n| !read_ids.contains(&n.id));
     out.sort_by(|a, b| b.at_unix.cmp(&a.at_unix).then(b.id.cmp(&a.id)));
     out.truncate(MAX_NOTIFICATIONS);
     out
@@ -2844,6 +2847,28 @@ mod proof2_tests {
         )];
         let m = extract_mpris(&props, Some("Spotify")).unwrap();
         assert_eq!(m.title, "Unknown title");
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_read_row_after_unread_suppresses_it() {
+        let now = 1_700_000_000;
+        // Natural append order: unread row first, read row later.
+        let text = format!(
+            "crabby-shell-notifications 1\n\
+             7\t{}\t1\t0\t0\tMail\tSecret title\tbody\t\t\t\n\
+             7\t{}\t1\t1\t0\tMail\tSecret title\tbody\t\t\t\n\
+             8\t{}\t1\t0\t0\tMail\tKeep\tbody\t\t\t\n",
+            now - 30,
+            now - 20,
+            now - 10
+        );
+        let notes = parse_notifications_at(&text, now);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].id, 8);
     }
 }
 

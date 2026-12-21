@@ -146,6 +146,11 @@ pub struct ZipProbe {
     pub aes_entries: Option<usize>,
     /// Flag bit 6 (strong encryption) seen on any walked entry.
     pub strong_encryption: bool,
+    /// Classic EOCD fields (unsaturated, so they carry real
+    /// values) disagree with the ZIP64 record: readers split
+    /// on which directory description counts, so encryption
+    /// state is reported unknown and the audit refuses.
+    pub directory_disagreement: bool,
 }
 
 /// Cap on central-directory entries walked during a probe. Listing
@@ -172,7 +177,7 @@ fn u64le(d: &[u8], o: usize) -> Option<u64> {
 /// Locate the classic EOCD record (last match whose comment length
 /// lands exactly on EOF, so a signature inside file data or inside
 /// the comment itself is not mistaken for the record).
-fn find_eocd(data: &[u8]) -> Option<usize> {
+pub(crate) fn find_eocd(data: &[u8]) -> Option<usize> {
     if data.len() < 22 {
         return None;
     }
@@ -199,6 +204,15 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
         || disk_number == 0xFFFF
         || cd_disk == 0xFFFF;
 
+    let classic = (
+        disk_number,
+        cd_disk,
+        entries_this_disk,
+        entries_total,
+        cd_size,
+        cd_offset,
+    );
+    let mut directory_disagreement = false;
     // ZIP64 locator sits immediately before the classic EOCD.
     let mut zip64 = false;
     if eocd >= 20 && &data[eocd - 20..eocd - 16] == b"PK\x06\x07" {
@@ -223,7 +237,7 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
         let record = [record_offset, loc.saturating_sub(56)]
             .into_iter()
             .find(|&o| {
-                data.get(o..o + 4) == Some(b"PK\x06\x06".as_slice())
+                o.checked_add(4).and_then(|end| data.get(o..end)) == Some(b"PK\x06\x06".as_slice())
                     && u64le(data, o + 4).is_some_and(|size| {
                         size >= 44
                             && (o as u64)
@@ -234,12 +248,30 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
             });
         if let Some(rec) = record {
             zip64 = true;
-            disk_number = disk_number.max(u32le(data, rec + 16)?);
-            cd_disk = u32le(data, rec + 20)?;
-            entries_this_disk = u64le(data, rec + 24)?;
-            entries_total = u64le(data, rec + 32)?;
-            cd_size = u64le(data, rec + 40)?;
-            cd_offset = u64le(data, rec + 48)?;
+            let record_values = (
+                u32le(data, rec + 16)?,
+                u32le(data, rec + 20)?,
+                u64le(data, rec + 24)?,
+                u64le(data, rec + 32)?,
+                u64le(data, rec + 40)?,
+                u64le(data, rec + 48)?,
+            );
+            // An unsaturated classic field carries a real
+            // value; if the record contradicts it, readers
+            // split on which description counts. Saturated
+            // fields defer to the record, as designed.
+            directory_disagreement = (classic.0 != 0xFFFF && classic.0 != record_values.0)
+                || (classic.1 != 0xFFFF && classic.1 != record_values.1)
+                || (classic.2 != 0xFFFF && classic.2 != record_values.2)
+                || (classic.3 != 0xFFFF && classic.3 != record_values.3)
+                || (classic.4 != 0xFFFF_FFFF && classic.4 != record_values.4)
+                || (classic.5 != 0xFFFF_FFFF && classic.5 != record_values.5);
+            disk_number = disk_number.max(record_values.0);
+            cd_disk = record_values.1;
+            entries_this_disk = record_values.2;
+            entries_total = record_values.3;
+            cd_size = record_values.4;
+            cd_offset = record_values.5;
         }
     }
     if saturated && !zip64 {
@@ -256,6 +288,7 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
             encrypted_entries: None,
             aes_entries: None,
             strong_encryption: false,
+            directory_disagreement,
         });
     }
 
@@ -264,7 +297,7 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
     let multi_disk = disk_number != 0 || cd_disk != 0 || entries_this_disk != entries_total;
     // Walk the central directory only when it lies inside this file.
     let (mut encrypted, mut aes, mut strong) = (None, None, false);
-    if !multi_disk && entries_total <= MAX_PROBE_CD_ENTRIES {
+    if !multi_disk && !directory_disagreement && entries_total <= MAX_PROBE_CD_ENTRIES {
         if let Ok(mut pos) = usize::try_from(cd_offset) {
             let mut enc = 0usize;
             let mut aes_n = 0usize;
@@ -330,6 +363,7 @@ pub fn probe_zip(data: &[u8]) -> Option<ZipProbe> {
         encrypted_entries: encrypted,
         aes_entries: aes,
         strong_encryption: strong,
+        directory_disagreement,
     })
 }
 
@@ -457,6 +491,7 @@ pub fn probe_tar(data: &[u8]) -> Option<TarProbe> {
         trailing_nonzero_bytes: 0,
     };
     let mut pos = 0usize;
+    let mut pending_pax_size: Option<u64> = None;
     loop {
         if probe.headers_scanned >= MAX_PROBE_TAR_HEADERS {
             probe.scan_capped = true;
@@ -490,9 +525,28 @@ pub fn probe_tar(data: &[u8]) -> Option<TarProbe> {
             b'S' => probe.sparse_entries += 1,
             _ => {}
         }
-        let Some(size) = tar_octal(&block[124..136]) else {
+        let Some(header_size) = tar_octal(&block[124..136]) else {
             probe.truncated = true;
             break;
+        };
+        // A pax size override is the authoritative extent
+        // for the next real entry (the audit learned this
+        // in round 3); walking by the header size landed
+        // inside the data and reported corruption.
+        let is_override = matches!(block[156], b'x' | b'g' | b'L' | b'K');
+        if block[156] == b'x' {
+            if let Some(body) = data.get(pos + 512..pos + 512 + header_size as usize) {
+                if let Ok(records) = crate::strict::parse_pax_records(body) {
+                    if let Some(sz) = records.get("size") {
+                        pending_pax_size = sz.parse::<u64>().ok();
+                    }
+                }
+            }
+        }
+        let size = if is_override {
+            header_size
+        } else {
+            pending_pax_size.take().unwrap_or(header_size)
         };
         let padded = size.div_ceil(512).saturating_mul(512);
         let Some(next) = (pos as u64)
@@ -818,6 +872,12 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
             probe
                 .warnings
                 .push("strong encryption flag set; decryption is not supported".into());
+        }
+        if z.directory_disagreement {
+            probe.warnings.push(
+                "classic directory record disagrees with the ZIP64 record; encryption state unknown"
+                    .into(),
+            );
         }
         if z.encrypted_entries.is_none() && z.entries_total > 0 && !z.multi_disk {
             // The directory could not be walked (over the

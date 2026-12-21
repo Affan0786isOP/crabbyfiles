@@ -223,7 +223,9 @@ fn proof4_zip_audit_local_crc_and_aes_extra() {
     extra.extend_from_slice(b"AE");
     extra.push(3); // AES-256
     extra.extend_from_slice(&8u16.to_le_bytes()); // deflate
-    let bytes = manual_zip(&[("secret.txt", 1, 99, b"hello", &extra)]);
+                                                  // Packed size covers AES-256 salt+verifier+auth
+                                                  // overhead (round 5 refuses undersized AES entries).
+    let bytes = manual_zip(&[("secret.txt", 1, 99, &[7u8; 40], &extra)]);
     let audit = audit_zip(&bytes);
     assert!(
         !audit.findings.iter().any(|f| f.code.contains("aes")),

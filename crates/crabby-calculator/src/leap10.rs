@@ -1218,21 +1218,31 @@ pub fn markov_hit_probability_before(
         return None;
     }
     let n = p.len();
-    if good.iter().chain(bad).any(|&s| s >= n)
-        || good.iter().any(|s| bad.contains(s))
-        || good.is_empty()
-    {
+    // Deduplicate via state flags first: the overlap check
+    // was good x bad `contains`, quadratic on duplicate-
+    // padded lists (1e10 comparisons for a 2-state chain).
+    if good.is_empty() || good.iter().chain(bad).any(|&s| s >= n) {
         return None;
     }
-    if good.contains(&start) {
+    let mut is_good = vec![false; n];
+    let mut is_bad = vec![false; n];
+    for &s in good {
+        is_good[s] = true;
+    }
+    for &s in bad {
+        if is_good[s] {
+            return None;
+        }
+        is_bad[s] = true;
+    }
+    let good: Vec<usize> = (0..n).filter(|&s| is_good[s]).collect();
+    if is_good[start] {
         return Some(1.0);
     }
-    if bad.contains(&start) {
+    if is_bad[start] {
         return Some(0.0);
     }
-    let interior: Vec<usize> = (0..n)
-        .filter(|s| !good.contains(s) && !bad.contains(s))
-        .collect();
+    let interior: Vec<usize> = (0..n).filter(|s| !is_good[*s] && !is_bad[*s]).collect();
     let m = interior.len();
     let a: Vec<Vec<f64>> = (0..m)
         .map(|i| {
@@ -1483,9 +1493,14 @@ pub fn erlang_b(offered_load: f64, servers: u32) -> Option<f64> {
     if !fin(offered_load) || offered_load < 0.0 || servers == 0 || servers > MAX_SERVERS {
         return None;
     }
+    if offered_load == 0.0 {
+        return Some(0.0);
+    }
+    // Stable form b = 1 / (1 + k/(a*b)): a*b overflowed to
+    // inf/inf at huge offered load although B -> 1.
     let mut b = 1.0f64;
     for k in 1..=servers {
-        b = offered_load * b / (k as f64 + offered_load * b);
+        b = 1.0 / (1.0 + (k as f64 / offered_load) / b);
     }
     some_fin(b)
 }
@@ -2289,7 +2304,14 @@ pub fn level_payment(principal: f64, annual_rate_percent: f64, months: u32) -> O
     // expm1(months * log1p(r)) keeps factor - 1 accurate for
     // tiny r, where (1 + r)^months rounds to exactly 1.0 and
     // the payment was refused. Payment = P*r*(1 + 1/(f-1)).
-    let growth = (months as f64 * r.ln_1p()).exp_m1();
+    // For large exponents growth overflows although the
+    // payment tends to P*r: use the discount form
+    // P*r / (1 - exp(-months*log1p(r))) there.
+    let exponent = months as f64 * r.ln_1p();
+    if exponent > 700.0 {
+        return some_fin(principal * r / (1.0 - (-exponent).exp()));
+    }
+    let growth = exponent.exp_m1();
     if !fin(growth) || growth <= 0.0 {
         return None;
     }

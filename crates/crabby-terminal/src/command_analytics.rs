@@ -223,6 +223,7 @@ pub fn program_name(command: &str) -> Option<String> {
         // shell syntax is not a name we will retain.
         if base.chars().any(|c| {
             c.is_control()
+                || crate::proof3::is_spoof_format(c)
                 || matches!(
                     c,
                     ';' | '|'

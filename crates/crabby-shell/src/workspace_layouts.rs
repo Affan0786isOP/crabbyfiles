@@ -1967,7 +1967,17 @@ impl LayoutStore {
         }
         for mut layout in prepared {
             if report.replaced.contains(&layout.name) {
-                if let Some(existing) = self.layouts.iter_mut().find(|l| l.name == layout.name) {
+                // Names are unique case-insensitively
+                // everywhere else (`name_taken`, `get_by_name`,
+                // the pre-flight above), so the replace target
+                // must match case-insensitively too: an exact
+                // match here turned importing "work" over
+                // "Work" into a duplicate layout.
+                if let Some(existing) = self
+                    .layouts
+                    .iter_mut()
+                    .find(|l| l.name.eq_ignore_ascii_case(&layout.name))
+                {
                     layout.id = existing.id;
                     *existing = layout;
                     continue;
@@ -2541,5 +2551,28 @@ mod proof3_tests {
         assert_eq!(unesc("%a\u{e9}"), "%a\u{e9}");
         // Percent-escaped UTF-8 decodes to one char, not mojibake.
         assert_eq!(unesc("caf%C3%A9"), "caf\u{e9}");
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_import_replace_case_variant_name_replaces_not_duplicates() {
+        let mut store = LayoutStore::new();
+        let id = store.create("Work", "", Vec::new(), 100).unwrap();
+        let text = store.export_text().replace("Work", "work");
+        let report = store
+            .import_text(
+                &text,
+                ImportOptions {
+                    names: ImportNamePolicy::Replace,
+                    hotkeys: ImportHotkeyPolicy::DropConflicting,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.replaced.len(), 1);
+        assert_eq!(store.len(), 1, "case-variant replace duplicated the layout");
+        assert_eq!(store.get_by_name("WORK").unwrap().id, id, "id retained");
     }
 }

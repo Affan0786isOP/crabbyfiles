@@ -543,6 +543,12 @@ pub fn zeta(s: f64) -> Option<f64> {
     if s == 0.0 {
         return Some(-0.5);
     }
+    if s > 100.0 {
+        // zeta(s) = 1 + 2^-s + ... is exactly 1 at f64
+        // resolution; the Euler-Maclaurin Bernoulli terms
+        // otherwise form inf * 0 for huge s.
+        return Some(1.0);
+    }
     const N: u32 = 60;
     let mut sum: f64 = (1..N).map(|n| (n as f64).powf(-s)).sum();
     let nf = N as f64;
@@ -888,7 +894,13 @@ pub fn rayleigh_pdf(x: f64, sigma: f64) -> Option<f64> {
     if x < 0.0 {
         return Some(0.0);
     }
-    fin(x / (sigma * sigma) * (-x * x / (2.0 * sigma * sigma)).exp())
+    // Ratio form: sigma * sigma overflows at sigma = 1e200
+    // and underflows at 1e-200 although x / sigma = 1.
+    let r = x / sigma;
+    if r > 50.0 {
+        return Some(0.0);
+    }
+    fin(r / sigma * (-r * r / 2.0).exp())
 }
 
 pub fn rayleigh_cdf(x: f64, sigma: f64) -> Option<f64> {
@@ -898,7 +910,8 @@ pub fn rayleigh_cdf(x: f64, sigma: f64) -> Option<f64> {
     if x < 0.0 {
         return Some(0.0);
     }
-    fin(1.0 - (-x * x / (2.0 * sigma * sigma)).exp())
+    let r = x / sigma;
+    fin(1.0 - (-r * r / 2.0).exp())
 }
 
 pub fn rayleigh_quantile(p: f64, sigma: f64) -> Option<f64> {
@@ -908,31 +921,47 @@ pub fn rayleigh_quantile(p: f64, sigma: f64) -> Option<f64> {
     fin(sigma * (-2.0 * (1.0 - p).ln()).sqrt())
 }
 
-/// Triangular distribution on [a, b] with mode c.
-pub fn triangular_pdf(x: f64, a: f64, b: f64, c: f64) -> Option<f64> {
-    if !(a < b && (a..=b).contains(&c) && x.is_finite()) {
+/// Triangular distribution on [a, b] with mode c. All
+/// three helpers scale coordinates by max(|a|, |b|) first:
+/// b - a overflows for a wide finite support such as
+/// [-1e308, 1e308] although every answer is finite.
+fn triangular_scaled(a: f64, b: f64, c: f64) -> Option<(f64, f64, f64, f64)> {
+    if !(a.is_finite() && b.is_finite() && c.is_finite() && a < b && (a..=b).contains(&c)) {
         return None;
     }
+    let m = a.abs().max(b.abs());
+    Some((a / m, b / m, c / m, m))
+}
+
+pub fn triangular_pdf(x: f64, a: f64, b: f64, c: f64) -> Option<f64> {
+    let (a, b, c, m) = triangular_scaled(a, b, c)?;
+    if !x.is_finite() {
+        return None;
+    }
+    let x = x / m;
     if !(a..=b).contains(&x) {
         return Some(0.0);
     }
-    if x <= c {
+    let scaled = if x <= c {
         if c == a {
-            return fin(2.0 / (b - a));
+            2.0 / (b - a)
+        } else {
+            2.0 * (x - a) / ((b - a) * (c - a))
         }
-        fin(2.0 * (x - a) / ((b - a) * (c - a)))
+    } else if c == b {
+        2.0 / (b - a)
     } else {
-        if c == b {
-            return fin(2.0 / (b - a));
-        }
-        fin(2.0 * (b - x) / ((b - a) * (b - c)))
-    }
+        2.0 * (b - x) / ((b - a) * (b - c))
+    };
+    fin(scaled / m)
 }
 
 pub fn triangular_cdf(x: f64, a: f64, b: f64, c: f64) -> Option<f64> {
-    if !(a < b && (a..=b).contains(&c) && x.is_finite()) {
+    let (a, b, c, m) = triangular_scaled(a, b, c)?;
+    if !x.is_finite() {
         return None;
     }
+    let x = x / m;
     if x <= a {
         return Some(0.0);
     }
@@ -947,15 +976,17 @@ pub fn triangular_cdf(x: f64, a: f64, b: f64, c: f64) -> Option<f64> {
 }
 
 pub fn triangular_quantile(p: f64, a: f64, b: f64, c: f64) -> Option<f64> {
-    if !(a < b && (a..=b).contains(&c) && (0.0..=1.0).contains(&p)) {
+    let (a, b, c, m) = triangular_scaled(a, b, c)?;
+    if !(0.0..=1.0).contains(&p) {
         return None;
     }
     let fc = (c - a) / (b - a);
-    fin(if p <= fc {
+    let scaled = if p <= fc {
         a + (p * (b - a) * (c - a)).sqrt()
     } else {
         b - ((1.0 - p) * (b - a) * (b - c)).sqrt()
-    })
+    };
+    fin(scaled * m)
 }
 
 /// Gumbel (maxima) pdf/cdf/quantile (location mu, scale beta).
@@ -1197,11 +1228,19 @@ pub fn runs_test(values: &[f64]) -> Option<(usize, f64, f64)> {
 /// autocorrelation; toward 0 positive, toward 4 negative).
 pub fn durbin_watson(residuals: &[f64]) -> Option<f64> {
     dataset(residuals, 2)?;
-    let denom: f64 = residuals.iter().map(|r| r * r).sum();
+    // Scale first: the statistic is scale-invariant, but the
+    // sums of squares overflow at 1e200 and underflow to
+    // zero at 1e-200.
+    let scale = residuals.iter().fold(0.0f64, |m, r| m.max(r.abs()));
+    if scale == 0.0 {
+        return None;
+    }
+    let scaled: Vec<f64> = residuals.iter().map(|r| r / scale).collect();
+    let denom: f64 = scaled.iter().map(|r| r * r).sum();
     if denom == 0.0 || !denom.is_finite() {
         return None;
     }
-    let numer: f64 = residuals.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum();
+    let numer: f64 = scaled.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum();
     fin(numer / denom)
 }
 
@@ -1527,10 +1566,19 @@ pub fn xnpv(rate: f64, flows: &[(Date, f64)]) -> Option<f64> {
     {
         return None;
     }
+    // Date fields are pub: forged literals (month 13, year
+    // extremes) must refuse, not fabricate a day count or
+    // overflow the subtraction.
+    if flows
+        .iter()
+        .any(|(d, _)| Date::new(d.year, d.month, d.day) != Some(*d))
+    {
+        return None;
+    }
     let base = flows[0].0.to_days();
     let mut total = 0.0;
     for (date, value) in flows {
-        let years = (date.to_days() - base) as f64 / 365.0;
+        let years = date.to_days().checked_sub(base)? as f64 / 365.0;
         total += value / (1.0 + rate).powf(years);
         if !total.is_finite() {
             return None;
@@ -1861,10 +1909,14 @@ impl DateTime {
 
     /// Seconds since 1970-01-01T00:00:00Z treating this as UTC.
     pub fn to_unix_seconds(self) -> i64 {
-        self.date.to_days() * 86_400
-            + self.hour as i64 * 3600
-            + self.minute as i64 * 60
-            + self.second as i64
+        // Saturating: forged Date literals clamp to_days() to
+        // an i64 extreme, and the multiplication overflowed.
+        self.date
+            .to_days()
+            .saturating_mul(86_400)
+            .saturating_add(self.hour as i64 * 3600)
+            .saturating_add(self.minute as i64 * 60)
+            .saturating_add(self.second as i64)
     }
 
     pub fn from_unix_seconds(seconds: i64) -> DateTime {
@@ -1973,6 +2025,13 @@ pub enum DayCount {
 /// Year fraction from `from` to `to` under a day-count convention.
 /// Negative when `to` precedes `from` (computed by symmetry).
 pub fn day_count_fraction(from: Date, to: Date, convention: DayCount) -> Option<f64> {
+    // Forged Date literals (pub fields) refuse rather than
+    // fabricate a fraction or overflow year arithmetic.
+    if Date::new(from.year, from.month, from.day) != Some(from)
+        || Date::new(to.year, to.month, to.day) != Some(to)
+    {
+        return None;
+    }
     if to < from {
         return day_count_fraction(to, from, convention).map(|v| -v);
     }
@@ -1981,21 +2040,20 @@ pub fn day_count_fraction(from: Date, to: Date, convention: DayCount) -> Option<
         DayCount::Actual365 => days / 365.0,
         DayCount::Actual360 => days / 360.0,
         DayCount::ActualActual => {
-            let mut total = 0.0;
-            let mut cursor = from;
-            while cursor.year < to.year {
-                let next = Date::new(cursor.year + 1, 1, 1)?;
-                let denom = if is_leap_year(cursor.year) {
-                    366.0
-                } else {
-                    365.0
-                };
-                total += cursor.days_until(next) as f64 / denom;
-                cursor = next;
+            // Closed form, not one loop iteration per year
+            // (a valid billion-year range looped ~1e9 times):
+            // partial first year + whole calendar years (each
+            // contributes exactly 1) + partial last year.
+            let denom = |year: i64| if is_leap_year(year) { 366.0 } else { 365.0 };
+            if from.year == to.year {
+                days / denom(from.year)
+            } else {
+                let first =
+                    from.days_until(Date::new(from.year + 1, 1, 1)?) as f64 / denom(from.year);
+                let whole_years = (to.year - from.year - 1) as f64;
+                let last = Date::new(to.year, 1, 1)?.days_until(to) as f64 / denom(to.year);
+                first + whole_years + last
             }
-            let denom = if is_leap_year(to.year) { 366.0 } else { 365.0 };
-            total += cursor.days_until(to) as f64 / denom;
-            total
         }
         DayCount::Thirty360Us | DayCount::Thirty360Eu => {
             let (mut d1, mut d2) = (from.day, to.day);
@@ -2036,9 +2094,20 @@ pub enum RollConvention {
     ModifiedPreceding,
 }
 
-fn is_business_day(date: Date, holidays: &[Date]) -> bool {
+/// Holidays sorted once for binary search: a linear
+/// `contains` scan per calendar step made
+/// add_business_days_with_holidays quadratic in
+/// steps x holidays (~1.4e9 comparisons at the caps).
+fn sorted_holidays(holidays: &[Date]) -> Vec<Date> {
+    let mut sorted = holidays.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted
+}
+
+fn is_business_day(date: Date, sorted_holidays: &[Date]) -> bool {
     // weekday(): 0 = Sunday .. 6 = Saturday (see analysis::Date).
-    (1..=5).contains(&date.weekday()) && !holidays.contains(&date)
+    (1..=5).contains(&date.weekday()) && sorted_holidays.binary_search(&date).is_err()
 }
 
 /// Roll a date to a business day under a convention, skipping
@@ -2052,10 +2121,11 @@ pub fn roll_business_day(
     if holidays.len() > MAX_APPLIED_VALUES {
         return None;
     }
+    let holidays = sorted_holidays(holidays);
     let step = |start: Date, dir: i64| -> Option<Date> {
         let mut d = start;
         for _ in 0..=366 {
-            if is_business_day(d, holidays) {
+            if is_business_day(d, &holidays) {
                 return Some(d);
             }
             d = d.add_days(dir);
@@ -2095,6 +2165,7 @@ pub fn add_business_days_with_holidays(date: Date, n: i64, holidays: &[Date]) ->
     if n == 0 {
         return Some(date);
     }
+    let holidays = sorted_holidays(holidays);
     let dir = n.signum();
     let mut remaining = n.unsigned_abs() as i64;
     let mut d = date;
@@ -2106,7 +2177,7 @@ pub fn add_business_days_with_holidays(date: Date, n: i64, holidays: &[Date]) ->
         .saturating_add(366 + holidays.len() as i64);
     while remaining > 0 {
         d = d.add_days(dir);
-        if is_business_day(d, holidays) {
+        if is_business_day(d, &holidays) {
             remaining -= 1;
         }
         guard -= 1;
@@ -2404,7 +2475,7 @@ pub fn cartesian_to_polar(x: f64, y: f64) -> Option<(f64, f64)> {
     if !(x.is_finite() && y.is_finite()) {
         return None;
     }
-    Some((x.hypot(y), y.atan2(x)))
+    Some((fin(x.hypot(y))?, y.atan2(x)))
 }
 
 /// Degrees/minutes/seconds to decimal degrees. Minutes/seconds
@@ -2542,11 +2613,16 @@ pub fn chinese_remainder(pairs: &[(i64, i64)]) -> Option<(i128, i128)> {
         if diff % g != 0 {
             return None;
         }
-        let lcm = modulus / g * m;
+        // Checked: modulus / g * m overflowed i128 before
+        // the cap comparison could refuse the system.
+        let lcm = (modulus / g).checked_mul(m)?;
         if lcm > (1i128 << 120) {
             return None;
         }
-        let t = (diff / g * p).rem_euclid(m / g);
+        // Reduce both factors modulo m / g before multiplying
+        // so the product stays inside i128.
+        let step = m / g;
+        let t = ((diff / g).rem_euclid(step) * p.rem_euclid(step)).rem_euclid(step);
         x = (x + modulus * t).rem_euclid(lcm);
         modulus = lcm;
     }

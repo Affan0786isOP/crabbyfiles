@@ -2875,29 +2875,49 @@ fn emit_toml_table(
 /// would silently lose data on reparse), and no
 /// non-finite floats for JSON (which has no such literal;
 /// emitting `inf`/`NaN` produced invalid JSON).
-fn validate_emit(value: &DataValue, format: DataFormat, depth: usize) -> Result<(), String> {
-    if depth > MAX_DATA_DEPTH {
-        return Err("data value nested too deeply to emit".into());
-    }
-    match value {
-        DataValue::Float(f) if !f.is_finite() && format == DataFormat::Json => {
-            Err("JSON cannot represent non-finite floats".into())
+fn validate_emit(value: &DataValue, format: DataFormat, _depth: usize) -> Result<(), String> {
+    // Iterative with node/byte budgets: a hand-built
+    // value is not depth/node capped by a parser, and
+    // emitting first and checking the output cap after
+    // allocated unboundedly (and recursed to stack
+    // overflow on deep nesting).
+    let mut nodes = 0usize;
+    let mut bytes = 0usize;
+    let mut stack: Vec<(&DataValue, usize)> = vec![(value, 0)];
+    while let Some((value, depth)) = stack.pop() {
+        if depth > MAX_DATA_DEPTH {
+            return Err("data value nested too deeply to emit".into());
         }
-        DataValue::Arr(items) => items
-            .iter()
-            .try_for_each(|item| validate_emit(item, format, depth + 1)),
-        DataValue::Obj(pairs) => {
-            let mut seen = std::collections::HashSet::new();
-            for (key, val) in pairs {
-                if !seen.insert(key) {
-                    return Err("duplicate object key cannot be emitted".into());
-                }
-                validate_emit(val, format, depth + 1)?;
+        nodes += 1;
+        if nodes > MAX_DATA_NODES {
+            return Err("data value has too many nodes to emit".into());
+        }
+        bytes = bytes.saturating_add(32);
+        match value {
+            DataValue::Float(f) if !f.is_finite() && format == DataFormat::Json => {
+                return Err("JSON cannot represent non-finite floats".into());
             }
-            Ok(())
+            DataValue::Str(text) => bytes = bytes.saturating_add(text.len()),
+            DataValue::Arr(items) => {
+                stack.extend(items.iter().map(|item| (item, depth + 1)));
+            }
+            DataValue::Obj(pairs) => {
+                let mut seen = std::collections::HashSet::new();
+                for (key, val) in pairs {
+                    if !seen.insert(key) {
+                        return Err("duplicate object key cannot be emitted".into());
+                    }
+                    bytes = bytes.saturating_add(key.len());
+                    stack.push((val, depth + 1));
+                }
+            }
+            _ => {}
         }
-        _ => Ok(()),
+        if bytes > MAX_DATA_OUTPUT_BYTES {
+            return Err("data output exceeds cap".into());
+        }
     }
+    Ok(())
 }
 
 pub fn emit_data(value: &DataValue, format: DataFormat) -> Result<String, String> {
@@ -3256,6 +3276,16 @@ fn collect_recursive<'a>(
 /// Run a JSONPath-lite query. Hits carry cloned values so
 /// callers never hold borrows into the parsed document.
 pub fn query_data(value: &DataValue, path: &str) -> Result<DataQueryOutcome, String> {
+    // Hand-built values bypass parser caps: refuse deep/
+    // huge values iteratively instead of overflowing the
+    // stack in recursive collection or cloning unbounded
+    // hit values.
+    if value.depth() > MAX_DATA_DEPTH + 1 {
+        return Err("data value nested too deeply to query".into());
+    }
+    if value.node_count() > MAX_DATA_NODES {
+        return Err("data value has too many nodes to query".into());
+    }
     let segments = parse_path(path)?;
     let mut current: Vec<(String, &DataValue)> = vec![("$".to_string(), value)];
     let mut visits = 0usize;

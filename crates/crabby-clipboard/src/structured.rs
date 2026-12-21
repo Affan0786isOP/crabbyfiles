@@ -282,7 +282,7 @@ pub fn parse_table(text: &str) -> Result<(Table, Delimiter), String> {
 /// round-trip untouched. Mirrors the exchange export
 /// guard; the structured table export was missing it.
 fn formula_guard(field: &str) -> String {
-    let trimmed = field.trim_start_matches([' ', '\t', '\r']);
+    let trimmed = field.trim_start_matches([' ', '\t', '\r', '\u{b}', '\u{c}', '\u{feff}']);
     let plain_number = {
         let body = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
         !body.is_empty()
@@ -300,7 +300,7 @@ fn formula_guard(field: &str) -> String {
     // does not strip the protection by ambiguity.
     let already = field.starts_with('\'')
         && field[1..]
-            .trim_start_matches([' ', '\t', '\r'])
+            .trim_start_matches([' ', '\t', '\r', '\u{b}', '\u{c}', '\u{feff}'])
             .chars()
             .next()
             .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'));

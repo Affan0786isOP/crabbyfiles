@@ -832,7 +832,10 @@ pub mod text_sizing {
         if text.chars().count() > MAX_TEXT_CHARS {
             return None;
         }
-        if text.chars().any(|ch| ch.is_control()) {
+        if text
+            .chars()
+            .any(|ch| ch.is_control() || crate::proof3::is_spoof_format(ch))
+        {
             return None;
         }
         let mut sizing = TextSizing::default();
@@ -873,7 +876,9 @@ pub mod text_sizing {
     pub fn encode(sizing: &TextSizing, text: &str) -> Option<Vec<u8>> {
         if !sizing.validate()
             || text.chars().count() > MAX_TEXT_CHARS
-            || text.chars().any(|ch| ch.is_control())
+            || text
+                .chars()
+                .any(|ch| ch.is_control() || crate::proof3::is_spoof_format(ch))
         {
             return None;
         }

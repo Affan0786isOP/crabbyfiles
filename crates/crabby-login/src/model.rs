@@ -330,7 +330,12 @@ impl PowerMenu {
         }
     }
     /// Confirm the pending action. Returns the plan text. This is
-    /// the terminal state — nothing is executed, ever.
+    /// the terminal state — nothing is executed, ever. A
+    /// deadline-bearing request (`request_at`) cannot be
+    /// confirmed here: this path has no clock, so it cannot
+    /// prove the confirmation is still fresh. It refuses
+    /// (leaving the dialog pending) instead of bypassing the
+    /// deadline; callers with a clock use `confirm_at`.
     pub fn confirm(&mut self) -> Option<&'static str> {
         // A recorded deadline can only be honoured by
         // confirm_at(now); the timeless path must not bypass it.
@@ -1995,6 +2000,21 @@ mod proof3_tests {
     fn initials_skip_format_and_combining_leaders() {
         let u = LoginUser::new("alice", "\u{202e}Alice Smith", 1000, "/bin/bash", "", false);
         assert_eq!(u.initials(), "AS");
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_deadline_bearing_confirmation_cannot_use_confirm() {
+        let mut p = PowerMenu::default();
+        p.request_at(PowerAction::ShutDown, 1_000);
+        // confirm() has no clock: it must not bypass the deadline.
+        assert_eq!(p.confirm(), None);
+        // Main (proof70) semantics: the refused clock-less
+        // confirm leaves the dialog pending for confirm_at.
+        assert_eq!(p.phase, PowerPhase::Confirming(PowerAction::ShutDown));
     }
 }
 
