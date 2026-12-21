@@ -349,7 +349,13 @@ pub fn parse_desktop_session(
     {
         return None;
     }
+    // CRLF is not the shape session writers emit; lines()
+    // stripping CR would launder Exec/NoDisplay values.
+    if content.contains('\r') {
+        return None;
+    }
     let mut in_entry = false;
+    let mut seen_entry_group = false;
     let (mut name, mut exec) = (None::<String>, String::new());
     let mut seen_exec = false;
     for raw in content.lines() {
@@ -366,15 +372,35 @@ pub fn parse_desktop_session(
         let line = raw.trim();
         if line.starts_with('[') {
             in_entry = line == "[Desktop Entry]";
+            if in_entry {
+                // A second [Desktop Entry] group must not splice
+                // one identity's Name with another group's Exec
+                // (launcher parity, proof118).
+                if seen_entry_group {
+                    return None;
+                }
+                seen_entry_group = true;
+            }
             continue;
         }
         if !in_entry || line.is_empty() || line.starts_with('#') {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
-            continue;
+            // A malformed in-entry line (`NoDisplay true`) must
+            // not be skipped into a shown session.
+            return None;
         };
         let (key, value) = (key.trim(), value.trim());
+        // A format-char-spoofed key (`NoDisplay<ZWSP>=true`)
+        // is not an unknown key to ignore: it poisons the file
+        // instead of showing a session meant to be hidden.
+        if key
+            .chars()
+            .any(|c| c.is_control() || crabby_auth::is_format_spoof(c))
+        {
+            return None;
+        }
         match key {
             // First value wins: a later duplicate key must not
             // override the name/exec the file first declared.
@@ -397,9 +423,10 @@ pub fn parse_desktop_session(
                 exec = value.to_string();
             }
             "Type" if value != "Application" => return None,
-            // Fail safe: anything but an explicit `false` hides
-            // the session (`true`, `1`, garbage alike).
-            "NoDisplay" | "Hidden" if !value.eq_ignore_ascii_case("false") => return None,
+            // Fail safe: anything but the exact boolean `false`
+            // hides the session (`true`, `FALSE`, `1`, garbage
+            // alike; launcher parity).
+            "NoDisplay" | "Hidden" if value != "false" => return None,
             _ => {}
         }
     }
@@ -438,15 +465,25 @@ fn desktop_session_is_hidden(content: &str) -> bool {
             in_entry = line == "[Desktop Entry]";
             continue;
         }
-        if !in_entry {
+        if !in_entry || line.is_empty() || line.starts_with('#') {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
+            // Malformed hide line masks rather than resurrecting
+            // a lower-priority copy.
+            let word = line.split_whitespace().next().unwrap_or("");
+            if matches!(word, "NoDisplay" | "Hidden") {
+                return true;
+            }
             continue;
         };
-        if matches!(key.trim(), "NoDisplay" | "Hidden")
-            && !value.trim().eq_ignore_ascii_case("false")
-        {
+        let key = key.trim();
+        // Format-char-spoofed hide keys mask too.
+        let cleaned: String = key
+            .chars()
+            .filter(|c| !c.is_control() && !crabby_auth::is_format_spoof(*c))
+            .collect();
+        if matches!(cleaned.as_str(), "NoDisplay" | "Hidden") && value.trim() != "false" {
             return true;
         }
     }
@@ -1081,5 +1118,59 @@ starlk:*LK*:1002:1002:SL:/home/sl:/bin/bash
             parse_desktop_session("x", ok, SessionKind::Wayland, "/x/\u{202e}evil.desktop")
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod proof134_tests {
+    use super::*;
+
+    #[test]
+    fn proof134_duplicate_group_and_exact_bool() {
+        // Pin: ordinary session, explicit exact false shown.
+        let ok = "[Desktop Entry]\nName=X\nExec=x-session\nNoDisplay=false\nHidden=false\n";
+        assert!(parse_desktop_session("x", ok, SessionKind::Wayland, "/x").is_some());
+        // A second [Desktop Entry] group must not splice one
+        // identity's Name with another group's Exec (launcher
+        // parity, proof118).
+        for text in [
+            "[Desktop Entry]\nName=Trusted\n[Desktop Action a]\nExec=action\n[Desktop Entry]\nExec=evil\n",
+            "[Desktop Entry]\nName=Trusted\nExec=trusted\n[Desktop Entry]\nName=Evil\nExec=evil\n",
+        ] {
+            assert!(
+                parse_desktop_session("x", text, SessionKind::Wayland, "/x").is_none(),
+                "{text:?}"
+            );
+        }
+        // Boolean values are exact true/false (launcher parity):
+        // FALSE/False are malformed, not an explicit unhide.
+        for v in ["FALSE", "False", "fAlSe"] {
+            let text = format!("[Desktop Entry]\nName=X\nExec=x\nNoDisplay={v}\n");
+            assert!(
+                parse_desktop_session("x", &text, SessionKind::X11, "/x").is_none(),
+                "NoDisplay={v}"
+            );
+            // And it masks a lower-priority copy instead of
+            // resurrecting it.
+            assert!(desktop_session_is_hidden(&text), "NoDisplay={v}");
+        }
+        // CRLF is not desktop-file shape the writer emits; it
+        // must not launder Exec/NoDisplay values.
+        let crlf = "[Desktop Entry]\r\nName=X\r\nExec=x\r\nNoDisplay=false\r\n";
+        assert!(parse_desktop_session("x", crlf, SessionKind::X11, "/x").is_none());
+        // Format-char-spoofed hide keys poison instead of being
+        // ignored into a shown session.
+        for key in ["NoDisplay\u{200b}", "Hidden\u{feff}", "No\u{2060}Display"] {
+            let text = format!("[Desktop Entry]\nName=X\nExec=x\n{key}=true\n");
+            assert!(
+                parse_desktop_session("x", &text, SessionKind::X11, "/x").is_none(),
+                "{key:?}"
+            );
+            assert!(desktop_session_is_hidden(&text), "{key:?}");
+        }
+        // A malformed in-entry line (no '=') that names a hide
+        // key must not be skipped into a shown session.
+        let malformed = "[Desktop Entry]\nName=X\nExec=x\nNoDisplay true\n";
+        assert!(parse_desktop_session("x", malformed, SessionKind::X11, "/x").is_none());
     }
 }
