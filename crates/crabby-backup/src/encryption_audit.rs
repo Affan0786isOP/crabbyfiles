@@ -62,7 +62,8 @@ pub enum Algorithm {
 
 impl Algorithm {
     pub fn parse(text: &str) -> Result<Algorithm, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        // Exact writer grammar (key()): no trim/case repair.
+        match text {
             "none" => Ok(Algorithm::None),
             "aes-128" => Ok(Algorithm::Aes128),
             "aes-256" => Ok(Algorithm::Aes256),
@@ -169,18 +170,18 @@ impl AuditEntry {
             return Err(format!("encryption audit spec {spec:?} wants job|algorithm|key_bits|key_age_days|coverage_pct|last_verified_day|enabled"));
         }
         let num = |i: usize, what: &str| {
-            crate::parse_canonical_u64(parts[i].trim()).ok_or_else(|| {
+            crate::parse_canonical_u64(parts[i]).ok_or_else(|| {
                 format!("encryption audit {what} wants a number, got {:?}", parts[i])
             })
         };
         let entry = AuditEntry {
-            job: parts[0].trim().into(),
+            job: parts[0].into(),
             algorithm: Algorithm::parse(parts[1])?,
             key_bits: num(2, "key bits")?,
             key_age_days: num(3, "key age")?,
             coverage_pct: num(4, "coverage")?,
             last_verified_day: num(5, "last verified day")?,
-            enabled: match parts[6].trim() {
+            enabled: match parts[6] {
                 "yes" => true,
                 "no" => false,
                 other => {
@@ -303,8 +304,12 @@ impl EncryptionAuditBook {
 
     pub fn parse_spec(entries: &str) -> Result<EncryptionAuditBook, String> {
         let mut book = EncryptionAuditBook::default();
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record(AuditEntry::parse_spec(part.trim())?)?;
+        // Whole-empty spec = empty book; empty entries between
+        // separators poison rather than being filtered away.
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record(AuditEntry::parse_spec(part)?)?;
+            }
         }
         book.validate()?;
         Ok(book)
@@ -722,5 +727,29 @@ mod proof23_tests {
         assert!(AuditEntry::parse_spec("a|aes-256|1|10|100|21000|yes").is_err());
         assert!(AuditEntry::parse_spec("a|aes-128|256|10|100|21000|yes").is_err());
         assert!(AuditEntry::parse_spec("a|des|256|10|100|21000|yes").is_err());
+    }
+    #[test]
+    fn proof148_algorithm_and_audit_spec_exact_no_trim_repair() {
+        for bad in ["AES-256", " aes-256", "aes-256 "] {
+            assert!(Algorithm::parse(bad).is_err(), "algorithm {bad:?}");
+        }
+        assert!(EncryptionAuditBook::decode(
+            "crabby-backup-encryption-audit v1\nentry: a|AES-256|256|10|100|990|yes\n"
+        )
+        .is_err());
+        for bad in [
+            " a|aes-256|256|10|100|990|yes",
+            "a|aes-256| 256|10|100|990|yes",
+            "a|aes-256|256|10|100|990| yes",
+        ] {
+            assert!(AuditEntry::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        // Doubled/leading separators mint no empty entry.
+        assert!(EncryptionAuditBook::parse_spec(
+            "a|aes-256|256|10|100|990|yes;;b|aes-256|256|10|100|990|yes"
+        )
+        .is_err());
+        assert!(EncryptionAuditBook::parse_spec(";a|aes-256|256|10|100|990|yes").is_err());
+        assert!(AuditEntry::parse_spec("a|aes-256|256|10|100|990|yes").is_ok());
     }
 }

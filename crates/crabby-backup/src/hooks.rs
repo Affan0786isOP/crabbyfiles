@@ -69,7 +69,9 @@ pub enum HookPhase {
 
 impl HookPhase {
     pub fn parse(text: &str) -> Result<HookPhase, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        // Exact writer grammar (key()): padded or case-folded
+        // tokens refuse rather than repair into a phase.
+        match text {
             "pre" => Ok(HookPhase::Pre),
             "post" => Ok(HookPhase::Post),
             "on-failure" => Ok(HookPhase::OnFailure),
@@ -95,7 +97,7 @@ pub enum HookFailure {
 
 impl HookFailure {
     pub fn parse(text: &str) -> Result<HookFailure, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        match text {
             "abort" => Ok(HookFailure::Abort),
             "continue" => Ok(HookFailure::Continue),
             other => Err(format!(
@@ -217,22 +219,25 @@ impl Hook {
             ));
         }
         let hook = Hook {
-            id: parts[0].trim().to_string(),
+            id: parts[0].to_string(),
             phase: HookPhase::parse(parts[1])?,
-            program: parts[2].trim().to_string(),
-            timeout_secs: crate::parse_canonical_u64(parts[3].trim())
+            program: parts[2].to_string(),
+            timeout_secs: crate::parse_canonical_u64(parts[3])
                 .ok_or_else(|| format!("hook timeout wants seconds, got {:?}", parts[3]))?,
             on_failure: HookFailure::parse(parts[4])?,
-            enabled: match parts[5].trim() {
+            enabled: match parts[5] {
                 "yes" => true,
                 "no" => false,
                 other => return Err(format!("hook enabled wants yes or no, got {other:?}")),
             },
-            env_names: parts[6]
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
+            // Empty field = no env names; an empty entry
+            // between commas poisons via validate(), never
+            // filtered away.
+            env_names: if parts[6].is_empty() {
+                Vec::new()
+            } else {
+                parts[6].split(',').map(str::to_string).collect()
+            },
         };
         hook.validate()?;
         Ok(hook)
@@ -680,5 +685,31 @@ mod tests {
         // Canonical escapes still round-trip.
         let ok = "crabby-backup-job-hooks v1\nhook: h1|pre|/usr/bin/a%25b|30|continue|no|\n";
         assert!(HooksBook::decode(ok).is_ok());
+    }
+    #[test]
+    fn proof148_hook_tokens_and_spec_exact_no_trim_repair() {
+        // Writer emits key() spellings; padded/case-folded tokens
+        // in a stored record or spec must refuse, not repair.
+        for bad in ["PRE", " pre", "pre ", "\tpre", "pre\u{00a0}", "on_failure"] {
+            assert!(HookPhase::parse(bad).is_err(), "phase {bad:?}");
+        }
+        for bad in ["ABORT", " abort", "continue "] {
+            assert!(HookFailure::parse(bad).is_err(), "failure {bad:?}");
+        }
+        assert!(HooksBook::decode(
+            "crabby-backup-job-hooks v1\nhook: h1|PRE|/usr/bin/a|30|continue|no|\n"
+        )
+        .is_err());
+        for bad in [
+            " h1|pre|/usr/bin/a|30|continue|no|",
+            "h1|pre|/usr/bin/a| 30|continue|no|",
+            "h1|pre|/usr/bin/a|30|continue| yes|",
+            "h1|pre|/usr/bin/a|30|continue|yes| FOO",
+            "h1|pre|/usr/bin/a|30|continue|yes|FOO,,BAR",
+            "h1|pre|/usr/bin/a|30|continue|yes|,FOO",
+        ] {
+            assert!(Hook::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(Hook::parse_spec("h1|pre|/usr/bin/a|30|continue|yes|FOO").is_ok());
     }
 }
