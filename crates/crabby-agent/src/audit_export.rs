@@ -225,6 +225,22 @@ const SENSITIVE_KEYS: &[&str] = &[
     "clientsecret",
     "accesskey",
     "secretkey",
+    // CamelCase squashes (the scan lowercases first, so
+    // `accessToken` arrives as `accesstoken`) and spaced
+    // prose forms: neither carried a separator the
+    // underscore/hyphen forms above could match.
+    "accesstoken",
+    "authtoken",
+    "refreshtoken",
+    "idtoken",
+    "sessionid",
+    "apitoken",
+    "api_token",
+    "api-token",
+    "api key",
+    "access key",
+    "secret key",
+    "private key",
 ];
 
 fn is_token_char(c: char) -> bool {
@@ -290,8 +306,15 @@ fn redact_credential_shapes(text: &str) -> String {
                 .iter()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
         if aws {
+            // A longer alphanumeric run is one credential,
+            // not a canonical 20-char id plus a leaked suffix.
+            let run_len = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .map(char::len_utf8)
+                .sum::<usize>();
             out.push_str("[redacted]");
-            i += 20;
+            i += run_len.max(20);
             continue;
         }
         if rest.starts_with("eyJ") {
@@ -301,9 +324,16 @@ fn redact_credential_shapes(text: &str) -> String {
                 .map(char::len_utf8)
                 .sum::<usize>();
             let body = &rest[..body_len];
-            if body_len >= 40 && body.matches('.').count() == 2 {
+            // A sentence-final period is punctuation, not a
+            // fourth segment: judge (and consume) the token
+            // without its trailing dots.
+            let token = body.trim_end_matches('.');
+            if token.len() >= 40
+                && token.matches('.').count() == 2
+                && token.split('.').all(|seg| !seg.is_empty())
+            {
                 out.push_str("[redacted]");
-                i += body_len;
+                i += token.len();
                 continue;
             }
         }
@@ -644,19 +674,63 @@ pub fn export_detail(entry: &AuditEntry, options: &ExportOptions) -> String {
         .iter()
         .any(|a| a == &entry.action_id)
     {
-        let detail = entry.detail.trim();
+        // Exact outcome-code token only (`ok`,
+        // `permission_denied`): arbitrary lowercase words
+        // are prose, and prose can carry a bare
+        // `password <value>` no key=value scan can see.
+        // No trim repair either: a padded code is not the
+        // writer's shape.
+        let detail = entry.detail.as_str();
         let code_shaped = !detail.is_empty()
             && detail.len() <= 64
-            && detail.chars().all(|c| {
-                c.is_ascii_lowercase()
-                    || c.is_ascii_digit()
-                    || matches!(c, '_' | ' ' | '(' | ')' | '-')
-            });
+            && detail
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_lowercase())
+            && detail
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
         if !code_shaped {
             return "[redacted: sensitive action detail]".into();
         }
     }
     redact_text(&entry.detail, options)
+}
+
+/// Undo ids / hashes export only in their canonical writer
+/// shapes (`undo_<32 lowercase hex>`, 64 lowercase hex).
+/// Anything else in those fields is foreign text riding an
+/// opaque-id column and must not bypass redaction. An
+/// explicit redact opt-out still exports raw, as recorded
+/// in the envelope.
+fn export_undo_id(entry: &AuditEntry, options: &ExportOptions) -> Option<String> {
+    entry.undo_id.as_ref().map(|id| {
+        let canonical = id.strip_prefix("undo_").is_some_and(|hex| {
+            hex.len() == 32
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+        if canonical || !options.redact_secrets {
+            id.clone()
+        } else {
+            "[redacted]".into()
+        }
+    })
+}
+
+fn export_hash(entry: &AuditEntry, options: &ExportOptions) -> Option<String> {
+    entry.hash.as_ref().map(|hash| {
+        let canonical = hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if canonical || !options.redact_secrets {
+            hash.clone()
+        } else {
+            "[redacted]".into()
+        }
+    })
 }
 
 fn entry_json(entry: &AuditEntry, options: &ExportOptions) -> Json {
@@ -671,13 +745,17 @@ fn entry_json(entry: &AuditEntry, options: &ExportOptions) -> Json {
     if options.include_undo_id {
         pairs.push((
             "undo_id",
-            entry.undo_id.as_ref().map(Json::s).unwrap_or(Json::Null),
+            export_undo_id(entry, options)
+                .map(Json::s)
+                .unwrap_or(Json::Null),
         ));
     }
     if options.include_hash {
         pairs.push((
             "hash",
-            entry.hash.as_ref().map(Json::s).unwrap_or(Json::Null),
+            export_hash(entry, options)
+                .map(Json::s)
+                .unwrap_or(Json::Null),
         ));
     }
     Json::obj(pairs)
@@ -991,14 +1069,14 @@ fn export_csv(selected: &[&AuditEntry], options: &ExportOptions) -> String {
     let mut out = String::from("seq,unix_time,actor,action,outcome,detail,undo_id,hash\r\n");
     for entry in selected {
         let undo = if options.include_undo_id {
-            entry.undo_id.as_deref().unwrap_or("")
+            export_undo_id(entry, options).unwrap_or_default()
         } else {
-            ""
+            String::new()
         };
         let hash = if options.include_hash {
-            entry.hash.as_deref().unwrap_or("")
+            export_hash(entry, options).unwrap_or_default()
         } else {
-            ""
+            String::new()
         };
         let cells = [
             entry.seq.to_string(),
@@ -1007,8 +1085,8 @@ fn export_csv(selected: &[&AuditEntry], options: &ExportOptions) -> String {
             redact_text(&entry.action_id, options),
             entry.outcome.label().to_string(),
             export_detail(entry, options),
-            undo.to_string(),
-            hash.to_string(),
+            undo,
+            hash,
         ];
         out.push_str(
             &cells
@@ -1810,5 +1888,118 @@ mod proof110_tests {
                 "{c:?} formula guard bypassed"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof169_tests {
+    use super::*;
+
+    fn redacted(text: &str) -> String {
+        redact_text(text, &ExportOptions::default())
+    }
+
+    fn entry(detail: &str) -> AuditEntry {
+        AuditEntry {
+            seq: 1,
+            unix_time: 1,
+            actor: "agent".into(),
+            action_id: "terminal.execute".into(),
+            outcome: AuditOutcome::Denied,
+            detail: detail.into(),
+            undo_id: None,
+            hash: None,
+        }
+    }
+
+    #[test]
+    fn proof169_sensitive_detail_is_exact_outcome_code_only() {
+        let options = ExportOptions {
+            sensitive_actions: vec!["terminal.execute".into()],
+            ..Default::default()
+        };
+        // Arbitrary lowercase words are not an outcome code:
+        // a bare sensitive key followed by its value leaked.
+        for detail in [
+            "denied password hunter2secret",
+            "password hunter2secret",
+            " ok",
+            "ok ",
+            "denied (permission)",
+            "search-like (detail 12 chars)",
+        ] {
+            assert_eq!(
+                export_detail(&entry(detail), &options),
+                "[redacted: sensitive action detail]",
+                "{detail:?}"
+            );
+        }
+        for detail in ["ok", "permission_denied", "not_available"] {
+            assert_eq!(export_detail(&entry(detail), &options), detail);
+        }
+    }
+
+    #[test]
+    fn proof169_camelcase_and_spaced_secret_keys_redact() {
+        for (input, leaked) in [
+            ("accessToken=tok-secret-1", "tok-secret-1"),
+            ("authToken: tok-secret-2", "tok-secret-2"),
+            ("refreshToken=tok-secret-3", "tok-secret-3"),
+            ("sessionId=tok-secret-4", "tok-secret-4"),
+            ("apiToken=tok-secret-5", "tok-secret-5"),
+            ("api key=tok-secret-6", "tok-secret-6"),
+            ("\"accessToken\": \"tok-secret-7\"", "tok-secret-7"),
+        ] {
+            let out = redacted(input);
+            assert!(!out.contains(leaked), "{input} -> {out}");
+        }
+    }
+
+    #[test]
+    fn proof169_jwt_sentence_period_and_long_aws_run_redact_whole() {
+        let jwt = format!(
+            "jwt eyJ{}.eyJ{}.{} end",
+            "a".repeat(20),
+            "b".repeat(20),
+            "c".repeat(10)
+        );
+        let jwt = jwt.replace(" end", ".");
+        let out = redacted(&jwt);
+        assert!(!out.contains("eyJ"), "{out}");
+        assert!(!out.contains(&"c".repeat(10)), "{out}");
+        // Longer than the canonical 20-char AWS id: the whole
+        // alphanumeric run is the credential, not a 20 prefix.
+        let out = redacted("key AKIAIOSFODNN7EXAMPLEEXTRA end");
+        assert!(!out.contains("EXAMPLEEXTRA"), "{out}");
+        assert!(!out.contains("AKIA"), "{out}");
+    }
+
+    #[test]
+    fn proof169_noncanonical_undo_and_hash_do_not_export_raw() {
+        let mut e = entry("ok");
+        e.undo_id = Some("undo_hunter2secret".into());
+        e.hash = Some("hunter2secret".into());
+        for format in [ExportFormat::Json, ExportFormat::Csv] {
+            let out = export_entries(
+                &[e.clone()],
+                &AuditFilter::default(),
+                format,
+                &ExportOptions::default(),
+                0,
+            );
+            assert!(!out.contains("hunter2secret"), "{format:?}: {out}");
+        }
+        // Canonical undo id / hash still export.
+        e.undo_id = Some(format!("undo_{}", "a".repeat(32)));
+        e.hash = Some("b".repeat(64));
+        let out = export_entries(
+            &[e],
+            &AuditFilter::default(),
+            ExportFormat::Json,
+            &ExportOptions::default(),
+            0,
+        );
+        assert!(out.contains(&format!("undo_{}", "a".repeat(32))), "{out}");
+        assert!(out.contains(&"b".repeat(64)), "{out}");
     }
 }

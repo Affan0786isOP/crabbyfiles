@@ -12,6 +12,10 @@
 //! - Characters Windows forbids in names: `< > : " / \ | ? *`
 //!   (the colon also covers NTFS alternate-data-stream syntax).
 //! - Control characters U+0000-U+001F.
+//! - Format/bidi/invisible characters (the canonical set in
+//!   `dup_detect::is_hostile_char`): a name carrying one displays
+//!   as a different name, and a format-split reserved stem
+//!   (`C<U+13430>ON.txt`) still reads as the device name.
 //! - Trailing dots/spaces, which Windows silently strips, so
 //!   `file.` and `file` are the same file there.
 //! - Leading spaces (kept by NTFS, stripped by much tooling).
@@ -47,6 +51,9 @@ pub enum NameIssueKind {
     InvalidChar(char),
     /// Control character U+0000-U+001F.
     ControlChar(char),
+    /// Format/bidi/invisible character (canonical hostile set):
+    /// spoofs the displayed name.
+    FormatChar(char),
     /// Ends with a dot or space Windows would strip.
     TrailingDotOrSpace,
     /// Starts with a space.
@@ -68,6 +75,7 @@ impl NameIssueKind {
             NameIssueKind::ReservedDevice => "reserved-device",
             NameIssueKind::InvalidChar(_) => "invalid-char",
             NameIssueKind::ControlChar(_) => "control-char",
+            NameIssueKind::FormatChar(_) => "format-char",
             NameIssueKind::TrailingDotOrSpace => "trailing-dot-or-space",
             NameIssueKind::LeadingSpace => "leading-space",
             NameIssueKind::EmptyStem => "empty-stem",
@@ -85,6 +93,9 @@ impl NameIssueKind {
             NameIssueKind::InvalidChar(c) => format!("character '{c}' not allowed on Windows"),
             NameIssueKind::ControlChar(c) => {
                 format!("control character U+{:04X}", *c as u32)
+            }
+            NameIssueKind::FormatChar(c) => {
+                format!("format/invisible character U+{:04X}", *c as u32)
             }
             NameIssueKind::TrailingDotOrSpace => {
                 "trailing dot/space stripped by Windows".to_string()
@@ -187,11 +198,14 @@ fn is_reserved_stem(stem: &str) -> bool {
     }
 }
 
-/// Windows-equivalence key: trailing dots/spaces stripped, then
-/// Unicode-lowercase folded.
+/// Windows-equivalence key: trailing dots/spaces stripped,
+/// control/format/invisible characters removed (so
+/// `report<U+13430>.txt` collides with `report.txt`, as it
+/// displays), then Unicode-lowercase folded.
 pub fn windows_equivalence_key(name: &str) -> String {
     name.trim_end_matches(['.', ' '])
         .chars()
+        .filter(|c| !crate::dup_detect::is_hostile_char(*c))
         .flat_map(|c| c.to_lowercase())
         .collect()
 }
@@ -210,8 +224,17 @@ pub fn audit_name(name: &str) -> Vec<NameIssueKind> {
     // so it flags too; the suggestion keeps the name readable.
     if stem.is_empty() {
         kinds.push(NameIssueKind::EmptyStem);
-    } else if is_reserved_stem(stem.trim_end_matches(['.', ' '])) {
-        kinds.push(NameIssueKind::ReservedDevice);
+    } else {
+        // Judge the stem with format/invisible characters removed
+        // too: `C<U+13430>ON` displays as the CON device name.
+        let visible_stem: String = stem
+            .trim_end_matches(['.', ' '])
+            .chars()
+            .filter(|c| !crate::dup_detect::is_hostile_char(*c))
+            .collect();
+        if is_reserved_stem(&visible_stem) {
+            kinds.push(NameIssueKind::ReservedDevice);
+        }
     }
     let mut seen_invalid: Vec<char> = Vec::new();
     for c in name.chars() {
@@ -224,6 +247,11 @@ pub fn audit_name(name: &str) -> Vec<NameIssueKind> {
             if !seen_invalid.contains(&c) {
                 seen_invalid.push(c);
                 kinds.push(NameIssueKind::ControlChar(c));
+            }
+        } else if crate::dup_detect::is_hostile_char(c) {
+            if !seen_invalid.contains(&c) {
+                seen_invalid.push(c);
+                kinds.push(NameIssueKind::FormatChar(c));
             }
         }
     }
@@ -253,7 +281,7 @@ pub fn suggest_safe_name(name: &str, taken: &dyn Fn(&str) -> bool) -> String {
         .chars()
         .map(|c| {
             if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-                || (c as u32) < 0x20
+                || crate::dup_detect::is_hostile_char(c)
             {
                 '_'
             } else {
@@ -675,3 +703,23 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod chief1725_tests {
+    use super::*;
+    #[test]
+    fn chief1725_audit_flags_canonical_format_set() {
+        for c in ['\u{00ad}','\u{034f}','\u{061c}','\u{115f}','\u{1160}','\u{17b4}','\u{180b}','\u{180f}','\u{200b}','\u{2028}','\u{202e}','\u{2065}','\u{2800}','\u{3164}','\u{fe0f}','\u{feff}','\u{ffa0}','\u{fff9}','\u{fffc}','\u{1bca0}','\u{1d173}','\u{e0001}','\u{e0100}','\u{13430}','\u{1343f}','\u{fdd0}','\u{fdef}','\u{fff0}','\u{fff8}','\u{fffe}','\u{ffff}','\u{1fffe}','\u{10ffff}'] {
+            let kinds = audit_name(&format!("report{c}.txt"));
+            assert!(kinds.iter().any(|k| k.tag() == "format-char"), "{c:?} {kinds:?}");
+            let s = suggest_safe_name(&format!("report{c}.txt"), &|_| false);
+            assert!(!s.contains(c), "{c:?} suggestion {s:?}");
+            assert_eq!(windows_equivalence_key(&format!("Report{c}.TXT")), "report.txt", "{c:?}");
+        }
+        // Format-split reserved stem and sibling collision.
+        assert!(audit_name("C\u{13430}ON.txt").iter().any(|k| matches!(k, NameIssueKind::ReservedDevice)));
+        let issues = audit_names(&["report.txt".into(), "report\u{13430}.txt".into()]);
+        assert!(issues.iter().any(|i| matches!(i.kind, NameIssueKind::CaseCollision { .. })), "{issues:?}");
+    }
+}
+

@@ -42,7 +42,7 @@
 //! back to TCP.
 
 use crate::host::{Host, SessionId};
-use crate::json::{is_canonical_confirmation_token, Json};
+use crate::json::{frame_trim, is_canonical_confirmation_token, Json};
 
 /// One IPC request envelope. Deliberately has no actor,
 /// confirmation, or permission fields: those are host-owned
@@ -496,7 +496,7 @@ mod unix {
             // wedge the sequential server indefinitely.
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             let line = read_frame_deadline(&stream, deadline)?;
-            let response = match Json::parse(line.trim()) {
+            let response = match Json::parse(frame_trim(&line)) {
                 Ok(request) => handle_request(host, session, &self.token, &request, now()),
                 Err(e) => {
                     // Malformed/oversized frames are refused
@@ -504,7 +504,7 @@ mod unix {
                     // probing the socket leaves an audit trail
                     // like a bad token does. The frame content
                     // itself is never recorded.
-                    if !line.trim().is_empty() {
+                    if !frame_trim(&line).is_empty() {
                         let actor = host
                             .session_actor(session)
                             .unwrap_or("ipc-client")
@@ -619,7 +619,7 @@ mod unix {
                 "IPC reply exceeds the frame cap",
             ));
         }
-        Json::parse(line.trim())
+        Json::parse(frame_trim(&line))
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 

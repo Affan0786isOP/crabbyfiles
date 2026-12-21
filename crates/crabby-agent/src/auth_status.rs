@@ -647,6 +647,15 @@ fn auth_status_json(status: &AuthStatus) -> Result<Json, BusError> {
 }
 
 fn login_status_json(status: &LoginStatus) -> Result<Json, BusError> {
+    // Cross-field honesty: a selected session cannot exist
+    // when there are none, and a sample session is a preview
+    // that must stay labelled as one.
+    if status.selected_session_kind.is_some() && status.session_count == 0 {
+        return Err(invalid_provider("selected_session_kind"));
+    }
+    if status.selected_session_kind == Some(LoginSessionKind::Sample) && !status.preview_only {
+        return Err(invalid_provider("preview_only"));
+    }
     check_count("user_count", status.user_count)?;
     check_count("session_count", status.session_count)?;
     check_count("accessibility_active", status.accessibility_active as usize)?;
@@ -1407,5 +1416,41 @@ mod tests {
                 .map(|kinds| kinds.len()),
             Some(2)
         );
+    }
+}
+
+#[cfg(test)]
+mod proof169_tests {
+    use super::*;
+
+    fn login() -> LoginStatus {
+        LoginStatus {
+            awaiting_sign_in: true,
+            user_count: 1,
+            session_count: 1,
+            selected_session_kind: Some(LoginSessionKind::Wayland),
+            locale_code: None,
+            keyboard_code: None,
+            lockout_remaining_secs: 0,
+            failed_attempts: 0,
+            accessibility_active: 0,
+            power_confirmation_pending: false,
+            preview_only: false,
+        }
+    }
+
+    #[test]
+    fn proof169_login_status_cross_field_false_ready_refused() {
+        assert!(login_status_json(&login()).is_ok());
+        // A selected session cannot exist when there are none.
+        let mut s = login();
+        s.session_count = 0;
+        assert!(login_status_json(&s).is_err());
+        // A sample session is a preview, never a real greeter.
+        let mut s = login();
+        s.selected_session_kind = Some(LoginSessionKind::Sample);
+        assert!(login_status_json(&s).is_err());
+        s.preview_only = true;
+        assert!(login_status_json(&s).is_ok());
     }
 }
