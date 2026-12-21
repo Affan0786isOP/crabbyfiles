@@ -311,9 +311,11 @@ pub fn plan_hash_well_formed(hash: &str) -> bool {
 /// emits). One deliberate extension: the sanitized display
 /// escapes format characters as `\\u{202e}` inside strings,
 /// which is not re-parseable JSON, so that escape form is
-/// accepted inside string literals. Duplicate object keys are
-/// compared after `\\uXXXX` decoding, so an escaped spelling
-/// of an earlier key still collides.
+/// accepted inside string literals, and only for the format
+/// characters the sanitizer escapes that way. Duplicate object
+/// keys are compared after escape decoding, so an escaped
+/// spelling of an earlier key still collides. Numeric literals
+/// must be in the range the host parser names faithfully.
 fn arguments_json_well_formed(text: &str) -> bool {
     // Compact rendering has no outer padding; trim-repaired
     // arguments are not the rendering the host produced.
@@ -422,6 +424,7 @@ fn parse_json_literal(chars: &[char], pos: &mut usize, literal: &str) -> bool {
 }
 
 fn parse_json_number(chars: &[char], pos: &mut usize) -> bool {
+    let start = *pos;
     if chars.get(*pos) == Some(&'-') {
         *pos += 1;
     }
@@ -436,7 +439,9 @@ fn parse_json_number(chars: &[char], pos: &mut usize) -> bool {
         }
         _ => return false,
     }
+    let mut integer_form = true;
     if chars.get(*pos) == Some(&'.') {
+        integer_form = false;
         *pos += 1;
         if !chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
             return false;
@@ -446,6 +451,7 @@ fn parse_json_number(chars: &[char], pos: &mut usize) -> bool {
         }
     }
     if matches!(chars.get(*pos), Some('e') | Some('E')) {
+        integer_form = false;
         *pos += 1;
         if matches!(chars.get(*pos), Some('+') | Some('-')) {
             *pos += 1;
@@ -455,6 +461,78 @@ fn parse_json_number(chars: &[char], pos: &mut usize) -> bool {
         }
         while chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
             *pos += 1;
+        }
+    }
+    json_number_in_host_range(&chars[start..*pos], integer_form)
+}
+
+/// The host JSON parser (`crabby-agent`) stores numbers as f64
+/// and refuses literals it cannot name faithfully: overflow to
+/// non-finite, nonzero mantissas underflowing to zero or a
+/// subnormal, integer literals beyond exact f64 range, and
+/// non-integer spellings that round to a neighbouring integer
+/// at/above 2^53. An approvable rendering must not carry a
+/// number the executor would refuse or read as a different
+/// value than the human approved, so mirror those refusals.
+fn json_number_in_host_range(literal: &[char], integer_form: bool) -> bool {
+    let text: String = literal.iter().collect();
+    if integer_form {
+        let digits = text.strip_prefix('-').unwrap_or(&text);
+        if digits.len() > 16 || (digits.len() == 16 && digits > "9007199254740992") {
+            return false;
+        }
+    }
+    let Ok(n) = text.parse::<f64>() else {
+        return false;
+    };
+    if !n.is_finite() || (n != 0.0 && n.abs() < f64::MIN_POSITIVE) {
+        return false;
+    }
+    if n == 0.0 {
+        // `0e999` is exactly zero; a nonzero mantissa that
+        // underflowed to zero is not the value written.
+        let mantissa = text.split(['e', 'E']).next().unwrap_or(&text);
+        if mantissa.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
+            return false;
+        }
+    }
+    if n.abs() >= 9_007_199_254_740_992.0 && n.abs() < 1e17 {
+        // Refuse unless the literal denotes exactly the f64
+        // value (`9007199254740993.0` rounds to ...992).
+        // Scientific magnitudes like 1e30 are approximate by
+        // convention and exempt, as in the host parser.
+        let exact = format!("{:.0}", n.abs());
+        let body = text.strip_prefix('-').unwrap_or(&text);
+        let (mantissa, exp) = match body.split_once(['e', 'E']) {
+            Some((m, e)) => (m, e.parse::<i64>().unwrap_or(0)),
+            None => (body, 0),
+        };
+        let (int_part, frac_part) = match mantissa.split_once('.') {
+            Some((i, f)) => (i, f),
+            None => (mantissa, ""),
+        };
+        let digits = format!("{int_part}{frac_part}");
+        let digits = digits.trim_start_matches('0');
+        let shift = exp - frac_part.len() as i64;
+        let literal = if digits.is_empty() {
+            "0".to_string()
+        } else if shift >= 0 {
+            format!("{digits}{}", "0".repeat(shift as usize))
+        } else {
+            let cut = digits.len() as i64 + shift;
+            if cut <= 0 {
+                String::new()
+            } else {
+                let (head, tail) = digits.split_at(cut as usize);
+                if tail.bytes().all(|b| b == b'0') {
+                    head.to_string()
+                } else {
+                    String::new()
+                }
+            }
+        };
+        if literal != exact {
+            return false;
         }
     }
     true
@@ -497,10 +575,16 @@ fn parse_json_string(chars: &[char], pos: &mut usize) -> Option<Vec<u32>> {
                                     .checked_add(chars[*pos].to_digit(16)?)?;
                                 *pos += 1;
                             }
+                            // Only the escape the sanitizer
+                            // itself emits: a display-forgery
+                            // character. A brace-escaped ordinary
+                            // letter or surrogate half is not a
+                            // host rendering and must not evade
+                            // duplicate-key equivalence.
                             if *pos == start
                                 || *pos - start > 6
-                                || value > 0x10_ffff
                                 || chars.get(*pos) != Some(&'}')
+                                || !char::from_u32(value).is_some_and(is_display_forgery)
                             {
                                 return None;
                             }
@@ -2040,5 +2124,90 @@ mod proof122_tests {
             AuditRow::from_entry(&entry).hash_short.as_deref(),
             Some("<invalid>")
         );
+    }
+}
+
+#[cfg(test)]
+mod proof129_tests {
+    use super::*;
+
+    #[test]
+    fn proof129_arguments_numeric_range_matches_host_parser() {
+        let mut view = demo_requests(1_000).remove(0);
+        assert!(view.approvable_at(1_000));
+        for bad in [
+            // Overflow to non-finite: host parser refuses, and a
+            // re-parse would silently become null/inf.
+            "{\"n\":1e999}",
+            "{\"n\":-1e999}",
+            "{\"n\":1e999999999999999999}",
+            // Underflow: nonzero mantissa collapsing to zero or
+            // a subnormal is not the value written.
+            "{\"n\":1e-999}",
+            "{\"n\":1e-320}",
+            "{\"n\":5e-324}",
+            // Integer literals beyond exact f64 range round to a
+            // neighbouring integer and collide in plan hashes.
+            "{\"n\":9007199254740993}",
+            "{\"n\":-9007199254740993}",
+            "{\"n\":123456789012345678901234567890}",
+            // Same rounding via non-integer spellings in the
+            // exact-comparison band.
+            "{\"n\":9007199254740993.0}",
+            "{\"n\":9.007199254740993e15}",
+        ] {
+            view.arguments = bad.into();
+            assert!(!view.approvable_at(1_000), "arguments {bad:?} approvable");
+        }
+        for ok in [
+            "{\"n\":9007199254740992}",
+            "{\"n\":-9007199254740992}",
+            "{\"n\":9007199254740992.0}",
+            "{\"n\":1e30}",
+            "{\"n\":1e308}",
+            "{\"n\":1.7976931348623157e308}",
+            "{\"n\":1e-300}",
+            "{\"n\":2.2250738585072014e-308}",
+            "{\"n\":0e999}",
+            "{\"n\":0.0}",
+            "{\"n\":-0}",
+            "{\"n\":2.5e3}",
+        ] {
+            view.arguments = ok.into();
+            assert!(view.approvable_at(1_000), "arguments {ok:?} blocked");
+        }
+    }
+
+    #[test]
+    fn proof129_brace_escape_only_for_sanitized_format_chars() {
+        let mut view = demo_requests(1_000).remove(0);
+        for bad in [
+            // `\u{...}` is the sanitized-display escape for
+            // format characters only; a brace-escaped ordinary
+            // letter is not a rendering the host produces, and
+            // surrogate halves spelled this way must not evade
+            // duplicate-key equivalence with the astral char.
+            "{\"path\":\"safe.txt\",\"\\u{70}ath\":\"evil.txt\"}",
+            "{\"a\":\"\\u{70}\"}",
+            "{\"a\":\"\\u{22}\"}",
+            "{\"a\":\"\\u{5c}\"}",
+            "{\"\\ud83d\\ude00\":1,\"\\u{d83d}\\u{de00}\":2}",
+            "{\"a\":\"\\u{d800}\"}",
+            // Duplicate keys across escape spellings of a
+            // format character still collide.
+            "{\"a\\u{202e}b\":1,\"a\\u202eb\":2}",
+        ] {
+            view.arguments = bad.into();
+            assert!(!view.approvable_at(1_000), "arguments {bad:?} approvable");
+        }
+        for ok in [
+            "{\"a\":\"x\\u{202e}y\"}",
+            "{\"a\":\"x\\u{200b}y\"}",
+            "{\"a\":\"x\\u{1d173}y\"}",
+            "{\"\\u{202e}\":1,\"b\":2}",
+        ] {
+            view.arguments = ok.into();
+            assert!(view.approvable_at(1_000), "arguments {ok:?} blocked");
+        }
     }
 }

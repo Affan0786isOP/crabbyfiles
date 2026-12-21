@@ -769,13 +769,19 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
     // spelling. Benign names stay benign — cleaning only
     // removes characters that render as nothing (or as a plain
     // space) to a human approver.
-    if name
-        .chars()
-        .any(|c| c.is_control() || security::is_invisible_format_char(c) || c.is_whitespace())
-    {
+    if name.chars().any(|c| {
+        c.is_control()
+            || security::is_invisible_format_char(c)
+            || security::is_combining_mark(c)
+            || c.is_whitespace()
+    }) {
         let cleaned: String = name
             .chars()
-            .filter(|c| !c.is_control() && !security::is_invisible_format_char(*c))
+            .filter(|c| {
+                !c.is_control()
+                    && !security::is_invisible_format_char(*c)
+                    && !security::is_combining_mark(*c)
+            })
             .map(|c| if c.is_whitespace() { ' ' } else { c })
             .collect();
         if cleaned != name {
@@ -1476,6 +1482,27 @@ mod proof122_tests {
             "notes.md",
         ] {
             assert!(!is_sensitive_file_name(n), "{n}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof129_tests {
+    use super::*;
+
+    #[test]
+    fn proof129_sensitive_combining_mark_names() {
+        for n in [
+            "credentia\u{301}ls.json",
+            ".e\u{301}nv",
+            "id_rs\u{301}a",
+            "app_passwo\u{308}rd.txt",
+            "server.pe\u{301}m",
+        ] {
+            assert!(is_sensitive_file_name(n), "{n:?}");
+        }
+        for n in ["cafe\u{301}.txt", "re\u{301}sume\u{301}.txt", "notes.md"] {
+            assert!(!is_sensitive_file_name(n), "{n:?}");
         }
     }
 }

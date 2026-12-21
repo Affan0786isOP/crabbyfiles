@@ -347,6 +347,40 @@ fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '~')
 }
 
+/// Fullwidth spellings (U+FF01..=U+FF5E) render as their ASCII
+/// counterparts and some tools fold them; sensitive-name
+/// detection already judges the folded spelling, and redaction
+/// keys must not leak under the same disguise.
+pub(crate) fn fold_fullwidth(c: char) -> char {
+    if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+        char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
+    } else {
+        c
+    }
+}
+
+/// Combining marks decorate the preceding letter without
+/// changing the key or file name a human reads: judge the
+/// spelling with them stripped, like invisible format chars.
+pub(crate) fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036f}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{fe20}'..='\u{fe2f}'
+    )
+}
+
+/// Characters that may appear inside a redaction key token:
+/// ASCII token chars, their fullwidth spellings (but not the
+/// fullwidth separators, which fold to non-token chars),
+/// invisible format chars, and combining marks.
+fn is_key_token_char(c: char) -> bool {
+    is_token_char(fold_fullwidth(c)) || is_invisible_format_char(c) || is_combining_mark(c)
+}
+
 /// Is this key naming a secret? Whole-token match, or any
 /// `-`/`_`-separated segment (`my_password`, `aws_secret_access_key`,
 /// `X-Api-Key` via its `api`+`key` segments is covered by the
@@ -492,10 +526,10 @@ pub fn redact_secrets(text: &str) -> String {
             continue;
         }
         // Word-ish token starting here?
-        if chars[i].is_ascii_alphanumeric() || chars[i] == '_' {
+        if fold_fullwidth(chars[i]).is_ascii_alphanumeric() || fold_fullwidth(chars[i]) == '_' {
             let start = i;
             while i < chars.len() {
-                if is_token_char(chars[i]) || is_invisible_format_char(chars[i]) {
+                if is_key_token_char(chars[i]) {
                     i += 1;
                     continue;
                 }
@@ -524,7 +558,7 @@ pub fn redact_secrets(text: &str) -> String {
                 let mut j = 0;
                 while j < token_chars.len() {
                     let c = token_chars[j];
-                    if is_invisible_format_char(c) {
+                    if is_invisible_format_char(c) || is_combining_mark(c) {
                         j += 1;
                     } else if c == '%' && j + 2 < token_chars.len() {
                         let hex: String = token_chars[j + 1..j + 3].iter().collect();
@@ -539,7 +573,7 @@ pub fn redact_secrets(text: &str) -> String {
                             }
                         }
                     } else {
-                        cleaned.push(c);
+                        cleaned.push(fold_fullwidth(c));
                         j += 1;
                     }
                 }
@@ -568,8 +602,8 @@ pub fn redact_secrets(text: &str) -> String {
             // Flag shape `--password value` (argv in audit details).
             if is_secret_key(&key_token)
                 && start >= 2
-                && chars[start - 1] == '-'
-                && chars[start - 2] == '-'
+                && fold_fullwidth(chars[start - 1]) == '-'
+                && fold_fullwidth(chars[start - 2]) == '-'
                 && i < chars.len()
                 && (matches!(chars[i], ' ' | '\t' | '\n' | '\r') || is_unicode_space(chars[i]))
             {
@@ -589,11 +623,13 @@ pub fn redact_secrets(text: &str) -> String {
                     probe += 1;
                 }
                 let wstart = probe;
-                while probe < chars.len() && is_token_char(chars[probe]) {
+                while probe < chars.len() && is_key_token_char(chars[probe]) {
                     probe += 1;
                 }
                 let second: String = chars[wstart..probe]
                     .iter()
+                    .filter(|c| !is_invisible_format_char(**c) && !is_combining_mark(**c))
+                    .map(|c| fold_fullwidth(*c))
                     .collect::<String>()
                     .to_ascii_lowercase();
                 if matches!(second.as_str(), "key" | "secret" | "token") {
@@ -601,7 +637,9 @@ pub fn redact_secrets(text: &str) -> String {
                     while sep_probe < chars.len() && matches!(chars[sep_probe], ' ' | '\t') {
                         sep_probe += 1;
                     }
-                    if sep_probe < chars.len() && matches!(chars[sep_probe], '=' | ':') {
+                    if sep_probe < chars.len()
+                        && matches!(fold_fullwidth(chars[sep_probe]), '=' | ':')
+                    {
                         out.extend(&chars[start..=sep_probe]);
                         i = sep_probe + 1;
                         redact_value(&chars, &mut i, &mut out);
@@ -636,14 +674,16 @@ pub fn redact_secrets(text: &str) -> String {
                 None
             };
             let (sep, sep_len) = if sep_at + 1 < chars.len()
-                && ((chars[sep_at] == ':' && chars[sep_at + 1] == '=')
-                    || (chars[sep_at] == '=' && chars[sep_at + 1] == '>'))
+                && ((fold_fullwidth(chars[sep_at]) == ':'
+                    && fold_fullwidth(chars[sep_at + 1]) == '=')
+                    || (fold_fullwidth(chars[sep_at]) == '='
+                        && fold_fullwidth(chars[sep_at + 1]) == '>'))
             {
                 // `password := value` / `password => value` are
                 // the same assignment in other config syntaxes.
-                (Some(chars[sep_at]), 2)
-            } else if sep_at < chars.len() && (chars[sep_at] == '=' || chars[sep_at] == ':') {
-                (Some(chars[sep_at]), 1)
+                (Some(fold_fullwidth(chars[sep_at])), 2)
+            } else if sep_at < chars.len() && matches!(fold_fullwidth(chars[sep_at]), '=' | ':') {
+                (Some(fold_fullwidth(chars[sep_at])), 1)
             } else if let Some(c) = pct_sep {
                 (Some(c), 3)
             } else {
@@ -2474,5 +2514,42 @@ mod proof122_tests {
         }
         // Ordinary prose survives.
         assert_eq!(redact_secrets("the news today"), "the news today");
+    }
+}
+
+#[cfg(test)]
+mod proof129_tests {
+    use super::*;
+
+    #[test]
+    fn proof129_redaction_fullwidth_and_combining_keys() {
+        for text in [
+            // Fullwidth key and/or separator render as the ASCII
+            // assignment (sensitive-name detection already folds
+            // fullwidth; redaction must not leak the same key).
+            "\u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44}=hunter2xyz",
+            "password\u{ff1d}hunter2xyz",
+            "\u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44}\u{ff1d}hunter2xyz",
+            "pass\u{ff57}ord=hunter2xyz",
+            "\u{ff41}\u{ff50}\u{ff49}\u{ff3f}\u{ff4b}\u{ff45}\u{ff59}: hunter2xyz",
+            "\u{ff42}\u{ff45}\u{ff41}\u{ff52}\u{ff45}\u{ff52} hunter2xyz",
+            // Combining marks do not change the key a human reads.
+            "pass\u{301}word=hunter2xyz",
+            "passwo\u{308}rd: hunter2xyz",
+            "api\u{301}_key=hunter2xyz",
+            "--pass\u{301}word hunter2xyz",
+        ] {
+            let shown = redact_secrets(text);
+            assert!(!shown.contains("hunter2xyz"), "{text:?} -> {shown}");
+        }
+        // Ordinary fullwidth / accented prose survives.
+        assert_eq!(
+            redact_secrets("\u{ff48}\u{ff45}\u{ff4c}\u{ff4c}\u{ff4f} world"),
+            "\u{ff48}\u{ff45}\u{ff4c}\u{ff4c}\u{ff4f} world"
+        );
+        assert_eq!(
+            redact_secrets("cafe\u{301} notes today"),
+            "cafe\u{301} notes today"
+        );
     }
 }
