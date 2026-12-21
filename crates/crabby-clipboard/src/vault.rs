@@ -1026,8 +1026,13 @@ fn scan_spaced_iban(text: &str, spans: &mut Vec<VaultSpan>) {
             i += 1;
             continue;
         }
+        // An IBAN is at most 34 compact characters
+        // (~42 spaced). Consuming an unbounded
+        // alphanumeric run and shrinking it group by group
+        // was quadratic on entry-sized input.
+        let limit = (i + 48).min(bytes.len());
         let mut end = i;
-        while end < bytes.len()
+        while end < limit
             && (bytes[end].is_ascii_alphanumeric()
                 || (bytes[end] == b' '
                     && end + 1 < bytes.len()

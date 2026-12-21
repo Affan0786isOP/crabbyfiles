@@ -1425,6 +1425,9 @@ pub struct ImportApplyReport {
     /// apply time (history changed between plan and
     /// apply) and were reclassified on the spot.
     pub reclassified: usize,
+    /// Pre-existing entries the history cap evicted while
+    /// applying the plan.
+    pub evicted_existing: usize,
 }
 
 /// Apply a plan built by [`plan_import_conflicts`].
@@ -1469,6 +1472,9 @@ pub fn apply_import_plan(
         }
     }
     let mut report = ImportApplyReport::default();
+    let pre_existing_ids: std::collections::HashSet<u64> =
+        history.entries.iter().map(|e| e.id).collect();
+    let mut added_ids: Vec<u64> = Vec::new();
     for planned in plan.candidates.iter().rev() {
         let candidate = &candidates[planned.index];
         // Re-validate: the plan is advice, not authority.
@@ -1494,11 +1500,22 @@ pub fn apply_import_plan(
                     _ => None,
                 };
                 // Resolve by id, but only merge into a
-                // still-non-sensitive entry; if it vanished
-                // or turned sensitive, skip honestly.
+                // still-non-sensitive entry that actually
+                // duplicates the candidate: a forged plan
+                // must not merge metadata (pin, copy count)
+                // into an arbitrary unrelated entry.
+                let threshold = if plan.policy.similarity_threshold.is_finite() {
+                    plan.policy.similarity_threshold.clamp(0.5, 1.0)
+                } else {
+                    crate::insights::DEFAULT_SIMILARITY_THRESHOLD
+                };
                 let merged = target_id
                     .and_then(|id| history.entries.iter_mut().find(|e| e.id == id))
                     .filter(|e| !e.is_sensitive())
+                    .filter(|e| {
+                        e.text == candidate.text
+                            || similarity_score(&candidate.text, &e.text) >= threshold
+                    })
                     .map(|e| {
                         e.pinned |= candidate.pinned;
                         e.copy_count = e.copy_count.max(candidate.copy_count);
@@ -1547,6 +1564,7 @@ pub fn apply_import_plan(
                             e.pinned = candidate.pinned;
                             e.copy_count = candidate.copy_count;
                         }
+                        added_ids.push(id);
                         report.added += 1;
                     }
                     AddOutcome::Deduped(_) => {
@@ -1558,6 +1576,18 @@ pub fn apply_import_plan(
             }
         }
     }
+    // Later candidates can evict earlier ones (and
+    // pre-existing entries) under the cap.
+    let retained = added_ids
+        .iter()
+        .filter(|id| history.get(**id).is_some())
+        .count();
+    report.skipped += report.added - retained;
+    report.added = retained;
+    report.evicted_existing = pre_existing_ids
+        .iter()
+        .filter(|id| history.get(**id).is_none())
+        .count();
     Ok(report)
 }
 

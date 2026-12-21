@@ -196,6 +196,7 @@ pub mod proof2;
 pub mod proof3;
 pub mod proof4;
 pub mod proof5;
+pub mod proof6;
 pub mod query;
 pub mod ranksearch;
 pub mod rich;

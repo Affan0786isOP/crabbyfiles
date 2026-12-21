@@ -113,7 +113,22 @@ fn escape_html_attr(text: &str, out: &mut String) {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
-            c if c.is_control() => out.push(' '),
+            // Bidi/format controls in attributes spoof
+            // hosts just as they do in text.
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{61c}'
+                        | '\u{feff}'
+                        | '\u{200b}'..='\u{200d}'
+                ) =>
+            {
+                out.push(' ')
+            }
             c => out.push(c),
         }
     }
@@ -963,6 +978,9 @@ pub fn plain_text_to_rtf(text: &str) -> Result<String, String> {
             '\n' => out.push_str("\\par\n"),
             '\r' => {}
             '\t' => out.push_str("\\tab "),
+            // Raw ESC/NUL/other C0 controls must not ride
+            // into the RTF stream.
+            c if c.is_control() => out.push(' '),
             c if (c as u32) < 0x80 => out.push(c),
             c => {
                 let mut buf = [0u16; 2];

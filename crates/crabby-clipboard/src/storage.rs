@@ -788,13 +788,24 @@ pub fn merkle_root(history: &History) -> [u8; 32] {
     // Every non-sensitive entry is a leaf: capping the
     // tree made `verify_merkle_root` return true after
     // an entry past the cap was modified.
+    // Leaves bind the entry id, and the root binds the
+    // leaf count: with bare content hashes and odd-leaf
+    // duplication, adding a duplicate of the odd leaf
+    // produced the identical tree, so verification passed
+    // after an entry was added.
     let mut leaves: Vec<(u64, [u8; 32])> = history
         .entries
         .iter()
         .filter(|e| !e.is_sensitive())
-        .map(|e| (e.id, sha256(e.text.as_bytes())))
+        .map(|e| {
+            let mut buf = Vec::with_capacity(8 + e.text.len());
+            buf.extend_from_slice(&e.id.to_be_bytes());
+            buf.extend_from_slice(e.text.as_bytes());
+            (e.id, sha256(&buf))
+        })
         .collect();
     leaves.sort_by_key(|(id, _)| *id);
+    let leaf_count = leaves.len() as u64;
     if leaves.is_empty() {
         return sha256(b"");
     }
@@ -810,7 +821,10 @@ pub fn merkle_root(history: &History) -> [u8; 32] {
         }
         level = next;
     }
-    level[0]
+    let mut buf = [0u8; 40];
+    buf[..8].copy_from_slice(&leaf_count.to_be_bytes());
+    buf[8..].copy_from_slice(&level[0]);
+    sha256(&buf)
 }
 
 pub fn merkle_root_hex(history: &History) -> String {
