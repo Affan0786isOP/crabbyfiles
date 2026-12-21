@@ -17923,17 +17923,36 @@ fn to_length_arg(value: Option<&Value>) -> f64 {
 
 /// Build a compiled pattern from constructor/test arguments:
 /// a pattern string (+ optional base) or an init dictionary.
+fn urlpattern_ignore_case(options: Option<&Value>) -> bool {
+    options
+        .and_then(|o| object_get_own(o, "ignoreCase"))
+        .map(|v| v.truthy())
+        .unwrap_or(false)
+}
+
 fn urlpattern_from_args(args: &[Value]) -> JsResult<crate::urlpattern::UrlPattern> {
     use crate::urlpattern::{UrlPattern, UrlPatternInit};
     let first = args.first().cloned().unwrap_or(Value::Undefined);
-    let base = match args.get(1) {
-        None | Some(Value::Undefined) => None,
-        Some(v) => Some(v.to_js_string()),
-    };
     let result = match &first {
-        Value::Str(text) => UrlPattern::from_string(text, base.as_deref()),
-        Value::Undefined => UrlPattern::from_init(&UrlPatternInit::default()),
+        Value::Str(text) => {
+            // (url, baseURL?, options?): an object second
+            // argument is a TypeError, not a base URL.
+            let base = match args.get(1) {
+                None | Some(Value::Undefined) => None,
+                Some(Value::Str(text)) => Some(text.clone()),
+                Some(_) => return Err(type_error("URLPattern: base URL must be a string".into())),
+            };
+            let ignore_case = urlpattern_ignore_case(args.get(2));
+            UrlPattern::from_string_with_options(text, base.as_deref(), ignore_case)
+        }
         other => {
+            // (init?, options?): a string second argument is
+            // a TypeError; the base belongs in init.baseURL.
+            if matches!(args.get(1), Some(Value::Str(_))) {
+                return Err(type_error(
+                    "URLPattern: base URL belongs in the init dictionary".into(),
+                ));
+            }
             let get = |name: &str| {
                 object_get_own(other, name)
                     .filter(|v| !matches!(v, Value::Undefined))
@@ -17948,7 +17967,8 @@ fn urlpattern_from_args(args: &[Value]) -> JsResult<crate::urlpattern::UrlPatter
                 pathname: get("pathname"),
                 search: get("search"),
                 hash: get("hash"),
-                base_url: get("baseURL").or(base),
+                base_url: get("baseURL"),
+                ignore_case: urlpattern_ignore_case(args.get(1)),
             };
             UrlPattern::from_init(&init)
         }
@@ -17967,6 +17987,10 @@ fn make_urlpattern(pattern: &crate::urlpattern::UrlPattern) -> Value {
         (
             "__crabby_has_regexp".into(),
             Value::Bool(pattern.has_regexp_groups),
+        ),
+        (
+            "__crabby_ignore_case".into(),
+            Value::Bool(pattern.ignore_case),
         ),
     ])
 }
@@ -17989,54 +18013,63 @@ fn urlpattern_of(value: &Value) -> Option<crate::urlpattern::UrlPattern> {
         search: get(6),
         hash: get(7),
         base_url: None,
+        ignore_case: matches!(
+            object_get_own(value, "__crabby_ignore_case"),
+            Some(Value::Bool(true))
+        ),
     })
     .ok()
 }
 
 /// Resolve test/exec input (URL string or init dictionary)
 /// to component strings + the inputs echo for the result.
-fn urlpattern_input(args: &[Value]) -> Option<(Vec<String>, Vec<String>)> {
+/// An init input together with a separate base argument is
+/// a TypeError; an unusable string/init input is `Ok(None)`
+/// (test returns false, exec returns null).
+fn urlpattern_input(args: &[Value]) -> Result<Option<(Vec<String>, Vec<Value>)>, String> {
+    use crate::urlpattern::UrlPatternInit;
     let first = args.first().cloned().unwrap_or(Value::Undefined);
-    let base = match args.get(1) {
-        None | Some(Value::Undefined) => None,
-        Some(v) => Some(v.to_js_string()),
-    };
     match &first {
         Value::Str(text) => {
-            let parts = crate::urlpattern::split_url(text, base.as_deref())?;
-            Some((parts, vec![text.clone()]))
+            let base = match args.get(1) {
+                None | Some(Value::Undefined) => None,
+                Some(v) => Some(v.to_js_string()),
+            };
+            Ok(crate::urlpattern::split_url(text, base.as_deref())
+                .map(|parts| (parts, vec![Value::Str(text.clone())])))
         }
         other => {
-            // Init dictionary: fill from baseURL/base, missing
-            // components are empty strings.
+            if matches!(args.get(1), Some(v) if !matches!(v, Value::Undefined)) {
+                return Err("URLPattern: base URL belongs in the init dictionary".into());
+            }
             let get = |name: &str| {
                 object_get_own(other, name)
                     .filter(|v| !matches!(v, Value::Undefined))
                     .map(|v| v.to_js_string())
             };
-            let base_url = get("baseURL").or(base);
-            let base_parts = base_url
-                .as_deref()
-                .and_then(|b| crate::urlpattern::split_url(b, None));
-            let mut parts = Vec::new();
-            for (index, name) in crate::urlpattern::COMPONENTS.iter().enumerate() {
-                let value = get(name).unwrap_or_else(|| {
-                    base_parts
-                        .as_ref()
-                        .map(|p| p[index].clone())
-                        .unwrap_or_default()
-                });
-                parts.push(value);
-            }
-            if parts[5].is_empty() {
-                parts[5] = "/".to_string();
-            }
-            Some((parts, vec![String::new()]))
+            let init = UrlPatternInit {
+                protocol: get("protocol"),
+                username: get("username"),
+                password: get("password"),
+                hostname: get("hostname"),
+                port: get("port"),
+                pathname: get("pathname"),
+                search: get("search"),
+                hash: get("hash"),
+                base_url: get("baseURL"),
+                ignore_case: false,
+            };
+            let echo = if matches!(first, Value::Undefined) {
+                Value::obj(vec![])
+            } else {
+                first.clone()
+            };
+            Ok(crate::urlpattern::split_init_input(&init).map(|parts| (parts, vec![echo])))
         }
     }
 }
 
-fn urlpattern_result_value(m: &crate::urlpattern::UrlPatternMatch) -> Value {
+fn urlpattern_result_value(m: &crate::urlpattern::UrlPatternMatch, inputs: Vec<Value>) -> Value {
     let mut pairs: Vec<(String, Value)> = Vec::new();
     for (index, name) in crate::urlpattern::COMPONENTS.iter().enumerate() {
         let component = &m.components[index];
@@ -18058,10 +18091,7 @@ fn urlpattern_result_value(m: &crate::urlpattern::UrlPatternMatch) -> Value {
             ]),
         ));
     }
-    pairs.push((
-        "inputs".into(),
-        Value::arr(m.inputs.iter().cloned().map(Value::Str).collect()),
-    ));
+    pairs.push(("inputs".into(), Value::arr(inputs)));
     Value::obj(pairs)
 }
 
@@ -18790,17 +18820,19 @@ fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsRes
         ("URLPattern", "test") => Value::native("test", move |_i, _t, args| {
             let pattern = urlpattern_of(&this)
                 .ok_or_else(|| type_error("URLPattern.test: illegal invocation".into()))?;
-            Ok(Value::Bool(match urlpattern_input(args) {
-                Some((parts, inputs)) => pattern.exec_parts(parts, inputs).is_some(),
-                None => false,
-            }))
+            Ok(Value::Bool(
+                match urlpattern_input(args).map_err(type_error)? {
+                    Some((parts, _inputs)) => pattern.exec_parts(parts, Vec::new()).is_some(),
+                    None => false,
+                },
+            ))
         }),
         ("URLPattern", "exec") => Value::native("exec", move |_i, _t, args| {
             let pattern = urlpattern_of(&this)
                 .ok_or_else(|| type_error("URLPattern.exec: illegal invocation".into()))?;
-            Ok(match urlpattern_input(args) {
-                Some((parts, inputs)) => match pattern.exec_parts(parts, inputs) {
-                    Some(m) => urlpattern_result_value(&m),
+            Ok(match urlpattern_input(args).map_err(type_error)? {
+                Some((parts, inputs)) => match pattern.exec_parts(parts, Vec::new()) {
+                    Some(m) => urlpattern_result_value(&m, inputs),
                     None => Value::Null,
                 },
                 None => Value::Null,
@@ -24409,6 +24441,16 @@ mod tests {
             const init = new URLPattern({pathname: "/docs/:page",
                                          baseURL: "https://example.com/"});
             out.push(init.hostname, init.test("/docs/intro", "https://example.com/"));
+            const opt = new URLPattern({pathname: "/p/:id?"});
+            out.push(opt.test("https://x/p"), opt.test("https://x/p/"));
+            const ic = new URLPattern({pathname: "/Foo"}, {ignoreCase: true});
+            out.push(ic.test("https://x/foo"));
+            const rep = new URLPattern({pathname: "/p/:id+"});
+            out.push(rep.exec("https://x/p/a/b").pathname.groups.id);
+            out.push(new URLPattern({pathname: "/:id"})
+                .exec({pathname: "/42"}).pathname.groups.id);
+            out.push(new URLPattern("https://example.com/").port === "",
+                     new URLPattern("https://example.com").pathname);
             try { new URLPattern("not a url"); out.push("no-throw"); }
             catch (e) { out.push(e.name); }
             out.push(CSS.escape("a.b:c"), CSS.escape("1st"), CSS.escape("-"),
@@ -24441,7 +24483,7 @@ mod tests {
         let text = doc.plain_text();
         assert!(
             text.contains(
-                "true | https | *.example.com | true | true | false | api | 42 | /users/42 | null | example.com | true | TypeError | a\\.b\\:c | \\31 st | \\- | --x | true | false | false | true | true | true | 1 | true || start,load:hello reader:2,end,data:data:text/plain;base64,aGk="
+                "true | https | *.example.com | true | true | false | api | 42 | /users/42 | null | example.com | true | true | false | true | a/b | 42 | true | * | TypeError | a\\.b\\:c | \\31 st | \\- | --x | true | false | false | true | true | true | 1 | true || start,load:hello reader:2,end,data:data:text/plain;base64,aGk="
             ),
             "{text}"
         );
