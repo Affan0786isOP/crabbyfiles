@@ -135,6 +135,14 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
         let e = &data[446 + i * 16..446 + (i + 1) * 16];
         let ty = e[4];
         if ty == 0 {
+            // Ghost entry (proof143): type-0 slot carrying data
+            // (boot flag/CHS/LBA) is not a clean empty slot.
+            if e.iter().any(|b| *b != 0) {
+                mbr_warnings.push(format!(
+                    "MBR entry {} has type 0 but carries data (ghost/empty slot is not clean)",
+                    i + 1
+                ));
+            }
             continue;
         }
         if ty == 0xee {
@@ -185,6 +193,9 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
         let header_size = u32::from_le_bytes(h[12..16].try_into().unwrap()) as usize;
         let stored_crc = u32::from_le_bytes(h[16..20].try_into().unwrap());
         let mut warnings = mbr_warnings.clone();
+        if h[20..24].iter().any(|b| *b != 0) {
+            warnings.push("GPT header reserved bytes are nonzero".into());
+        }
         let revision = u32::from_le_bytes(h[8..12].try_into().unwrap());
         if revision != 0x0001_0000 {
             warnings.push(format!(
@@ -287,6 +298,14 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                     }
                     let e = &data[off..off + 128];
                     if e[0..16].iter().all(|&b| b == 0) {
+                        // Ghost entry (proof143): unused type GUID
+                        // with data elsewhere is not a clean slot.
+                        if e[16..128].iter().any(|&b| b != 0) {
+                            warnings.push(format!(
+                                "GPT entry {} has unused type GUID but carries data (ghost/empty slot is not clean)",
+                                i + 1
+                            ));
+                        }
                         continue;
                     }
                     if e[16..32].iter().all(|&b| b == 0) {
@@ -1028,5 +1047,47 @@ mod proof55_tests {
             "{:?}",
             t.warnings
         );
+    }
+}
+
+#[cfg(test)]
+mod proof143_tests {
+    use super::*;
+    #[test]
+    fn proof143_ghost_entries_and_gpt_reserved_warn() {
+        // MBR type-0 entry carrying data is not a clean empty slot.
+        let mut img = vec![0u8; 512];
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        img[446 + 4] = 0x83;
+        img[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&4096u32.to_le_bytes());
+        img[462 + 8] = 9; // second slot: type 0 but nonzero
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            t.warnings
+                .iter()
+                .any(|w| w.contains("empty") || w.contains("ghost")),
+            "{:?}",
+            t.warnings
+        );
+        // GPT: reserved header bytes + type-zero entry with data.
+        let mut img = super::tests::gpt_image();
+        img[512 + 20] = 1;
+        img[1024 + 128 + 32] = 7; // second entry: type GUID zero, first_lba junk
+        let t = parse_partition_table(&img, 512).unwrap();
+        assert!(
+            t.warnings.iter().any(|w| w.contains("reserved")),
+            "{:?}",
+            t.warnings
+        );
+        assert!(
+            t.warnings
+                .iter()
+                .any(|w| w.contains("empty") || w.contains("ghost")),
+            "{:?}",
+            t.warnings
+        );
+        assert_eq!(t.partitions.len(), 1);
     }
 }
