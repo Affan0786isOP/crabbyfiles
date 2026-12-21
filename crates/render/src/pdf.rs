@@ -6285,7 +6285,8 @@ fn cmap_remainder_is_trivia(data: &[u8], mut i: usize) -> bool {
 /// the character it spells (proof191): accented and
 /// extended Latin, small-cap/modifier/subscript
 /// letterforms, Greek/Cyrillic/Armenian lookalikes,
-/// Cherokee H, mathematical, circled, parenthesised
+/// Cherokee H, mathematical (Latin and Greek,
+/// proof192), circled, parenthesised
 /// and squared letterforms, letterlike symbols and
 /// Roman numerals. Folding only ever feeds identity
 /// comparison: a folded name that matches no
@@ -6313,6 +6314,84 @@ fn homoglyph_fold(c: char) -> Option<char> {
             return char::from_u32('0' as u32 + offset);
         }
     }
+    // Mathematical Greek blocks (proof192) are regular
+    // runs in each style: 25 capitals (a theta-symbol
+    // slot between rho and sigma), nabla, 25 small
+    // letters (final sigma included), partial
+    // differential, then epsilon/theta/kappa/phi/rho/pi
+    // symbols. Only the letters that look like a Latin
+    // letter fold, with the same reading as their
+    // ordinary Greek counterparts below (mu is u, nu
+    // is v, omega is w, eta capital is h).
+    const MATH_GREEK_CAPITAL: [Option<char>; 25] = [
+        Some('a'),
+        Some('b'),
+        None,
+        None,
+        Some('e'),
+        Some('z'),
+        Some('h'),
+        None,
+        Some('i'),
+        Some('k'),
+        None,
+        Some('m'),
+        Some('n'),
+        None,
+        Some('o'),
+        None,
+        Some('p'),
+        None,
+        None,
+        Some('t'),
+        Some('u'),
+        None,
+        Some('x'),
+        None,
+        None,
+    ];
+    const MATH_GREEK_SMALL: [Option<char>; 25] = [
+        Some('a'),
+        None,
+        None,
+        None,
+        Some('e'),
+        None,
+        None,
+        None,
+        Some('i'),
+        Some('k'),
+        None,
+        Some('u'),
+        Some('v'),
+        None,
+        Some('o'),
+        None,
+        Some('p'),
+        None,
+        None,
+        Some('t'),
+        Some('u'),
+        None,
+        Some('x'),
+        None,
+        Some('w'),
+    ];
+    for start in [0x1d6a8, 0x1d6e2, 0x1d71c, 0x1d756, 0x1d790] {
+        let offset = (c as u32).wrapping_sub(start);
+        let folded = match offset {
+            0..=24 => MATH_GREEK_CAPITAL[offset as usize],
+            26..=50 => MATH_GREEK_SMALL[(offset - 26) as usize],
+            // Epsilon, kappa and rho symbols.
+            52 => Some('e'),
+            54 => Some('k'),
+            56 => Some('p'),
+            _ => None,
+        };
+        if let Some(folded) = folded {
+            return Some(folded);
+        }
+    }
     // Circled, parenthesised and squared Latin.
     for (start, len) in [(0x24b6, 26), (0x24d0, 26), (0x249c, 26), (0x1f130, 26)] {
         let offset = (c as u32).wrapping_sub(start);
@@ -6332,8 +6411,12 @@ fn homoglyph_fold(c: char) -> Option<char> {
         | '\u{1d43}'
         | '\u{2090}'
         | '\u{212b}'
-        | '\u{1ea0}'..='\u{1eb7}' => 'a',
-        '\u{1e02}'..='\u{1e07}' | '\u{0299}' | '\u{1d47}' | '\u{212c}' => 'b',
+        | '\u{1ea0}'..='\u{1eb7}'
+        | '\u{1f00}'..='\u{1f0f}'
+        | '\u{1f70}'..='\u{1f71}'
+        | '\u{1f80}'..='\u{1f8f}'
+        | '\u{1fb0}'..='\u{1fbc}' => 'a',
+        '\u{1e02}'..='\u{1e07}' | '\u{0299}' | '\u{1d47}' | '\u{212c}' | '\u{03d0}' => 'b',
         '\u{00c7}'
         | '\u{00e7}'
         | '\u{0106}'..='\u{010d}'
@@ -6341,7 +6424,8 @@ fn homoglyph_fold(c: char) -> Option<char> {
         | '\u{1d04}'
         | '\u{1d9c}'
         | '\u{03f2}'
-        | '\u{03f9}' => 'c',
+        | '\u{03f9}'
+        | '\u{03fd}'..='\u{03ff}' => 'c',
         '\u{00d0}'
         | '\u{00f0}'
         | '\u{010e}'..='\u{0111}'
@@ -6359,8 +6443,17 @@ fn homoglyph_fold(c: char) -> Option<char> {
         | '\u{2091}'
         | '\u{212e}'
         | '\u{212f}'
-        | '\u{1eb8}'..='\u{1ec7}' => 'e',
-        '\u{1e1e}'..='\u{1e1f}' | '\u{0192}' | '\u{a730}' | '\u{1da0}' | '\u{2131}' => 'f',
+        | '\u{1eb8}'..='\u{1ec7}'
+        | '\u{1f10}'..='\u{1f1d}'
+        | '\u{1f72}'..='\u{1f73}'
+        | '\u{03f5}' => 'e',
+        '\u{1e1e}'..='\u{1e1f}'
+        | '\u{0192}'
+        | '\u{a730}'
+        | '\u{1da0}'
+        | '\u{2131}'
+        | '\u{03dc}'..='\u{03dd}'
+        | '\u{1d7ca}'..='\u{1d7cb}' => 'f',
         '\u{011c}'..='\u{0123}' | '\u{1e20}'..='\u{1e21}' | '\u{0262}' | '\u{1d4d}' => 'g',
         '\u{0124}'..='\u{0127}'
         | '\u{1e22}'..='\u{1e2b}'
@@ -6369,7 +6462,13 @@ fn homoglyph_fold(c: char) -> Option<char> {
         | '\u{2095}'
         | '\u{210b}'
         | '\u{210d}'
-        | '\u{13bb}' => 'h',
+        | '\u{13bb}'
+        | '\u{1f20}'..='\u{1f2f}'
+        | '\u{1f74}'..='\u{1f75}'
+        | '\u{1f90}'..='\u{1f9f}'
+        | '\u{1fc2}'..='\u{1fc4}'
+        | '\u{1fc6}'..='\u{1fc9}'
+        | '\u{1fcc}' => 'h',
         '\u{00cc}'..='\u{00cf}'
         | '\u{00ec}'..='\u{00ef}'
         | '\u{0128}'..='\u{0131}'
@@ -6381,7 +6480,13 @@ fn homoglyph_fold(c: char) -> Option<char> {
         | '\u{2111}'
         | '\u{2160}'
         | '\u{2170}'
-        | '\u{1ec8}'..='\u{1ecb}' => 'i',
+        | '\u{1ec8}'..='\u{1ecb}'
+        | '\u{1f30}'..='\u{1f3f}'
+        | '\u{1f76}'..='\u{1f77}'
+        | '\u{1fd0}'..='\u{1fdb}'
+        | '\u{0390}'
+        | '\u{03aa}'
+        | '\u{03ca}' => 'i',
         '\u{0134}'..='\u{0135}'
         | '\u{1d0a}'
         | '\u{02b2}'
@@ -6394,7 +6499,8 @@ fn homoglyph_fold(c: char) -> Option<char> {
         | '\u{1d0b}'
         | '\u{1d4f}'
         | '\u{2096}'
-        | '\u{212a}' => 'k',
+        | '\u{212a}'
+        | '\u{03f0}' => 'k',
         '\u{0139}'..='\u{0142}'
         | '\u{1e36}'..='\u{1e3d}'
         | '\u{029f}'
@@ -6430,13 +6536,18 @@ fn homoglyph_fold(c: char) -> Option<char> {
         | '\u{2092}'
         | '\u{2126}'
         | '\u{2134}'
-        | '\u{1ecc}'..='\u{1ee3}' => 'o',
+        | '\u{1ecc}'..='\u{1ee3}'
+        | '\u{1f40}'..='\u{1f4d}'
+        | '\u{1f78}'..='\u{1f79}' => 'o',
         '\u{1e54}'..='\u{1e57}'
         | '\u{1d18}'
         | '\u{1d56}'
         | '\u{209a}'
         | '\u{2118}'
-        | '\u{2119}' => 'p',
+        | '\u{2119}'
+        | '\u{03f1}'
+        | '\u{1fe4}'..='\u{1fe5}'
+        | '\u{1fec}' => 'p',
         '\u{0154}'..='\u{0159}'
         | '\u{1e58}'..='\u{1e5f}'
         | '\u{0280}'
@@ -6503,11 +6614,32 @@ fn homoglyph_fold(c: char) -> Option<char> {
         '\u{039f}' | '\u{03bf}' | '\u{03cc}' => 'o',
         '\u{03a1}' | '\u{03c1}' => 'p',
         '\u{03a4}' | '\u{03c4}' => 't',
-        '\u{03a5}' | '\u{03c5}' | '\u{03cd}' => 'u',
+        '\u{03a5}'
+        | '\u{03c5}'
+        | '\u{03cd}'
+        | '\u{03ab}'
+        | '\u{03b0}'
+        | '\u{03cb}'
+        | '\u{03d2}'..='\u{03d4}'
+        | '\u{1f50}'..='\u{1f57}'
+        | '\u{1f59}'
+        | '\u{1f5b}'
+        | '\u{1f5d}'
+        | '\u{1f5f}'
+        | '\u{1f7a}'..='\u{1f7b}'
+        | '\u{1fe0}'..='\u{1fe3}'
+        | '\u{1fe6}'..='\u{1feb}' => 'u',
         '\u{03a7}' | '\u{03c7}' => 'x',
         '\u{03bc}' => 'u',
         '\u{03bd}' => 'v',
-        '\u{03c9}' | '\u{03ce}' => 'w',
+        '\u{03c9}'
+        | '\u{03ce}'
+        | '\u{1f60}'..='\u{1f6f}'
+        | '\u{1f7c}'..='\u{1f7d}'
+        | '\u{1fa0}'..='\u{1faf}'
+        | '\u{1ff2}'..='\u{1ff4}'
+        | '\u{1ff6}'..='\u{1ff7}'
+        | '\u{1ffa}'..='\u{1ffc}' => 'w',
         // Cyrillic lookalikes.
         '\u{0410}' | '\u{0430}' => 'a',
         '\u{0412}' => 'b',
@@ -6587,7 +6719,9 @@ fn canonical_cmap_name(name: &str) -> String {
 /// Known Adobe predefined CMap names (proof187,
 /// expanded proof188, canonical/suffix variants
 /// proof189, remaining shapes proof190, homoglyph /
-/// reversed-segment / confusable shapes proof191).
+/// reversed-segment / confusable shapes proof191,
+/// mathematical-Greek / near-miss / segment-
+/// permutation shapes proof192).
 /// No predefined tables are carried: a named
 /// Encoding other than Identity-H/V poisons whole
 /// regardless of this list, and a stream claiming
@@ -6606,9 +6740,14 @@ fn canonical_cmap_name(name: &str) -> String {
 /// with its separators moved inside a segment or
 /// omitted (`Uni-GB-UCS2-H`, `UniGBUCS2H`), or with
 /// its segments reversed (`H-Identity`,
-/// `6-Japan1-Adobe`, `HIdentity`), or spelled with
-/// digit/letter confusables (`Ident1ty-H`,
-/// `R0man`, `ldentity-H`). A custom name merely
+/// `6-Japan1-Adobe`, `HIdentity`) or permuted in any
+/// order (`UCS2-UniGB-H`, `EUC-GB-H`, `UCS2UniGBH`),
+/// spelled with digit/letter confusables
+/// (`Ident1ty-H`, `R0man`, `ldentity-H`), or one
+/// edit (insertion, deletion, substitution or
+/// adjacent transposition) away from a known name
+/// (`Identty-H`, `Roamn`, `UniGBB-UCS2-H`,
+/// `AcmeIdenttyH`). A custom name merely
 /// containing a known word inside a longer segment
 /// (`Romance-H`, `Identityish-H`) keeps. The list
 /// is the common Adobe set, not claimed exhaustive
@@ -6617,7 +6756,13 @@ fn canonical_cmap_name(name: &str) -> String {
 /// either way.
 fn predefined_cmap_name(name: &str) -> bool {
     let canonical = canonical_cmap_name(name);
-    if predefined_canonical_name(&canonical) || reversed_segment_predefined_name(&canonical) {
+    let claimed = |candidate: &str| {
+        predefined_canonical_name(candidate)
+            || reversed_segment_predefined_name(candidate)
+            || permuted_segment_predefined_name(candidate)
+            || near_miss_predefined_name(candidate)
+    };
+    if claimed(&canonical) {
         return true;
     }
     // Confusable spellings, checked as variants in
@@ -6659,13 +6804,254 @@ fn predefined_cmap_name(name: &str) -> bool {
         }
     }
     for variant in variants {
-        if variant != canonical
-            && (predefined_canonical_name(&variant) || reversed_segment_predefined_name(&variant))
-        {
+        if variant != canonical && claimed(&variant) {
             return true;
         }
     }
     false
+}
+
+/// A reordered candidate that is exactly a known
+/// predefined name, its suffix variant (trailing
+/// digits, or one trailing letter then digits), or
+/// one edit away from a known name (proof192: a
+/// permutation of a near miss, `gb-x-euc`, claims
+/// the same table as the near miss itself).
+fn reordered_predefined_candidate(candidate: &str) -> bool {
+    let trimmed = candidate.trim_end_matches(|c: char| c.is_ascii_digit());
+    known_predefined_cmap_name(candidate)
+        || known_predefined_cmap_name(trimmed)
+        || trimmed
+            .strip_suffix(|c: char| c.is_ascii_alphabetic())
+            .is_some_and(|stripped| {
+                known_predefined_cmap_name(stripped.trim_end_matches(|c: char| c.is_ascii_digit()))
+            })
+        || near_miss_known_name(candidate)
+}
+
+/// Every permutation of a slice of segments, as
+/// index orders (at most four segments are ever
+/// permuted: no known name has more).
+fn segment_permutations(len: usize) -> Vec<Vec<usize>> {
+    if len <= 1 {
+        return vec![(0..len).collect()];
+    }
+    let mut out = Vec::new();
+    for first in 0..len {
+        let rest: Vec<usize> = (0..len).filter(|&i| i != first).collect();
+        for tail in segment_permutations(len - 1) {
+            let mut order = vec![first];
+            order.extend(tail.iter().map(|&i| rest[i]));
+            out.push(order);
+        }
+    }
+    out
+}
+
+/// A canonicalised name with a contiguous segment
+/// run that is a permutation -- any order, not only
+/// reversal or rotation (proof191) -- of a known
+/// predefined name or its suffix variant (proof192):
+/// `ucs2-unigb-h`, `euc-gb-h`, `adobe-6-japan1`, a
+/// permuted run behind custom segments. The squashed
+/// shape is covered too: the whole squashed name, or
+/// a distinctive known name's segments concatenated
+/// in a permuted order behind a prefix
+/// (`acmeucs2unigbh`). Exact segment multisets only,
+/// so an ordinary custom `-h`/`-v` suffix in any
+/// position claims nothing by itself.
+fn permuted_segment_predefined_name(canonical: &str) -> bool {
+    let segments: Vec<&str> = canonical.split('-').collect();
+    for start in 0..segments.len() {
+        for end in start + 2..=segments.len().min(start + 4) {
+            let run = &segments[start..end];
+            for order in segment_permutations(run.len()) {
+                let candidate: Vec<&str> = order.iter().map(|&i| run[i]).collect();
+                if reordered_predefined_candidate(&candidate.join("-")) {
+                    return true;
+                }
+            }
+        }
+    }
+    let squashed: String = canonical.chars().filter(|c| *c != '-').collect();
+    KNOWN_PREDEFINED_CMAP_NAMES
+        .iter()
+        .copied()
+        .chain(["identity-h", "identity-v"])
+        .any(|known| {
+            let known_segments: Vec<&str> = known.split('-').collect();
+            if known_segments.len() < 2 {
+                return false;
+            }
+            let known_len: usize = known_segments.iter().map(|s| s.len()).sum();
+            segment_permutations(known_segments.len())
+                .iter()
+                .any(|order| {
+                    let concat: String = order.iter().map(|&i| known_segments[i]).collect();
+                    squashed == concat || (known_len >= 7 && squashed.contains(&concat))
+                })
+        })
+}
+
+/// Exactly one edit -- insertion, deletion,
+/// substitution or adjacent transposition -- apart.
+/// Canonical names are ASCII, so bytes are chars.
+fn edit_distance_one(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() == b.len() {
+        let diffs: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+        match diffs.len() {
+            1 => true,
+            2 => {
+                let (i, j) = (diffs[0], diffs[1]);
+                j == i + 1 && a[i] == b[j] && a[j] == b[i]
+            }
+            _ => false,
+        }
+    } else if a.len().abs_diff(b.len()) == 1 {
+        let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+        let mut i = 0;
+        while i < short.len() && short[i] == long[i] {
+            i += 1;
+        }
+        short[i..] == long[i + 1..]
+    } else {
+        false
+    }
+}
+
+/// The known names a near miss is measured against:
+/// the table plus the Identity and bare Uni
+/// identities. The one-letter `h`/`v` names are
+/// excluded by the length floor at each use: a
+/// custom name one edit from `h` is every short
+/// custom name, not a claim.
+fn near_miss_known_names() -> impl Iterator<Item = &'static str> {
+    KNOWN_PREDEFINED_CMAP_NAMES.iter().copied().chain([
+        "identity",
+        "identity-h",
+        "identity-v",
+        "unicns",
+        "unigb",
+        "unijis",
+        "unijis2004",
+        "uniks",
+    ])
+}
+
+/// A candidate exactly one edit from a known name.
+fn near_miss_known_name(candidate: &str) -> bool {
+    candidate.len() >= 3
+        && near_miss_known_names()
+            .any(|known| known.len() >= 4 && edit_distance_one(candidate, known))
+}
+
+/// A canonicalised name one edit from a known
+/// predefined name (proof192): the whole name, a
+/// contiguous segment run behind or before custom
+/// segments (`acme-identty-h`), the squashed shape
+/// (`identtyh`), or a distinctive known name
+/// concatenated behind a prefix with one internal
+/// edit (`acmeidenttyh`). The concatenated shape
+/// takes internal deletions, insertions and
+/// transpositions only -- never a substitution or an
+/// end edit -- so a longer custom segment that
+/// merely starts with a known word
+/// (`identityish-h`, `romance-h`) keeps, exactly as
+/// the exact substring shape already keeps it.
+/// Distance is measured to the known names
+/// themselves, never to their suffix-variant
+/// equivalence classes, which would refuse
+/// `romance-h` at two edits from `roman`.
+fn near_miss_predefined_name(canonical: &str) -> bool {
+    if near_miss_known_name(canonical) {
+        return true;
+    }
+    // Segment runs, bounded by the longest known name
+    // plus one edit so long custom names stay cheap.
+    let segments: Vec<&str> = canonical.split('-').collect();
+    for start in 0..segments.len() {
+        let mut joined = String::new();
+        for segment in &segments[start..] {
+            if !joined.is_empty() {
+                joined.push('-');
+            }
+            joined.push_str(segment);
+            if joined.len() > 19 {
+                break;
+            }
+            if near_miss_known_name(&joined) {
+                return true;
+            }
+        }
+    }
+    let squashed: String = canonical.chars().filter(|c| *c != '-').collect();
+    if squashed.len() >= 3
+        && near_miss_known_names().any(|known| {
+            let known_squashed: String = known.chars().filter(|c| *c != '-').collect();
+            known_squashed.len() >= 4 && edit_distance_one(&squashed, &known_squashed)
+        })
+    {
+        return true;
+    }
+    // Concatenated behind a prefix: a substring one
+    // internal edit from a distinctive known name
+    // squashed. An internal edit keeps the first and
+    // last characters, which bounds the scan.
+    near_miss_known_names().any(|known| {
+        let known_squashed: String = known.chars().filter(|c| *c != '-').collect();
+        let known_len = known_squashed.len();
+        if known_len < 7 || squashed.len() <= known_len {
+            return false;
+        }
+        let (first, last) = (
+            known_squashed.as_bytes()[0],
+            known_squashed.as_bytes()[known_len - 1],
+        );
+        (known_len - 1..=known_len + 1).any(|sub_len| {
+            squashed.len() >= sub_len
+                && (0..=squashed.len() - sub_len).any(|start| {
+                    let sub = &squashed[start..start + sub_len];
+                    sub.as_bytes()[0] == first
+                        && sub.as_bytes()[sub_len - 1] == last
+                        && internal_edit_distance_one(sub, &known_squashed)
+                })
+        })
+    })
+}
+
+/// Exactly one internal edit apart: an adjacent
+/// transposition, a deletion of a non-end character
+/// of `known`, or an insertion at a non-end position
+/// of `candidate`. Substitutions and end edits are
+/// excluded (see `near_miss_predefined_name`).
+fn internal_edit_distance_one(candidate: &str, known: &str) -> bool {
+    let (candidate, known) = (candidate.as_bytes(), known.as_bytes());
+    if candidate.len() == known.len() {
+        let diffs: Vec<usize> = (0..candidate.len())
+            .filter(|&i| candidate[i] != known[i])
+            .collect();
+        diffs.len() == 2
+            && diffs[1] == diffs[0] + 1
+            && candidate[diffs[0]] == known[diffs[1]]
+            && candidate[diffs[1]] == known[diffs[0]]
+    } else if candidate.len() + 1 == known.len() {
+        // One internal character of `known` deleted.
+        let mut i = 0;
+        while i < candidate.len() && candidate[i] == known[i] {
+            i += 1;
+        }
+        i > 0 && i < candidate.len() && candidate[i..] == known[i + 1..]
+    } else if candidate.len() == known.len() + 1 {
+        // One character inserted at a non-end position.
+        let mut i = 0;
+        while i < known.len() && known[i] == candidate[i] {
+            i += 1;
+        }
+        i > 0 && i < known.len() && known[i..] == candidate[i + 1..]
+    } else {
+        false
+    }
 }
 
 /// A canonicalised name whose contiguous segment
@@ -6692,18 +7078,7 @@ fn reversed_segment_predefined_name(canonical: &str) -> bool {
                 );
             }
             for candidate in candidates {
-                let candidate = candidate.join("-");
-                let trimmed = candidate.trim_end_matches(|c: char| c.is_ascii_digit());
-                if known_predefined_cmap_name(&candidate)
-                    || known_predefined_cmap_name(trimmed)
-                    || trimmed
-                        .strip_suffix(|c: char| c.is_ascii_alphabetic())
-                        .is_some_and(|stripped| {
-                            known_predefined_cmap_name(
-                                stripped.trim_end_matches(|c: char| c.is_ascii_digit()),
-                            )
-                        })
-                {
+                if reordered_predefined_candidate(&candidate.join("-")) {
                     return true;
                 }
             }
@@ -16739,6 +17114,214 @@ mod tests {
             (tm.0[4], tm.0[5])
         };
         assert_eq!(advance(10.0), advance(0.0), "vertical Ts moved advance");
+    }
+
+    #[test]
+    fn proof192_mathematical_greek_predefined_cmap_names() {
+        // Mathematical Greek letterforms (proof191 owed)
+        // spell the Latin letter they look like, in every
+        // mathematical style (bold, italic, sans-serif
+        // bold/italic), as do the Greek symbol variants
+        // (kappa/rho/beta/lunate-epsilon symbols) and
+        // polytonic vowel forms: a predefined name so
+        // spelled claims the same unverifiable table. A
+        // mathematical-Greek spelling of a genuinely
+        // custom name keeps.
+        let named = |name: &str| {
+            Obj::Stream(
+                vec![proof180_kv("CMapName", Obj::Name(name.into()))],
+                format!(
+                    "begincmap\n/CMapName /{name} def\n\
+                     1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+                     1 begincidchar\n<0042> 65\nendcidchar\nendcmap"
+                )
+                .into_bytes(),
+            )
+        };
+        for name in [
+            "\u{1d6b0}dentity-H",
+            "Id\u{1d6c6}ntity-H",
+            "Iden\u{1d6d5}ity-H",
+            "R\u{1d6d0}m\u{1d6c2}n",
+            "Ro\u{1d6b3}an",
+            "Roma\u{1d6b4}",
+            "\u{1d6ae}ankaku",
+            "Hankak\u{1d6d6}",
+            "Hankak\u{1d6cd}",
+            "GB-EUC-\u{1d6ae}",
+            "\u{1d6ac}UC-H",
+            "UniGB-UCS2-\u{1d6ae}",
+            "\u{1d6bc}niGB-UCS2-H",
+            "\u{1d6da}p-Symbol",
+            "E\u{1d6d8}t-RKSJ-H",
+            // Italic and sans-serif mathematical styles.
+            "\u{1d704}dentity-H",
+            "GB-EUC-\u{1d75c}",
+            "H\u{1d7aa}nkaku",
+            // Greek symbol variants and polytonic forms.
+            "Han\u{03f0}aku",
+            "W\u{03f1}-Symbol",
+            "Id\u{03f5}ntity-H",
+            "G\u{03d0}-EUC-H",
+            "H\u{1f00}nkaku",
+        ] {
+            let info = proof180_font(proof186_parent(named(name)));
+            proof185_assert_poisoned(&info, &format!("stream claiming {name}"));
+        }
+        for name in [
+            "\u{1d6a8}cme-Custom-H",
+            "R\u{1d6d0}mance-H",
+            "Acme-Custom-\u{1d6ae}",
+        ] {
+            let info = proof180_font(proof186_parent(named(name)));
+            assert!(info.embedded.is_some(), "custom {name} refused");
+            assert_eq!(info.width_of(0x42, None), 600.0, "custom {name} W");
+        }
+    }
+
+    #[test]
+    fn proof192_near_miss_predefined_cmap_names() {
+        // A name one edit (insertion, deletion,
+        // substitution or adjacent transposition) from a
+        // known predefined/Identity name (proof191 owed)
+        // is not a custom usable CMap: whole, as a
+        // segment run behind custom segments, squashed,
+        // or concatenated behind a prefix. Names two or
+        // more edits away that existing pins keep --
+        // Romance-H, Identityish-H, Unigbee-H,
+        // EUC-Custom-H, Acme-Custom-H -- keep.
+        let named = |name: &str| {
+            Obj::Stream(
+                vec![proof180_kv("CMapName", Obj::Name(name.into()))],
+                format!(
+                    "begincmap\n/CMapName /{name} def\n\
+                     1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+                     1 begincidchar\n<0042> 65\nendcidchar\nendcmap"
+                )
+                .into_bytes(),
+            )
+        };
+        for name in [
+            // Deletion, insertion, substitution,
+            // transposition from Identity-H / Roman.
+            "Identty-H",
+            "Idnetity-H",
+            "Identoty-H",
+            "Roamn",
+            "Romn",
+            "Romam",
+            "Hankak",
+            "Hankakku",
+            "Katakna",
+            "Wp-Symbo",
+            // Near misses of family/table names.
+            "UniGBB-UCS2-H",
+            "UniJIS2005-UTF8-H",
+            "GB-EUC-X",
+            "EUC-X",
+            "Adobe-Japn1-6",
+            "Adobe-Japan2-6",
+            // Segment run and squashed/concatenated forms.
+            "Acme-Identty-H",
+            "Acme-Roamn",
+            "IdenttyH",
+            "AcmeIdenttyH",
+        ] {
+            let info = proof180_font(proof186_parent(named(name)));
+            proof185_assert_poisoned(&info, &format!("stream claiming {name}"));
+        }
+        for name in [
+            "Acme-Custom-H",
+            "Romance-H",
+            "Acme-Romance-H",
+            "Identityish-H",
+            "Unigbee-H",
+            "EUC-Custom-H",
+            "Acme-H",
+            "Identish-H",
+            "Custom-H",
+        ] {
+            let info = proof180_font(proof186_parent(named(name)));
+            assert!(info.embedded.is_some(), "custom {name} refused");
+            assert_eq!(info.width_of(0x42, None), 600.0, "custom {name} W");
+        }
+    }
+
+    #[test]
+    fn proof192_segment_permutation_predefined_cmap_names() {
+        // Any permutation of a predefined name's
+        // segments (proof191 owed), not only reversal or
+        // rotation -- whole, behind custom segments,
+        // with a suffix variant, or squashed -- claims
+        // the same unverifiable table. A custom name
+        // whose segments are no permutation of a known
+        // name keeps.
+        let named = |name: &str| {
+            Obj::Stream(
+                vec![proof180_kv("CMapName", Obj::Name(name.into()))],
+                format!(
+                    "begincmap\n/CMapName /{name} def\n\
+                     1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+                     1 begincidchar\n<0042> 65\nendcidchar\nendcmap"
+                )
+                .into_bytes(),
+            )
+        };
+        for name in [
+            "UCS2-UniGB-H",
+            "GB-H-EUC",
+            "EUC-GB-H",
+            "H-GB-EUC",
+            "UTF16-UniJIS2004-V",
+            "Adobe-6-Japan1",
+            "HW-UHC-KSCms-H",
+            "Acme-UCS2-UniGB-H",
+            "UCS2-UniGB-Hx",
+            "UCS2-UniGB-H2",
+            "UCS2UniGBH",
+            "AcmeUCS2UniGBH",
+        ] {
+            let info = proof180_font(proof186_parent(named(name)));
+            proof185_assert_poisoned(&info, &format!("stream claiming {name}"));
+        }
+        for name in ["Acme-Custom-H", "EUC-Custom-H", "Romance-H"] {
+            let info = proof180_font(proof186_parent(named(name)));
+            assert!(info.embedded.is_some(), "custom {name} refused");
+            assert_eq!(info.width_of(0x42, None), 600.0, "custom {name} W");
+        }
+    }
+
+    #[test]
+    fn proof192_mathematical_greek_writing_mode_suffix() {
+        // A mathematical-Greek -H/-V suffix (eta/nu) is
+        // the writing-mode claim it spells: it must agree
+        // with the WMode, never be dropped as decoration.
+        // Agreeing suffixes keep.
+        let stream = |name: &str, wmode: i64| {
+            Obj::Stream(
+                vec![
+                    proof180_kv("WMode", Obj::Int(wmode)),
+                    proof180_kv("CMapName", Obj::Name(name.into())),
+                ],
+                format!(
+                    "begincmap\n/CMapName /{name} def\n/WMode {wmode} def\n\
+                     1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+                     1 begincidchar\n<0042> 65\nendcidchar\nendcmap"
+                )
+                .into_bytes(),
+            )
+        };
+        for (name, wmode) in [("Custom-\u{1d6ae}", 1), ("Custom-\u{1d7b6}", 0)] {
+            let info = proof180_font(proof186_parent(stream(name, wmode)));
+            proof185_assert_poisoned(&info, &format!("{name} with WMode {wmode}"));
+        }
+        let info = proof180_font(proof186_parent(stream("Custom-\u{1d6ae}", 0)));
+        assert!(info.embedded.is_some(), "agreeing math-Greek -H refused");
+        assert!(!info.vertical, "math-Greek -H read vertical");
+        let info = proof180_font(proof186_parent(stream("Custom-\u{1d7b6}", 1)));
+        assert!(info.embedded.is_some(), "agreeing math-Greek -V refused");
+        assert!(info.vertical, "math-Greek -V with WMode 1 not vertical");
+        assert_eq!(info.width_of(0x42, None), 600.0);
     }
 
     fn proof181_cid_font(map: Option<Obj>) -> FontInfo {
