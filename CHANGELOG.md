@@ -7,6 +7,10 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+- Search: check 60 unit conversions and eight compound calculations
+  against reference values, and reject a nonsense unit in both quick
+  answer paths (#822, tests only).
+
 ### Browser TLS on Windows: native ROOT certificate store
 - Fix for the v0.2.0 real-Windows failure where every HTTPS page
   (e.g. google.com) failed with "no system CA bundle found (set

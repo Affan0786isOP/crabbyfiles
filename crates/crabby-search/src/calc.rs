@@ -516,6 +516,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compound_reference_expressions() {
+        for (query, expected) in [
+            ("(2 + 3) * 4 - 6 / 2", 17.0), // 20 - 3
+            ("2(3 + 4)^2", 98.0),          // 2 * 49
+            ("sqrt(3^2 + 4^2)", 5.0),      // sqrt(9 + 16)
+            ("2^3^2 / 8", 64.0),           // 2^9 / 8
+            ("-3^2 + (-3)^2", 0.0),        // -9 + 9
+            ("(5! / 4!) + 2", 7.0),        // 120 / 24 + 2
+            ("25% * (40 + 8)", 12.0),      // 0.25 * 48
+            ("(17 % 5) * 3", 6.0),         // remainder 2 times 3
+        ] {
+            assert_eq!(evaluate(query), Some(expected), "{query}");
+        }
+    }
+
+    #[test]
     fn arithmetic() {
         assert_eq!(evaluate("2+3*4"), Some(14.0));
         assert_eq!(evaluate("(2+3)*4"), Some(20.0));
