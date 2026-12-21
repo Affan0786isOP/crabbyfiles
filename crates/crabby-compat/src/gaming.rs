@@ -197,13 +197,27 @@ fn parse_compat_line(v: &str) -> Result<GamingCompatProfile, String> {
     let vkd3d = parse_bool(f[5])
         .ok_or_else(|| format!("compat profile {:?}: vkd3d must be true/false", f[0]))?;
     let mut env = Vec::new();
+    // Empty env segments (`;;`, leading/trailing `;`) are not
+    // repaired away: the writer emits exactly `K=V;K=V`.
+    if !f[8].is_empty() && f[8].split(';').any(|i| i.is_empty()) {
+        return Err(format!("compat profile {:?}: empty env entry", f[0]));
+    }
     for item in f[8].split(';').filter(|i| !i.is_empty()) {
         let (k, val) = item
             .split_once('=')
             .ok_or_else(|| format!("compat profile {:?}: env entry {item:?} has no '='", f[0]))?;
         env.push((k.to_string(), val.to_string()));
     }
-    let launch_args: Vec<String> = f[9].split_whitespace().map(str::to_string).collect();
+    // Args are single-ASCII-space separated exactly; tab,
+    // NBSP, doubled or edge spaces are not repaired.
+    if !f[9].is_empty() && f[9].split(' ').any(|a| a.is_empty()) {
+        return Err(format!("compat profile {:?}: malformed launch args", f[0]));
+    }
+    let launch_args: Vec<String> = if f[9].is_empty() {
+        Vec::new()
+    } else {
+        f[9].split(' ').map(str::to_string).collect()
+    };
     let profile = GamingCompatProfile {
         id: f[0].to_string(),
         name: f[1].to_string(),
@@ -226,6 +240,8 @@ fn validate_profile(p: &GamingCompatProfile) -> Result<(), String> {
         return Err(at("id must be a lowercase slug (a-z, 0-9, -, _)"));
     }
     if p.name.trim().is_empty()
+        || p.name.starts_with(char::is_whitespace)
+        || p.name.ends_with(char::is_whitespace)
         || p.name.len() > 64
         || p.name
             .chars()
@@ -307,6 +323,8 @@ fn parse_game_line(v: &str) -> Result<GamingGameAssignment, String> {
         return Err(format!("game {:?}: id must be a lowercase slug", f[0]));
     }
     if f[1].trim().is_empty()
+        || f[1].starts_with(char::is_whitespace)
+        || f[1].ends_with(char::is_whitespace)
         || f[1].len() > 96
         || f[1]
             .chars()
@@ -351,15 +369,24 @@ pub fn parse_gaming_compat(text: &str) -> Result<GamingCompatImport, Vec<String>
     }
     let mut out = GamingCompatImport::default();
     let mut errors = Vec::new();
-    for (lineno, raw) in text.lines().enumerate() {
+    for (lineno, raw) in text.split('\n').enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else {
+        let Some((key, value)) = raw.split_once('=') else {
             continue;
         };
-        match key.trim() {
+        // Our keys must be exact: padded/indented keys and CR
+        // line endings are errors, not trim-repaired (a padded
+        // compat line silently vanishing is the other failure).
+        if matches!(key.trim(), "compat" | "game" | "default_compat_profile_id")
+            && (key != key.trim() || raw.contains('\r'))
+        {
+            errors.push(format!("line {}: malformed key line", lineno + 1));
+            continue;
+        }
+        match key {
             "compat" => match parse_compat_line(value) {
                 Ok(p) => {
                     if out.profiles.iter().any(|existing| existing.id == p.id) {
@@ -385,7 +412,7 @@ pub fn parse_gaming_compat(text: &str) -> Result<GamingCompatImport, Vec<String>
                 Err(e) => errors.push(format!("line {}: {e}", lineno + 1)),
             },
             "default_compat_profile_id" => {
-                let id = value.trim();
+                let id = value;
                 if out.default_profile_id.is_some() {
                     // Conflicting defaults must not resolve by
                     // file position (last-wins silently switched
@@ -1204,5 +1231,33 @@ mod proof89_tests {
             parse_gaming_compat(game2).is_err(),
             "format-char title accepted"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof145_tests {
+    use super::*;
+    #[test]
+    fn proof145_gaming_exact_grammar() {
+        for bad in [
+            " compat=p1|Name|proton|9.0|true|false|esync|pfx||\n",
+            "compat =p1|Name|proton|9.0|true|false|esync|pfx||\n",
+            "compat=p1| Name|proton|9.0|true|false|esync|pfx||\n",
+            "compat=p1|Name |proton|9.0|true|false|esync|pfx||\n",
+            "compat=p1|\u{a0}Name|proton|9.0|true|false|esync|pfx||\n",
+            "compat=p1|Name|proton|9.0|true|false|esync|pfx|MANGOHUD=1;;PROTON_LOG=1|\n",
+            "compat=p1|Name|proton|9.0|true|false|esync|pfx|MANGOHUD=1;|\n",
+            "compat=p1|Name|proton|9.0|true|false|esync|pfx|;MANGOHUD=1|\n",
+            "compat=p1|Name|proton|9.0|true|false|esync|pfx||-novid  -windowed\n",
+            "compat=p1|Name|proton|9.0|true|false|esync|pfx||-novid\t-windowed\n",
+            "compat=p1|Name|proton|9.0|true|false|esync|pfx|| -novid\n",
+            "compat=p1|Name|proton|9.0|true|false|esync|pfx||-novid \n",
+            "compat=p1|Name|proton|9.0|true|false|esync|pfx||\r\n",
+            "compat=p1|Name|proton|9.0|true|false|esync|pfx||\ndefault_compat_profile_id= p1\n",
+            "compat=p1|Name|proton|9.0|true|false|esync|pfx||\ngame=g1| Title|game.exe|discrete||p1|\n",
+        ] {
+            assert!(parse_gaming_compat(bad).is_err(), "{bad:?} accepted");
+        }
+        assert!(parse_gaming_compat("compat=p1|Name|proton|9.0|true|false|esync|pfx|MANGOHUD=1|-novid -windowed\ngame=g1|Title|game.exe|discrete||p1|\ndefault_compat_profile_id=p1\n").is_ok());
     }
 }

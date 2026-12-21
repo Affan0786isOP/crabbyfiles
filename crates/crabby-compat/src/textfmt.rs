@@ -37,13 +37,21 @@ pub(crate) fn esc(field: &str) -> String {
 /// escaper and name/title/id validator refuses the same
 /// spoofing alphabet.
 pub(crate) fn is_format_char(c: char) -> bool {
-    matches!(c,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{17b4}' | '\u{17b5}'
-        | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}' | '\u{2029}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
-        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
-        | '\u{ffa0}' | '\u{fff9}'..='\u{fffc}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+    // Canonical extended set (proof106-114 parity, completed
+    // proof145): Hangul fillers, Mongolian separators,
+    // shorthand/musical format chars, tag + variation-selector
+    // supplement, Egyptian format controls, unassigned
+    // specials and plane noncharacters were still missing.
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}'
+            | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
 }
 
 pub fn esc_display(text: &str) -> String {
@@ -486,5 +494,43 @@ mod proof89_tests {
             let out = esc_display(&format!("x{c}ready"));
             assert!(!out.contains(c), "U+{:04X} leaked raw: {out:?}", c as u32);
         }
+    }
+}
+
+#[cfg(test)]
+mod proof145_tests {
+    use super::*;
+    #[test]
+    fn proof145_canonical_format_set_parity() {
+        for c in [
+            '\u{115f}',
+            '\u{1160}',
+            '\u{180b}',
+            '\u{180d}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{1d17a}',
+            '\u{e0000}',
+            '\u{e0100}',
+            '\u{e01ef}',
+            '\u{13430}',
+            '\u{1343f}',
+            '\u{fdd0}',
+            '\u{fdef}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(is_format_char(c), "U+{:04X} not format", c as u32);
+            assert!(
+                !esc_display(&format!("a{c}b")).contains(c),
+                "U+{:04X} unescaped",
+                c as u32
+            );
+        }
+        assert!(!is_format_char('a'));
     }
 }

@@ -239,26 +239,34 @@ pub fn probe_iommu_groups_checked(sysfs_root: &Path) -> Result<Vec<IommuGroup>, 
             // Attr reads are bounded: a fifo or huge planted attr
             // under the sysfs root would otherwise hang the probe
             // or load whole. Real sysfs attrs are a few bytes.
-            let read_hex = |name: &str, max: u32| -> Result<u32, String> {
+            // Exact sysfs spelling: `0x` + fixed-width lowercase
+            // hex + one LF. Padded, bare, uppercase, short, CR
+            // or unterminated attrs are not kernel evidence.
+            let read_hex = |name: &str, width: usize| -> Result<u32, String> {
                 let text = crate::textfmt::read_bounded_text(&dir.join(name), MAX_ATTR_BYTES)
                     .map_err(|e| {
                         format!("device {address} {name} attribute unreadable: {e}; unplannable")
                     })?;
-                let trimmed = text.trim();
-                let digits = trimmed.strip_prefix("0x").unwrap_or(trimmed);
-                let value = u32::from_str_radix(digits, 16).map_err(|_| {
-                    format!("device {address} {name} attribute {trimmed:?} is not hex; unplannable")
-                })?;
-                if value > max {
-                    return Err(format!(
-                        "device {address} {name} attribute {value:#x} exceeds {max:#x}; unplannable"
-                    ));
-                }
-                Ok(value)
+                let digits = text
+                    .strip_suffix('\n')
+                    .and_then(|t| t.strip_prefix("0x"))
+                    .filter(|d| {
+                        d.len() == width
+                            && d.bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "device {address} {name} attribute {text:?} is not exact sysfs hex; unplannable"
+                        )
+                    })?;
+                u32::from_str_radix(digits, 16).map_err(|_| {
+                    format!("device {address} {name} attribute {text:?} is not hex; unplannable")
+                })
             };
-            let vendor_id = read_hex("vendor", 0xffff)? as u16;
-            let device_id = read_hex("device", 0xffff)? as u16;
-            let class_code = read_hex("class", 0xff_ffff)?;
+            let vendor_id = read_hex("vendor", 4)? as u16;
+            let device_id = read_hex("device", 4)? as u16;
+            let class_code = read_hex("class", 6)?;
             let driver = match std::fs::read_link(dir.join("driver")) {
                 Ok(target) => {
                     let name = target
@@ -292,9 +300,9 @@ pub fn probe_iommu_groups_checked(sysfs_root: &Path) -> Result<Vec<IommuGroup>, 
             // display, so the device is unplannable.
             let boot_vga =
                 match crate::textfmt::read_bounded_text(&dir.join("boot_vga"), MAX_ATTR_BYTES) {
-                    Ok(text) => match text.trim() {
-                        "1" => true,
-                        "0" => false,
+                    Ok(text) => match text.as_str() {
+                        "1\n" => true,
+                        "0\n" => false,
                         other => {
                             return Err(format!(
                             "device {address} boot_vga attribute {other:?} is not 0/1; unplannable"
@@ -2071,5 +2079,36 @@ mod proof23_tests {
         plant(&root, "0x030000", Some("0"));
         assert_eq!(probe_iommu_groups_checked(&root).unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod proof145_tests {
+    use super::*;
+    use crate::detection::testutil::fixture_dir;
+    #[test]
+    fn proof145_sysfs_attrs_exact() {
+        for (tag, vendor, class, boot) in [
+            ("pad-vendor", " 0x10de\n", "0x030000\n", "0\n"),
+            ("bare-vendor", "10de\n", "0x030000\n", "0\n"),
+            ("upper-vendor", "0x10DE\n", "0x030000\n", "0\n"),
+            ("short-vendor", "0xde\n", "0x030000\n", "0\n"),
+            ("crlf-vendor", "0x10de\r\n", "0x030000\n", "0\n"),
+            ("nonl-vendor", "0x10de", "0x030000\n", "0\n"),
+            ("short-class", "0x10de\n", "0x30000\n", "0\n"),
+            ("pad-boot", "0x10de\n", "0x030000\n", " 0\n"),
+            ("crlf-boot", "0x10de\n", "0x030000\n", "0\r\n"),
+            ("nonl-boot", "0x10de\n", "0x030000\n", "0"),
+        ] {
+            let root = fixture_dir(&format!("vfio-proof145-{tag}"));
+            let dev = root.join("kernel/iommu_groups/1/devices/0000:01:00.0");
+            std::fs::create_dir_all(&dev).unwrap();
+            std::fs::write(dev.join("vendor"), vendor).unwrap();
+            std::fs::write(dev.join("device"), "0x2684\n").unwrap();
+            std::fs::write(dev.join("class"), class).unwrap();
+            std::fs::write(dev.join("boot_vga"), boot).unwrap();
+            assert!(probe_iommu_groups_checked(&root).is_err(), "{tag} accepted");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

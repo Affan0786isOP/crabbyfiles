@@ -186,25 +186,30 @@ pub fn parse_wine_windows_version(user_reg: &str) -> Option<String> {
         "win95", "win31", "win30", "nt40", "nt351",
     ];
     let mut in_section = false;
+    let mut seen_section = false;
     let mut found: Option<String> = None;
     let mut ambiguous = false;
-    for line in user_reg.lines() {
-        let line = line.trim();
+    // Exact lines Wine writes: no trim repair, no case folding,
+    // no CR. A padded/case-variant section or key, or a second
+    // Wine section, is not version evidence.
+    for line in user_reg.split('\n') {
         if line.starts_with('[') {
-            in_section = line.eq_ignore_ascii_case("[Software\\\\Wine]");
+            in_section = line == "[Software\\\\Wine]";
+            if in_section {
+                if seen_section {
+                    ambiguous = true;
+                }
+                seen_section = true;
+            }
             continue;
         }
-        if in_section
-            && line
-                .get(..10)
-                .is_some_and(|key| key.eq_ignore_ascii_case("\"Version\"="))
-        {
-            let rest = line[10..].trim();
+        if in_section && line.starts_with("\"Version\"=") {
+            let rest = &line[10..];
             let value = rest
                 .strip_prefix('"')
                 .and_then(|r| r.strip_suffix('"'))
-                .map(|v| v.to_ascii_lowercase())
-                .filter(|v| KNOWN.contains(&v.as_str()));
+                .filter(|v| KNOWN.contains(v))
+                .map(str::to_string);
             match value {
                 Some(v) if found.is_none() && !ambiguous => found = Some(v),
                 // A second key (valid or not) makes the section
@@ -249,7 +254,9 @@ fn registry_header_ok(path: &Path) -> bool {
 /// write: one short token such as `9.0-4`. Empty, multi-line,
 /// spaced, or digit-free contents are not version evidence.
 pub(crate) fn valid_proton_version(text: &str) -> Option<String> {
-    let value = text.trim();
+    // Exact token, optionally one trailing LF: padding,
+    // blank lines and CR are not what Steam writes.
+    let value = text.strip_suffix('\n').unwrap_or(text);
     let ok = !value.is_empty()
         && value.len() <= 64
         && value
@@ -3223,9 +3230,10 @@ mod tests {
             parse_wine_windows_version(&reg("\"Version\"=\"win10\"")).as_deref(),
             Some("win10")
         );
+        // Case-variant values are not what Wine writes (proof145).
         assert_eq!(
-            parse_wine_windows_version(&reg("\"Version\"=\"WIN10\"")).as_deref(),
-            Some("win10")
+            parse_wine_windows_version(&reg("\"Version\"=\"WIN10\"")),
+            None
         );
         for bad in [
             "\"Version\"=\"win10\"junk",
@@ -3370,5 +3378,48 @@ mod proof23_tests {
         assert_eq!(skipped, 2, "{:?}", reg.prefixes());
         assert_eq!(reg.prefixes().len(), 1);
         assert_eq!(reg.prefixes()[0].id, "pfx-3");
+    }
+}
+
+#[cfg(test)]
+mod proof145_tests {
+    use super::*;
+    #[test]
+    fn proof145_proton_and_wine_version_exact() {
+        for bad in [
+            " 9.0-4\n",
+            "9.0-4 \n",
+            "9.0-4\r\n",
+            "9.0-4\n\n",
+            "\n9.0-4\n",
+            "\u{a0}9.0-4\n",
+            "9.0-4\u{a0}\n",
+        ] {
+            assert_eq!(valid_proton_version(bad), None, "{bad:?}");
+        }
+        assert_eq!(valid_proton_version("9.0-4\n").as_deref(), Some("9.0-4"));
+        assert_eq!(valid_proton_version("9.0-4").as_deref(), Some("9.0-4"));
+        let reg = |body: &str| format!("WINE REGISTRY Version 2\n\n{body}");
+        for bad in [
+            "[Software\\\\Wine]\n\"Version\"=\"WIN10\"\n",
+            "[software\\\\wine]\n\"Version\"=\"win10\"\n",
+            " [Software\\\\Wine]\n\"Version\"=\"win10\"\n",
+            "[Software\\\\Wine] \n\"Version\"=\"win10\"\n",
+            "[Software\\\\Wine]\n \"Version\"=\"win10\"\n",
+            "[Software\\\\Wine]\n\"version\"=\"win10\"\n",
+            "[Software\\\\Wine]\n\"Version\" =\"win10\"\n",
+            "[Software\\\\Wine]\n\"Version\"= \"win10\"\n",
+            "[Software\\\\Wine]\n\"Version\"=\"win10\" \n",
+            "[Software\\\\Wine]\r\n\"Version\"=\"win10\"\r\n",
+            "[Software\\\\Wine]\n\"Version\"=\"win10\"\n[Software\\\\Wine]\n",
+            "[Software\\\\Wine]\n\"Version\"=\"win10\"\n[Software\\\\Wine]\n\"Version\"=\"win7\"\n",
+        ] {
+            assert_eq!(parse_wine_windows_version(&reg(bad)), None, "{bad:?}");
+        }
+        assert_eq!(
+            parse_wine_windows_version(&reg("[Software\\\\Wine]\n\"Version\"=\"win10\"\n"))
+                .as_deref(),
+            Some("win10")
+        );
     }
 }
