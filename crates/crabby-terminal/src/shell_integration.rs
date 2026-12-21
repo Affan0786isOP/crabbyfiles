@@ -236,7 +236,10 @@ fn unescape_command(raw: &str) -> Option<String> {
             out.push(ch);
         }
     }
-    if out.chars().any(|c| c.is_control() && c != '\t') {
+    if out
+        .chars()
+        .any(|c| (c.is_control() && c != '\t') || crate::proof3::is_spoof_format(c))
+    {
         return None;
     }
     let trimmed = out.trim();

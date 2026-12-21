@@ -276,7 +276,7 @@ impl PlaybackPlan {
                     label: e
                         .data
                         .chars()
-                        .filter(|c| !c.is_control())
+                        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
                         .take(128)
                         .collect(),
                 });

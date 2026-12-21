@@ -4274,18 +4274,7 @@ fn parse_args() -> (ProfileKind, PathBuf, Option<Locale>) {
 fn cli_safe(text: &str) -> String {
     text.chars()
         .map(|c| {
-            if c.is_control()
-                || matches!(
-                    c,
-                    '\u{061c}'
-                        | '\u{180e}'
-                        | '\u{200b}'..='\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2060}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}'
-                )
-            {
+            if c.is_control() || crabby_terminal::proof3::is_spoof_format(c) {
                 '\u{fffd}'
             } else {
                 c
@@ -4392,11 +4381,23 @@ fn main() {
     // names one explicitly (screenshot QA stays reproducible).
     let qa_run = std::env::var_os("CRABBY_TERMINAL_DEMO").is_some()
         || std::env::var_os("CRABBY_TERMINAL_RENDER").is_some();
-    let session_path = match std::env::var("CRABBY_TERMINAL_SESSION").as_deref() {
-        Ok("off") => None,
-        Ok(path) => Some(PathBuf::from(path)),
-        Err(_) if qa_run => None,
-        Err(_) => default_session_path(),
+    // Same grammar as the other config-path vars
+    // (proof2::config_env): `off` in any case/spacing
+    // disables, empty/whitespace means unset, and a
+    // non-UTF-8 value is a path. The exact-match version
+    // treated `OFF`, ` off ` and `` as literal paths and
+    // silently fell back to the default for non-UTF-8.
+    let session_path = match std::env::var_os("CRABBY_TERMINAL_SESSION") {
+        Some(value) if value.to_str().is_none() => Some(PathBuf::from(value)),
+        value => {
+            use crabby_terminal::proof2::{config_env, ConfigEnv};
+            match config_env(value.as_deref().and_then(|v| v.to_str())) {
+                ConfigEnv::Disabled => None,
+                ConfigEnv::Path(path) => Some(PathBuf::from(path)),
+                ConfigEnv::Unset if qa_run => None,
+                ConfigEnv::Unset => default_session_path(),
+            }
+        }
     };
     if let Some(path) = &session_path {
         // Library load: bounded read, non-regular files
@@ -6391,6 +6392,16 @@ mod tests {
     #[test]
     fn mouse_drag_and_release_stay_with_pressed_pane() {
         let mut app = test_app();
+        // Routing is only observable when a press can really
+        // be reported: a missing-profile tab has no PTY and
+        // send_mouse now honestly returns false (proof
+        // round 5). Give the primary pane a live shell.
+        let Some(resolved) = resolve_current(ProfileKind::Bash) else {
+            return;
+        };
+        let live = TabSession::spawn(ProfileKind::Bash, Some(resolved), &app.cwd, 100, 30);
+        let index = app.tabs.push(live);
+        app.tabs.activate(index);
         app.toggle_split(SplitOrientation::SideBySide, 100, 30);
         assert!(app.split.is_some());
         if let Some(tab) = app.tabs.active_mut() {

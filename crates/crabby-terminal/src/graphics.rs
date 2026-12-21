@@ -915,7 +915,11 @@ pub fn kitty_response(cmd: &KittyCommand, result: Result<(), &GraphicsError>) ->
         Err(e) => format!("EINVAL:{e}"),
     };
     // Error text is ours, but keep the reply single-line safe.
-    let body: String = body.chars().filter(|c| !c.is_control()).take(120).collect();
+    let body: String = body
+        .chars()
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+        .take(120)
+        .collect();
     Some(format!("\x1b_Gi={id};{body}\x1b\\").into_bytes())
 }
 

@@ -33,15 +33,9 @@ pub const MAX_SCHEME_LINE_CHARS: usize = 512;
 /// surroundings; never echoed into a warning (scheme text is
 /// untrusted input to the status bar / log).
 fn is_hidden_format(c: char) -> bool {
-    matches!(c,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-        | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
-        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{3164}'
-        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff9}'..='\u{fffb}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
-        | '\u{e0100}'..='\u{e01ef}')
+    // Shared set (proof round 2); the private copy missed
+    // shorthand/musical format controls and U+FFFC.
+    crate::proof2::is_hidden_format(c)
 }
 
 /// Untrusted text quoted in a warning/error: controls and

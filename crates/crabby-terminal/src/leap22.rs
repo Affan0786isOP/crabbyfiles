@@ -138,14 +138,7 @@ pub(crate) fn text_is_clean(text: &str, max_chars: usize) -> bool {
     }
     !text.chars().any(|c| {
         let n = c as u32;
-        n < 0x20
-            || (0x7f..=0x9f).contains(&n)
-            || (0x202a..=0x202e).contains(&n)
-            || (0x2066..=0x2069).contains(&n)
-            || n == 0x200b
-            || n == 0x200e
-            || n == 0x200f
-            || n == 0xfeff
+        n < 0x20 || (0x7f..=0x9f).contains(&n) || crate::proof3::is_spoof_format(c)
     })
 }
 
@@ -156,14 +149,7 @@ pub(crate) fn sanitise(text: &str, max_chars: usize) -> String {
     text.chars()
         .filter(|&c| {
             let n = c as u32;
-            !(n < 0x20
-                || (0x7f..=0x9f).contains(&n)
-                || (0x202a..=0x202e).contains(&n)
-                || (0x2066..=0x2069).contains(&n)
-                || n == 0x200b
-                || n == 0x200e
-                || n == 0x200f
-                || n == 0xfeff)
+            !(n < 0x20 || (0x7f..=0x9f).contains(&n) || crate::proof3::is_spoof_format(c))
         })
         .take(max_chars)
         .collect()
