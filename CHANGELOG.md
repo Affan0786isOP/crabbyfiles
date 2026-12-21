@@ -40,6 +40,20 @@ version (currently 0.2.0, pre-release; packaging prep on
   family) are not in the catalogue and cannot be represented by this
   rule engine.
 
+### Calendar RRULE reference cases (#763)
+- `ics` tests pin 31 dated recurrence expansions against
+  python-dateutil output (BYWEEKNO, BYYEARDAY, BYSETPOS, WKST,
+  leap-year Feb 29 series, EXDATE removing the first instance, and
+  DST-adjacent New York / Berlin local times with UTC instants),
+  including the RFC 5545 section 3.8.5.3 examples they reproduce,
+  plus COUNT+UNTIL in one rule (refused per RFC; the event imports
+  without recurrence, documented as a known gap).
+- Fix: a UTC `UNTIL` (the form RFC 5545 requires with a `TZID`
+  DTSTART) and UTC `EXDATE`/`RDATE` values on a zoned series were
+  compared as wall times, so `UNTIL=...T130000Z` on a New York 09:00
+  series kept one occurrence too many and a UTC EXDATE never removed
+  its instance. They are now converted into the series' zone.
+
 ### Community contributor: ezherulutas, second round (2026-12-20)
 - **Six more PRs merged from [ezherulutas](https://github.com/ezherulutas)**
   (with Claude / Claude Code, human-reviewed), each claimed from the
