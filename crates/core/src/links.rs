@@ -1198,20 +1198,40 @@ fn percent_encode_url_path(text: &str) -> String {
 }
 
 /// Inverse of [`file_url_for_path`] for local URLs. Refuses
-/// non-`file:` schemes and non-local hosts.
+/// non-`file:` schemes and non-local hosts. Scheme and the
+/// `localhost` authority are case-insensitive (parity with
+/// `path_input`), but the authority must match exactly: a
+/// `localhost` prefix (`localhost.evil.example`,
+/// `localhost@evil.example`, `localhost:8080`) is a remote
+/// host, not a local path. Raw whitespace, query, and fragment
+/// characters are refused; encoded `%3F`/`%23` stay filename
+/// data.
 pub fn path_from_file_url(url: &str) -> LinkResult<PathBuf> {
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#'))
+    {
+        return Err(LinkError::Refused(format!(
+            "file URL contains whitespace, query, or fragment: {url}"
+        )));
+    }
     let rest = url
-        .strip_prefix("file://")
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file://"))
+        .map(|_| &url[7..])
         .ok_or_else(|| LinkError::Refused(format!("not a file URL: {url}")))?;
-    let path_part = if let Some(p) = rest.strip_prefix("localhost") {
-        p
-    } else if rest.starts_with('/') {
-        rest
-    } else {
+    // Authority is everything up to the first `/`; a URL with
+    // no path at all (`file://`, `file://localhost`) names no
+    // local file and is refused rather than yielding "".
+    let Some(slash) = rest.find('/') else {
+        return Err(LinkError::Refused(format!("file URL has no path: {url}")));
+    };
+    let (authority, path_part) = rest.split_at(slash);
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
         return Err(LinkError::Refused(format!(
             "file URL host is not local: {url}"
         )));
-    };
+    }
     let bytes = path_part.as_bytes();
     let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -1236,8 +1256,21 @@ pub fn path_from_file_url(url: &str) -> LinkResult<PathBuf> {
             "file URL decodes to control characters: {url}"
         )));
     }
-    // /C:/... is a Windows drive path in URL form.
+    // /C:foo and /C|foo are drive-relative on Windows but a
+    // plain folder name on Unix: ambiguous, refuse rather than
+    // guess which reader's meaning wins.
     let b = text.as_bytes();
+    if b.len() >= 3
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && (b[2] == b':' || b[2] == b'|')
+        && b.get(3) != Some(&b'/')
+    {
+        return Err(LinkError::Refused(format!(
+            "file URL drive form is ambiguous: {url}"
+        )));
+    }
+    // /C:/... is a Windows drive path in URL form.
     if b.len() >= 4
         && b[0] == b'/'
         && b[1].is_ascii_alphabetic()
@@ -1319,14 +1352,22 @@ pub fn render_desktop_link(shortcut: &ShortcutFile) -> LinkResult<String> {
 }
 
 /// Parse a `.desktop` file. Only `Type=Link` entries are
-/// accepted as shortcuts; an `Exec=` line anywhere makes the
-/// file refused, so Explorer never treats an application entry
-/// as a passive link.
+/// accepted as shortcuts; an `Exec=`/`TryExec=` line anywhere
+/// (any group, localized `Exec[de]=`, before any group, any
+/// case) makes the file refused, so Explorer never treats an
+/// application entry as a passive link. Duplicate
+/// `[Desktop Entry]` groups and duplicate canonical keys are
+/// refused as ambiguous: other parsers take the first value,
+/// so last-wins here would report a different shortcut than
+/// the one another reader opens.
 pub fn parse_desktop_link(text: &str) -> LinkResult<ShortcutFile> {
     if text.len() > MAX_SHORTCUT_BYTES {
         return Err(LinkError::Refused("shortcut file is too large".into()));
     }
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut in_entry = false;
+    let mut seen_entry_group = false;
+    let mut seen_keys: HashSet<&str> = HashSet::new();
     let mut kind = String::new();
     let mut out = ShortcutFile::default();
     let mut url = String::new();
@@ -1336,31 +1377,64 @@ pub fn parse_desktop_link(text: &str) -> LinkResult<ShortcutFile> {
             continue;
         }
         if line.starts_with('[') {
-            in_entry = line == "[Desktop Entry]";
-            continue;
-        }
-        if !in_entry {
+            if line == "[Desktop Entry]" {
+                if seen_entry_group {
+                    return Err(LinkError::Refused(
+                        "desktop file has duplicate [Desktop Entry] groups".into(),
+                    ));
+                }
+                seen_entry_group = true;
+                in_entry = true;
+            } else {
+                in_entry = false;
+            }
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
+        let key = key.trim();
+        // Command keys are refused wherever they hide, including
+        // action groups and localized spellings.
+        let base_key = key.split('[').next().unwrap_or(key).trim();
+        if base_key.eq_ignore_ascii_case("Exec") || base_key.eq_ignore_ascii_case("TryExec") {
+            return Err(LinkError::Refused(
+                "desktop entry carries an Exec command; not a passive link".into(),
+            ));
+        }
+        if !in_entry {
+            continue;
+        }
         // Localized keys (Name[de]=...) are ignored; the plain
         // key is the canonical one for our purposes.
         if key.contains('[') {
             continue;
         }
-        match key.trim() {
+        if key.eq_ignore_ascii_case("DBusActivatable") && value.trim().eq_ignore_ascii_case("true")
+        {
+            return Err(LinkError::Refused(
+                "desktop entry is D-Bus activatable; not a passive link".into(),
+            ));
+        }
+        if matches!(key, "Type" | "Name" | "URL" | "Icon" | "Comment")
+            && !seen_keys.insert(match key {
+                "Type" => "Type",
+                "Name" => "Name",
+                "URL" => "URL",
+                "Icon" => "Icon",
+                _ => "Comment",
+            })
+        {
+            return Err(LinkError::Refused(format!(
+                "desktop entry has duplicate {key} keys"
+            )));
+        }
+        match key {
             "Type" => kind = value.trim().to_string(),
             "Name" => out.name = desktop_unescape(value.trim()),
             "URL" => url = value.trim().to_string(),
             "Icon" => out.icon = Some(desktop_unescape(value.trim())),
             "Comment" => out.comment = Some(desktop_unescape(value.trim())),
-            "Exec" => {
-                return Err(LinkError::Refused(
-                    "desktop entry carries an Exec command; not a passive link".into(),
-                ))
-            }
             _ => {}
         }
     }
@@ -1372,8 +1446,18 @@ pub fn parse_desktop_link(text: &str) -> LinkResult<ShortcutFile> {
     if url.is_empty() {
         return Err(LinkError::Refused("desktop Link entry has no URL".into()));
     }
+    if out.name.trim().is_empty() {
+        return Err(LinkError::Refused("desktop Link entry has no Name".into()));
+    }
+    validate_shortcut_field("url", &url)?;
     out.target = path_from_file_url(&url)?.to_string_lossy().into_owned();
     validate_shortcut_field("name", &out.name)?;
+    if let Some(icon) = &out.icon {
+        validate_shortcut_field("icon", icon)?;
+    }
+    if let Some(comment) = &out.comment {
+        validate_shortcut_field("comment", comment)?;
+    }
     Ok(out)
 }
 
@@ -1388,33 +1472,51 @@ pub fn render_url_shortcut(url: &str) -> LinkResult<String> {
 }
 
 /// Parse a `.url` Internet Shortcut, returning its URL.
+/// Duplicate `[InternetShortcut]` sections and duplicate `URL`
+/// keys are refused as ambiguous (readers disagree on first
+/// vs last), and a URL carrying whitespace/control characters
+/// anywhere is refused, matching the writer: browsers strip
+/// tabs/newlines inside a scheme, so `java\tscript:` must not
+/// be reported as a harmless-looking target.
 pub fn parse_url_shortcut(text: &str) -> LinkResult<String> {
     if text.len() > MAX_SHORTCUT_BYTES {
         return Err(LinkError::Refused("shortcut file is too large".into()));
     }
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut in_section = false;
+    let mut seen_section = false;
+    let mut found: Option<String> = None;
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
             in_section = line.eq_ignore_ascii_case("[InternetShortcut]");
+            if in_section {
+                if seen_section {
+                    return Err(LinkError::Refused(
+                        "shortcut has duplicate [InternetShortcut] sections".into(),
+                    ));
+                }
+                seen_section = true;
+            }
             continue;
         }
         if in_section {
             if let Some((key, value)) = line.split_once('=') {
                 if key.trim().eq_ignore_ascii_case("URL") {
+                    if found.is_some() {
+                        return Err(LinkError::Refused("shortcut has duplicate URL keys".into()));
+                    }
                     let url = value.trim().to_string();
                     validate_shortcut_field("url", &url)?;
-                    if url.is_empty() {
-                        break;
+                    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                        return Err(LinkError::Refused(format!("invalid shortcut URL: {url:?}")));
                     }
-                    return Ok(url);
+                    found = Some(url);
                 }
             }
         }
     }
-    Err(LinkError::Refused(
-        "no URL in [InternetShortcut] section".into(),
-    ))
+    found.ok_or_else(|| LinkError::Refused("no URL in [InternetShortcut] section".into()))
 }
 
 // ---------- Windows .lnk (MS-SHLLINK) writer + reader ----------
@@ -1460,6 +1562,14 @@ pub fn build_lnk_shortcut(
     target_is_dir: bool,
 ) -> LinkResult<Vec<u8>> {
     validate_shortcut_field("target", &shortcut.target)?;
+    // The reader caps UTF-16 units, not chars: an astral-heavy
+    // field within the char cap can still be unreadable (and a
+    // StringData u16 count would wrap), so refuse it at write.
+    if shortcut.target.encode_utf16().count() > MAX_SHORTCUT_FIELD_CHARS {
+        return Err(LinkError::Refused(
+            "shortcut target exceeds the .lnk UTF-16 length cap".into(),
+        ));
+    }
     if shortcut.target.trim().is_empty() {
         return Err(LinkError::Refused("shortcut target is empty".into()));
     }
@@ -1472,6 +1582,11 @@ pub fn build_lnk_shortcut(
     ] {
         if let Some(v) = value {
             validate_shortcut_field(field, v)?;
+            if v.encode_utf16().count() > MAX_SHORTCUT_FIELD_CHARS {
+                return Err(LinkError::Refused(format!(
+                    "shortcut {field} exceeds the .lnk UTF-16 length cap"
+                )));
+            }
         }
     }
 
@@ -1643,20 +1758,50 @@ pub fn parse_lnk_shortcut(bytes: &[u8]) -> LinkResult<ShortcutFile> {
         } else {
             (0, 0)
         };
-        let base = if local_u != 0 {
-            lnk_utf16z(region, local_u)
-        } else if local_off != 0 {
-            lnk_ansi_z(region, local_off)
-        } else {
-            None
+        // ANSI and Unicode spellings of the same field must
+        // agree when both are present, non-empty, and the ANSI
+        // spelling is plain ASCII: readers pick different
+        // ones, so a disagreement is ambiguous. (A non-ASCII
+        // ANSI spelling beside Unicode is the normal lossy
+        // codepage copy; Unicode stays authoritative there.)
+        // A present-but-undecodable spelling is malformed, not
+        // a cue to fall back to the other one. (Our writer's
+        // empty ANSI placeholder beside a Unicode value is the
+        // one allowed asymmetry.)
+        let pick = |ansi_off: usize, uni_off: usize| -> LinkResult<Option<String>> {
+            if (ansi_off != 0 && ansi_off < header) || (uni_off != 0 && uni_off < header) {
+                return Err(bad("LinkInfo string offset inside header"));
+            }
+            let ansi = if ansi_off != 0 {
+                Some(lnk_ansi_z(region, ansi_off).ok_or_else(|| bad("bad ANSI LinkInfo string"))?)
+            } else {
+                None
+            };
+            let uni = if uni_off != 0 {
+                Some(
+                    lnk_utf16z(region, uni_off)
+                        .ok_or_else(|| bad("bad Unicode LinkInfo string"))?,
+                )
+            } else {
+                None
+            };
+            match (ansi, uni) {
+                (Some(a), Some(u))
+                    if !a.is_empty()
+                        && !u.is_empty()
+                        && a != u
+                        && a.bytes().all(|b| (0x20..0x7f).contains(&b)) =>
+                {
+                    Err(bad("ANSI and Unicode LinkInfo strings disagree"))
+                }
+                (Some(a), Some(u)) => Ok(Some(if u.is_empty() { a } else { u })),
+                (Some(a), None) => Ok(Some(a)),
+                (None, Some(u)) => Ok(Some(u)),
+                (None, None) => Ok(None),
+            }
         };
-        let suffix = if suffix_u != 0 {
-            lnk_utf16z(region, suffix_u)
-        } else if suffix_off != 0 {
-            lnk_ansi_z(region, suffix_off)
-        } else {
-            Some(String::new())
-        };
+        let base = pick(local_off, local_u)?;
+        let suffix = pick(suffix_off, suffix_u)?.or_else(|| Some(String::new()));
         match (base, suffix) {
             (Some(base), Some(suffix)) if !base.is_empty() => {
                 target = if suffix.is_empty() {
@@ -1833,7 +1978,11 @@ pub fn read_shortcut_file(path: &Path) -> LinkResult<ShortcutFile> {
             let text = String::from_utf8(buf)
                 .map_err(|_| LinkError::Refused("shortcut file is not UTF-8".into()))?;
             let url = parse_url_shortcut(&text)?;
-            let target = if url.starts_with("file://") {
+            let target = if url
+                .get(..7)
+                .map(|scheme| scheme.eq_ignore_ascii_case("file://"))
+                .unwrap_or(false)
+            {
                 path_from_file_url(&url)?.to_string_lossy().into_owned()
             } else {
                 url
@@ -2356,5 +2505,103 @@ mod tests {
         let outside = dir.path().join("tree-alias");
         let outcome = create_link(&sub, &outside, &opts(LinkKind::SymlinkDir)).unwrap();
         assert!(!outcome.cycle_risk);
+    }
+
+    #[test]
+    fn seeded_desktop_link_exec_smuggling_and_duplicates_refused() {
+        // Exec in an action group, localized Exec, TryExec, and
+        // Exec before any group: the doc promises an Exec line
+        // anywhere refuses, so none may parse as a passive link.
+        for text in [
+            "[Desktop Entry]\nType=Link\nName=X\nURL=file:///tmp/x\n[Desktop Action run]\nExec=/bin/true\n",
+            "[Desktop Entry]\nType=Link\nName=X\nURL=file:///tmp/x\nExec[de]=/bin/true\n",
+            "[Desktop Entry]\nType=Link\nName=X\nURL=file:///tmp/x\nTryExec=/bin/true\n",
+            "Exec=/bin/true\n[Desktop Entry]\nType=Link\nName=X\nURL=file:///tmp/x\n",
+            // Duplicate canonical keys / groups are ambiguous:
+            // other parsers take the first, this one took the last.
+            "[Desktop Entry]\nType=Application\nType=Link\nName=X\nURL=file:///tmp/x\n",
+            "[Desktop Entry]\nType=Link\nName=X\nURL=file:///tmp/first\nURL=file:///tmp/second\n",
+            "[Desktop Entry]\nType=Link\nName=X\nURL=file:///tmp/x\n[Desktop Entry]\nName=Y\n",
+            // Escaped controls in fields other than Name, and a
+            // missing/empty Name, are not a ready shortcut.
+            "[Desktop Entry]\nType=Link\nName=X\nURL=file:///tmp/x\nIcon=a\\nb\n",
+            "[Desktop Entry]\nType=Link\nURL=file:///tmp/x\n",
+            "[Desktop Entry]\nType=Link\nName=\\s\nURL=file:///tmp/x\n",
+        ] {
+            assert!(parse_desktop_link(text).is_err(), "accepted: {text:?}");
+        }
+    }
+
+    #[test]
+    fn seeded_file_url_authority_is_exact_and_case_insensitive() {
+        // Scheme and localhost are case-insensitive (parity with
+        // path_input); a localhost *prefix* is a remote host.
+        assert_eq!(
+            path_from_file_url("FILE://LOCALHOST/tmp/a").unwrap(),
+            PathBuf::from("/tmp/a")
+        );
+        for url in [
+            "file://localhost.evil.example/tmp/a",
+            "file://localhost@evil.example/tmp/a",
+            "file://localhost:8080/tmp/a",
+            "file://localhost",
+            "file://",
+            "file:///tmp/a b",
+            "file:///tmp/a\tb",
+            "file:///tmp/a?query",
+            "file:///tmp/a#frag",
+            "file:///C:foo",
+            "file:///C|foo",
+        ] {
+            assert!(path_from_file_url(url).is_err(), "accepted: {url}");
+        }
+        // Encoded query/fragment characters stay filename data.
+        assert_eq!(
+            path_from_file_url("file:///tmp/a%3Fb%23c").unwrap(),
+            PathBuf::from("/tmp/a?b#c")
+        );
+    }
+
+    #[test]
+    fn seeded_url_shortcut_duplicates_and_whitespace_refused() {
+        for text in [
+            "[InternetShortcut]\nURL=https://first.example/\nURL=https://second.example/\n",
+            "[InternetShortcut]\nURL=https://first.example/\n[InternetShortcut]\nURL=https://second.example/\n",
+            "[InternetShortcut]\nURL=https://example.com/a b\n",
+            "[InternetShortcut]\nURL=java\tscript:alert(1)\n",
+            "[InternetShortcut]\nURL=\nURL=https://example.com/\n",
+        ] {
+            assert!(parse_url_shortcut(text).is_err(), "accepted: {text:?}");
+        }
+    }
+
+    #[test]
+    fn seeded_lnk_writer_and_duplicate_representations_fail_closed() {
+        // 32,768 astral chars = 65,536 UTF-16 units: the u16
+        // StringData count must not wrap to zero.
+        let wide = ShortcutFile {
+            target: "C:\\tmp\\x.txt".into(),
+            comment: Some("\u{1F980}".repeat(MAX_SHORTCUT_FIELD_CHARS)),
+            ..ShortcutFile::default()
+        };
+        assert!(build_lnk_shortcut(&wide, None, false).is_err());
+
+        // ANSI and Unicode LinkInfo base paths that disagree are
+        // ambiguous (readers pick different ones); refuse.
+        let shortcut = ShortcutFile {
+            target: "C:\\tmp\\real.txt".into(),
+            ..ShortcutFile::default()
+        };
+        let mut bytes = build_lnk_shortcut(&shortcut, None, false).unwrap();
+        // LinkInfo starts after the 76-byte header; its ANSI
+        // LocalBasePathOffset field is at +16 and originally
+        // points at the empty ANSI string at header end (0x24).
+        // Point it at the Unicode bytes instead so the ANSI
+        // reading differs from the Unicode reading.
+        let link_info = LNK_HEADER_SIZE;
+        let unicode_off =
+            u32::from_le_bytes(bytes[link_info + 28..link_info + 32].try_into().unwrap());
+        bytes[link_info + 16..link_info + 20].copy_from_slice(&unicode_off.to_le_bytes());
+        assert!(parse_lnk_shortcut(&bytes).is_err());
     }
 }
