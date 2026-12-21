@@ -7,6 +7,32 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Settings schema versioning + Notes causal merge (Chief lane 5)
+- Settings: `meta.schema_version` (current 1) gates
+  `settings.toml`. Pre-versioning (v0) files migrate in place:
+  legacy shell-era aliases (`personalization.theme/accent`,
+  `appearance.density_preset`, `display.scale_pct`,
+  `accessibility.text_scale_pct/reduce_motion/large_cursor`,
+  `power.plan`, `update.auto`, `time.language`) fill canonical
+  keys only when absent and exactly valid; canonical wins,
+  invalid aliases are never laundered, legacy/unknown keys are
+  preserved, migration is idempotent. Future or malformed
+  schema versions and corrupt/unreadable/non-regular files fail
+  closed: defaults in memory (`schema_blocked`), the original
+  is preserved, and save refuses to overwrite it (re-checked at
+  save time). `apply_to_config` stamps the version but never
+  downgrades a future stamp.
+- Notes sync: three-way merge now honours causal dominance —
+  when one side's vector clock strictly dominates the other's
+  (both present), the dominated record is an ancestor and the
+  dominating side pushes/pulls (including deletes) instead of
+  manufacturing a conflict copy. Concurrent, equal, or empty
+  clocks still conflict; timestamps never pick a winner.
+  Conflict-copy re-apply dedupe compares the full content hash
+  (tags/pin/reminder/attachments), so a same-name/same-body
+  remote version with different metadata inserts instead of
+  being silently dropped.
+
 ### Files: folder-compare + duplicate detection vs naive model (#826)
 - Model/property tests: 120 generated tree pairs vs a naive
   classification model (Always/WhenSizeMatches/Never hashing,
