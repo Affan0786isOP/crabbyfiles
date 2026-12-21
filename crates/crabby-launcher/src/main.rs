@@ -1823,31 +1823,50 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             }
             "--render" => {
                 dup(a.render.is_some(), "--render")?;
-                a.render = Some(value(&mut it, "--render")?);
+                let v = value(&mut it, "--render")?;
+                if v.chars().any(char::is_control) {
+                    return Err(format!("invalid --render {v:?} (control characters)"));
+                }
+                a.render = Some(v);
             }
             "--store" => {
                 dup(a.store.is_some(), "--store")?;
-                a.store = Some(PathBuf::from(value(&mut it, "--store")?));
+                let v = value(&mut it, "--store")?;
+                if v.chars().any(char::is_control) {
+                    return Err(format!("invalid --store {v:?} (control characters)"));
+                }
+                a.store = Some(PathBuf::from(v));
             }
             "--query" => {
                 dup(a.query.is_some(), "--query")?;
                 let v = value(&mut it, "--query")?;
-                if v.chars().count() > 256 || v.chars().any(|c| c.is_control()) {
-                    return Err(
-                        "--query must be at most 256 characters with no control characters".into(),
-                    );
+                if v.chars().count() > 256
+                    || v.chars().any(|c| {
+                        c.is_control()
+                            || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}'
+                                | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                                | '\u{feff}')
+                    })
+                {
+                    return Err("--query must be at most 256 characters with no control or \
+                         bidi/format-spoof characters"
+                        .into());
                 }
                 a.query = Some(v);
             }
             "--section" => {
                 dup(a.section.is_some(), "--section")?;
                 let v = value(&mut it, "--section")?;
-                a.section = Some(match v.to_ascii_lowercase().as_str() {
+                // Exact tokens / exact Category labels only
+                // (proof172): lowercasing made documented
+                // CATEGORY labels unreachable and case-folded
+                // the built-in sections.
+                a.section = Some(match v.as_str() {
                     "home" => Section::Home,
                     "pinned" => Section::Pinned,
                     "recent" => Section::Recent,
                     "frequent" => Section::Frequent,
-                    other => Category::from_label(other)
+                    _ => Category::from_label(&v)
                         .map(Section::Cat)
                         .ok_or_else(|| format!("unknown section {v:?}"))?,
                 });
@@ -2006,10 +2025,11 @@ fn main() {
                 .and_then(|v| StartStyle::from_slug(&v))
         })
         .unwrap_or_else(StartStyle::host_default);
-    let render = args
-        .render
-        .clone()
-        .or_else(|| std::env::var("CRABBY_LAUNCHER_RENDER").ok());
+    let render = args.render.clone().or_else(|| {
+        std::env::var("CRABBY_LAUNCHER_RENDER")
+            .ok()
+            .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
+    });
     let demo = args.demo || render.is_some();
     let store = if demo {
         None
@@ -2184,5 +2204,42 @@ mod args_tests {
             );
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn proof172_section_exact_and_query_no_bidi_spoof() {
+        let p = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()).collect());
+        for ok in [
+            "home",
+            "pinned",
+            "recent",
+            "frequent",
+            "Productivity",
+            "Internet",
+        ] {
+            assert!(p(&["--section", ok]).is_ok(), "{ok}");
+        }
+        for bad in [
+            "HOME",
+            "Home",
+            "productivity",
+            "PRODUCTIVITY",
+            " home",
+            "home ",
+        ] {
+            assert!(p(&["--section", bad]).is_err(), "{bad:?}");
+        }
+        for bad in [
+            "a\u{202e}b",
+            "a\u{2066}b",
+            "a\u{200f}b",
+            "a\u{feff}b",
+            "a\u{2028}b",
+        ] {
+            assert!(p(&["--query", bad]).is_err(), "query {bad:?}");
+        }
+        assert!(p(&["--query", "clock"]).is_ok());
+        assert!(p(&["--render", "out\n.png"]).is_err());
+        assert!(p(&["--store", "a\tb"]).is_err());
     }
 }
