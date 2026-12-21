@@ -490,7 +490,20 @@ impl Conversion {
 fn valid_grouped(text: &str) -> bool {
     // Thousands separators must group by thousands in the
     // integer part only: '1,2' is not silently 12 (calc parity).
+    // Grouping composes with an exponent (`1,000e3`), as in
+    // calc: validate the mantissa grouping and that the
+    // exponent is a plain signed integer.
     let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let unsigned = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => {
+            let exp_digits = exponent.strip_prefix(['-', '+']).unwrap_or(exponent);
+            if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            mantissa
+        }
+        None => unsigned,
+    };
     let (int_part, frac) = match unsigned.split_once('.') {
         Some((i, f)) => (i, Some(f)),
         None => (unsigned, None),
@@ -528,8 +541,10 @@ pub fn parse_number(raw: &str) -> Option<f64> {
         if den.contains('/') {
             return None;
         }
-        let n: f64 = num.parse().ok()?;
-        let d: f64 = den.parse().ok()?;
+        // Sides may be spaced (`1 / 2`); grouping validation
+        // already trimmed them, the value parse must agree.
+        let n: f64 = num.trim_matches([' ', '\t']).parse().ok()?;
+        let d: f64 = den.trim_matches([' ', '\t']).parse().ok()?;
         if d == 0.0 {
             return None;
         }
@@ -1073,5 +1088,26 @@ mod proof128_tests {
         // 0 K, never a negative kelvin answer.
         assert_eq!(conv("-273.1500000001 c in k").result, 0.0);
         assert!(parse_conversion("-273.16 c in k").is_none());
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5_tests {
+    use super::*;
+    #[test]
+    fn chief1541_grouped_scientific_and_spaced_fraction() {
+        // Grouping + exponent composes, as in calc.
+        assert_eq!(parse_number("1,000e3"), Some(1_000_000.0));
+        assert_eq!(parse_number("1_000e-3"), Some(1.0));
+        let c = parse_conversion("1,000e3 m in km").unwrap();
+        assert!((c.result - 1_000.0).abs() < 1e-9);
+        // Spaced fraction sides parse (each side is trimmed
+        // for grouping, so the value parse must agree).
+        assert_eq!(parse_number("1 / 2"), Some(0.5));
+        assert_eq!(parse_number("1,000 / 4"), Some(250.0));
+        // Still rejected: bad grouping with exponent, zero den.
+        assert_eq!(parse_number("1,00e3"), None);
+        assert_eq!(parse_number("1 / 0"), None);
+        assert_eq!(parse_number("1e"), None);
     }
 }

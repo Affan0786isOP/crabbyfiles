@@ -88,7 +88,14 @@ pub fn explain_query(raw: &str) -> QueryExplanation {
         }
     }
     let is_browse = terms.is_empty() && phrases.is_empty() && operators.is_empty();
-    let conversion = unit_convert::parse_conversion(&parsed.text).map(|c| c.answer_line());
+    // A conversion quick-answer is only offered unscoped or
+    // calculator-scoped: inside `file:`/`app:` scope the same
+    // text is a scoped search, not a unit question.
+    let conversion = if matches!(parsed.scope, None | Some(Category::Calculator)) {
+        unit_convert::parse_conversion(&parsed.text).map(|c| c.answer_line())
+    } else {
+        None
+    };
     QueryExplanation {
         scope: parsed.scope,
         text: parsed.text,
@@ -331,9 +338,21 @@ pub fn suggest_corrections(raw_query: &str, candidate_titles: &[&str]) -> Vec<Su
             // (`ext:pdf`), phrases and negated phrases all
             // survive — dropping an operator silently widened
             // the corrected search.
-            let prefix = match explanation.scope {
-                Some(cat) if cat != Category::Calculator => cat.prefix(),
-                _ => "",
+            // An escaped scope (`\app:notes reprot`) must keep
+            // its backslash, or re-running the correction
+            // would scope the search the user escaped from.
+            let trimmed = raw_query.trim_start();
+            let escaped_scope = explanation.scope.is_none()
+                && trimmed
+                    .strip_prefix('\\')
+                    .is_some_and(|rest| parse_query(rest).scope.is_some());
+            let prefix = if escaped_scope {
+                "\\"
+            } else {
+                match explanation.scope {
+                    Some(cat) if cat != Category::Calculator => cat.prefix(),
+                    _ => "",
+                }
             };
             let quote = |text: &str| -> String {
                 format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
@@ -556,5 +575,25 @@ mod proof82_tests {
         }
         huge.push_str("report");
         assert!(suggest_corrections("reprot", &[&huge]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5_tests {
+    use super::*;
+    #[test]
+    fn chief1541_suggestion_keeps_escape_and_scoped_conversion() {
+        // A corrected query must not lose the scope escape:
+        // re-running it would scope to Apps instead of
+        // searching the literal text.
+        let titles = ["Quarterly report.pdf"];
+        let s = suggest_corrections("\\app:notes reprot", &titles);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0].query, "\\app:notes report");
+        // A conversion is only offered unscoped / calc-scoped;
+        // inside Files scope the text is a file search.
+        assert!(explain_query("5 km in miles").conversion.is_some());
+        assert!(explain_query("file:5 km in miles").conversion.is_none());
+        assert!(explain_query("app:5 km in miles").conversion.is_none());
     }
 }
