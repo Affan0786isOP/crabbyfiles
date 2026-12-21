@@ -272,7 +272,7 @@ pub fn min_cost_flow(
         if u >= n
             || v >= n
             || !(0..=MAX_FLOW_MAGNITUDE).contains(&cap)
-            || cost.abs() > MAX_FLOW_MAGNITUDE
+            || !(-MAX_FLOW_MAGNITUDE..=MAX_FLOW_MAGNITUDE).contains(&cost)
         {
             return None;
         }
@@ -613,7 +613,6 @@ pub fn a_star_search(
     let adj = weighted_adjacency(n, edges, false)?;
     let mut g = vec![f64::INFINITY; n];
     let mut prev: Vec<Option<usize>> = vec![None; n];
-    let mut closed = vec![false; n];
     g[start] = 0.0;
     // (f, g, node); Reverse for min-heap behaviour.
     let mut heap: BinaryHeap<(
@@ -627,14 +626,19 @@ pub fn a_star_search(
         start,
     ));
     while let Some((_, std::cmp::Reverse(HeapF64(gu)), u)) = heap.pop() {
-        if closed[u] || gu.total_cmp(&g[u]) != Ordering::Equal {
+        // No closed set: with an admissible but inconsistent
+        // heuristic a node can be reached cheaper after first
+        // expansion, and it must be reopened — otherwise prev
+        // updates without re-expansion and the reported cost
+        // disagrees with the returned path. Stale heap
+        // entries are filtered by the g comparison.
+        if gu.total_cmp(&g[u]) != Ordering::Equal {
             continue;
         }
         if u == goal {
             let path = reconstruct_path(&prev, start, goal)?;
             return Some((g[goal], path));
         }
-        closed[u] = true;
         for &(v, w) in &adj[u] {
             let ng = gu + w;
             if ng < g[v] && ng.is_finite() {
@@ -1303,9 +1307,18 @@ pub fn spherical_bessel_j(n: usize, x: f64) -> Option<f64> {
     if n == 0 {
         return Some(sign * x.sin() / x);
     }
+    if n == 1 {
+        // Closed form; Miller normalisation loses ~1e-8
+        // absolute at large x.
+        return Some(sign * (x.sin() / (x * x) - x.cos() / x));
+    }
     // Start well above n and x so the downward recurrence has
     // converged by the time it reaches n.
-    let start = n + 30 + (x as usize).min(200);
+    // Start above both n and x: capping the x term at 200
+    // left the recurrence unconverged for large x
+    // (j_5(500) had the wrong sign). x <= 1e4 by the guard
+    // above, so this is at most ~10k cheap steps.
+    let start = n + 30 + x as usize;
     let mut j_next = 0.0; // j_{k+1}
     let mut j_cur = 1.0; // j_k (unnormalised)
     let mut j_n = 0.0;
