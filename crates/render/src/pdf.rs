@@ -19,9 +19,10 @@
 //!   stroke with caps/joins/dashes), clipping, `q`/`Q`/`cm`, gray/RGB/CMYK
 //!   and Indexed/ICCBased-alternate colors, ExtGState alpha, form XObjects,
 //!   inline images, image XObjects (incl. image masks and SMask alpha).
-//! - Text: simple fonts (Type1/TrueType/MMType1) with WinAnsi and
-//!   MacRoman encodings and `/Differences` (other named bases mint
-//!   no fallback text), Type0/CIDFontType2 with
+//! - Text: simple fonts (Type1/TrueType/MMType1) with WinAnsi,
+//!   MacRoman, Standard, PDFDoc and MacExpert encodings, the
+//!   Symbol/ZapfDingbats built-in encodings, and `/Differences`
+//!   (unknown named bases mint no fallback text), Type0/CIDFontType2 with
 //!   Identity-H, `/ToUnicode` CMaps, `/Widths` and CID `/W` widths,
 //!   embedded TrueType (`FontFile2`) glyphs, and system-font substitution
 //!   for the Base-14 fonts. `Tj`/`TJ`/`'`/`"`, `Tc`/`Tw`/`Tz`/`TL`/`Ts`/`Tr`.
@@ -3315,6 +3316,11 @@ impl ColorSpace {
 enum BaseEncoding {
     WinAnsi,
     MacRoman,
+    Standard,
+    PdfDoc,
+    MacExpert,
+    Symbol,
+    ZapfDingbats,
     Unsupported,
 }
 
@@ -3516,6 +3522,472 @@ fn macroman_char(b: u8) -> char {
     }
 }
 
+/// StandardEncoding byte -> char (Annex D). Undefined
+/// slots (controls, 0x7F..0xA0, and the gaps in the
+/// typographic block) mint nothing.
+fn standard_char(b: u8) -> Option<char> {
+    Some(match b {
+        0x20..=0x7e => match b {
+            // The ASCII range differs from WinAnsi only at
+            // quoteright/quoteleft.
+            0x27 => '\u{2019}',
+            0x60 => '\u{2018}',
+            _ => b as char,
+        },
+        0xa1 => '\u{00a1}',
+        0xa2 => '\u{00a2}',
+        0xa3 => '\u{00a3}',
+        0xa4 => '\u{2044}',
+        0xa5 => '\u{00a5}',
+        0xa6 => '\u{0192}',
+        0xa7 => '\u{00a7}',
+        0xa8 => '\u{00a4}',
+        0xa9 => '\'',
+        0xaa => '\u{201c}',
+        0xab => '\u{00ab}',
+        0xac => '\u{2039}',
+        0xad => '\u{203a}',
+        0xae => '\u{fb01}',
+        0xaf => '\u{fb02}',
+        0xb1 => '\u{2013}',
+        0xb2 => '\u{2020}',
+        0xb3 => '\u{2021}',
+        0xb4 => '\u{00b7}',
+        0xb6 => '\u{00b6}',
+        0xb7 => '\u{2022}',
+        0xb8 => '\u{201a}',
+        0xb9 => '\u{201e}',
+        0xba => '\u{201d}',
+        0xbb => '\u{00bb}',
+        0xbc => '\u{2026}',
+        0xbd => '\u{2030}',
+        0xbf => '\u{00bf}',
+        0xc1 => '`',
+        0xc2 => '\u{00b4}',
+        0xc3 => '\u{02c6}',
+        0xc4 => '\u{02dc}',
+        0xc5 => '\u{00af}',
+        0xc6 => '\u{02d8}',
+        0xc7 => '\u{02d9}',
+        0xc8 => '\u{00a8}',
+        0xca => '\u{02da}',
+        0xcb => '\u{00b8}',
+        0xcd => '\u{02dd}',
+        0xce => '\u{02db}',
+        0xcf => '\u{02c7}',
+        0xd0 => '\u{2014}',
+        0xe1 => '\u{00c6}',
+        0xe3 => '\u{00aa}',
+        0xe8 => '\u{0141}',
+        0xe9 => '\u{00d8}',
+        0xea => '\u{0152}',
+        0xeb => '\u{00ba}',
+        0xf1 => '\u{00e6}',
+        0xf5 => '\u{0131}',
+        0xf8 => '\u{0142}',
+        0xf9 => '\u{00f8}',
+        0xfa => '\u{0153}',
+        0xfb => '\u{00df}',
+        _ => return None,
+    })
+}
+
+/// PDFDocEncoding byte -> char (Annex D): accents at
+/// 0x18..0x1F, a typographic block at 0x80..0x9E, Euro at
+/// 0xA0, Latin-1 above; 0x7F, 0x9F and 0xAD undefined.
+fn pdfdoc_char(b: u8) -> Option<char> {
+    Some(match b {
+        0x09 => '\t',
+        0x0a => '\n',
+        0x0d => '\r',
+        0x18 => '\u{02d8}',
+        0x19 => '\u{02c7}',
+        0x1a => '\u{02c6}',
+        0x1b => '\u{02d9}',
+        0x1c => '\u{02dd}',
+        0x1d => '\u{02db}',
+        0x1e => '\u{02da}',
+        0x1f => '\u{02dc}',
+        0x20..=0x7e => b as char,
+        0x80 => '\u{2022}',
+        0x81 => '\u{2020}',
+        0x82 => '\u{2021}',
+        0x83 => '\u{2026}',
+        0x84 => '\u{2014}',
+        0x85 => '\u{2013}',
+        0x86 => '\u{0192}',
+        0x87 => '\u{2044}',
+        0x88 => '\u{2039}',
+        0x89 => '\u{203a}',
+        0x8a => '\u{2212}',
+        0x8b => '\u{2030}',
+        0x8c => '\u{201e}',
+        0x8d => '\u{201c}',
+        0x8e => '\u{201d}',
+        0x8f => '\u{2018}',
+        0x90 => '\u{2019}',
+        0x91 => '\u{201a}',
+        0x92 => '\u{2122}',
+        0x93 => '\u{fb01}',
+        0x94 => '\u{fb02}',
+        0x95 => '\u{0141}',
+        0x96 => '\u{0152}',
+        0x97 => '\u{0160}',
+        0x98 => '\u{0178}',
+        0x99 => '\u{017d}',
+        0x9a => '\u{0131}',
+        0x9b => '\u{0142}',
+        0x9c => '\u{0153}',
+        0x9d => '\u{0161}',
+        0x9e => '\u{017e}',
+        0xa0 => '\u{20ac}',
+        0xa1..=0xac | 0xae..=0xff => b as char,
+        _ => return None,
+    })
+}
+
+/// MacExpertEncoding byte -> char (Annex D). The expert
+/// glyphs are presentation variants (small capitals,
+/// old-style figures, superior/inferior forms) whose
+/// Adobe glyph-list values are Private Use: they map to
+/// the character they are a variant of, never to PUA.
+/// Glyphs with no non-PUA Unicode at all
+/// (threequartersemdash, onefitted, rupiah) and undefined
+/// slots mint nothing.
+fn macexpert_char(b: u8) -> Option<char> {
+    Some(match b {
+        0x20 => ' ',
+        0x21 => '!',
+        0x22 => '\u{02dd}',
+        0x23 => '\u{00a2}',
+        0x24 | 0x25 | 0xb6 => '$',
+        0x26 => '&',
+        0x27 => '\u{00b4}',
+        0x28 | 0x5b => '(',
+        0x29 | 0x5d => ')',
+        0x2a => '\u{2025}',
+        0x2b => '\u{2024}',
+        0x2c | 0xb2 | 0xf8 => ',',
+        0x2d | 0x5f | 0xd1 => '-',
+        0x2e | 0xb3 | 0xf9 => '.',
+        0x2f => '\u{2044}',
+        // Old-style figures are the digits.
+        0x30..=0x39 => b as char,
+        0x3a => ':',
+        0x3b => ';',
+        0x3f => '?',
+        0x44 => '\u{00d0}',
+        0x47 => '\u{00bc}',
+        0x48 => '\u{00bd}',
+        0x49 => '\u{00be}',
+        0x4a => '\u{215b}',
+        0x4b => '\u{215c}',
+        0x4c => '\u{215d}',
+        0x4d => '\u{215e}',
+        0x4e => '\u{2153}',
+        0x4f => '\u{2154}',
+        0x56 => '\u{fb00}',
+        0x57 => '\u{fb01}',
+        0x58 => '\u{fb02}',
+        0x59 => '\u{fb03}',
+        0x5a => '\u{fb04}',
+        0x5e => '\u{02c6}',
+        0x60 => '`',
+        // Small capitals are the capitals.
+        0x61..=0x7a => (b - 0x20) as char,
+        0x7b => '\u{20a1}',
+        0x7e => '\u{02dc}',
+        0x81 => '\u{1d43}',
+        0x82 | 0xa9 => '\u{00a2}',
+        0x87 => '\u{00c1}',
+        0x88 => '\u{00c0}',
+        0x89 => '\u{00c2}',
+        0x8a => '\u{00c4}',
+        0x8b => '\u{00c3}',
+        0x8c => '\u{00c5}',
+        0x8d => '\u{00c7}',
+        0x8e => '\u{00c9}',
+        0x8f => '\u{00c8}',
+        0x90 => '\u{00ca}',
+        0x91 => '\u{00cb}',
+        0x92 => '\u{00cd}',
+        0x93 => '\u{00cc}',
+        0x94 => '\u{00ce}',
+        0x95 => '\u{00cf}',
+        0x96 => '\u{00d1}',
+        0x97 => '\u{00d3}',
+        0x98 => '\u{00d2}',
+        0x99 => '\u{00d4}',
+        0x9a => '\u{00d6}',
+        0x9b => '\u{00d5}',
+        0x9c => '\u{00da}',
+        0x9d => '\u{00d9}',
+        0x9e => '\u{00db}',
+        0x9f => '\u{00dc}',
+        0xa1 => '\u{2078}',
+        0xa2 => '\u{2084}',
+        0xa3 => '\u{2083}',
+        0xa4 => '\u{2086}',
+        0xa5 => '\u{2088}',
+        0xa6 => '\u{2087}',
+        0xa7 => '\u{0160}',
+        0xaa => '\u{2082}',
+        0xac => '\u{00a8}',
+        0xae => '\u{02c7}',
+        0xaf => '\u{1d52}',
+        0xb0 => '\u{2085}',
+        0xb4 => '\u{00dd}',
+        0xb9 => '\u{00de}',
+        0xbb => '\u{2089}',
+        0xbc => '\u{2080}',
+        0xbd => '\u{017d}',
+        0xbe => '\u{00c6}',
+        0xbf => '\u{00d8}',
+        0xc0 => '\u{00bf}',
+        0xc1 => '\u{2081}',
+        0xc2 => '\u{0141}',
+        0xc9 => '\u{00b8}',
+        0xcf => '\u{0152}',
+        0xd0 => '\u{2012}',
+        0xd6 => '\u{00a1}',
+        0xd8 => '\u{0178}',
+        0xda => '\u{00b9}',
+        0xdb => '\u{00b2}',
+        0xdc => '\u{00b3}',
+        0xdd => '\u{2074}',
+        0xde => '\u{2075}',
+        0xdf => '\u{2076}',
+        0xe0 => '\u{2077}',
+        0xe1 => '\u{2079}',
+        0xe2 => '\u{2070}',
+        0xe4 => '\u{1d49}',
+        0xe5 => '\u{02b3}',
+        0xe6 => '\u{1d57}',
+        0xe9 => '\u{2071}',
+        0xea => '\u{02e2}',
+        0xeb => '\u{1d48}',
+        0xf1 => '\u{02e1}',
+        0xf2 => '\u{02db}',
+        0xf3 => '\u{02d8}',
+        0xf4 => '\u{00af}',
+        0xf5 => '\u{1d47}',
+        0xf6 => '\u{207f}',
+        0xf7 => '\u{1d50}',
+        0xfa => '\u{02d9}',
+        0xfb => '\u{02da}',
+        _ => return None,
+    })
+}
+
+/// Symbol built-in encoding byte -> char (Annex D).
+/// Extension pieces (radicalex, arrowvertex/horizex, the
+/// paren/bracket/brace/integral parts) have no Unicode
+/// and mint nothing; serif/sans variants of the
+/// registered/copyright/trademark signs map to the sign.
+fn symbol_char(b: u8) -> Option<char> {
+    Some(match b {
+        0x20 => ' ',
+        0x21 => '!',
+        0x22 => '\u{2200}',
+        0x23 => '#',
+        0x24 => '\u{2203}',
+        0x25 => '%',
+        0x26 => '&',
+        0x27 => '\u{220b}',
+        0x28 => '(',
+        0x29 => ')',
+        0x2a => '\u{2217}',
+        0x2b => '+',
+        0x2c => ',',
+        0x2d => '\u{2212}',
+        0x2e => '.',
+        0x2f => '/',
+        0x30..=0x39 => b as char,
+        0x3a => ':',
+        0x3b => ';',
+        0x3c => '<',
+        0x3d => '=',
+        0x3e => '>',
+        0x3f => '?',
+        0x40 => '\u{2245}',
+        0x41 => '\u{0391}',
+        0x42 => '\u{0392}',
+        0x43 => '\u{03a7}',
+        0x44 => '\u{0394}',
+        0x45 => '\u{0395}',
+        0x46 => '\u{03a6}',
+        0x47 => '\u{0393}',
+        0x48 => '\u{0397}',
+        0x49 => '\u{0399}',
+        0x4a => '\u{03d1}',
+        0x4b => '\u{039a}',
+        0x4c => '\u{039b}',
+        0x4d => '\u{039c}',
+        0x4e => '\u{039d}',
+        0x4f => '\u{039f}',
+        0x50 => '\u{03a0}',
+        0x51 => '\u{0398}',
+        0x52 => '\u{03a1}',
+        0x53 => '\u{03a3}',
+        0x54 => '\u{03a4}',
+        0x55 => '\u{03a5}',
+        0x56 => '\u{03c2}',
+        0x57 => '\u{03a9}',
+        0x58 => '\u{039e}',
+        0x59 => '\u{03a8}',
+        0x5a => '\u{0396}',
+        0x5b => '[',
+        0x5c => '\u{2234}',
+        0x5d => ']',
+        0x5e => '\u{22a5}',
+        0x5f => '_',
+        0x61 => '\u{03b1}',
+        0x62 => '\u{03b2}',
+        0x63 => '\u{03c7}',
+        0x64 => '\u{03b4}',
+        0x65 => '\u{03b5}',
+        0x66 => '\u{03c6}',
+        0x67 => '\u{03b3}',
+        0x68 => '\u{03b7}',
+        0x69 => '\u{03b9}',
+        0x6a => '\u{03d5}',
+        0x6b => '\u{03ba}',
+        0x6c => '\u{03bb}',
+        0x6d => '\u{03bc}',
+        0x6e => '\u{03bd}',
+        0x6f => '\u{03bf}',
+        0x70 => '\u{03c0}',
+        0x71 => '\u{03b8}',
+        0x72 => '\u{03c1}',
+        0x73 => '\u{03c3}',
+        0x74 => '\u{03c4}',
+        0x75 => '\u{03c5}',
+        0x76 => '\u{03d6}',
+        0x77 => '\u{03c9}',
+        0x78 => '\u{03be}',
+        0x79 => '\u{03c8}',
+        0x7a => '\u{03b6}',
+        0x7b => '{',
+        0x7c => '|',
+        0x7d => '}',
+        0x7e => '\u{223c}',
+        0xa0 => '\u{20ac}',
+        0xa1 => '\u{03d2}',
+        0xa2 => '\u{2032}',
+        0xa3 => '\u{2264}',
+        0xa4 => '\u{2044}',
+        0xa5 => '\u{221e}',
+        0xa6 => '\u{0192}',
+        0xa7 => '\u{2663}',
+        0xa8 => '\u{2666}',
+        0xa9 => '\u{2665}',
+        0xaa => '\u{2660}',
+        0xab => '\u{2194}',
+        0xac => '\u{2190}',
+        0xad => '\u{2191}',
+        0xae => '\u{2192}',
+        0xaf => '\u{2193}',
+        0xb0 => '\u{00b0}',
+        0xb1 => '\u{00b1}',
+        0xb2 => '\u{2033}',
+        0xb3 => '\u{2265}',
+        0xb4 => '\u{00d7}',
+        0xb5 => '\u{221d}',
+        0xb6 => '\u{2202}',
+        0xb7 => '\u{2022}',
+        0xb8 => '\u{00f7}',
+        0xb9 => '\u{2260}',
+        0xba => '\u{2261}',
+        0xbb => '\u{2248}',
+        0xbc => '\u{2026}',
+        0xbf => '\u{21b5}',
+        0xc0 => '\u{2135}',
+        0xc1 => '\u{2111}',
+        0xc2 => '\u{211c}',
+        0xc3 => '\u{2118}',
+        0xc4 => '\u{2297}',
+        0xc5 => '\u{2295}',
+        0xc6 => '\u{2205}',
+        0xc7 => '\u{2229}',
+        0xc8 => '\u{222a}',
+        0xc9 => '\u{2283}',
+        0xca => '\u{2287}',
+        0xcb => '\u{2284}',
+        0xcc => '\u{2282}',
+        0xcd => '\u{2286}',
+        0xce => '\u{2208}',
+        0xcf => '\u{2209}',
+        0xd0 => '\u{2220}',
+        0xd1 => '\u{2207}',
+        0xd2 | 0xe2 => '\u{00ae}',
+        0xd3 | 0xe3 => '\u{00a9}',
+        0xd4 | 0xe4 => '\u{2122}',
+        0xd5 => '\u{220f}',
+        0xd6 => '\u{221a}',
+        0xd7 => '\u{22c5}',
+        0xd8 => '\u{00ac}',
+        0xd9 => '\u{2227}',
+        0xda => '\u{2228}',
+        0xdb => '\u{21d4}',
+        0xdc => '\u{21d0}',
+        0xdd => '\u{21d1}',
+        0xde => '\u{21d2}',
+        0xdf => '\u{21d3}',
+        0xe0 => '\u{25ca}',
+        0xe1 => '\u{2329}',
+        0xe5 => '\u{2211}',
+        0xf1 => '\u{232a}',
+        0xf2 => '\u{222b}',
+        _ => return None,
+    })
+}
+
+/// ZapfDingbats built-in encoding byte -> char (Annex D;
+/// the dingbat glyphs are the Unicode Dingbats block and
+/// friends). Undefined slots mint nothing.
+fn zapf_char(b: u8) -> Option<char> {
+    let cp: u32 = match b {
+        0x20 => 0x0020,
+        0x21..=0x24 => 0x2701 + (b - 0x21) as u32,
+        0x25 => 0x260e,
+        0x26..=0x29 => 0x2706 + (b - 0x26) as u32,
+        0x2a => 0x261b,
+        0x2b => 0x261e,
+        0x2c..=0x3f => 0x270c + (b - 0x2c) as u32,
+        0x40..=0x47 => 0x2720 + (b - 0x40) as u32,
+        0x48 => 0x2605,
+        0x49..=0x5f => 0x2729 + (b - 0x49) as u32,
+        0x60..=0x6b => 0x2740 + (b - 0x60) as u32,
+        0x6c => 0x25cf,
+        0x6d => 0x274d,
+        0x6e => 0x25a0,
+        0x6f => 0x274f,
+        0x70..=0x72 => 0x2750 + (b - 0x70) as u32,
+        0x73 => 0x25b2,
+        0x74 => 0x25bc,
+        0x75 => 0x25c6,
+        0x76 => 0x2756,
+        0x77 => 0x25d7,
+        0x78..=0x7e => 0x2758 + (b - 0x78) as u32,
+        0x80..=0x8d => 0x2768 + (b - 0x80) as u32,
+        0xa1..=0xa7 => 0x2761 + (b - 0xa1) as u32,
+        0xa8 => 0x2663,
+        0xa9 => 0x2666,
+        0xaa => 0x2665,
+        0xab => 0x2660,
+        0xac..=0xb5 => 0x2460 + (b - 0xac) as u32,
+        0xb6..=0xcf => 0x2776 + (b - 0xb6) as u32,
+        0xd0..=0xd4 => 0x2790 + (b - 0xd0) as u32,
+        0xd5 => 0x2192,
+        0xd6 => 0x2194,
+        0xd7 => 0x2195,
+        0xd8..=0xef => 0x2798 + (b - 0xd8) as u32,
+        0xf1..=0xfe => 0x27b1 + (b - 0xf1) as u32,
+        _ => return None,
+    };
+    char::from_u32(cp)
+}
+
 /// Base-encoding byte -> char, if the table is carried
 /// exactly and the slot is defined text. Undefined
 /// WinAnsi slots (0x81 etc.) and control codes other
@@ -3524,6 +3996,11 @@ fn base_encoding_char(encoding: BaseEncoding, b: u8) -> Option<char> {
     let c = match encoding {
         BaseEncoding::WinAnsi => winansi_char(b),
         BaseEncoding::MacRoman => macroman_char(b),
+        BaseEncoding::Standard => standard_char(b)?,
+        BaseEncoding::PdfDoc => pdfdoc_char(b)?,
+        BaseEncoding::MacExpert => macexpert_char(b)?,
+        BaseEncoding::Symbol => symbol_char(b)?,
+        BaseEncoding::ZapfDingbats => zapf_char(b)?,
         BaseEncoding::Unsupported => return None,
     };
     let clean = !is_spoofing_format(c) && (!c.is_control() || matches!(c, '\t' | '\n' | '\r'));
@@ -3534,7 +4011,29 @@ fn named_base_encoding(name: &str) -> BaseEncoding {
     match name {
         "WinAnsiEncoding" => BaseEncoding::WinAnsi,
         "MacRomanEncoding" => BaseEncoding::MacRoman,
+        "StandardEncoding" => BaseEncoding::Standard,
+        "PDFDocEncoding" => BaseEncoding::PdfDoc,
+        "MacExpertEncoding" => BaseEncoding::MacExpert,
+        "SymbolEncoding" => BaseEncoding::Symbol,
+        "ZapfDingbatsEncoding" => BaseEncoding::ZapfDingbats,
         _ => BaseEncoding::Unsupported,
+    }
+}
+
+/// The built-in encoding of a standard Symbol/ZapfDingbats
+/// face, by exact BaseFont name with an optional subset
+/// tag (`ABCDEF+Symbol`). Any other name — case variants,
+/// suffixes, lookalikes — claims no built-in table.
+fn builtin_face_encoding(base_font: &str) -> Option<BaseEncoding> {
+    let name = match base_font.split_once('+') {
+        Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|c| c.is_ascii_uppercase()) => rest,
+        Some(_) => return None,
+        None => base_font,
+    };
+    match name {
+        "Symbol" => Some(BaseEncoding::Symbol),
+        "ZapfDingbats" => Some(BaseEncoding::ZapfDingbats),
+        _ => None,
     }
 }
 
@@ -3606,7 +4105,7 @@ fn glyph_name_unicode_raw(name: &str) -> Option<String> {
         "asterisk" => '*',
         "plus" => '+',
         "comma" => ',',
-        "hyphen" | "minus" => '-',
+        "hyphen" => '-',
         "period" => '.',
         "slash" => '/',
         "zero" => '0',
@@ -3657,6 +4156,167 @@ fn glyph_name_unicode_raw(name: &str) -> Option<String> {
         "ffi" => return Some("ffi".into()),
         "ffl" => return Some("ffl".into()),
         "ff" => return Some("ff".into()),
+        // Standard/PDFDoc/Symbol glyph names, so an exact
+        // /Differences entry naming one resolves the same
+        // as the base table that carries it.
+        "exclamdown" => '\u{00a1}',
+        "cent" => '\u{00a2}',
+        "currency" => '\u{00a4}',
+        "brokenbar" => '\u{00a6}',
+        "section" => '\u{00a7}',
+        "dieresis" => '\u{00a8}',
+        "ordfeminine" => '\u{00aa}',
+        "guillemotleft" => '\u{00ab}',
+        "logicalnot" => '\u{00ac}',
+        "macron" => '\u{00af}',
+        "acute" => '\u{00b4}',
+        "mu" => '\u{00b5}',
+        "paragraph" => '\u{00b6}',
+        "periodcentered" => '\u{00b7}',
+        "cedilla" => '\u{00b8}',
+        "onesuperior" => '\u{00b9}',
+        "ordmasculine" => '\u{00ba}',
+        "guillemotright" => '\u{00bb}',
+        "onequarter" => '\u{00bc}',
+        "onehalf" => '\u{00bd}',
+        "threequarters" => '\u{00be}',
+        "questiondown" => '\u{00bf}',
+        "florin" => '\u{0192}',
+        "Scaron" => '\u{0160}',
+        "scaron" => '\u{0161}',
+        "Ydieresis" => '\u{0178}',
+        "Zcaron" => '\u{017d}',
+        "zcaron" => '\u{017e}',
+        "breve" => '\u{02d8}',
+        "caron" => '\u{02c7}',
+        "circumflex" => '\u{02c6}',
+        "dotaccent" => '\u{02d9}',
+        "hungarumlaut" => '\u{02dd}',
+        "ogonek" => '\u{02db}',
+        "ring" => '\u{02da}',
+        "tilde" => '\u{02dc}',
+        "Alpha" => '\u{0391}',
+        "Beta" => '\u{0392}',
+        "Gamma" => '\u{0393}',
+        "Delta" => '\u{0394}',
+        "Epsilon" => '\u{0395}',
+        "Zeta" => '\u{0396}',
+        "Eta" => '\u{0397}',
+        "Theta" => '\u{0398}',
+        "Iota" => '\u{0399}',
+        "Kappa" => '\u{039a}',
+        "Lambda" => '\u{039b}',
+        "Mu" => '\u{039c}',
+        "Nu" => '\u{039d}',
+        "Xi" => '\u{039e}',
+        "Omicron" => '\u{039f}',
+        "Pi" => '\u{03a0}',
+        "Rho" => '\u{03a1}',
+        "Sigma" => '\u{03a3}',
+        "Tau" => '\u{03a4}',
+        "Upsilon" => '\u{03a5}',
+        "Phi" => '\u{03a6}',
+        "Chi" => '\u{03a7}',
+        "Psi" => '\u{03a8}',
+        "Omega" => '\u{03a9}',
+        "alpha" => '\u{03b1}',
+        "beta" => '\u{03b2}',
+        "gamma" => '\u{03b3}',
+        "delta" => '\u{03b4}',
+        "epsilon" => '\u{03b5}',
+        "zeta" => '\u{03b6}',
+        "eta" => '\u{03b7}',
+        "theta" => '\u{03b8}',
+        "iota" => '\u{03b9}',
+        "kappa" => '\u{03ba}',
+        "lambda" => '\u{03bb}',
+        "nu" => '\u{03bd}',
+        "xi" => '\u{03be}',
+        "omicron" => '\u{03bf}',
+        "pi" => '\u{03c0}',
+        "rho" => '\u{03c1}',
+        "sigma1" => '\u{03c2}',
+        "sigma" => '\u{03c3}',
+        "tau" => '\u{03c4}',
+        "upsilon" => '\u{03c5}',
+        "phi" => '\u{03c6}',
+        "chi" => '\u{03c7}',
+        "psi" => '\u{03c8}',
+        "omega" => '\u{03c9}',
+        "theta1" => '\u{03d1}',
+        "Upsilon1" => '\u{03d2}',
+        "phi1" => '\u{03d5}',
+        "omega1" => '\u{03d6}',
+        "universal" => '\u{2200}',
+        "existential" => '\u{2203}',
+        "emptyset" => '\u{2205}',
+        "gradient" => '\u{2207}',
+        "element" => '\u{2208}',
+        "notelement" => '\u{2209}',
+        "suchthat" => '\u{220b}',
+        "product" => '\u{220f}',
+        "summation" => '\u{2211}',
+        "minus" => '\u{2212}',
+        "asteriskmath" => '\u{2217}',
+        "radical" => '\u{221a}',
+        "proportional" => '\u{221d}',
+        "infinity" => '\u{221e}',
+        "angle" => '\u{2220}',
+        "logicaland" => '\u{2227}',
+        "logicalor" => '\u{2228}',
+        "intersection" => '\u{2229}',
+        "union" => '\u{222a}',
+        "integral" => '\u{222b}',
+        "therefore" => '\u{2234}',
+        "similar" => '\u{223c}',
+        "congruent" => '\u{2245}',
+        "approxequal" => '\u{2248}',
+        "notequal" => '\u{2260}',
+        "equivalence" => '\u{2261}',
+        "lessequal" => '\u{2264}',
+        "greaterequal" => '\u{2265}',
+        "propersubset" => '\u{2282}',
+        "propersuperset" => '\u{2283}',
+        "notsubset" => '\u{2284}',
+        "reflexsubset" => '\u{2286}',
+        "reflexsuperset" => '\u{2287}',
+        "perpendicular" => '\u{22a5}',
+        "dotmath" => '\u{22c5}',
+        "arrowleft" => '\u{2190}',
+        "arrowup" => '\u{2191}',
+        "arrowright" => '\u{2192}',
+        "arrowdown" => '\u{2193}',
+        "arrowboth" => '\u{2194}',
+        "arrowdblleft" => '\u{21d0}',
+        "arrowdblup" => '\u{21d1}',
+        "arrowdblright" => '\u{21d2}',
+        "arrowdbldown" => '\u{21d3}',
+        "arrowdblboth" => '\u{21d4}',
+        "partialdiff" => '\u{2202}',
+        "fraction" => '\u{2044}',
+        "aleph" => '\u{2135}',
+        "Ifraktur" => '\u{2111}',
+        "Rfraktur" => '\u{211c}',
+        "weierstrass" => '\u{2118}',
+        "minute" => '\u{2032}',
+        "second" => '\u{2033}',
+        "guilsinglleft" => '\u{2039}',
+        "guilsinglright" => '\u{203a}',
+        "perthousand" => '\u{2030}',
+        "dagger" => '\u{2020}',
+        "daggerdbl" => '\u{2021}',
+        "quotesinglbase" => '\u{201a}',
+        "quotedblbase" => '\u{201e}',
+        "club" => '\u{2663}',
+        "diamond" => '\u{2666}',
+        "heart" => '\u{2665}',
+        "spade" => '\u{2660}',
+        "lozenge" => '\u{25ca}',
+        "carriagereturn" => '\u{21b5}',
+        "angleleft" => '\u{2329}',
+        "angleright" => '\u{232a}',
+        "circlemultiply" => '\u{2297}',
+        "circleplus" => '\u{2295}',
         _ => {
             // Accented Latin names like "eacute", "Aacute", "ntilde".
             return accented_name_unicode(base);
@@ -4077,13 +4737,24 @@ impl<'a> Interp<'a> {
         };
         let subtype = clean_name(unique(dict, "Subtype"));
         let base_font = clean_name(unique(dict, "BaseFont"));
+        // With no Encoding (or a Differences-only dict) the
+        // base is the face's built-in encoding: Symbol and
+        // ZapfDingbats carry theirs, other faces keep the
+        // established WinAnsi fallback. A present but
+        // unidentifiable BaseFont (wrong-type, spoofing or
+        // duplicate-differing) could be a symbol face, so
+        // it poisons the fallback instead of guessing Latin;
+        // an explicit Encoding below still overrides.
+        let base_font_present = dict.iter().any(|(k, _)| k == "BaseFont");
+        let default_encoding = match builtin_face_encoding(&base_font) {
+            Some(enc) => enc,
+            None if base_font_present && base_font.is_empty() => BaseEncoding::Unsupported,
+            None => BaseEncoding::WinAnsi,
+        };
         let mut info = FontInfo {
             base_font,
             cid: subtype == "Type0",
-            // Absent Encoding keeps the established WinAnsi
-            // fallback; a present one must name a table we
-            // carry exactly or mint no fallback at all.
-            base_encoding: BaseEncoding::WinAnsi,
+            base_encoding: default_encoding,
             to_unicode: HashMap::new(),
             to_unicode_poisoned: HashSet::new(),
             to_unicode_unusable: false,
@@ -4416,8 +5087,9 @@ fn parse_tounicode(data: &[u8]) -> HashMap<u32, String> {
 /// Full parse: the map, the codes poisoned by malformed
 /// or differing-duplicate entries (no encoding fallback
 /// may resurrect them), and whether malformation claimed
-/// more codes than can be poisoned selectively (the
-/// whole CMap is then unusable).
+/// more codes than can be poisoned selectively — or a
+/// src code that cannot be identified at all, which
+/// could be any code — making the whole CMap unusable.
 fn parse_tounicode_full(data: &[u8]) -> (HashMap<u32, String>, HashSet<u32>, bool) {
     #[derive(Clone, Debug, PartialEq)]
     enum Tok {
@@ -4580,6 +5252,9 @@ fn parse_tounicode_full(data: &[u8]) -> (HashMap<u32, String>, HashSet<u32>, boo
             return;
         }
         if map.len() >= MAX_FONT_ENTRIES && !map.contains_key(&code) {
+            // Claimed but unretainable: poison rather than
+            // let the encoding fallback fill it.
+            poisoned.insert(code);
             return;
         }
         // A producer-supplied destination must not inject
@@ -4712,15 +5387,37 @@ fn parse_tounicode_full(data: &[u8]) -> (HashMap<u32, String>, HashSet<u32>, boo
                                 // Malformed destination: the
                                 // code is claimed, not absent.
                                 (Some(code), None) => extra_poison.push(code),
-                                _ => {}
+                                // Unidentifiable src: the
+                                // claimed code could be any
+                                // code, so no fallback is safe
+                                // for this font at all.
+                                (None, _) => unusable = true,
                             }
-                        } else if let Some(code) = src_code {
-                            // Past the declared count: not a
-                            // mapping, and not a code the
-                            // encoding fallback may fill.
-                            extra_poison.push(code);
+                        } else {
+                            match src_code {
+                                // Past the declared count: not
+                                // a mapping, and not a code the
+                                // encoding fallback may fill.
+                                Some(code) => extra_poison.push(code),
+                                None => unusable = true,
+                            }
                         }
                         i += 2;
+                    } else if let Some(Tok::Hex(src)) = toks.get(i) {
+                        // Identifiable src with a missing or
+                        // wrong-type destination claims its
+                        // code; an unidentifiable one claims
+                        // an unknown code.
+                        match src {
+                            Some(src) if !src.is_empty() && src.len() <= 4 => {
+                                extra_poison.push(code_value(src));
+                            }
+                            _ => unusable = true,
+                        }
+                        if budget > 0 {
+                            budget -= 1;
+                        }
+                        i += 1;
                     } else {
                         i += 1;
                     }
@@ -4734,36 +5431,50 @@ fn parse_tounicode_full(data: &[u8]) -> (HashMap<u32, String>, HashSet<u32>, boo
                     let (lo, hi) = (lo.clone(), hi.clone());
                     i += 2;
                     if budget == 0 {
-                        if let (Some(lo), Some(hi)) = (&lo, &hi) {
-                            if !lo.is_empty() && lo.len() <= 4 && lo.len() == hi.len() {
+                        // Past the declared count the range
+                        // is still claimed; an unidentifiable
+                        // bound claims unknown codes.
+                        match (&lo, &hi) {
+                            (Some(lo), Some(hi))
+                                if (1..=4).contains(&lo.len()) && (1..=4).contains(&hi.len()) =>
+                            {
+                                let (a, b) = (code_value(lo), code_value(hi));
                                 claim_range(
-                                    code_value(lo),
-                                    code_value(hi),
+                                    a.min(b),
+                                    a.max(b),
                                     &mut extra_poison_ranges,
                                     &mut claimed_poison,
                                     &mut unusable,
                                 );
                             }
+                            _ => unusable = true,
                         }
                         i = skip_destination(&toks, i);
                         continue;
                     }
                     budget -= 1;
                     let (Some(lo), Some(hi)) = (lo, hi) else {
+                        // Unidentifiable bound: the claimed
+                        // codes are unknown, so no fallback
+                        // is safe for this font at all.
+                        unusable = true;
                         i = skip_destination(&toks, i);
                         continue;
                     };
-                    if lo.is_empty() || lo.len() > 4 || lo.len() != hi.len() {
-                        if (1..=4).contains(&lo.len()) && (1..=4).contains(&hi.len()) {
-                            let (a, b) = (code_value(&lo), code_value(&hi));
-                            claim_range(
-                                a.min(b),
-                                a.max(b),
-                                &mut extra_poison_ranges,
-                                &mut claimed_poison,
-                                &mut unusable,
-                            );
-                        }
+                    if lo.is_empty() || lo.len() > 4 || hi.is_empty() || hi.len() > 4 {
+                        unusable = true;
+                        i = skip_destination(&toks, i);
+                        continue;
+                    }
+                    if lo.len() != hi.len() {
+                        let (a, b) = (code_value(&lo), code_value(&hi));
+                        claim_range(
+                            a.min(b),
+                            a.max(b),
+                            &mut extra_poison_ranges,
+                            &mut claimed_poison,
+                            &mut unusable,
+                        );
                         i = skip_destination(&toks, i);
                         continue;
                     }
@@ -4783,6 +5494,15 @@ fn parse_tounicode_full(data: &[u8]) -> (HashMap<u32, String>, HashSet<u32>, boo
                                 continue;
                             };
                             if hi_v < lo_v {
+                                // A reversed range still
+                                // claims its span.
+                                claim_range(
+                                    hi_v,
+                                    lo_v,
+                                    &mut extra_poison_ranges,
+                                    &mut claimed_poison,
+                                    &mut unusable,
+                                );
                                 continue;
                             }
                             if base.is_empty() || base.len() > MAX_DST_UNITS {
@@ -4806,9 +5526,29 @@ fn parse_tounicode_full(data: &[u8]) -> (HashMap<u32, String>, HashSet<u32>, boo
                                     &dst_plus(&base, offset as u32),
                                 );
                             }
+                            if take < count {
+                                // Claimed but unexpanded
+                                // remainder must not fall back.
+                                claim_range(
+                                    lo_v + take as u32,
+                                    hi_v,
+                                    &mut extra_poison_ranges,
+                                    &mut claimed_poison,
+                                    &mut unusable,
+                                );
+                            }
                         }
                         Some(Tok::OpenArray) => {
                             i += 1;
+                            if hi_v < lo_v {
+                                claim_range(
+                                    hi_v,
+                                    lo_v,
+                                    &mut extra_poison_ranges,
+                                    &mut claimed_poison,
+                                    &mut unusable,
+                                );
+                            }
                             let mut code = lo_v as u64;
                             while i < toks.len() {
                                 match &toks[i] {
@@ -4831,6 +5571,18 @@ fn parse_tounicode_full(data: &[u8]) -> (HashMap<u32, String>, HashSet<u32>, boo
                                     }
                                     _ => break,
                                 }
+                            }
+                            if code <= hi_v as u64 {
+                                // Array shorter than its
+                                // range: the remainder is
+                                // claimed, not absent.
+                                claim_range(
+                                    code as u32,
+                                    hi_v,
+                                    &mut extra_poison_ranges,
+                                    &mut claimed_poison,
+                                    &mut unusable,
+                                );
                             }
                         }
                         _ => claim_range(
@@ -7334,16 +8086,19 @@ mod tests {
         assert!(text.ends_with('A'), "{text:?}");
         assert_eq!(map.get(&2).map(String::as_str), Some("\t\n"));
         // Array destinations past hi mint nothing; lo > hi
-        // mints nothing in either form.
+        // mints nothing in either form (and since proof182
+        // poisons its claimed span, so the reversed spans
+        // here do not overlap the valid array mapping).
         let map = parse_tounicode(
             b"1 beginbfrange\n<0010> <0011> [<0041> <0042> <0043>]\nendbfrange \
-              1 beginbfrange\n<0020> <0010> <0030>\nendbfrange \
-              1 beginbfrange\n<0030> <0020> [<0041>]\nendbfrange",
+              1 beginbfrange\n<0030> <0020> <0030>\nendbfrange \
+              1 beginbfrange\n<0050> <0040> [<0041>]\nendbfrange",
         );
         assert_eq!(map.get(&0x10).map(String::as_str), Some("A"));
         assert_eq!(map.get(&0x11).map(String::as_str), Some("B"));
         assert!(!map.contains_key(&0x12), "array past hi minted");
         assert!(!map.contains_key(&0x20) && !map.contains_key(&0x30));
+        assert!(!map.contains_key(&0x40) && !map.contains_key(&0x50));
         // Sequential destination increments with carry.
         let map = parse_tounicode(b"1 beginbfrange\n<0001> <0002> <00FF>\nendbfrange");
         assert_eq!(map.get(&1).map(String::as_str), Some("\u{ff}"));
@@ -7807,15 +8562,9 @@ mod tests {
         assert_eq!(info.unicode_of(0xf0).as_deref(), Some("\u{f8ff}"));
         assert_eq!(info.unicode_of(65).as_deref(), Some("A"));
         // Named bases we do not carry exactly, and unknown
-        // names, mint no fallback text at all.
-        for name in [
-            "StandardEncoding",
-            "PDFDocEncoding",
-            "MacExpertEncoding",
-            "Identity-H",
-            "FooEncoding",
-            "",
-        ] {
+        // names, mint no fallback text at all. (Standard,
+        // PDFDoc and MacExpert are carried since proof182.)
+        for name in ["Identity-H", "FooEncoding", ""] {
             let info = named(name);
             assert_eq!(info.unicode_of(65), None, "{name} fabricated ASCII");
             assert_eq!(info.unicode_of(0x80), None, "{name} fabricated 0x80");
@@ -8037,6 +8786,453 @@ mod tests {
         assert_eq!(info.unicode_of(65).as_deref(), Some("A"));
         assert_eq!(info.unicode_of(66), None, "array dst resurrected");
         assert_eq!(info.unicode_of(67).as_deref(), Some("C"));
+    }
+
+    fn proof182_named(name: &str) -> FontInfo {
+        proof180_font(vec![proof180_kv("Encoding", Obj::Name(name.into()))])
+    }
+
+    fn proof182_base(base_font: &str) -> FontInfo {
+        proof180_font(vec![proof180_kv("BaseFont", Obj::Name(base_font.into()))])
+    }
+
+    #[test]
+    fn proof182_standard_pdfdoc_encodings() {
+        // StandardEncoding maps by its own Annex D table:
+        // quoteright/quoteleft in the ASCII range, the
+        // A1..FB typographic block, accents and ligatures.
+        let info = proof182_named("StandardEncoding");
+        for (code, want) in [
+            (0x20u32, " "),
+            (0x27, "\u{2019}"),
+            (0x41, "A"),
+            (0x60, "\u{2018}"),
+            (0x61, "a"),
+            (0xa1, "\u{00a1}"),
+            (0xa4, "\u{2044}"),
+            (0xa6, "\u{0192}"),
+            (0xa9, "'"),
+            (0xae, "\u{fb01}"),
+            (0xb1, "\u{2013}"),
+            (0xb4, "\u{00b7}"),
+            (0xbc, "\u{2026}"),
+            (0xc1, "`"),
+            (0xc2, "\u{00b4}"),
+            (0xc6, "\u{02d8}"),
+            (0xd0, "\u{2014}"),
+            (0xe1, "\u{00c6}"),
+            (0xe8, "\u{0141}"),
+            (0xea, "\u{0152}"),
+            (0xf1, "\u{00e6}"),
+            (0xf5, "\u{0131}"),
+            (0xf8, "\u{0142}"),
+            (0xfb, "\u{00df}"),
+        ] {
+            assert_eq!(
+                info.unicode_of(code).as_deref(),
+                Some(want),
+                "StandardEncoding {code:#x}"
+            );
+        }
+        // Undefined and control slots mint nothing.
+        for code in [
+            0x00u32, 0x09, 0x1b, 0x7f, 0x80, 0xa0, 0xb0, 0xb5, 0xbe, 0xc0, 0xc9, 0xcc, 0xd1, 0xe0,
+            0xe2, 0xf0, 0xf6, 0xfc, 0xff, 0x100,
+        ] {
+            assert_eq!(info.unicode_of(code), None, "Standard {code:#x} minted");
+        }
+        // PDFDocEncoding: accents at 18..1F, typographic
+        // block at 80..9E, Euro at A0, Latin-1 above.
+        let info = proof182_named("PDFDocEncoding");
+        for (code, want) in [
+            (0x09u32, "\t"),
+            (0x18, "\u{02d8}"),
+            (0x19, "\u{02c7}"),
+            (0x1f, "\u{02dc}"),
+            (0x27, "'"),
+            (0x41, "A"),
+            (0x60, "`"),
+            (0x80, "\u{2022}"),
+            (0x84, "\u{2014}"),
+            (0x87, "\u{2044}"),
+            (0x8a, "\u{2212}"),
+            (0x93, "\u{fb01}"),
+            (0x95, "\u{0141}"),
+            (0x97, "\u{0160}"),
+            (0x9a, "\u{0131}"),
+            (0x9e, "\u{017e}"),
+            (0xa0, "\u{20ac}"),
+            (0xa1, "\u{00a1}"),
+            (0xc4, "\u{00c4}"),
+            (0xff, "\u{00ff}"),
+        ] {
+            assert_eq!(
+                info.unicode_of(code).as_deref(),
+                Some(want),
+                "PDFDocEncoding {code:#x}"
+            );
+        }
+        for code in [0x00u32, 0x17, 0x7f, 0x9f, 0xad, 0x100] {
+            assert_eq!(info.unicode_of(code), None, "PDFDoc {code:#x} minted");
+        }
+    }
+
+    #[test]
+    fn proof182_macexpert_encoding() {
+        // MacExpertEncoding: old-style figures and small
+        // capitals map to the letter/digit they are,
+        // fractions and ligatures to their code points,
+        // superior/inferior figures to super/subscripts.
+        let info = proof182_named("MacExpertEncoding");
+        for (code, want) in [
+            (0x20u32, " "),
+            (0x21, "!"),
+            (0x23, "\u{00a2}"),
+            (0x24, "$"),
+            (0x2c, ","),
+            (0x2f, "\u{2044}"),
+            (0x30, "0"),
+            (0x39, "9"),
+            (0x3a, ":"),
+            (0x44, "\u{00d0}"),
+            (0x47, "\u{00bc}"),
+            (0x48, "\u{00bd}"),
+            (0x4a, "\u{215b}"),
+            (0x4e, "\u{2153}"),
+            (0x56, "\u{fb00}"),
+            (0x57, "\u{fb01}"),
+            (0x59, "\u{fb03}"),
+            (0x61, "A"),
+            (0x7a, "Z"),
+            (0x7b, "\u{20a1}"),
+            (0x81, "\u{1d43}"),
+            (0x87, "\u{00c1}"),
+            (0x8d, "\u{00c7}"),
+            (0x96, "\u{00d1}"),
+            (0xa1, "\u{2078}"),
+            (0xa2, "\u{2084}"),
+            (0xa7, "\u{0160}"),
+            (0xaa, "\u{2082}"),
+            (0xb4, "\u{00dd}"),
+            (0xb9, "\u{00de}"),
+            (0xbc, "\u{2080}"),
+            (0xbe, "\u{00c6}"),
+            (0xcf, "\u{0152}"),
+            (0xd0, "\u{2012}"),
+            (0xda, "\u{00b9}"),
+            (0xdb, "\u{00b2}"),
+            (0xdd, "\u{2074}"),
+            (0xe1, "\u{2079}"),
+            (0xe2, "\u{2070}"),
+            (0xe9, "\u{2071}"),
+            (0xf2, "\u{02db}"),
+        ] {
+            assert_eq!(
+                info.unicode_of(code).as_deref(),
+                Some(want),
+                "MacExpertEncoding {code:#x}"
+            );
+        }
+        // Undefined slots, and glyphs with no non-PUA
+        // Unicode (threequartersemdash, onefitted, rupiah),
+        // mint nothing rather than a guess.
+        for code in [
+            0x00u32, 0x09, 0x3c, 0x3d, 0x3e, 0x40, 0x45, 0x50, 0x55, 0x5c, 0x7c, 0x7d, 0x7f, 0x80,
+            0x83, 0xa8, 0xab, 0xb1, 0xc3, 0xd2, 0xe3, 0xfc, 0xff, 0x100,
+        ] {
+            assert_eq!(info.unicode_of(code), None, "MacExpert {code:#x} minted");
+        }
+    }
+
+    #[test]
+    fn proof182_symbol_zapf_builtin() {
+        // Symbol with no /Encoding uses its built-in table,
+        // never WinAnsi: A is Alpha, a is alpha.
+        let info = proof182_base("Symbol");
+        for (code, want) in [
+            (0x20u32, " "),
+            (0x22, "\u{2200}"),
+            (0x24, "\u{2203}"),
+            (0x27, "\u{220b}"),
+            (0x2a, "\u{2217}"),
+            (0x2d, "\u{2212}"),
+            (0x30, "0"),
+            (0x40, "\u{2245}"),
+            (0x41, "\u{0391}"),
+            (0x44, "\u{0394}"),
+            (0x46, "\u{03a6}"),
+            (0x4a, "\u{03d1}"),
+            (0x56, "\u{03c2}"),
+            (0x57, "\u{03a9}"),
+            (0x5c, "\u{2234}"),
+            (0x61, "\u{03b1}"),
+            (0x6a, "\u{03d5}"),
+            (0x70, "\u{03c0}"),
+            (0x76, "\u{03d6}"),
+            (0x77, "\u{03c9}"),
+            (0xa0, "\u{20ac}"),
+            (0xa1, "\u{03d2}"),
+            (0xa7, "\u{2663}"),
+            (0xab, "\u{2194}"),
+            (0xb9, "\u{2260}"),
+            (0xc0, "\u{2135}"),
+            (0xc1, "\u{2111}"),
+            (0xc6, "\u{2205}"),
+            (0xce, "\u{2208}"),
+            (0xd2, "\u{00ae}"),
+            (0xd5, "\u{220f}"),
+            (0xe5, "\u{2211}"),
+            (0xf2, "\u{222b}"),
+        ] {
+            assert_eq!(
+                info.unicode_of(code).as_deref(),
+                Some(want),
+                "Symbol {code:#x}"
+            );
+        }
+        // Extension pieces and undefined slots have no
+        // Unicode: mint nothing.
+        for code in [
+            0x00u32, 0x09, 0x60, 0x7f, 0x80, 0x9f, 0xbd, 0xbe, 0xe6, 0xef, 0xf0, 0xf3, 0xff, 0x100,
+        ] {
+            assert_eq!(info.unicode_of(code), None, "Symbol {code:#x} minted");
+        }
+        // A subset tag does not change the face identity.
+        let info = proof182_base("ABCDEF+Symbol");
+        assert_eq!(info.unicode_of(0x61).as_deref(), Some("\u{03b1}"));
+        // ZapfDingbats likewise: ! is scissors, 3 a check.
+        let info = proof182_base("ZapfDingbats");
+        for (code, want) in [
+            (0x20u32, " "),
+            (0x21, "\u{2701}"),
+            (0x22, "\u{2702}"),
+            (0x25, "\u{260e}"),
+            (0x2a, "\u{261b}"),
+            (0x33, "\u{2713}"),
+            (0x34, "\u{2714}"),
+            (0x48, "\u{2605}"),
+            (0x6c, "\u{25cf}"),
+            (0x6e, "\u{25a0}"),
+            (0x73, "\u{25b2}"),
+            (0x80, "\u{2768}"),
+            (0x8d, "\u{2775}"),
+            (0xa1, "\u{2761}"),
+            (0xa4, "\u{2764}"),
+            (0xa8, "\u{2663}"),
+            (0xab, "\u{2660}"),
+            (0xac, "\u{2460}"),
+            (0xb6, "\u{2776}"),
+            (0xc0, "\u{2780}"),
+            (0xd4, "\u{2794}"),
+            (0xd5, "\u{2192}"),
+            (0xd6, "\u{2194}"),
+            (0xe0, "\u{27a0}"),
+            (0xf1, "\u{27b1}"),
+            (0xfe, "\u{27be}"),
+        ] {
+            assert_eq!(
+                info.unicode_of(code).as_deref(),
+                Some(want),
+                "ZapfDingbats {code:#x}"
+            );
+        }
+        for code in [
+            0x00u32, 0x09, 0x7f, 0x8e, 0x8f, 0x90, 0x9f, 0xa0, 0xf0, 0xff, 0x100,
+        ] {
+            assert_eq!(info.unicode_of(code), None, "Zapf {code:#x} minted");
+        }
+        let info = proof182_base("ABCDEF+ZapfDingbats");
+        assert_eq!(info.unicode_of(0x33).as_deref(), Some("\u{2713}"));
+        // Named forms select the same tables explicitly.
+        assert_eq!(
+            proof182_named("SymbolEncoding").unicode_of(0x61).as_deref(),
+            Some("\u{03b1}")
+        );
+        assert_eq!(
+            proof182_named("ZapfDingbatsEncoding")
+                .unicode_of(0x33)
+                .as_deref(),
+            Some("\u{2713}")
+        );
+    }
+
+    #[test]
+    fn proof182_encoding_hostile_and_overrides() {
+        // Exact Differences and ToUnicode still override a
+        // newly carried base; neighbours keep the base.
+        let info = proof180_font(vec![proof180_kv(
+            "Encoding",
+            Obj::Dict(vec![
+                proof180_kv("BaseEncoding", Obj::Name("StandardEncoding".into())),
+                proof180_kv(
+                    "Differences",
+                    Obj::Array(vec![
+                        Obj::Int(65),
+                        Obj::Name("Alpha".into()),
+                        Obj::Name("uni202E".into()),
+                    ]),
+                ),
+            ]),
+        )]);
+        assert_eq!(info.unicode_of(65).as_deref(), Some("\u{0391}"));
+        // A spoofing glyph name mints nothing and does not
+        // fall back to the base table.
+        assert_eq!(info.unicode_of(66), None);
+        assert_eq!(info.unicode_of(0xa6).as_deref(), Some("\u{0192}"));
+        let info = proof180_font(vec![
+            proof180_kv("Encoding", Obj::Name("PDFDocEncoding".into())),
+            proof180_kv(
+                "ToUnicode",
+                proof181_stream(b"1 beginbfchar\n<41> <03B1>\nendbfchar"),
+            ),
+        ]);
+        assert_eq!(info.unicode_of(65).as_deref(), Some("\u{03b1}"));
+        assert_eq!(info.unicode_of(66).as_deref(), Some("B"));
+        // Duplicate-differing and wrong-type encodings stay
+        // poisoned even when one side names a carried table.
+        let info = proof180_font(vec![
+            proof180_kv("Encoding", Obj::Name("StandardEncoding".into())),
+            proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
+        ]);
+        assert_eq!(info.unicode_of(65), None, "duplicate Encoding fell back");
+        let info = proof180_font(vec![proof180_kv(
+            "Encoding",
+            Obj::Dict(vec![
+                proof180_kv("BaseEncoding", Obj::Name("MacExpertEncoding".into())),
+                proof180_kv("BaseEncoding", Obj::Name("StandardEncoding".into())),
+            ]),
+        )]);
+        assert_eq!(
+            info.unicode_of(0x61),
+            None,
+            "duplicate BaseEncoding fell back"
+        );
+        // An explicit Encoding wins over the built-in face
+        // table; a Differences-only dict is differences from
+        // the built-in encoding.
+        let info = proof180_font(vec![
+            proof180_kv("BaseFont", Obj::Name("Symbol".into())),
+            proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
+        ]);
+        assert_eq!(info.unicode_of(0x61).as_deref(), Some("a"));
+        let info = proof180_font(vec![
+            proof180_kv("BaseFont", Obj::Name("ZapfDingbats".into())),
+            proof180_kv(
+                "Encoding",
+                Obj::Dict(vec![proof180_kv(
+                    "Differences",
+                    Obj::Array(vec![Obj::Int(0x21), Obj::Name("B".into())]),
+                )]),
+            ),
+        ]);
+        assert_eq!(info.unicode_of(0x21).as_deref(), Some("B"));
+        assert_eq!(info.unicode_of(0x33).as_deref(), Some("\u{2713}"));
+        // Spoofed or unknown face identity mints no built-in
+        // table: only the exact face name (optionally
+        // subset-tagged) counts, and a present but
+        // unidentifiable BaseFont with no Encoding poisons
+        // the WinAnsi fallback instead of guessing Latin.
+        for bad in [
+            "symbol",
+            "Symbol ",
+            "SymbolMT",
+            "ABCDE+Symbol",
+            "ZapfDingbats-Bold",
+        ] {
+            let info = proof182_base(bad);
+            assert_ne!(
+                info.unicode_of(0x61).as_deref(),
+                Some("\u{03b1}"),
+                "{bad} claimed Symbol table"
+            );
+        }
+        let info = proof180_font(vec![
+            proof180_kv("BaseFont", Obj::Name("Symbol".into())),
+            proof180_kv("BaseFont", Obj::Name("Helvetica".into())),
+        ]);
+        assert_eq!(
+            info.unicode_of(65),
+            None,
+            "duplicate BaseFont guessed Latin"
+        );
+        let info = proof180_font(vec![proof180_kv("BaseFont", Obj::Int(1))]);
+        assert_eq!(
+            info.unicode_of(65),
+            None,
+            "wrong-type BaseFont guessed Latin"
+        );
+        // ...but an explicit named Encoding is exact
+        // regardless of the face identity claim.
+        let info = proof180_font(vec![
+            proof180_kv("BaseFont", Obj::Int(1)),
+            proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
+        ]);
+        assert_eq!(info.unicode_of(65).as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn proof182_tounicode_unidentifiable_src() {
+        let with_tu = |tu: Obj| {
+            proof180_font(vec![
+                proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
+                proof180_kv("ToUnicode", tu),
+            ])
+        };
+        // A malformed src claims an unknown code: no code
+        // may fall back, because the intended code could be
+        // any of them. The whole CMap is unusable.
+        for data in [
+            &b"2 beginbfchar\n<ZZ> <03B1>\n<42> <03B2>\nendbfchar"[..],
+            b"2 beginbfchar\n<> <03B1>\n<42> <03B2>\nendbfchar",
+            b"2 beginbfchar\n<0000000041> <03B1>\n<42> <03B2>\nendbfchar",
+            b"1 beginbfrange\n<ZZ> <43> <03B1>\nendbfrange \
+              1 beginbfchar\n<44> <0394>\nendbfchar",
+            b"1 beginbfrange\n<41> <ZZ> <03B1>\nendbfrange \
+              1 beginbfchar\n<44> <0394>\nendbfchar",
+        ] {
+            let info = with_tu(proof181_stream(data));
+            assert_eq!(
+                info.unicode_of(65),
+                None,
+                "unidentifiable src fell back: {data:?}"
+            );
+            assert_eq!(
+                info.unicode_of(66),
+                None,
+                "unidentifiable src fell back: {data:?}"
+            );
+            assert_eq!(
+                info.unicode_of(68),
+                None,
+                "unidentifiable src fell back: {data:?}"
+            );
+        }
+        // Identifiable src with a missing destination
+        // poisons that code only.
+        let info = with_tu(proof181_stream(
+            b"2 beginbfchar\n<42> <03B2>\n<41>\nendbfchar",
+        ));
+        assert_eq!(info.unicode_of(65), None, "missing dst resurrected");
+        assert_eq!(info.unicode_of(66).as_deref(), Some("\u{03b2}"));
+        assert_eq!(info.unicode_of(67).as_deref(), Some("C"));
+        // A reversed range claims its span; an array
+        // destination shorter than its range claims the
+        // remainder. Neither falls back to the encoding.
+        let info = with_tu(proof181_stream(
+            b"1 beginbfrange\n<43> <41> <03B1>\nendbfrange \
+              1 beginbfchar\n<44> <0394>\nendbfchar",
+        ));
+        for code in [65u32, 66, 67] {
+            assert_eq!(info.unicode_of(code), None, "reversed range resurrected");
+        }
+        assert_eq!(info.unicode_of(68).as_deref(), Some("\u{0394}"));
+        let info = with_tu(proof181_stream(
+            b"1 beginbfrange\n<41> <43> [<03B1>]\nendbfrange",
+        ));
+        assert_eq!(info.unicode_of(65).as_deref(), Some("\u{03b1}"));
+        assert_eq!(info.unicode_of(66), None, "short array resurrected");
+        assert_eq!(info.unicode_of(67), None, "short array resurrected");
+        assert_eq!(info.unicode_of(68).as_deref(), Some("D"));
     }
 
     fn proof181_cid_font(map: Option<Obj>) -> FontInfo {
