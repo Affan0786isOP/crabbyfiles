@@ -363,12 +363,165 @@ pub(crate) fn fold_fullwidth(c: char) -> char {
 /// changing the key or file name a human reads: judge the
 /// spelling with them stripped, like invisible format chars.
 pub(crate) fn is_combining_mark(c: char) -> bool {
+    // Generic combining blocks plus the script-specific marks
+    // (Hebrew points, Arabic vowel signs, Indic/Thai/Tibetan
+    // vowel and tone marks, ...): a mark from any script
+    // decorates the key/name letter without changing what a
+    // human reads, so every script's marks are stripped before
+    // judging, not only the Latin/Greek/Cyrillic ones.
     matches!(
         c,
         '\u{0300}'..='\u{036f}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05bd}'
+            | '\u{05bf}'
+            | '\u{05c1}'..='\u{05c2}'
+            | '\u{05c4}'..='\u{05c7}'
+            | '\u{0610}'..='\u{061a}'
+            | '\u{064b}'..='\u{065f}'
+            | '\u{0670}'
+            | '\u{06d6}'..='\u{06dc}'
+            | '\u{06df}'..='\u{06e4}'
+            | '\u{06e7}'..='\u{06e8}'
+            | '\u{06ea}'..='\u{06ed}'
+            | '\u{0711}'
+            | '\u{0730}'..='\u{074a}'
+            | '\u{07a6}'..='\u{07b0}'
+            | '\u{07eb}'..='\u{07f3}'
+            | '\u{0816}'..='\u{0819}'
+            | '\u{081b}'..='\u{0823}'
+            | '\u{0825}'..='\u{0827}'
+            | '\u{0829}'..='\u{082d}'
+            | '\u{0859}'..='\u{085b}'
+            | '\u{08d3}'..='\u{08e1}'
+            | '\u{08e3}'..='\u{0902}'
+            | '\u{093a}'
+            | '\u{093c}'
+            | '\u{0941}'..='\u{0948}'
+            | '\u{094d}'
+            | '\u{0951}'..='\u{0957}'
+            | '\u{0962}'..='\u{0963}'
+            | '\u{0981}'
+            | '\u{09bc}'
+            | '\u{09c1}'..='\u{09c4}'
+            | '\u{09cd}'
+            | '\u{09e2}'..='\u{09e3}'
+            | '\u{0a01}'..='\u{0a02}'
+            | '\u{0a3c}'
+            | '\u{0a41}'..='\u{0a42}'
+            | '\u{0a47}'..='\u{0a48}'
+            | '\u{0a4b}'..='\u{0a4d}'
+            | '\u{0a51}'
+            | '\u{0a70}'..='\u{0a71}'
+            | '\u{0a75}'
+            | '\u{0a81}'..='\u{0a82}'
+            | '\u{0abc}'
+            | '\u{0ac1}'..='\u{0ac5}'
+            | '\u{0ac7}'..='\u{0ac8}'
+            | '\u{0acd}'
+            | '\u{0ae2}'..='\u{0ae3}'
+            | '\u{0b01}'
+            | '\u{0b3c}'
+            | '\u{0b3f}'
+            | '\u{0b41}'..='\u{0b44}'
+            | '\u{0b4d}'
+            | '\u{0b56}'
+            | '\u{0b62}'..='\u{0b63}'
+            | '\u{0bc0}'
+            | '\u{0bcd}'
+            | '\u{0c3e}'..='\u{0c40}'
+            | '\u{0c46}'..='\u{0c48}'
+            | '\u{0c4a}'..='\u{0c4d}'
+            | '\u{0c55}'..='\u{0c56}'
+            | '\u{0c62}'..='\u{0c63}'
+            | '\u{0c81}'
+            | '\u{0cbc}'
+            | '\u{0cbf}'
+            | '\u{0cc6}'
+            | '\u{0ccc}'..='\u{0ccd}'
+            | '\u{0ce2}'..='\u{0ce3}'
+            | '\u{0d01}'
+            | '\u{0d41}'..='\u{0d44}'
+            | '\u{0d4d}'
+            | '\u{0d62}'..='\u{0d63}'
+            | '\u{0e31}'
+            | '\u{0e34}'..='\u{0e3a}'
+            | '\u{0e47}'..='\u{0e4e}'
+            | '\u{0eb1}'
+            | '\u{0eb4}'..='\u{0eb9}'
+            | '\u{0ebb}'..='\u{0ebc}'
+            | '\u{0ec8}'..='\u{0ecd}'
+            | '\u{0f18}'..='\u{0f19}'
+            | '\u{0f35}'
+            | '\u{0f37}'
+            | '\u{0f39}'
+            | '\u{0f71}'..='\u{0f7e}'
+            | '\u{0f80}'..='\u{0f84}'
+            | '\u{0f86}'..='\u{0f87}'
+            | '\u{0f8d}'..='\u{0f97}'
+            | '\u{0f99}'..='\u{0fbc}'
+            | '\u{0fc6}'
+            | '\u{102d}'..='\u{1030}'
+            | '\u{1032}'..='\u{1037}'
+            | '\u{1039}'..='\u{103a}'
+            | '\u{103d}'..='\u{103e}'
+            | '\u{1058}'..='\u{1059}'
+            | '\u{105e}'..='\u{1060}'
+            | '\u{1071}'..='\u{1074}'
+            | '\u{1082}'
+            | '\u{1085}'..='\u{1086}'
+            | '\u{108d}'
+            | '\u{109d}'
+            | '\u{17b7}'..='\u{17bd}'
+            | '\u{17c6}'
+            | '\u{17c9}'..='\u{17d3}'
+            | '\u{17dd}'
+            | '\u{1885}'..='\u{1886}'
+            | '\u{18a9}'
             | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1b00}'..='\u{1b03}'
+            | '\u{1b34}'
+            | '\u{1b36}'..='\u{1b3a}'
+            | '\u{1b3c}'
+            | '\u{1b42}'
             | '\u{1dc0}'..='\u{1dff}'
             | '\u{20d0}'..='\u{20ff}'
+            | '\u{302e}'..='\u{302f}'
+            | '\u{3099}'..='\u{309a}'
+            | '\u{a66f}'..='\u{a672}'
+            | '\u{a674}'..='\u{a67d}'
+            | '\u{a69e}'..='\u{a69f}'
+            | '\u{a6f0}'..='\u{a6f1}'
+            | '\u{a802}'
+            | '\u{a806}'
+            | '\u{a80b}'
+            | '\u{a825}'..='\u{a826}'
+            | '\u{a8c4}'
+            | '\u{a8e0}'..='\u{a8f1}'
+            | '\u{a926}'..='\u{a92d}'
+            | '\u{a947}'..='\u{a951}'
+            | '\u{a980}'..='\u{a982}'
+            | '\u{a9b3}'
+            | '\u{a9b6}'..='\u{a9b9}'
+            | '\u{a9bc}'
+            | '\u{a9e5}'
+            | '\u{aa29}'..='\u{aa2e}'
+            | '\u{aa31}'..='\u{aa32}'
+            | '\u{aa35}'..='\u{aa36}'
+            | '\u{aa43}'
+            | '\u{aa4c}'
+            | '\u{aa7c}'
+            | '\u{aab0}'
+            | '\u{aab2}'..='\u{aab4}'
+            | '\u{aab7}'..='\u{aab8}'
+            | '\u{aabe}'..='\u{aabf}'
+            | '\u{aac1}'
+            | '\u{aaec}'..='\u{aaed}'
+            | '\u{aaf6}'
+            | '\u{abe5}'
+            | '\u{abe8}'
+            | '\u{abed}'
+            | '\u{fb1e}'
             | '\u{fe20}'..='\u{fe2f}'
     )
 }
@@ -479,6 +632,80 @@ fn redact_value(chars: &[char], i: &mut usize, out: &mut String) {
     }
 }
 
+/// If the token at `chars[start..i]` opens an XML element
+/// (`<password...>`, `<ns:password ...>`, fullwidth spellings
+/// included), return the index just past the tag's `>` and
+/// whether it self-closes. Attribute quoting is honoured, so
+/// a `>` inside a quoted value does not end the tag early and
+/// leak the element text after it.
+fn xml_secret_tag_tail(chars: &[char], start: usize, i: usize) -> Option<(usize, bool)> {
+    // Opening bracket directly before the name, or before a
+    // `prefix:` namespace qualifier (`<ns:password>`).
+    let opens = if start > 0 && fold_fullwidth(chars[start - 1]) == '<' {
+        true
+    } else if start >= 2 && fold_fullwidth(chars[start - 1]) == ':' {
+        let mut j = start - 1;
+        while j > 0 && is_key_token_char(chars[j - 1]) {
+            j -= 1;
+        }
+        j > 0 && j < start - 1 && fold_fullwidth(chars[j - 1]) == '<'
+    } else {
+        false
+    };
+    if !opens {
+        return None;
+    }
+    let mut j = i;
+    let mut quote: Option<char> = None;
+    while j < chars.len() {
+        let folded = fold_fullwidth(chars[j]);
+        match quote {
+            Some(q) => {
+                if folded == q {
+                    quote = None;
+                }
+            }
+            None => match folded {
+                '"' | '\'' => quote = Some(folded),
+                '>' => {
+                    let self_closing = j > i && fold_fullwidth(chars[j - 1]) == '/';
+                    return Some((j + 1, self_closing));
+                }
+                '<' => return None,
+                _ => {}
+            },
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Emit an XML tag tail (` type="x">`, `>`, `/>`) with every
+/// quoted attribute value replaced by `[REDACTED]`: on a
+/// secret element the attribute is as secret-bearing as the
+/// element text.
+fn push_xml_tag_tail_redacted(tail: &[char], out: &mut String) {
+    let mut j = 0;
+    while j < tail.len() {
+        let folded = fold_fullwidth(tail[j]);
+        if folded == '"' || folded == '\'' {
+            out.push(tail[j]);
+            j += 1;
+            while j < tail.len() && fold_fullwidth(tail[j]) != folded {
+                j += 1;
+            }
+            out.push_str(REDACTED);
+            if j < tail.len() {
+                out.push(tail[j]);
+                j += 1;
+            }
+        } else {
+            out.push(tail[j]);
+            j += 1;
+        }
+    }
+}
+
 /// Redact secrets and personal paths from text destined for an
 /// audit sink, export, or agent-visible error. Conservative by
 /// design: it would rather redact a long opaque token than leak a
@@ -583,21 +810,27 @@ pub fn redact_secrets(text: &str) -> String {
             // `"password": "value"` (closing quote before the
             // separator) and compound keys (`my_password=`).
             let key = key_token.to_ascii_lowercase();
-            // XML shape `<password>value</password>`: no =/: separator.
-            if is_secret_key(&key_token)
-                && start > 0
-                && chars[start - 1] == '<'
-                && i < chars.len()
-                && chars[i] == '>'
-            {
-                out.push_str(&token);
-                out.push('>');
-                out.push_str(REDACTED);
-                i += 1;
-                while i < chars.len() && chars[i] != '<' {
-                    i += 1;
+            // XML shape `<password>value</password>`: no =/:
+            // separator. Fullwidth angle brackets / tag name,
+            // attributes, spacing, and a namespace prefix are
+            // the same element; quoted attribute values on a
+            // secret element are secret-bearing too
+            // (`<password value="..."/>`), so they redact with
+            // the element text. A closing tag is not an opening
+            // one and redacts nothing after it.
+            if is_secret_key(&key_token) {
+                if let Some((tail_end, self_closing)) = xml_secret_tag_tail(&chars, start, i) {
+                    out.push_str(&token);
+                    push_xml_tag_tail_redacted(&chars[i..tail_end], &mut out);
+                    i = tail_end;
+                    if !self_closing {
+                        out.push_str(REDACTED);
+                        while i < chars.len() && fold_fullwidth(chars[i]) != '<' {
+                            i += 1;
+                        }
+                    }
+                    continue;
                 }
-                continue;
             }
             // Flag shape `--password value` (argv in audit details).
             if is_secret_key(&key_token)
@@ -2550,6 +2783,71 @@ mod proof129_tests {
         assert_eq!(
             redact_secrets("cafe\u{301} notes today"),
             "cafe\u{301} notes today"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof164_tests {
+    use super::*;
+    use crate::is_sensitive_file_name;
+
+    #[test]
+    fn proof164_script_combining_marks_do_not_split_secret_keys() {
+        for text in [
+            // Hebrew point, Arabic fatha, Devanagari nukta,
+            // Thai mai han-akat, Tibetan vowel sign: script
+            // combining marks decorate the key letter a human
+            // reads, exactly like U+0301 already handled.
+            "pass\u{05b0}word=hunter2xyz",
+            "pass\u{064e}word=hunter2xyz",
+            "pass\u{093c}word=hunter2xyz",
+            "pass\u{0e31}word=hunter2xyz",
+            "api\u{0f71}_key=hunter2xyz",
+            "--pass\u{05b0}word hunter2xyz",
+        ] {
+            let shown = redact_secrets(text);
+            assert!(!shown.contains("hunter2xyz"), "{text:?} -> {shown}");
+        }
+        for name in [".e\u{05b0}nv", "id\u{064e}_rsa", "cred\u{093c}entials.json"] {
+            assert!(is_sensitive_file_name(name), "{name:?} benign");
+        }
+        // Benign marked prose / names survive.
+        assert_eq!(
+            redact_secrets("cafe\u{05b0} notes today"),
+            "cafe\u{05b0} notes today"
+        );
+        assert!(!is_sensitive_file_name("cafe\u{05b0}.txt"));
+    }
+
+    #[test]
+    fn proof164_xml_secret_shapes_redact_whole() {
+        for text in [
+            // Fullwidth angle brackets / tag name render as the
+            // XML shape the ASCII path already redacts.
+            "\u{ff1c}password\u{ff1e}hunter2xyz\u{ff1c}/password\u{ff1e}",
+            "<\u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44}>hunter2xyz</password>",
+            "\u{ff1c}\u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44}\u{ff1e}hunter2xyz",
+            // Attributes, spacing, and namespace prefixes are
+            // the same element carrying the same secret text.
+            "<password type=\"x\">hunter2xyz</password>",
+            "<password note='a>b'>hunter2xyz</password>",
+            "<password >hunter2xyz</password>",
+            "<ns:password>hunter2xyz</ns:password>",
+            "<password value=\"hunter2xyz\"/>",
+            "<password value=\"hunter2xyz\">x</password>",
+        ] {
+            let shown = redact_secrets(text);
+            assert!(!shown.contains("hunter2xyz"), "{text:?} -> {shown}");
+        }
+        // Benign elements survive untouched.
+        assert_eq!(
+            redact_secrets("<username>bob</username>"),
+            "<username>bob</username>"
+        );
+        assert_eq!(
+            redact_secrets("<passwordless>enabled</passwordless>"),
+            "<passwordless>enabled</passwordless>"
         );
     }
 }

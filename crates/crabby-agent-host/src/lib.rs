@@ -311,8 +311,13 @@ pub fn plan_hash_well_formed(hash: &str) -> bool {
 /// emits). One deliberate extension: the sanitized display
 /// escapes format characters as `\\u{202e}` inside strings,
 /// which is not re-parseable JSON, so that escape form is
-/// accepted inside string literals, and only for the format
-/// characters the sanitizer escapes that way. Duplicate object
+/// accepted inside string literals, only for the format
+/// characters the sanitizer escapes that way, and only in the
+/// exact byte spelling it emits (`\\u{202e}`, lowercase, no
+/// leading zeros). Likewise `\\u00xx` is accepted only for a
+/// control with no short escape, in the compact renderer's
+/// lowercase spelling; printable, short-form, slash, and
+/// surrogate-pair spellings are never emitted. Duplicate object
 /// keys are compared after escape decoding, so an escaped
 /// spelling of an earlier key still collides. Numeric literals
 /// must be in the range the host parser names faithfully.
@@ -557,7 +562,6 @@ fn parse_json_string(chars: &[char], pos: &mut usize) -> Option<Vec<u32>> {
                 match esc {
                     '"' => decoded.push('"' as u32),
                     '\\' => decoded.push('\\' as u32),
-                    '/' => decoded.push('/' as u32),
                     'b' => decoded.push(0x08),
                     'f' => decoded.push(0x0c),
                     'n' => decoded.push('\n' as u32),
@@ -581,9 +585,15 @@ fn parse_json_string(chars: &[char], pos: &mut usize) -> Option<Vec<u32>> {
                             // letter or surrogate half is not a
                             // host rendering and must not evade
                             // duplicate-key equivalence.
+                            // Byte-canonical: exactly the
+                            // `{:x}` spelling the sanitizer
+                            // emits, no leading zeros or
+                            // uppercase hex.
+                            let spelling: String = chars[start..*pos].iter().collect();
                             if *pos == start
                                 || *pos - start > 6
                                 || chars.get(*pos) != Some(&'}')
+                                || spelling != format!("{value:x}")
                                 || !char::from_u32(value).is_some_and(is_display_forgery)
                             {
                                 return None;
@@ -591,29 +601,23 @@ fn parse_json_string(chars: &[char], pos: &mut usize) -> Option<Vec<u32>> {
                             *pos += 1;
                             decoded.push(value);
                         } else {
+                            // Byte-canonical: compact rendering
+                            // emits `\\u00xx` only for a control
+                            // with no short escape, lowercase.
+                            // Printable characters, short-form
+                            // controls, format characters (brace
+                            // escape above), and surrogate halves
+                            // are never spelled this way.
+                            let start = *pos;
                             let unit = parse_json_hex4(chars, pos)?;
-                            // Combine a surrogate pair so it
-                            // collides with the literal character.
-                            if (0xd800..0xdc00).contains(&unit)
-                                && chars.get(*pos) == Some(&'\\')
-                                && chars.get(*pos + 1) == Some(&'u')
+                            let spelling: String = chars[start..*pos].iter().collect();
+                            if unit >= 0x20
+                                || matches!(unit, 0x08 | 0x09 | 0x0a | 0x0c | 0x0d)
+                                || spelling != format!("{unit:04x}")
                             {
-                                let save = *pos;
-                                *pos += 2;
-                                match parse_json_hex4(chars, pos) {
-                                    Some(low) if (0xdc00..0xe000).contains(&low) => {
-                                        decoded.push(
-                                            0x1_0000 + ((unit - 0xd800) << 10) + (low - 0xdc00),
-                                        );
-                                    }
-                                    _ => {
-                                        *pos = save;
-                                        decoded.push(unit);
-                                    }
-                                }
-                            } else {
-                                decoded.push(unit);
+                                return None;
                             }
+                            decoded.push(unit);
                         }
                     }
                     _ => return None,
@@ -2205,6 +2209,50 @@ mod proof129_tests {
             "{\"a\":\"x\\u{200b}y\"}",
             "{\"a\":\"x\\u{1d173}y\"}",
             "{\"\\u{202e}\":1,\"b\":2}",
+        ] {
+            view.arguments = ok.into();
+            assert!(view.approvable_at(1_000), "arguments {ok:?} blocked");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof164_tests {
+    use super::*;
+
+    #[test]
+    fn proof164_argument_escapes_are_byte_canonical() {
+        let mut view = demo_requests(1_000).remove(0);
+        for bad in [
+            // The sanitizer emits `\u{202e}`: lowercase hex, no
+            // leading zeros. Other spellings are not a host
+            // rendering and must not be approvable as one.
+            "{\"a\":\"x\\u{0202e}y\"}",
+            "{\"a\":\"x\\u{202E}y\"}",
+            "{\"a\":\"x\\u{00202e}y\"}",
+            // Compact JSON escapes only `"` `\` and controls
+            // (short forms where they exist, `\u00xx` lowercase
+            // otherwise); format chars arrive brace-escaped.
+            // Printable, short-form, uppercase, slash, and
+            // surrogate-pair spellings are never emitted.
+            "{\"a\":\"\\u0070\"}",
+            "{\"a\":\"\\u202e\"}",
+            "{\"a\":\"\\u000a\"}",
+            "{\"a\":\"\\u000B\"}",
+            "{\"a\":\"x\\/y\"}",
+            "{\"a\":\"\\ud83d\\ude00\"}",
+        ] {
+            view.arguments = bad.into();
+            assert!(!view.approvable_at(1_000), "arguments {bad:?} approvable");
+        }
+        for ok in [
+            "{\"a\":\"x\\u{202e}y\"}",
+            "{\"a\":\"x\\u{1d173}y\"}",
+            // Canonical compact escapes: short forms and the
+            // lowercase \u00xx for a control with no short form.
+            "{\"a\":\"x\\ny\\t\\\"z\\\\\"}",
+            "{\"a\":\"x\\u000by\"}",
+            "{\"a\":\"\u{1f600}\"}",
         ] {
             view.arguments = ok.into();
             assert!(view.approvable_at(1_000), "arguments {ok:?} blocked");
