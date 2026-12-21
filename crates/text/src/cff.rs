@@ -265,7 +265,8 @@ impl Cff {
                 return Err(FontError::Malformed("CFF FDArray empty"));
             }
             if let Some(fd_select_at) = dict_offset(&top, 1237, data.len()) {
-                fd_select = parse_fd_select(data, fd_select_at, charstrings.len())?;
+                fd_select =
+                    parse_fd_select(data, fd_select_at, charstrings.len(), local_subrs.len())?;
             }
         } else {
             local_subrs.push(private_subrs(data, &top)?);
@@ -327,16 +328,30 @@ impl Cff {
 /// The Subrs offset (Private op 19) is relative to the Private
 /// DICT's own start.
 fn private_subrs(data: &[u8], dict: &[(u16, Vec<f32>)]) -> Result<Vec<(usize, usize)>> {
-    let Some(private) = dict_get(dict, 18) else {
-        return Ok(Vec::new());
+    // Exactly one Private operator with exactly (size, offset),
+    // both integral: a duplicate, extra operand, or fractional
+    // value must not be truncated/first-wins into a different
+    // Private DICT than another reader would use.
+    let privates: Vec<&[f32]> = dict
+        .iter()
+        .filter(|(op, _)| *op == 18)
+        .map(|(_, v)| v.as_slice())
+        .collect();
+    let private = match privates.as_slice() {
+        [] => return Ok(Vec::new()),
+        [only] => *only,
+        _ => return Err(FontError::Malformed("CFF duplicate Private operator")),
     };
-    let (Some(&size), Some(&offset)) = (private.first(), private.get(1)) else {
-        return Ok(Vec::new());
+    let [size, offset] = private else {
+        return Err(FontError::Malformed("CFF Private DICT operand count"));
     };
+    let (size, offset) = (*size, *offset);
     if !size.is_finite()
         || !offset.is_finite()
         || size < 0.0
         || offset < 0.0
+        || size.fract() != 0.0
+        || offset.fract() != 0.0
         || size > data.len() as f32
         || offset > data.len() as f32
     {
@@ -347,48 +362,78 @@ fn private_subrs(data: &[u8], dict: &[(u16, Vec<f32>)]) -> Result<Vec<(usize, us
         return Err(FontError::Malformed("CFF Private DICT out of range"));
     };
     let private_dict = parse_dict(private_bytes);
-    let Some(subrs_rel) = dict_get(&private_dict, 19).and_then(|v| v.first()) else {
-        return Ok(Vec::new());
+    let subrs: Vec<&[f32]> = private_dict
+        .iter()
+        .filter(|(op, _)| *op == 19)
+        .map(|(_, v)| v.as_slice())
+        .collect();
+    let subrs_rel = match subrs.as_slice() {
+        [] => return Ok(Vec::new()),
+        [[only]] => *only,
+        [_] => return Err(FontError::Malformed("CFF Subrs operand count")),
+        _ => return Err(FontError::Malformed("CFF duplicate Subrs operator")),
     };
-    if !subrs_rel.is_finite() || *subrs_rel < 0.0 {
+    if !subrs_rel.is_finite() || subrs_rel < 0.0 || subrs_rel.fract() != 0.0 {
         return Err(FontError::Malformed("CFF Subrs offset out of range"));
     }
     let at = offset
-        .checked_add(*subrs_rel as usize)
+        .checked_add(subrs_rel as usize)
         .filter(|at| *at <= data.len())
         .ok_or(FontError::Malformed("CFF Subrs offset out of range"))?;
     Ok(parse_index(data, at)?.objects)
 }
 
 /// FDSelect (format 0: one byte per glyph; format 3: ranges).
-fn parse_fd_select(data: &[u8], at: usize, glyphs: usize) -> Result<Vec<u8>> {
+/// Every glyph must be covered exactly once, in order, by an FD
+/// index that exists: gaps/duplicates previously defaulted to
+/// FD 0 and out-of-range FDs fell back to the first local subrs.
+fn parse_fd_select(data: &[u8], at: usize, glyphs: usize, fd_count: usize) -> Result<Vec<u8>> {
     let format = *data.get(at).ok_or(FontError::UnexpectedEof)?;
     let mut select = vec![0u8; glyphs];
     match format {
         0 => {
             for (glyph, slot) in select.iter_mut().enumerate() {
-                *slot = *data.get(at + 1 + glyph).ok_or(FontError::UnexpectedEof)?;
+                let fd = *data.get(at + 1 + glyph).ok_or(FontError::UnexpectedEof)?;
+                if fd as usize >= fd_count {
+                    return Err(FontError::Malformed("CFF FDSelect FD out of range"));
+                }
+                *slot = fd;
             }
         }
         3 => {
             let ranges = u16_at(data, at + 1)? as usize;
-            if ranges > glyphs + 1 {
+            if ranges == 0 || ranges > glyphs {
                 return Err(FontError::Malformed("CFF FDSelect range count"));
             }
             let mut pos = at + 3;
-            let mut prev_first: Option<usize> = None;
+            let mut entries: Vec<(usize, u8)> = Vec::with_capacity(ranges);
             for _ in 0..ranges {
                 let first = u16_at(data, pos)? as usize;
                 let fd = *data.get(pos + 2).ok_or(FontError::UnexpectedEof)?;
-                let next = u16_at(data, pos + 3)? as usize;
-                if next < first || prev_first.map_or(false, |p| first < p) {
-                    return Err(FontError::Malformed("CFF FDSelect ranges not monotonic"));
+                if fd as usize >= fd_count {
+                    return Err(FontError::Malformed("CFF FDSelect FD out of range"));
                 }
-                prev_first = Some(first);
-                for slot in select.iter_mut().take(next.min(glyphs)).skip(first) {
+                if entries
+                    .last()
+                    .map_or(first != 0, |(prev, _)| first <= *prev)
+                {
+                    return Err(FontError::Malformed("CFF FDSelect ranges not exact"));
+                }
+                entries.push((first, fd));
+                pos += 3;
+            }
+            // Sentinel: one past the last glyph, exactly.
+            if u16_at(data, pos)? as usize != glyphs {
+                return Err(FontError::Malformed("CFF FDSelect sentinel"));
+            }
+            for (i, &(first, fd)) in entries.iter().enumerate() {
+                let next = entries.get(i + 1).map_or(glyphs, |(n, _)| *n);
+                if next > glyphs {
+                    return Err(FontError::Malformed("CFF FDSelect range past glyphs"));
+                }
+                for slot in select.iter_mut().take(next).skip(first) {
                     *slot = fd;
                 }
-                pos += 3;
             }
         }
         _ => return Err(FontError::Malformed("CFF FDSelect format")),
@@ -1044,5 +1089,71 @@ mod proof40_tests {
         // Well-formed real 1.5 still parses.
         let entries = parse_dict(&[30, 0x1A, 0x5F, 17]);
         assert_eq!(entries, vec![(17, vec![1.5])]);
+    }
+}
+
+#[cfg(test)]
+mod proof139_tests {
+    use super::*;
+    #[test]
+    fn proof139_cff_fdselect_and_private_exact() {
+        // FDSelect format 3: first range must start at glyph 0,
+        // range starts strictly increase, sentinel must be the
+        // glyph count, and zero ranges cover nothing.
+        assert!(
+            parse_fd_select(&[3, 0, 1, 0, 2, 0, 0, 4], 0, 4, 1).is_err(),
+            "first != 0"
+        );
+        assert!(
+            parse_fd_select(&[3, 0, 2, 0, 0, 0, 0, 0, 1, 0, 4], 0, 4, 2).is_err(),
+            "duplicate range start"
+        );
+        assert!(
+            parse_fd_select(&[3, 0, 1, 0, 0, 0, 0, 3], 0, 4, 1).is_err(),
+            "sentinel"
+        );
+        assert!(
+            parse_fd_select(&[3, 0, 0, 0, 4], 0, 4, 1).is_err(),
+            "zero ranges"
+        );
+        assert_eq!(
+            parse_fd_select(&[3, 0, 1, 0, 0, 0, 0, 4], 0, 4, 1).unwrap(),
+            vec![0, 0, 0, 0]
+        );
+        // FD index naming no Font DICT refuses in both formats.
+        assert!(
+            parse_fd_select(&[0, 7], 0, 1, 1).is_err(),
+            "format 0 FD range"
+        );
+        assert!(
+            parse_fd_select(&[3, 0, 1, 0, 0, 7, 0, 4], 0, 4, 1).is_err(),
+            "format 3 FD range"
+        );
+        // Private DICT size/offset: exact arity, integral values,
+        // no duplicate operator; fractional values must not be
+        // truncated into a different Private DICT.
+        let mut data = vec![0u8; 64];
+        assert!(
+            private_subrs(&data, &[(18, vec![2.5, 10.0])]).is_err(),
+            "fractional size"
+        );
+        assert!(
+            private_subrs(&data, &[(18, vec![2.0, 10.5])]).is_err(),
+            "fractional offset"
+        );
+        assert!(
+            private_subrs(&data, &[(18, vec![2.0, 10.0, 99.0])]).is_err(),
+            "extra operand"
+        );
+        assert!(
+            private_subrs(&data, &[(18, vec![2.0, 10.0]), (18, vec![2.0, 20.0])]).is_err(),
+            "duplicate Private operator"
+        );
+        // Subrs offset (Private op 19) fractional: real 5.5 then op 19.
+        data[10..14].copy_from_slice(&[30, 0x5A, 0x5F, 19]);
+        assert!(
+            private_subrs(&data, &[(18, vec![4.0, 10.0])]).is_err(),
+            "fractional Subrs"
+        );
     }
 }

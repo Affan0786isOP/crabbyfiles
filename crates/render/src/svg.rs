@@ -180,7 +180,7 @@ pub fn is_svg(data: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(head) else {
         return false;
     };
-    let mut rest = text.trim_start_matches('\u{feff}').trim_start();
+    let mut rest = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
     loop {
         if let Some(stripped) = rest.strip_prefix("<?") {
             match stripped.find("?>") {
@@ -248,11 +248,23 @@ pub fn decode_svg(data: &[u8]) -> Result<Image> {
 // ------------------------------------------------------------ XML subset
 
 fn parse_xml(text: &str, count: &mut usize) -> Result<Option<Element>> {
-    let chars: Vec<char> = text.trim_start_matches('\u{feff}').chars().collect();
+    // One leading BOM only: a second U+FEFF is a format character
+    // in content position, not another byte-order mark.
+    let chars: Vec<char> = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .chars()
+        .collect();
     let mut pos = 0usize;
-    // Only prolog / comments / doctype may precede the root; junk
-    // text before it is not a well-formed document.
-    skip_misc(&chars, &mut pos);
+    // The XML declaration is only legal as the very first thing.
+    if starts_with(&chars, pos, "<?xml")
+        && matches!(chars.get(5), Some(c) if c.is_whitespace() || *c == '?')
+    {
+        skip_until(&chars, &mut pos, "?>")?;
+    }
+    // Only prolog / comments / one doctype may precede the root;
+    // junk text before it is not a well-formed document.
+    skip_misc(&chars, &mut pos, true)?;
     if pos >= chars.len() {
         return Ok(None);
     }
@@ -260,41 +272,85 @@ fn parse_xml(text: &str, count: &mut usize) -> Result<Option<Element>> {
         return Err(ImageError::Corrupt("junk before SVG root element"));
     }
     let root = parse_element(&chars, &mut pos, count, 0)?;
-    skip_misc(&chars, &mut pos);
+    // After the root: comments/PIs only, each properly terminated;
+    // an unterminated trailing comment must not be silently eaten.
+    skip_misc(&chars, &mut pos, false)?;
     if pos != chars.len() {
         return Err(ImageError::Corrupt("junk after SVG root element"));
     }
     Ok(Some(root))
 }
 
-fn skip_misc(chars: &[char], pos: &mut usize) {
+fn skip_misc(chars: &[char], pos: &mut usize, allow_doctype: bool) -> Result<()> {
+    let mut seen_doctype = false;
     loop {
         while *pos < chars.len() && chars[*pos].is_whitespace() {
             *pos += 1;
         }
         if starts_with(chars, *pos, "<?") {
-            skip_until(chars, pos, "?>");
+            // Processing instruction: a real target name (never the
+            // reserved `xml`, which is the declaration handled by
+            // the caller) and a terminating `?>`.
+            let mut name_at = *pos + 2;
+            let target = read_name(chars, &mut name_at);
+            if target.is_empty() || target.eq_ignore_ascii_case("xml") {
+                return Err(ImageError::Corrupt("bad SVG processing instruction"));
+            }
+            skip_until(chars, pos, "?>")?;
         } else if starts_with(chars, *pos, "<!--") {
-            skip_until(chars, pos, "-->");
-        } else if starts_with(chars, *pos, "<!") {
-            // DOCTYPE and friends: skip to '>' outside [...].
-            let mut depth = 0i32;
-            while *pos < chars.len() {
-                match chars[*pos] {
-                    '[' => depth += 1,
-                    ']' => depth -= 1,
-                    '>' if depth <= 0 => {
-                        *pos += 1;
-                        break;
-                    }
-                    _ => {}
+            // Comment body must not contain `--` and must terminate.
+            let mut i = *pos + 4;
+            loop {
+                if i >= chars.len() {
+                    return Err(ImageError::Corrupt("unterminated SVG comment"));
                 }
+                if starts_with(chars, i, "-->") {
+                    *pos = i + 3;
+                    break;
+                }
+                if starts_with(chars, i, "--") {
+                    return Err(ImageError::Corrupt("SVG comment contains --"));
+                }
+                i += 1;
+            }
+        } else if starts_with(chars, *pos, "<!") {
+            // Exactly one uppercase DOCTYPE, before the root only;
+            // other `<!...>` declarations (ENTITY etc.) are refused
+            // rather than skipped over.
+            if !allow_doctype
+                || seen_doctype
+                || !starts_with(chars, *pos, "<!DOCTYPE")
+                || !matches!(chars.get(*pos + 9), Some(c) if c.is_whitespace())
+            {
+                return Err(ImageError::Corrupt("misplaced SVG declaration"));
+            }
+            seen_doctype = true;
+            // Skip to '>' outside an internal subset [...] and quotes.
+            let mut depth = 0i32;
+            let mut quote: Option<char> = None;
+            loop {
+                if *pos >= chars.len() {
+                    return Err(ImageError::Corrupt("unterminated SVG doctype"));
+                }
+                let ch = chars[*pos];
                 *pos += 1;
+                match quote {
+                    Some(q) if ch == q => quote = None,
+                    Some(_) => {}
+                    None => match ch {
+                        '"' | '\'' => quote = Some(ch),
+                        '[' => depth += 1,
+                        ']' => depth -= 1,
+                        '>' if depth <= 0 => break,
+                        _ => {}
+                    },
+                }
             }
         } else {
             break;
         }
     }
+    Ok(())
 }
 
 fn starts_with(chars: &[char], pos: usize, pat: &str) -> bool {
@@ -303,14 +359,25 @@ fn starts_with(chars: &[char], pos: usize, pat: &str) -> bool {
         .all(|(i, ch)| chars.get(pos + i) == Some(&ch))
 }
 
-fn skip_until(chars: &[char], pos: &mut usize, pat: &str) {
+fn skip_until(chars: &[char], pos: &mut usize, pat: &str) -> Result<()> {
     while *pos < chars.len() {
         if starts_with(chars, *pos, pat) {
             *pos += pat.chars().count();
-            return;
+            return Ok(());
         }
         *pos += 1;
     }
+    Err(ImageError::Corrupt("unterminated SVG markup"))
+}
+
+/// Bidi controls/isolates and U+FEFF: invisible characters that can
+/// spoof an attribute value's apparent content (fill, id, href).
+/// Refused in attribute values, literal or entity-encoded. (Text
+/// content keeps ZWJ/ZWNJ, which legitimate scripts need.)
+fn is_bidi_format(c: char) -> bool {
+    // Overrides/isolates and FEFF only: LRM/RLM/ALM marks are
+    // legitimate in internationalised labels.
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
 }
 
 fn parse_element(
@@ -381,6 +448,9 @@ fn parse_element(
                     if chars[*pos] == '<' {
                         return Err(ImageError::Corrupt("raw '<' in SVG attribute"));
                     }
+                    if is_bidi_format(chars[*pos]) {
+                        return Err(ImageError::Corrupt("bidi/format char in SVG attribute"));
+                    }
                     value.push(chars[*pos]);
                     *pos += 1;
                 }
@@ -416,11 +486,11 @@ fn parse_element(
             break;
         }
         if starts_with(chars, *pos, "<!--") || starts_with(chars, *pos, "<?") {
-            skip_misc(chars, pos);
+            skip_misc(chars, pos, false)?;
             continue;
         }
         if starts_with(chars, *pos, "<![CDATA[") {
-            skip_until(chars, pos, "]]>");
+            skip_until(chars, pos, "]]>")?;
             continue;
         }
         if chars[*pos] == '<' {
@@ -487,7 +557,12 @@ fn decode_entities(text: &str) -> Result<String> {
                 .and_then(char::from_u32),
         };
         match decoded {
-            Some(ch) if !ch.is_control() || matches!(ch, '\t' | '\n' | '\r') => out.push(ch),
+            Some(ch)
+                if (!ch.is_control() || matches!(ch, '\t' | '\n' | '\r'))
+                    && !is_bidi_format(ch) =>
+            {
+                out.push(ch)
+            }
             _ => return Err(ImageError::Corrupt("unknown or invalid SVG entity")),
         }
         rest = &tail[semi + 1..];
@@ -724,34 +799,123 @@ fn parse_paint(text: &str) -> Option<Paint> {
 }
 
 fn parse_transform(text: &str) -> Transform {
+    // Exact grammar or nothing: a malformed transform list must
+    // not partially apply (missing args defaulted, unknown/junk
+    // functions skipped, extra args dropped) and render a
+    // silently wrong placement. Refusal is the identity.
+    parse_transform_strict(text).unwrap_or(Transform::IDENTITY)
+}
+
+fn parse_transform_strict(text: &str) -> Option<Transform> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut pos = 0usize;
+    let skip_ws = |pos: &mut usize| {
+        while chars.get(*pos).is_some_and(|c| c.is_whitespace()) {
+            *pos += 1;
+        }
+    };
+    // One SVG number: sign? (digits ('.' digits?)? | '.' digits)
+    // exponent? -- no units, no inf/NaN spellings, finite only.
+    let number = |pos: &mut usize| -> Option<f32> {
+        let start = *pos;
+        if matches!(chars.get(*pos), Some('+' | '-')) {
+            *pos += 1;
+        }
+        let mut digits = false;
+        while chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+            digits = true;
+            *pos += 1;
+        }
+        if chars.get(*pos) == Some(&'.') {
+            *pos += 1;
+            while chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+                digits = true;
+                *pos += 1;
+            }
+        }
+        if !digits {
+            return None;
+        }
+        if matches!(chars.get(*pos), Some('e' | 'E')) {
+            *pos += 1;
+            if matches!(chars.get(*pos), Some('+' | '-')) {
+                *pos += 1;
+            }
+            if !chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            while chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+                *pos += 1;
+            }
+        }
+        let token: String = chars[start..*pos].iter().collect();
+        token.parse::<f32>().ok().filter(|v| v.is_finite())
+    };
+
     let mut result = Transform::IDENTITY;
-    let mut rest = text;
-    while let Some(open) = rest.find('(') {
-        let name = rest[..open]
-            .trim()
-            .rsplit(|c: char| c.is_whitespace() || c == ',')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let Some(close) = rest[open..].find(')') else {
+    let mut any = false;
+    loop {
+        skip_ws(&mut pos);
+        if pos >= chars.len() {
             break;
-        };
-        let args = parse_numbers(&rest[open + 1..open + close]);
-        let get = |i: usize, default: f32| args.get(i).copied().unwrap_or(default);
-        let step = match name.as_str() {
-            "translate" => Transform {
-                e: get(0, 0.0),
-                f: get(1, 0.0),
+        }
+        // Function name, exact case (skewX/skewY); junk between
+        // functions is refused, not skipped over.
+        let name_start = pos;
+        while chars.get(pos).is_some_and(|c| c.is_ascii_alphabetic()) {
+            pos += 1;
+        }
+        let name: String = chars[name_start..pos].iter().collect();
+        skip_ws(&mut pos);
+        if chars.get(pos) != Some(&'(') {
+            return None;
+        }
+        pos += 1;
+        let mut args: Vec<f32> = Vec::new();
+        loop {
+            let before_ws = pos;
+            skip_ws(&mut pos);
+            if chars.get(pos) == Some(&')') {
+                pos += 1;
+                break;
+            }
+            if !args.is_empty() {
+                // Separator: comma-wsp, whitespace, or an implicit
+                // sign/dot starting the next number.
+                if chars.get(pos) == Some(&',') {
+                    pos += 1;
+                    skip_ws(&mut pos);
+                } else if pos == before_ws && !matches!(chars.get(pos), Some('+' | '-' | '.')) {
+                    return None;
+                }
+            }
+            args.push(number(&mut pos)?);
+            if args.len() > 6 {
+                return None;
+            }
+        }
+        let step = match (name.as_str(), args.len()) {
+            ("translate", 1) => Transform {
+                e: args[0],
                 ..Transform::IDENTITY
             },
-            "scale" => Transform {
-                a: get(0, 1.0),
-                d: get(1, get(0, 1.0)),
+            ("translate", 2) => Transform {
+                e: args[0],
+                f: args[1],
                 ..Transform::IDENTITY
             },
-            "rotate" => {
-                let angle = get(0, 0.0).to_radians();
-                let (sin, cos) = angle.sin_cos();
+            ("scale", 1) => Transform {
+                a: args[0],
+                d: args[0],
+                ..Transform::IDENTITY
+            },
+            ("scale", 2) => Transform {
+                a: args[0],
+                d: args[1],
+                ..Transform::IDENTITY
+            },
+            ("rotate", 1) | ("rotate", 3) => {
+                let (sin, cos) = args[0].to_radians().sin_cos();
                 let rotation = Transform {
                     a: cos,
                     b: sin,
@@ -760,24 +924,23 @@ fn parse_transform(text: &str) -> Transform {
                     e: 0.0,
                     f: 0.0,
                 };
-                if args.len() >= 3 {
-                    let (cx, cy) = (args[1], args[2]);
+                if args.len() == 3 {
                     Transform {
-                        e: cx,
-                        f: cy,
+                        e: args[1],
+                        f: args[2],
                         ..Transform::IDENTITY
                     }
                     .then(rotation)
                     .then(Transform {
-                        e: -cx,
-                        f: -cy,
+                        e: -args[1],
+                        f: -args[2],
                         ..Transform::IDENTITY
                     })
                 } else {
                     rotation
                 }
             }
-            "matrix" if args.len() >= 6 => Transform {
+            ("matrix", 6) => Transform {
                 a: args[0],
                 b: args[1],
                 c: args[2],
@@ -785,20 +948,34 @@ fn parse_transform(text: &str) -> Transform {
                 e: args[4],
                 f: args[5],
             },
-            "skewx" => Transform {
-                c: get(0, 0.0).to_radians().tan(),
+            ("skewX", 1) => Transform {
+                c: args[0].to_radians().tan(),
                 ..Transform::IDENTITY
             },
-            "skewy" => Transform {
-                b: get(0, 0.0).to_radians().tan(),
+            ("skewY", 1) => Transform {
+                b: args[0].to_radians().tan(),
                 ..Transform::IDENTITY
             },
-            _ => Transform::IDENTITY,
+            _ => return None,
         };
         result = result.then(step);
-        rest = &rest[open + close + 1..];
+        if ![result.a, result.b, result.c, result.d, result.e, result.f]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return None;
+        }
+        any = true;
+        skip_ws(&mut pos);
+        if chars.get(pos) == Some(&',') {
+            pos += 1;
+            skip_ws(&mut pos);
+            if pos >= chars.len() {
+                return None; // trailing comma
+            }
+        }
     }
-    result
+    any.then_some(result)
 }
 
 // ------------------------------------------------------------ gradients
@@ -2167,5 +2344,87 @@ mod tests {
             "<svg width=\"10\" height=\"10\"><polygon points=\"{points}\" fill=\"red\"/></svg>"
         );
         assert!(decode_svg(doc.as_bytes()).is_err(), "polygon point flood");
+    }
+}
+
+#[cfg(test)]
+mod proof139_tests {
+    use super::*;
+
+    #[test]
+    fn proof139_svg_misc_must_be_well_formed() {
+        let good = "<!DOCTYPE svg><!-- c --><?pi data?>\
+                    <svg width=\"4\" height=\"4\"/><!-- ok -->";
+        assert!(decode_svg(good.as_bytes()).is_ok(), "well-formed misc");
+        for doc in [
+            "<svg width=\"4\" height=\"4\"/><!-- unterminated",
+            "<svg width=\"4\" height=\"4\"/><?pi unterminated",
+            "<svg width=\"4\" height=\"4\"/><!DOCTYPE svg>",
+            "<!DOCTYPE svg><!DOCTYPE svg><svg width=\"4\" height=\"4\"/>",
+            "<!ENTITY x \"y\"><svg width=\"4\" height=\"4\"/>",
+            "<!doctype svg><svg width=\"4\" height=\"4\"/>",
+            "<!-- a -- b --><svg width=\"4\" height=\"4\"/>",
+            "<svg width=\"4\" height=\"4\"/><?xml version=\"1.0\"?>",
+        ] {
+            assert!(decode_svg(doc.as_bytes()).is_err(), "misc: {doc}");
+        }
+    }
+
+    #[test]
+    fn proof139_svg_bidi_format_attrs_refused() {
+        assert!(decode_svg("\u{feff}<svg width=\"4\" height=\"4\"/>".as_bytes()).is_ok());
+        for doc in [
+            "\u{feff}\u{feff}<svg width=\"4\" height=\"4\"/>",
+            "<svg width=\"4\" height=\"4\"><rect width=\"4\" height=\"4\" fill=\"red\u{202e}\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><rect width=\"4\" height=\"4\" fill=\"red&#x202e;\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><rect id=\"a\u{2066}b\" width=\"4\" height=\"4\"/></svg>",
+            "<svg width=\"4\" height=\"4\"><rect width=\"4\" height=\"4\" fill=\"\u{feff}red\"/></svg>",
+        ] {
+            assert!(decode_svg(doc.as_bytes()).is_err(), "bidi/format: {doc:?}");
+        }
+    }
+
+    #[test]
+    fn proof139_svg_transform_exact_grammar() {
+        let fields = |t: Transform| (t.a, t.b, t.c, t.d, t.e, t.f);
+        assert_eq!(
+            fields(parse_transform("translate(5 -2)")),
+            (1.0, 0.0, 0.0, 1.0, 5.0, -2.0)
+        );
+        assert_eq!(
+            fields(parse_transform("scale(2)")),
+            (2.0, 0.0, 0.0, 2.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            fields(parse_transform("matrix(1 0 0 1 3 4)")),
+            (1.0, 0.0, 0.0, 1.0, 3.0, 4.0)
+        );
+        for bad in [
+            "translate()",
+            "translate(5,)",
+            "translate(5 5 5)",
+            "translate(5;5)",
+            "translate(5,,5)",
+            "translate(5px)",
+            "scale()",
+            "rotate(90 5)",
+            "rotate(90 5 5 5)",
+            "matrix(1 0 0 1 0)",
+            "matrix(1 0 0 1 0 0 0)",
+            "skewX()",
+            "unknown(5)",
+            "TRANSLATE(5)",
+            "junk translate(5)",
+            "translate(5) junk",
+            "translate(5",
+            "translate(5))",
+            "translate(5) scale(1e999)",
+        ] {
+            assert_eq!(
+                fields(parse_transform(bad)),
+                fields(Transform::IDENTITY),
+                "malformed transform must not partially apply: {bad}"
+            );
+        }
     }
 }
