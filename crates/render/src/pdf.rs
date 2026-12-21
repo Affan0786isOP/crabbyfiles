@@ -6281,20 +6281,289 @@ fn cmap_remainder_is_trivia(data: &[u8], mut i: usize) -> bool {
     true
 }
 
+/// A homoglyph of an ASCII letter or digit folded to
+/// the character it spells (proof191): accented and
+/// extended Latin, small-cap/modifier/subscript
+/// letterforms, Greek/Cyrillic/Armenian lookalikes,
+/// Cherokee H, mathematical, circled, parenthesised
+/// and squared letterforms, letterlike symbols and
+/// Roman numerals. Folding only ever feeds identity
+/// comparison: a folded name that matches no
+/// predefined shape is still a custom name, decoded
+/// as written.
+fn homoglyph_fold(c: char) -> Option<char> {
+    // Mathematical alphanumeric blocks are regular
+    // 26-letter runs (some reserved holes fold to the
+    // letter their slot spells, never a custom claim).
+    for start in [
+        0x1d400, 0x1d434, 0x1d468, 0x1d49c, 0x1d4d0, 0x1d504, 0x1d538, 0x1d56c, 0x1d5a0, 0x1d5d4,
+        0x1d608, 0x1d63c, 0x1d670,
+    ] {
+        let offset = (c as u32).wrapping_sub(start);
+        if offset < 26 {
+            return char::from_u32('a' as u32 + offset);
+        }
+        if (26..52).contains(&offset) {
+            return char::from_u32('a' as u32 + offset - 26);
+        }
+    }
+    for start in [0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6] {
+        let offset = (c as u32).wrapping_sub(start);
+        if offset < 10 {
+            return char::from_u32('0' as u32 + offset);
+        }
+    }
+    // Circled, parenthesised and squared Latin.
+    for (start, len) in [(0x24b6, 26), (0x24d0, 26), (0x249c, 26), (0x1f130, 26)] {
+        let offset = (c as u32).wrapping_sub(start);
+        if offset < len {
+            return char::from_u32('a' as u32 + offset);
+        }
+    }
+    Some(match c {
+        // Accented / extended Latin, by base letter.
+        '\u{00c0}'..='\u{00c5}'
+        | '\u{00e0}'..='\u{00e5}'
+        | '\u{0100}'..='\u{0105}'
+        | '\u{01cd}'..='\u{01ce}'
+        | '\u{0200}'..='\u{0203}'
+        | '\u{0226}'..='\u{0227}'
+        | '\u{1d00}'
+        | '\u{1d43}'
+        | '\u{2090}'
+        | '\u{212b}'
+        | '\u{1ea0}'..='\u{1eb7}' => 'a',
+        '\u{1e02}'..='\u{1e07}' | '\u{0299}' | '\u{1d47}' | '\u{212c}' => 'b',
+        '\u{00c7}'
+        | '\u{00e7}'
+        | '\u{0106}'..='\u{010d}'
+        | '\u{1e08}'..='\u{1e09}'
+        | '\u{1d04}'
+        | '\u{1d9c}'
+        | '\u{03f2}'
+        | '\u{03f9}' => 'c',
+        '\u{00d0}'
+        | '\u{00f0}'
+        | '\u{010e}'..='\u{0111}'
+        | '\u{1e0a}'..='\u{1e13}'
+        | '\u{1d05}'
+        | '\u{1d48}'
+        | '\u{216e}'
+        | '\u{217e}' => 'd',
+        '\u{00c8}'..='\u{00cb}'
+        | '\u{00e8}'..='\u{00eb}'
+        | '\u{0112}'..='\u{011b}'
+        | '\u{1e14}'..='\u{1e1d}'
+        | '\u{1d07}'
+        | '\u{1d49}'
+        | '\u{2091}'
+        | '\u{212e}'
+        | '\u{212f}'
+        | '\u{1eb8}'..='\u{1ec7}' => 'e',
+        '\u{1e1e}'..='\u{1e1f}' | '\u{0192}' | '\u{a730}' | '\u{1da0}' | '\u{2131}' => 'f',
+        '\u{011c}'..='\u{0123}' | '\u{1e20}'..='\u{1e21}' | '\u{0262}' | '\u{1d4d}' => 'g',
+        '\u{0124}'..='\u{0127}'
+        | '\u{1e22}'..='\u{1e2b}'
+        | '\u{029c}'
+        | '\u{02b0}'
+        | '\u{2095}'
+        | '\u{210b}'
+        | '\u{210d}'
+        | '\u{13bb}' => 'h',
+        '\u{00cc}'..='\u{00cf}'
+        | '\u{00ec}'..='\u{00ef}'
+        | '\u{0128}'..='\u{0131}'
+        | '\u{1e2c}'..='\u{1e2f}'
+        | '\u{026a}'
+        | '\u{2071}'
+        | '\u{1d62}'
+        | '\u{2110}'
+        | '\u{2111}'
+        | '\u{2160}'
+        | '\u{2170}'
+        | '\u{1ec8}'..='\u{1ecb}' => 'i',
+        '\u{0134}'..='\u{0135}'
+        | '\u{1d0a}'
+        | '\u{02b2}'
+        | '\u{2c7c}'
+        | '\u{03f3}'
+        | '\u{0408}'
+        | '\u{0458}' => 'j',
+        '\u{0136}'..='\u{0138}'
+        | '\u{1e30}'..='\u{1e35}'
+        | '\u{1d0b}'
+        | '\u{1d4f}'
+        | '\u{2096}'
+        | '\u{212a}' => 'k',
+        '\u{0139}'..='\u{0142}'
+        | '\u{1e36}'..='\u{1e3d}'
+        | '\u{029f}'
+        | '\u{02e1}'
+        | '\u{2097}'
+        | '\u{2113}'
+        | '\u{216c}'
+        | '\u{217c}' => 'l',
+        '\u{1e3e}'..='\u{1e43}'
+        | '\u{1d0d}'
+        | '\u{1d50}'
+        | '\u{2098}'
+        | '\u{2133}'
+        | '\u{216f}'
+        | '\u{217f}' => 'm',
+        '\u{00d1}'
+        | '\u{00f1}'
+        | '\u{0143}'..='\u{014b}'
+        | '\u{1e44}'..='\u{1e4b}'
+        | '\u{0274}'
+        | '\u{207f}'
+        | '\u{2099}' => 'n',
+        '\u{00ba}'
+        | '\u{00d2}'..='\u{00d6}'
+        | '\u{00d8}'
+        | '\u{00f2}'..='\u{00f6}'
+        | '\u{00f8}'
+        | '\u{014c}'..='\u{0151}'
+        | '\u{01a0}'..='\u{01a1}'
+        | '\u{1e4c}'..='\u{1e53}'
+        | '\u{1d0f}'
+        | '\u{1d52}'
+        | '\u{2092}'
+        | '\u{2126}'
+        | '\u{2134}'
+        | '\u{1ecc}'..='\u{1ee3}' => 'o',
+        '\u{1e54}'..='\u{1e57}'
+        | '\u{1d18}'
+        | '\u{1d56}'
+        | '\u{209a}'
+        | '\u{2118}'
+        | '\u{2119}' => 'p',
+        '\u{0154}'..='\u{0159}'
+        | '\u{1e58}'..='\u{1e5f}'
+        | '\u{0280}'
+        | '\u{02b3}'
+        | '\u{1d3f}'
+        | '\u{1d63}'
+        | '\u{211b}'
+        | '\u{211c}'
+        | '\u{211d}' => 'r',
+        '\u{015a}'..='\u{0161}'
+        | '\u{0218}'..='\u{0219}'
+        | '\u{1e60}'..='\u{1e69}'
+        | '\u{017f}'
+        | '\u{a731}'
+        | '\u{02e2}'
+        | '\u{209b}' => 's',
+        '\u{0162}'..='\u{0165}'
+        | '\u{021a}'..='\u{021b}'
+        | '\u{1e6a}'..='\u{1e71}'
+        | '\u{1d1b}'
+        | '\u{1d57}'
+        | '\u{209c}' => 't',
+        '\u{00d9}'..='\u{00dc}'
+        | '\u{00f9}'..='\u{00fc}'
+        | '\u{0168}'..='\u{0171}'
+        | '\u{01af}'..='\u{01b0}'
+        | '\u{1e72}'..='\u{1e7b}'
+        | '\u{1d1c}'
+        | '\u{1d58}'
+        | '\u{1d64}'
+        | '\u{1ee4}'..='\u{1ef1}' => 'u',
+        '\u{1e7c}'..='\u{1e7f}'
+        | '\u{1d20}'
+        | '\u{1d5b}'
+        | '\u{1d65}'
+        | '\u{2c7d}'
+        | '\u{2164}'
+        | '\u{2174}' => 'v',
+        '\u{0174}'..='\u{0175}' | '\u{1e80}'..='\u{1e85}' | '\u{1d21}' | '\u{02b7}' => 'w',
+        '\u{1e8a}'..='\u{1e8d}' | '\u{02e3}' | '\u{2169}' | '\u{2179}' => 'x',
+        '\u{00dd}'
+        | '\u{00fd}'
+        | '\u{00ff}'
+        | '\u{0176}'..='\u{0178}'
+        | '\u{1e8e}'..='\u{1e8f}'
+        | '\u{028f}'
+        | '\u{02b8}'
+        | '\u{1ef2}'..='\u{1ef9}' => 'y',
+        '\u{0179}'..='\u{017e}'
+        | '\u{1e90}'..='\u{1e95}'
+        | '\u{1d22}'
+        | '\u{1dbb}'
+        | '\u{2124}' => 'z',
+        // Greek lookalikes.
+        '\u{0391}' | '\u{03b1}' | '\u{03ac}' => 'a',
+        '\u{0392}' => 'b',
+        '\u{0395}' | '\u{03b5}' | '\u{03ad}' => 'e',
+        '\u{0396}' => 'z',
+        '\u{0397}' => 'h',
+        '\u{0399}' | '\u{03b9}' | '\u{03af}' => 'i',
+        '\u{039a}' | '\u{03ba}' => 'k',
+        '\u{039c}' => 'm',
+        '\u{039d}' => 'n',
+        '\u{039f}' | '\u{03bf}' | '\u{03cc}' => 'o',
+        '\u{03a1}' | '\u{03c1}' => 'p',
+        '\u{03a4}' | '\u{03c4}' => 't',
+        '\u{03a5}' | '\u{03c5}' | '\u{03cd}' => 'u',
+        '\u{03a7}' | '\u{03c7}' => 'x',
+        '\u{03bc}' => 'u',
+        '\u{03bd}' => 'v',
+        '\u{03c9}' | '\u{03ce}' => 'w',
+        // Cyrillic lookalikes.
+        '\u{0410}' | '\u{0430}' => 'a',
+        '\u{0412}' => 'b',
+        '\u{0421}' | '\u{0441}' => 'c',
+        '\u{0415}' | '\u{0435}' | '\u{0404}' | '\u{0454}' => 'e',
+        '\u{041d}' | '\u{04bb}' => 'h',
+        '\u{0406}' | '\u{0456}' | '\u{0407}' | '\u{0457}' => 'i',
+        '\u{041a}' => 'k',
+        '\u{041c}' => 'm',
+        '\u{041e}' | '\u{043e}' => 'o',
+        '\u{0420}' | '\u{0440}' => 'p',
+        '\u{0405}' | '\u{0455}' => 's',
+        '\u{0422}' => 't',
+        '\u{0425}' | '\u{0445}' => 'x',
+        '\u{0443}' => 'y',
+        // Armenian lookalikes.
+        '\u{0555}' | '\u{0585}' => 'o',
+        '\u{0578}' => 'n',
+        '\u{057d}' => 'u',
+        _ => return None,
+    })
+}
+
 /// A CMap name claim canonicalised for identity
 /// comparison (proof189, fullwidth letterforms
-/// proof190): ASCII case folded, fullwidth ASCII
-/// folded to ASCII, every run of non-alphanumeric
-/// separators collapsed to one `-`, leading/trailing
-/// separators dropped. A separator or letterform
-/// variant (`Identity_H`, `UniGB.UCS2.H`, a fullwidth
-/// `Ｉdentity-H`) evokes the same table as the
-/// canonical spelling, so identity is compared in
-/// this form, never raw.
+/// proof190, homoglyphs proof191): ASCII case
+/// folded, fullwidth ASCII and homoglyph letterforms
+/// folded to the ASCII they spell, every run of
+/// non-alphanumeric separators collapsed to one `-`,
+/// leading/trailing separators dropped. A separator
+/// or letterform variant (`Identity_H`,
+/// `UniGB.UCS2.H`, a fullwidth `Ｉdentity-H`, a
+/// Cyrillic-e `Idеntity-H`) evokes the same table as
+/// the canonical spelling, so identity is compared
+/// in this form, never raw.
 fn canonical_cmap_name(name: &str) -> String {
+    let mut folded: Vec<char> = Vec::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            // Ligatures spell their letters.
+            '\u{00c6}' | '\u{00e6}' => folded.extend(['a', 'e']),
+            '\u{0152}' | '\u{0153}' => folded.extend(['o', 'e']),
+            '\u{0132}' | '\u{0133}' => folded.extend(['i', 'j']),
+            '\u{00df}' => folded.extend(['s', 's']),
+            '\u{fb00}' => folded.extend(['f', 'f']),
+            '\u{fb01}' => folded.extend(['f', 'i']),
+            '\u{fb02}' => folded.extend(['f', 'l']),
+            '\u{fb03}' => folded.extend(['f', 'f', 'i']),
+            '\u{fb04}' => folded.extend(['f', 'f', 'l']),
+            '\u{fb05}' | '\u{fb06}' => folded.extend(['s', 't']),
+            _ => folded.push(homoglyph_fold(c).unwrap_or(c)),
+        }
+    }
     let mut out = String::with_capacity(name.len());
     let mut separator = false;
-    for c in name.chars() {
+    for c in folded {
         // Fullwidth ASCII (U+FF01..=U+FF5E) is the same
         // letter/digit/punctuation in another width.
         let c = if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
@@ -6317,16 +6586,17 @@ fn canonical_cmap_name(name: &str) -> String {
 
 /// Known Adobe predefined CMap names (proof187,
 /// expanded proof188, canonical/suffix variants
-/// proof189, remaining shapes proof190). No
-/// predefined tables are carried: a named Encoding
-/// other than Identity-H/V poisons whole regardless
-/// of this list, and a stream claiming one of these
-/// names claims a table its embedded content cannot
-/// be verified as. Matching is on the canonicalised
-/// name (case, separator and letterform variants
-/// evoke the same table and are identity confusion,
-/// not a custom name), the
-/// Adobe-<collection>-<supplement> and
+/// proof189, remaining shapes proof190, homoglyph /
+/// reversed-segment / confusable shapes proof191).
+/// No predefined tables are carried: a named
+/// Encoding other than Identity-H/V poisons whole
+/// regardless of this list, and a stream claiming
+/// one of these names claims a table its embedded
+/// content cannot be verified as. Matching is on
+/// the canonicalised name (case, separator,
+/// letterform and homoglyph variants evoke the same
+/// table and are identity confusion, not a custom
+/// name), the Adobe-<collection>-<supplement> and
 /// Uni<collection>-<encoding> families match by
 /// shape, a suffix variant of a known name
 /// (`Identity-Hx`, `UniGB-UCS2-H2`, `Roman2`) claims
@@ -6334,16 +6604,116 @@ fn canonical_cmap_name(name: &str) -> String {
 /// name behind a prefix segment or concatenated
 /// prefix (`Acme-Identity-H`, `AcmeIdentity-H`), or
 /// with its separators moved inside a segment or
-/// omitted (`Uni-GB-UCS2-H`, `UniGBUCS2H`). A custom
-/// name merely containing a known word inside a
-/// longer segment (`Romance-H`, `Identityish-H`)
-/// keeps. The list is the common Adobe set, not
-/// claimed exhaustive -- an unlisted custom name's
-/// stream content is decoded as written, which is
-/// the exact map either way.
+/// omitted (`Uni-GB-UCS2-H`, `UniGBUCS2H`), or with
+/// its segments reversed (`H-Identity`,
+/// `6-Japan1-Adobe`, `HIdentity`), or spelled with
+/// digit/letter confusables (`Ident1ty-H`,
+/// `R0man`, `ldentity-H`). A custom name merely
+/// containing a known word inside a longer segment
+/// (`Romance-H`, `Identityish-H`) keeps. The list
+/// is the common Adobe set, not claimed exhaustive
+/// -- an unlisted custom name's stream content is
+/// decoded as written, which is the exact map
+/// either way.
 fn predefined_cmap_name(name: &str) -> bool {
     let canonical = canonical_cmap_name(name);
-    if predefined_name_variant(&canonical) {
+    if predefined_canonical_name(&canonical) || reversed_segment_predefined_name(&canonical) {
+        return true;
+    }
+    // Confusable spellings, checked as variants in
+    // addition to (never instead of) the name as
+    // written, so digits that are part of a known
+    // name keep their established reading, and a
+    // genuine `l` is not corrupted by the l/I
+    // reading (`wp-symbol`): every combination of
+    // the digit confusables (0/O, 1/I, 5/S, 8/B),
+    // the l/I confusable, and the rn/m, vv/w and
+    // cl/d letter pairs is a variant.
+    let mut variants = Vec::new();
+    for digits in [false, true] {
+        for ell in [false, true] {
+            for pairs in [false, true] {
+                if !digits && !ell && !pairs {
+                    continue;
+                }
+                let mut variant = canonical.clone();
+                if pairs {
+                    variant = variant
+                        .replace("rn", "m")
+                        .replace("vv", "w")
+                        .replace("cl", "d");
+                }
+                variant = variant
+                    .chars()
+                    .map(|c| match c {
+                        '0' if digits => 'o',
+                        '1' if digits => 'i',
+                        '5' if digits => 's',
+                        '8' if digits => 'b',
+                        'l' if ell => 'i',
+                        other => other,
+                    })
+                    .collect();
+                variants.push(variant);
+            }
+        }
+    }
+    for variant in variants {
+        if variant != canonical
+            && (predefined_canonical_name(&variant) || reversed_segment_predefined_name(&variant))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// A canonicalised name whose contiguous segment
+/// run, reversed or rotated, is exactly a known
+/// predefined name (or its suffix variant):
+/// `h-identity`, `6-japan1-adobe`, `japan1-6-adobe`,
+/// a reordered run behind custom segments. Exact
+/// only -- no trailing-segment stripping, so an
+/// ordinary custom `-h`/`-v` suffix moved to the
+/// front claims nothing by itself.
+fn reversed_segment_predefined_name(canonical: &str) -> bool {
+    let segments: Vec<&str> = canonical.split('-').collect();
+    for start in 0..segments.len() {
+        for end in start + 2..=segments.len().min(start + 6) {
+            let run = &segments[start..end];
+            let mut candidates: Vec<Vec<&str>> = vec![run.iter().rev().copied().collect()];
+            for shift in 1..run.len() {
+                candidates.push(
+                    run[shift..]
+                        .iter()
+                        .chain(run[..shift].iter())
+                        .copied()
+                        .collect(),
+                );
+            }
+            for candidate in candidates {
+                let candidate = candidate.join("-");
+                let trimmed = candidate.trim_end_matches(|c: char| c.is_ascii_digit());
+                if known_predefined_cmap_name(&candidate)
+                    || known_predefined_cmap_name(trimmed)
+                    || trimmed
+                        .strip_suffix(|c: char| c.is_ascii_alphabetic())
+                        .is_some_and(|stripped| {
+                            known_predefined_cmap_name(
+                                stripped.trim_end_matches(|c: char| c.is_ascii_digit()),
+                            )
+                        })
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn predefined_canonical_name(canonical: &str) -> bool {
+    if predefined_name_variant(canonical) {
         return true;
     }
     // A known name as a contiguous run of segments
@@ -6372,14 +6742,30 @@ fn predefined_cmap_name(name: &str) -> bool {
     if squashed_predefined_cmap_name(&squashed)
         || squashed.contains("identityh")
         || squashed.contains("identityv")
+        // The reversed-segment squashed shape
+        // (`hidentity`, `hucs2unigb`, proof191).
+        || squashed.contains("hidentity")
+        || squashed.contains("videntity")
     {
         return true;
     }
     KNOWN_PREDEFINED_CMAP_NAMES.iter().any(|known| {
         let known_squashed: String = known.chars().filter(|c| *c != '-').collect();
+        // A distinctive known name squashed, or its
+        // segments reversed then squashed
+        // (`japan1adobe`, `hucs2unigb`), concatenated
+        // behind a prefix still claims its table.
+        let reversed_squashed: String = known
+            .split('-')
+            .rev()
+            .collect::<Vec<_>>()
+            .join("")
+            .chars()
+            .filter(|c| *c != '-')
+            .collect();
         (known_squashed.len() >= 7
             || (known_squashed.len() == 6 && (known.ends_with("-h") || known.ends_with("-v"))))
-            && squashed.contains(&known_squashed)
+            && (squashed.contains(&known_squashed) || squashed.contains(&reversed_squashed))
     })
 }
 
@@ -6424,9 +6810,14 @@ fn squashed_predefined_cmap_name(squashed: &str) -> bool {
                 candidate,
                 "unicns" | "unigb" | "unijis" | "unijis2004" | "uniks"
             )
-            || KNOWN_PREDEFINED_CMAP_NAMES
-                .iter()
-                .any(|known| known.chars().filter(|c| *c != '-').collect::<String>() == candidate)
+            || KNOWN_PREDEFINED_CMAP_NAMES.iter().any(|known| {
+                known.chars().filter(|c| *c != '-').collect::<String>() == candidate
+                    // Exactly a known name with its
+                    // segments reversed, squashed
+                    // (`heuc`, `hucs2unigb`, proof191).
+                    || known.split('-').rev().collect::<Vec<_>>().join("") == candidate
+            })
+            || matches!(candidate, "hidentity" | "videntity")
             // Adobe-<collection>-<supplement> squashed:
             // the supplement is the trailing digits.
             || [
@@ -8657,11 +9048,16 @@ impl<'a> Interp<'a> {
             // Text rendering matrix: glyph space (1000-em units are scaled
             // by font size) -> text space -> user space -> device.
             // Vertical writing displaces the glyph origin
-            // by the exact W2/DW2 position vector (vx, vy)
-            // and rise shifts perpendicular to the writing
-            // direction; an unknown vertical metric draws
-            // at the undisplaced origin and advances only
-            // by char spacing, never a guessed displacement.
+            // by the exact W2/DW2 position vector (vx, vy);
+            // an unknown vertical metric draws at the
+            // undisplaced origin and advances only by char
+            // spacing, never a guessed displacement. Text
+            // rise applies to the vertical coordinate in
+            // text space regardless of the writing mode
+            // (ISO 32000 9.3.7, proof191): in vertical
+            // writing it shifts the glyph up the column,
+            // never sideways, and horizontal scaling does
+            // not scale it.
             let fs = state.font_size;
             let vertical = if font.vertical {
                 font.vertical_of(code)
@@ -8675,8 +9071,8 @@ impl<'a> Interp<'a> {
                     0.0,
                     0.0,
                     fs,
-                    vx / 1000.0 * fs + state.rise,
-                    vy / 1000.0 * fs,
+                    vx / 1000.0 * fs,
+                    vy / 1000.0 * fs + state.rise,
                 ])
             } else {
                 Matrix([fs * state.h_scale / 100.0, 0.0, 0.0, fs, 0.0, state.rise])
@@ -16029,6 +16425,320 @@ mod tests {
         let info = proof180_font(proof186_parent(stream));
         assert!(info.embedded.is_some(), "escaped custom name refused");
         assert_eq!(info.width_of(0x42, None), 600.0);
+    }
+
+    #[test]
+    fn proof191_homoglyph_predefined_cmap_names() {
+        // Homoglyph spellings of a predefined/Identity
+        // name (proof190 owed) claim the same
+        // unverifiable table: Cyrillic/Greek/Armenian/
+        // Cherokee lookalikes, accented Latin,
+        // mathematical/circled/small-cap letterforms and
+        // Roman numerals are identity confusion, not
+        // custom names. A homoglyph spelling of a
+        // genuinely custom name keeps.
+        let named = |name: &str| {
+            Obj::Stream(
+                vec![proof180_kv("CMapName", Obj::Name(name.into()))],
+                format!(
+                    "begincmap\n/CMapName /{name} def\n\
+                     1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+                     1 begincidchar\n<0042> 65\nendcidchar\nendcmap"
+                )
+                .into_bytes(),
+            )
+        };
+        for name in [
+            "Id\u{0435}ntity-H",
+            "\u{0406}dentity-H",
+            "\u{0399}dentity-V",
+            "GB-EUC-\u{041d}",
+            "GB-EUC-\u{0397}",
+            "EUC-\u{029c}",
+            "R\u{043e}m\u{0430}n",
+            "Acme-R\u{043e}man",
+            "R\u{0585}man",
+            "H\u{03b1}nkaku",
+            "\u{00cd}dentity-H",
+            "Acme-R\u{00f3}man",
+            "\u{00dc}niGB-UCS2-H",
+            "\u{1d408}dentity-H",
+            "\u{24be}dentity-H",
+            "\u{026a}dentity-H",
+            "\u{2160}dentity-H",
+            "GB-EUC-\u{13bb}",
+        ] {
+            let info = proof180_font(proof186_parent(named(name)));
+            proof185_assert_poisoned(&info, &format!("stream claiming {name}"));
+        }
+        for name in [
+            "\u{0410}cme-Custom-H",
+            "R\u{043e}mance-H",
+            "Acme-Custom-\u{0397}",
+        ] {
+            let info = proof180_font(proof186_parent(named(name)));
+            assert!(info.embedded.is_some(), "custom {name} refused");
+            assert_eq!(info.width_of(0x42, None), 600.0, "custom {name} W");
+        }
+    }
+
+    #[test]
+    fn proof191_reversed_segment_predefined_cmap_names() {
+        // A predefined/Identity name with its segments
+        // reversed (proof190 owed) -- whole, behind or
+        // before custom segments, or with the separators
+        // omitted -- claims the same unverifiable table.
+        // A custom name whose segments merely contain a
+        // known segment and an -H segment apart keeps.
+        let named = |name: &str| {
+            Obj::Stream(
+                vec![proof180_kv("CMapName", Obj::Name(name.into()))],
+                format!(
+                    "begincmap\n/CMapName /{name} def\n\
+                     1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+                     1 begincidchar\n<0042> 65\nendcidchar\nendcmap"
+                )
+                .into_bytes(),
+            )
+        };
+        for name in [
+            "H-Identity",
+            "V-Identity",
+            "H-UCS2-UniGB",
+            "V-UCS2-UniCNS",
+            "H-EUC-GB",
+            "6-Japan1-Adobe",
+            "Acme-H-Identity",
+            "H-Identity-Acme",
+            "HIdentity",
+            "HUCS2UniGB",
+            "AcmeHIdentity",
+            "Japan1-Adobe",
+            "2-GB1-Adobe",
+            // Segment rotations of a known name claim
+            // the same table.
+            "UCS2-H-UniGB",
+            "Japan1-6-Adobe",
+            // Pins: already refused on the base code, a
+            // known name as a prefix segment.
+            "H-Custom",
+            "Custom-H-Acme",
+        ] {
+            let info = proof180_font(proof186_parent(named(name)));
+            proof185_assert_poisoned(&info, &format!("stream claiming {name}"));
+        }
+        for name in ["EUC-Custom-H", "Acme-Custom-H"] {
+            let info = proof180_font(proof186_parent(named(name)));
+            assert!(info.embedded.is_some(), "custom {name} refused");
+            assert_eq!(info.width_of(0x42, None), 600.0, "custom {name} W");
+        }
+    }
+
+    #[test]
+    fn proof191_confusable_predefined_cmap_names() {
+        // Digit/letter confusables inside a predefined
+        // or Identity name (1 for I, 0 for O, l for I,
+        // 5 for S, 8 for B, rn for m, vv for w) claim
+        // the same unverifiable table. The same
+        // confusables inside a genuinely custom name, or
+        // a longer segment containing a known word, keep:
+        // digits that are part of a known name keep
+        // their established reading either way.
+        let named = |name: &str| {
+            Obj::Stream(
+                vec![proof180_kv("CMapName", Obj::Name(name.into()))],
+                format!(
+                    "begincmap\n/CMapName /{name} def\n\
+                     1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+                     1 begincidchar\n<0042> 65\nendcidchar\nendcmap"
+                )
+                .into_bytes(),
+            )
+        };
+        for name in [
+            "Ident1ty-H",
+            "1dentity-H",
+            "ldentity-H",
+            "R0man",
+            "Acme-R0man",
+            "Rornan",
+            "Wp-5ymbol",
+            "G8-EUC-H",
+            "VVP-Symbol",
+        ] {
+            let info = proof180_font(proof186_parent(named(name)));
+            proof185_assert_poisoned(&info, &format!("stream claiming {name}"));
+        }
+        for name in ["Cust0m-H", "R0mance-H", "Acme-Cust0m-H", "VVP-Custom-H"] {
+            let info = proof180_font(proof186_parent(named(name)));
+            assert!(info.embedded.is_some(), "custom {name} refused");
+            assert_eq!(info.width_of(0x42, None), 600.0, "custom {name} W");
+        }
+    }
+
+    #[test]
+    fn proof191_homoglyph_writing_mode_suffix() {
+        // A homoglyph -H/-V suffix is the writing-mode
+        // claim it spells: it must agree with the WMode,
+        // never be dropped as decoration. Agreeing
+        // homoglyph suffixes keep (pins).
+        let stream = |name: &str, wmode: i64| {
+            Obj::Stream(
+                vec![
+                    proof180_kv("WMode", Obj::Int(wmode)),
+                    proof180_kv("CMapName", Obj::Name(name.into())),
+                ],
+                format!(
+                    "begincmap\n/CMapName /{name} def\n/WMode {wmode} def\n\
+                     1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+                     1 begincidchar\n<0042> 65\nendcidchar\nendcmap"
+                )
+                .into_bytes(),
+            )
+        };
+        for (name, wmode) in [
+            ("Custom-\u{0397}", 1),
+            ("Custom-\u{03bd}", 0),
+            ("Custom-\u{029c}", 1),
+            ("Custom-\u{1d65}", 0),
+        ] {
+            let info = proof180_font(proof186_parent(stream(name, wmode)));
+            proof185_assert_poisoned(&info, &format!("{name} with WMode {wmode}"));
+        }
+        let info = proof180_font(proof186_parent(stream("Custom-\u{0397}", 0)));
+        assert!(info.embedded.is_some(), "agreeing homoglyph -H refused");
+        assert!(!info.vertical, "homoglyph -H read vertical");
+        let info = proof180_font(proof186_parent(stream("Custom-\u{03bd}", 1)));
+        assert!(info.embedded.is_some(), "agreeing homoglyph -V refused");
+        assert!(info.vertical, "homoglyph -V with WMode 1 not vertical");
+        assert_eq!(info.width_of(0x42, None), 600.0);
+    }
+
+    #[test]
+    fn proof191_vertical_text_rise_axis() {
+        // Text rise applies to the vertical coordinate
+        // in text space regardless of the writing mode
+        // (ISO 32000 9.3.7): in vertical writing a
+        // positive Ts moves the glyph up the column,
+        // never sideways, and horizontal scaling does
+        // not scale it. Horizontal rise, the advance
+        // (rise never moves the text matrix), and
+        // leading (also the vertical coordinate
+        // regardless of writing mode, 9.3.5) are pins.
+        let bbox = |parent: Vec<(String, Obj)>, content: &str| -> (i32, i32, i32, i32) {
+            let doc = PdfDocument {
+                data: Vec::new(),
+                xref: HashMap::new(),
+                trailer: Vec::new(),
+                pages: Vec::new(),
+                objstm_cache: std::cell::RefCell::new(HashMap::new()),
+                version: String::new(),
+                optional_content: OptionalContentState::default(),
+                oc_warnings: std::cell::RefCell::new(Vec::new()),
+            };
+            let resources = Obj::Dict(vec![proof180_kv(
+                "Font",
+                Obj::Dict(vec![proof180_kv("F1", Obj::Dict(parent))]),
+            )]);
+            let mut state = GState::new(Matrix::IDENTITY);
+            let mut canvas = Canvas::new(200, 200);
+            {
+                let mut interp = Interp::new(&doc, &mut canvas);
+                interp.run(content.as_bytes(), &resources, &mut state, 0, 0, false);
+            }
+            let mut box_ = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+            for (idx, pixel) in canvas.pixels.iter().enumerate() {
+                if *pixel != 0xFF_FF_FFFF {
+                    let x = (idx as u32 % canvas.w) as i32;
+                    let y = (idx as u32 / canvas.w) as i32;
+                    box_.0 = box_.0.min(x);
+                    box_.1 = box_.1.min(y);
+                    box_.2 = box_.2.max(x);
+                    box_.3 = box_.3.max(y);
+                }
+            }
+            assert!(box_.0 != i32::MAX, "nothing painted for {content}");
+            box_
+        };
+        let vertical = || {
+            proof185_set(
+                proof185_parent_entries(),
+                "Encoding",
+                Some(Obj::Name("Identity-V".into())),
+            )
+        };
+        let show = |tz: u32, rise: i32| {
+            format!("0 g BT /F1 10 Tf {tz} Tz {rise} Ts 50 100 Td <0042> Tj ET")
+        };
+        let base = bbox(vertical(), &show(100, 0));
+        let up = bbox(vertical(), &show(100, 10));
+        let down = bbox(vertical(), &show(100, -10));
+        assert_eq!(up.0, base.0, "vertical Ts moved glyph horizontally");
+        assert!(
+            (9..=11).contains(&(up.1 - base.1)),
+            "positive vertical Ts did not move up: base {base:?} up {up:?}"
+        );
+        assert_eq!(down.0, base.0, "negative vertical Ts moved horizontally");
+        assert!(
+            (-11..=-9).contains(&(down.1 - base.1)),
+            "negative vertical Ts did not move down: base {base:?} down {down:?}"
+        );
+        // Tz scales the horizontal coordinate only: the
+        // vertical rise is unscaled at 50 Tz.
+        let scaled = bbox(vertical(), &show(50, 10));
+        assert!(
+            (9..=11).contains(&(scaled.1 - base.1)),
+            "vertical Ts scaled by Tz: base {base:?} scaled {scaled:?}"
+        );
+        // Horizontal pin: positive rise moves up only.
+        let h_base = bbox(proof185_parent_entries(), &show(100, 0));
+        let h_up = bbox(proof185_parent_entries(), &show(100, 10));
+        assert_eq!(h_up.0, h_base.0, "horizontal Ts moved glyph sideways");
+        assert!(
+            (9..=11).contains(&(h_up.1 - h_base.1)),
+            "positive horizontal Ts did not move up: {h_base:?} {h_up:?}"
+        );
+        // Leading pin: T* in vertical writing still
+        // moves by the leading on the vertical
+        // coordinate, never sideways into a new column.
+        let lead = bbox(
+            vertical(),
+            "0 g BT /F1 10 Tf 12 TL 50 100 Td <0042> Tj T* <0042> Tj ET",
+        );
+        assert_eq!(lead.0, base.0, "vertical T* moved glyph horizontally");
+        assert!(
+            (-13..=-11).contains(&(lead.1 - base.1)),
+            "vertical T* leading axis: base {base:?} lead {lead:?}"
+        );
+        // Advance pin: rise is a rendering offset only;
+        // the text matrix after a vertical glyph is the
+        // same with and without it.
+        let advance = |rise: f32| -> (f32, f32) {
+            let doc = PdfDocument {
+                data: Vec::new(),
+                xref: HashMap::new(),
+                trailer: Vec::new(),
+                pages: Vec::new(),
+                objstm_cache: std::cell::RefCell::new(HashMap::new()),
+                version: String::new(),
+                optional_content: OptionalContentState::default(),
+                oc_warnings: std::cell::RefCell::new(Vec::new()),
+            };
+            let resources = Obj::Dict(vec![proof180_kv(
+                "Font",
+                Obj::Dict(vec![proof180_kv("F1", Obj::Dict(vertical()))]),
+            )]);
+            let mut state = GState::new(Matrix::IDENTITY);
+            state.font_name = "F1".into();
+            state.font_size = 10.0;
+            state.rise = rise;
+            let mut canvas = Canvas::new(4, 4);
+            let mut interp = Interp::new(&doc, &mut canvas);
+            let mut tm = Matrix::IDENTITY;
+            interp.show_text(&resources, &state, &[0x00, 0x42], &mut tm, false);
+            (tm.0[4], tm.0[5])
+        };
+        assert_eq!(advance(10.0), advance(0.0), "vertical Ts moved advance");
     }
 
     fn proof181_cid_font(map: Option<Obj>) -> FontInfo {
