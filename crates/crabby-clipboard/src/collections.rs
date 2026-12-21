@@ -163,8 +163,14 @@ impl Collections {
         let ids = self.members(raw_tag)?;
         let mut out = String::new();
         let mut withheld = 0usize;
+        // First entry per id (as `find` did), indexed once
+        // instead of rescanning history per member.
+        let mut by_id: HashMap<u64, &Entry> = HashMap::new();
+        for entry in &history.entries {
+            by_id.entry(entry.id).or_insert(entry);
+        }
         for id in ids {
-            let Some(entry) = history.entries.iter().find(|e| e.id == id) else {
+            let Some(entry) = by_id.get(&id).copied() else {
                 continue;
             };
             if entry.is_sensitive() {
@@ -217,7 +223,7 @@ pub fn ranked_search(
     }
     let q = query.trim().to_lowercase();
     let mut hits: Vec<(RankedHit, i64)> = Vec::new();
-    for entry in history.entries.iter().take(MAX_PLAN_ENTRIES) {
+    for entry in &history.entries {
         if entry.is_sensitive() {
             continue;
         }
@@ -460,7 +466,7 @@ pub fn plan_retention(
         }
     }
     // Age rules.
-    for entry in history.entries.iter().take(MAX_PLAN_ENTRIES) {
+    for entry in &history.entries {
         if entry.pinned && !entry.is_sensitive() {
             continue;
         }
@@ -555,7 +561,7 @@ pub fn entry_fingerprint(entry: &Entry) -> u64 {
 pub fn sync_records(history: &History) -> (Vec<SyncRecord>, usize) {
     let mut withheld = 0;
     let mut records = Vec::new();
-    for entry in history.entries.iter().take(MAX_PLAN_ENTRIES) {
+    for entry in &history.entries {
         if entry.is_sensitive() {
             withheld += 1;
             continue;
@@ -591,8 +597,28 @@ pub enum SyncAction {
 /// is the host's job, and sensitive entries never appear
 /// because `sync_records` withholds them.
 pub fn plan_sync(local: &[SyncRecord], remote: &[SyncRecord]) -> Vec<SyncAction> {
-    let local_map: HashMap<u64, &SyncRecord> = local.iter().map(|r| (r.fingerprint, r)).collect();
-    let remote_map: HashMap<u64, &SyncRecord> = remote.iter().map(|r| (r.fingerprint, r)).collect();
+    // Duplicate fingerprints merge metadata instead of
+    // last-wins shadowing (a pinned copy must not be
+    // hidden by an unpinned duplicate).
+    fn merged_map(records: &[SyncRecord]) -> HashMap<u64, SyncRecord> {
+        let mut map: HashMap<u64, SyncRecord> = HashMap::new();
+        for r in records {
+            match map.get_mut(&r.fingerprint) {
+                Some(existing) => {
+                    existing.pinned |= r.pinned;
+                    existing.copy_count = existing.copy_count.max(r.copy_count);
+                    existing.created_unix = existing.created_unix.min(r.created_unix);
+                    existing.bytes = existing.bytes.max(r.bytes);
+                }
+                None => {
+                    map.insert(r.fingerprint, r.clone());
+                }
+            }
+        }
+        map
+    }
+    let local_map = merged_map(local);
+    let remote_map = merged_map(remote);
     let mut actions = Vec::new();
     let mut fingerprints: Vec<u64> = local_map
         .keys()
@@ -602,8 +628,9 @@ pub fn plan_sync(local: &[SyncRecord], remote: &[SyncRecord]) -> Vec<SyncAction>
         .into_iter()
         .collect();
     fingerprints.sort_unstable();
-    for fp in fingerprints.into_iter().take(MAX_PLAN_ENTRIES) {
+    for fp in fingerprints {
         match (local_map.get(&fp), remote_map.get(&fp)) {
+            // (merged maps own their records)
             (Some(_), None) => actions.push(SyncAction::Push(fp)),
             (None, Some(_)) => actions.push(SyncAction::Pull(fp)),
             (Some(l), Some(r)) => {

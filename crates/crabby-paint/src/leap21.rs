@@ -3493,6 +3493,12 @@ pub fn render_gp(
 /// the closed form mu_i = y_i - alpha_i / [K^-1]_ii. The
 /// inverse diagonal comes from the Cholesky factor.
 pub fn gp_loo_rmse(samples: &[[f64; 3]], spec: &GpSpec) -> Option<f64> {
+    // Leave-one-out with fewer than two samples validates
+    // nothing: the held-out point would be predicted from
+    // the prior alone (proof round 5).
+    if samples.len() < 2 {
+        return None;
+    }
     let model = gp_fit(samples, spec)?;
     let n = model.xs.len();
     // Invert L (lower triangular), then diag(K^-1) =

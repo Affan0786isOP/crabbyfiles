@@ -2011,7 +2011,10 @@ impl App {
             return;
         };
         let names = self.group_names(&group.members);
-        self.dismissed.dismiss(&names);
+        if !self.dismissed.dismiss(&names) {
+            self.status = "Dismissal cap reached: group not dismissed (sidecar is full)".into();
+            return;
+        }
         let persisted = match self.tools_base_dir() {
             Some(base) if !self.dismissed_blocked => self
                 .dismissed

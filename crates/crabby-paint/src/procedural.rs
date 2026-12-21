@@ -594,14 +594,20 @@ pub struct FieldStats {
 }
 
 /// Statistics over finite samples (non-finite samples are
-/// ignored, not propagated). `None` when nothing finite.
+/// ignored, not propagated). `None` when nothing finite, or
+/// when the field exceeds [`MAX_PROCEDURAL_PIXELS`] samples:
+/// silently summarising only a prefix would report min/max/
+/// mean for a different field than the caller handed in.
 pub fn field_stats(field: &[f32]) -> Option<FieldStats> {
+    if field.len() as u64 > MAX_PROCEDURAL_PIXELS {
+        return None;
+    }
     let mut count = 0usize;
     let mut min = f32::MAX;
     let mut max = f32::MIN;
     let mut sum = 0.0f64;
     let mut above = 0usize;
-    for &v in field.iter().take(MAX_PROCEDURAL_PIXELS as usize) {
+    for &v in field.iter() {
         if !v.is_finite() {
             continue;
         }
@@ -618,7 +624,7 @@ pub fn field_stats(field: &[f32]) -> Option<FieldStats> {
     }
     let mean = sum / count as f64;
     let mut var = 0.0f64;
-    for &v in field.iter().take(MAX_PROCEDURAL_PIXELS as usize) {
+    for &v in field.iter() {
         if v.is_finite() {
             var += (v as f64 - mean) * (v as f64 - mean);
         }
@@ -656,7 +662,8 @@ pub fn render_pattern(spec: &PatternSpec, width: u32, height: u32) -> Option<Can
 
 /// Normalise a field in place to `0.0..1.0` by its finite
 /// min/max. A flat field becomes all 0.5. Returns the
-/// original `(min, max)`, or `None` if nothing is finite.
+/// original `(min, max)`, or `None` (field untouched) if
+/// nothing is finite or the field is over the sample cap.
 pub fn normalize_field(field: &mut [f32]) -> Option<(f32, f32)> {
     let stats = field_stats(field)?;
     let span = stats.max - stats.min;
