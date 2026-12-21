@@ -67,7 +67,8 @@ pub enum MediaKind {
 
 impl MediaKind {
     pub fn parse(text: &str) -> Result<MediaKind, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        // Exact writer grammar (key()): no trim/case repair.
+        match text {
             "tape" => Ok(MediaKind::Tape),
             "disk" => Ok(MediaKind::Disk),
             "usb" => Ok(MediaKind::Usb),
@@ -93,7 +94,7 @@ pub enum MediaState {
 
 impl MediaState {
     pub fn parse(text: &str) -> Result<MediaState, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        match text {
             "available" => Ok(MediaState::Available),
             "in-use" => Ok(MediaState::InUse),
             "offsite" => Ok(MediaState::Offsite),
@@ -149,12 +150,12 @@ impl MediaItem {
             ));
         }
         let num = |i: usize, what: &str| -> Result<u64, String> {
-            crate::parse_canonical_u64(parts[i].trim())
+            crate::parse_canonical_u64(parts[i])
                 .ok_or_else(|| format!("media {what} wants a whole number, got {:?}", parts[i]))
         };
         let item = MediaItem {
-            id: parts[0].trim().to_string(),
-            label: parts[1].trim().to_string(),
+            id: parts[0].to_string(),
+            label: parts[1].to_string(),
             kind: MediaKind::parse(parts[2])?,
             capacity_gb: num(3, "capacity")?,
             state: MediaState::parse(parts[4])?,
@@ -671,5 +672,23 @@ mod tests {
             assert!(save_media_rotation(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn proof148_media_tokens_and_spec_exact_no_trim_repair() {
+        for bad in ["TAPE", " tape", "usb "] {
+            assert!(MediaKind::parse(bad).is_err(), "kind {bad:?}");
+        }
+        for bad in ["AVAILABLE", " in-use", "offsite\t"] {
+            assert!(MediaState::parse(bad).is_err(), "state {bad:?}");
+        }
+        for bad in [
+            " tape-a|Weekly A|tape|400|available|19000|12",
+            "tape-a| Weekly A|tape|400|available|19000|12",
+            "tape-a|Weekly A|tape| 400|available|19000|12",
+            "tape-a|Weekly A|TAPE|400|available|19000|12",
+        ] {
+            assert!(MediaItem::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(MediaItem::parse_spec("tape-a|Weekly A|tape|400|available|19000|12").is_ok());
     }
 }

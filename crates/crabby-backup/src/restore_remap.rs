@@ -212,10 +212,13 @@ pub enum ConflictStrategy {
 
 impl ConflictStrategy {
     pub fn parse(text: &str) -> Result<ConflictStrategy, String> {
-        match text.trim().to_ascii_lowercase().as_str() {
+        // Exact writer grammar (key()): no trim/case repair,
+        // and no "overwrite" alias minting a second spelling
+        // of the stored overwrite-plan token.
+        match text {
             "skip" => Ok(ConflictStrategy::Skip),
             "rename" => Ok(ConflictStrategy::Rename),
-            "overwrite-plan" | "overwrite" => Ok(ConflictStrategy::OverwritePlan),
+            "overwrite-plan" => Ok(ConflictStrategy::OverwritePlan),
             other => Err(format!(
                 "restore remap conflict strategy wants skip|rename|overwrite-plan, got {other:?}"
             )),
@@ -291,8 +294,8 @@ impl RemapRule {
             .rsplit_once(':')
             .ok_or_else(|| format!("remap rule spec {spec:?} wants from>to:conflict"))?;
         let rule = RemapRule {
-            from_prefix: normalise_path(from.trim(), "source prefix")?,
-            to_prefix: normalise_path(to.trim(), "alternate prefix")?,
+            from_prefix: normalise_path(from, "source prefix")?,
+            to_prefix: normalise_path(to, "alternate prefix")?,
             conflict: ConflictStrategy::parse(conflict)?,
         };
         rule.validate()?;
@@ -351,8 +354,8 @@ impl RestoreFile {
             .rsplit_once(':')
             .ok_or_else(|| format!("restore file spec {spec:?} wants path:bytes"))?;
         let file = RestoreFile {
-            path: normalise_path(path.trim(), "file path")?,
-            bytes: crate::parse_canonical_u64(bytes.trim())
+            path: normalise_path(path, "file path")?,
+            bytes: crate::parse_canonical_u64(bytes)
                 .ok_or_else(|| format!("restore file spec {spec:?} has a bad byte count"))?,
         };
         file.validate()?;
@@ -423,16 +426,22 @@ impl RestoreRemapPlan {
         files_spec: &str,
     ) -> Result<RestoreRemapPlan, String> {
         let mut rules: Vec<RemapRule> = Vec::new();
-        for part in rules_spec.split(';').filter(|s| !s.trim().is_empty()) {
-            rules.push(RemapRule::parse_spec(part.trim())?);
+        // Whole-empty files spec = rules-only plan; empty
+        // entries between separators poison, never filtered.
+        if !rules_spec.is_empty() {
+            for part in rules_spec.split(';') {
+                rules.push(RemapRule::parse_spec(part)?);
+            }
         }
         let mut files: Vec<RestoreFile> = Vec::new();
-        for part in files_spec.split(';').filter(|s| !s.trim().is_empty()) {
-            files.push(RestoreFile::parse_spec(part.trim())?);
+        if !files_spec.is_empty() {
+            for part in files_spec.split(';') {
+                files.push(RestoreFile::parse_spec(part)?);
+            }
         }
         let plan = RestoreRemapPlan {
-            name: name.trim().to_string(),
-            snapshot: snapshot.trim().to_string(),
+            name: name.to_string(),
+            snapshot: snapshot.to_string(),
             rules,
             files,
         };
@@ -1092,5 +1101,21 @@ mod tests {
             root.mapped("/etc/hosts").map(|(t, _)| t),
             Some("/mnt/restore/etc/hosts".to_string())
         );
+    }
+    #[test]
+    fn proof148_remap_strategy_and_spec_exact_no_trim_repair() {
+        for bad in ["SKIP", " skip", "rename ", "overwrite"] {
+            assert!(ConflictStrategy::parse(bad).is_err(), "strategy {bad:?}");
+        }
+        for bad in [" /a>/b:skip", "/a> /b:skip", "/a>/b: skip", "/a>/b:SKIP"] {
+            assert!(RemapRule::parse_spec(bad).is_err(), "rule {bad:?}");
+        }
+        assert!(RestoreFile::parse_spec(" /a.txt:1").is_err());
+        assert!(RestoreFile::parse_spec("/a.txt: 1").is_err());
+        // Padded identity and doubled separators refuse whole.
+        assert!(RestoreRemapPlan::parse_spec(" p", "s", "/a>/b:skip", "").is_err());
+        assert!(RestoreRemapPlan::parse_spec("p", "s", "/a>/b:skip;;/c>/d:rename", "").is_err());
+        assert!(RestoreRemapPlan::parse_spec("p", "s", "/a>/b:skip", "/a.txt:1;").is_err());
+        assert!(RestoreRemapPlan::parse_spec("p", "s", "/a>/b:skip", "").is_ok());
     }
 }

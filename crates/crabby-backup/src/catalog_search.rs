@@ -43,11 +43,10 @@ fn valid_text(t: &str, w: &str, m: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(t: &str, w: &str) -> Result<u64, String> {
-    crate::parse_canonical_u64(t.trim()).ok_or_else(|| format!("{w} wants a number, got {t:?}"))
+    crate::parse_canonical_u64(t).ok_or_else(|| format!("{w} wants a number, got {t:?}"))
 }
 #[allow(dead_code)]
 fn inum(t: &str, w: &str) -> Result<i64, String> {
-    let t = t.trim();
     let digits = t.strip_prefix('-').unwrap_or(t);
     if digits == "0" && t.starts_with('-') {
         return Err(format!("{w} wants a whole number, got {t:?}"));
@@ -159,12 +158,12 @@ impl CatalogQuery {
             return Err(format!("catalog_search spec {spec:?} wants name|scope(files|snapshots|jobs)|pattern|matches|snapshot|state(saved|stale|empty)"));
         }
         let e = Self {
-            name: p[0].trim().into(),
-            scope: p[1].trim().into(),
-            pattern: p[2].trim().into(),
+            name: p[0].into(),
+            scope: p[1].into(),
+            pattern: p[2].into(),
             matches: num(p[3], "catalog matches")?,
-            snapshot: p[4].trim().into(),
-            state: p[5].trim().into(),
+            snapshot: p[4].into(),
+            state: p[5].into(),
         };
         e.validate()?;
         Ok(e)
@@ -233,20 +232,23 @@ impl CatalogSearchBook {
     }
     pub fn parse_spec(owner: &str, header: &str, entries: &str) -> Result<Self, String> {
         let mut b = Self {
-            owner: owner.trim().into(),
+            owner: owner.into(),
             ..Default::default()
         };
-        if !header.trim().is_empty() {
+        if !header.is_empty() {
             b.header = num(header, "max_results")?
         }
-        for p in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            b.record_entry(p.trim())?;
+        // Whole-empty entries spec = no entries; empty entries
+        // between separators poison, never filtered away.
+        if !entries.is_empty() {
+            for p in entries.split(';') {
+                b.record_entry(p)?;
+            }
         }
         b.validate()?;
         Ok(b)
     }
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("state:") {
             let (k, v) = rest
                 .rsplit_once(':')
@@ -257,7 +259,7 @@ impl CatalogSearchBook {
                 .find(|e| e.name == k)
                 .ok_or_else(|| format!("no catalog_search {k} recorded; refusing"))?;
             let mut c = e.clone();
-            c.state = v.trim().into();
+            c.state = v.into();
             c.validate()?;
             *e = c;
             let l = e.line();
@@ -511,6 +513,35 @@ mod tests {
             assert!(save(&dir, &CatalogSearchBook::demo()).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof148_catalog_spec_exact_no_trim_repair() {
+        for bad in [
+            " Invoices|files|invoice-2026|42|snap-21000|saved",
+            "Invoices| files|invoice-2026|42|snap-21000|saved",
+            "Invoices|files|invoice-2026| 42|snap-21000|saved",
+            "Invoices|files|invoice-2026|42|snap-21000| saved",
+        ] {
+            assert!(CatalogQuery::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        // Stored entry records go through the same parser: a
+        // padded field in the file must not repair into state.
+        assert!(CatalogSearchBook::decode(
+            "crabby-backup-catalog_search v1\nbook: nightly|100\nentry:  Invoices%7Cfiles%7Cinvoice-2026%7C42%7Csnap-21000%7Csaved\n"
+        )
+        .is_err());
+        assert!(CatalogSearchBook::parse_spec(" nightly", "100", "").is_err());
+        assert!(CatalogSearchBook::parse_spec("nightly", " 100", "").is_err());
+        assert!(CatalogSearchBook::parse_spec(
+            "nightly",
+            "100",
+            "Invoices|files|invoice-2026|42|snap-21000|saved;;Missing|files|zzz|0|snap-21000|empty"
+        )
+        .is_err());
+        assert!(
+            CatalogQuery::parse_spec("Invoices|files|invoice-2026|42|snap-21000|saved").is_ok()
+        );
     }
 }
 
