@@ -884,6 +884,26 @@ impl Tree {
         // the fragment are relative; shift them into place.
         let fragment = &new_text[region_start..region_end];
         let frag_tree = parse(fragment)?;
+        // An error node touching a reuse boundary means a
+        // construct may span it (e.g. the edit opened an
+        // unclosed block comment that a full parse would
+        // extend over the reused suffix, or the reused
+        // prefix ends inside one the edit closes).
+        // Losslessness/partition checks cannot detect that,
+        // so fall back to a full parse.
+        let boundary_error = children.last().is_some_and(|c| c.has_error)
+            || (!after.is_empty() && frag_tree.root.children.last().is_some_and(|c| c.has_error))
+            || (region_start > 0 && frag_tree.root.children.first().is_some_and(|c| c.has_error));
+        if boundary_error {
+            let full = parse(new_text)?;
+            let stats = ReuseStats {
+                reused_nodes: 0,
+                reused_bytes: 0,
+                reparsed_bytes: new_text.len(),
+                total_nodes: full.root.node_count(),
+            };
+            return Ok((full, stats));
+        }
         for mut child in frag_tree.root.children {
             child.shift(region_start as isize);
             children.push(child);
@@ -1259,5 +1279,35 @@ mod tests {
         let chain = t.ancestors_at(8);
         assert_eq!(chain.first().unwrap().kind, NodeKind::Root);
         assert!(chain.iter().any(|n| n.kind == NodeKind::Block));
+    }
+
+    #[test]
+    fn proof6_apply_edit_opened_comment_swallows_suffix() {
+        // The fragment /*x is an unclosed comment; reusing
+        // the suffix kept `c` as an identifier a full parse
+        // does not produce.
+        let old = "a b c";
+        let t = parse(old).unwrap();
+        let new = "a /*x c";
+        let (t2, stats) = t
+            .apply_edit(
+                Edit {
+                    start: 2,
+                    old_end: 3,
+                    new_end: 5,
+                },
+                new,
+            )
+            .unwrap();
+        let full = parse(new).unwrap();
+        let kinds = |t: &Tree| {
+            t.root
+                .children
+                .iter()
+                .map(|c| c.kind.name())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(&t2), kinds(&full));
+        assert_eq!(stats.reused_bytes, 0);
     }
 }
