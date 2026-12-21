@@ -57,29 +57,32 @@ fn read(path: &Path) -> Option<String> {
     if text.len() > 4096 {
         return None;
     }
-    Some(text.trim().to_string())
+    // One trailing newline is the sysfs shape. Trimming here
+    // would launder padded/format-spoofed contents into the
+    // canonical values the strict parsers below demand.
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    if text.is_empty() || text.trim() != text || text.chars().any(is_format_spoof) {
+        return None;
+    }
+    Some(text.to_string())
+}
+fn is_format_spoof(c: char) -> bool {
+    c.is_control()
+        || (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
 }
 fn clean_name(name: &str) -> String {
     name.chars()
         .take(128)
-        .map(|c| {
-            if c.is_control()
-                || (c as u32 & 0xffff) >= 0xfffe
-                || matches!(c,
-                '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-                | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
-                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-                | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
-                | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-                | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
-            {
-                ' '
-            } else {
-                c
-            }
-        })
+        .map(|c| if is_format_spoof(c) { ' ' } else { c })
         .collect::<String>()
         .trim()
         .to_string()
@@ -223,9 +226,16 @@ pub fn parse_loadavg(s: &str) -> Option<(f32, f32, f32)> {
         v.parse().ok()
     };
     let (running, total) = fields[3].split_once('/')?;
-    canon_u32(running)?;
-    canon_u32(total)?;
-    canon_u32(fields[4])?;
+    let (running, total, pid) = (
+        canon_u32(running)?,
+        canon_u32(total)?,
+        canon_u32(fields[4])?,
+    );
+    // Kernel counts are consistent: at least the reading task
+    // runs, total covers running, last pid is a real pid.
+    if running == 0 || total < running || pid == 0 {
+        return None;
+    }
     let values: (f32, f32, f32) = (
         canon_decimal(fields[0])?,
         canon_decimal(fields[1])?,
@@ -753,5 +763,45 @@ mod proof109_tests {
         ] {
             assert_eq!(clean_name(&format!("a{c}b")), "a b", "{c:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof124_tests {
+    use super::*;
+    #[test]
+    fn proof124_loadavg_counts_consistent() {
+        for bad in [
+            "0.52 0.58 0.59 5/2 4567",
+            "0.52 0.58 0.59 0/123 4567",
+            "0.52 0.58 0.59 2/0 4567",
+            "0.52 0.58 0.59 2/123 0",
+        ] {
+            assert_eq!(parse_loadavg(bad), None, "{bad}");
+        }
+        assert!(parse_loadavg("0.52 0.58 0.59 1/1 1").is_some());
+    }
+    #[test]
+    fn proof124_read_does_not_trim_padding_into_canonical() {
+        let dir = std::env::temp_dir().join(format!("crabby-qs-proof124-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("capacity");
+        std::fs::write(&f, "82\n").unwrap();
+        assert_eq!(read(&f).as_deref(), Some("82"));
+        for bad in [
+            " 82\n",
+            "82 \n",
+            "82\n\n",
+            "\t82\n",
+            "82\r\n",
+            "8\u{202e}2\n",
+        ] {
+            std::fs::write(&f, bad).unwrap();
+            assert_eq!(read(&f), None, "{bad:?}");
+        }
+        std::fs::write(&f, "Not charging\n").unwrap();
+        assert_eq!(read(&f).as_deref(), Some("Not charging"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

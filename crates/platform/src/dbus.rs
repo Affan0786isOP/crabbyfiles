@@ -1495,16 +1495,35 @@ pub fn parse_auth_reply(line: &[u8]) -> Result<AuthReply> {
                     {
                         return Err(Error::InvalidAuth("malformed mechanism in REJECTED".into()));
                     }
+                    if mechanisms.iter().any(|seen| seen == m) {
+                        return Err(Error::InvalidAuth("duplicate mechanism in REJECTED".into()));
+                    }
                     mechanisms.push(m.to_string());
                 }
             }
             AuthReply::Rejected(mechanisms)
         }
         "DATA" => AuthReply::Data(match rest {
+            // Bare DATA is the canonical empty challenge;
+            // "DATA " (empty hex) is a second spelling.
+            Some("") => return Err(Error::InvalidAuth("empty DATA hex".into())),
             Some(hex) => hex_decode(hex)?,
             None => Vec::new(),
         }),
-        "ERROR" => AuthReply::Error(rest.unwrap_or_default().to_string()),
+        "ERROR" => {
+            // Error text reaches logs/UI: no format/bidi spoofing
+            // chars, and no padded/empty second spellings.
+            let text = rest.unwrap_or_default();
+            if rest == Some("")
+                || text != text.trim()
+                || text
+                    .chars()
+                    .any(|c| c.is_control() || crate::dnd::is_format_char(c))
+            {
+                return Err(Error::InvalidAuth("malformed ERROR text".into()));
+            }
+            AuthReply::Error(text.to_string())
+        }
         "AGREE_UNIX_FD" if rest.is_none() => AuthReply::AgreeUnixFd,
         _ => return Err(Error::InvalidAuth("unknown auth reply".into())),
     })
@@ -2054,5 +2073,30 @@ mod proof64_tests {
         assert!(validate_bus_name(":1.0").is_ok());
         assert!(validate_bus_name("org.-example.App").is_err());
         assert!(validate_bus_name("org.example.App-1").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof125_tests {
+    use super::*;
+    #[test]
+    fn proof125_auth_reply_canonical() {
+        // Format/bidi chars in ERROR text are log-spoofing payload.
+        assert!(parse_auth_reply("ERROR bad\u{202e}text\r\n".as_bytes()).is_err());
+        assert!(parse_auth_reply(b"ERROR \r\n").is_err());
+        assert!(parse_auth_reply(b"ERROR  padded\r\n").is_err());
+        assert!(parse_auth_reply(b"ERROR padded \r\n").is_err());
+        // Duplicate mechanisms fabricate a larger mechanism set.
+        assert!(parse_auth_reply(b"REJECTED EXTERNAL EXTERNAL\r\n").is_err());
+        // Bare DATA is the canonical empty challenge; DATA+space is not.
+        assert!(parse_auth_reply(b"DATA \r\n").is_err());
+        assert_eq!(
+            parse_auth_reply(b"DATA\r\n").unwrap(),
+            AuthReply::Data(vec![])
+        );
+        assert_eq!(
+            parse_auth_reply(b"ERROR Authentication failed\r\n").unwrap(),
+            AuthReply::Error("Authentication failed".into())
+        );
     }
 }

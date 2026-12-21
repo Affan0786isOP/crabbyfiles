@@ -390,11 +390,34 @@ pub fn parse_socketfilterfw_apps(text: &str) -> Vec<Rule> {
     let mut app_counts: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
     let mut pending_app: Option<String> = None;
+    // Declared total + row numbers seen: a duplicate number or a
+    // row beyond the total is spoofed output, not another app.
+    let mut total: Option<u32> = None;
+    let mut seen_nums: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     for line in text.lines() {
         if line.len() > MAX_BACKEND_LINE_BYTES || rules.len() >= MAX_PARSE_RULES {
             continue;
         }
         let line = line.trim();
+        if let Some(rest) = line.strip_prefix("ALF: total number of apps =") {
+            let v = rest.trim();
+            let parsed = if !v.is_empty()
+                && v.bytes().all(|b| b.is_ascii_digit())
+                && !(v.len() > 1 && v.starts_with('0'))
+            {
+                v.parse::<u32>().ok()
+            } else {
+                None
+            };
+            // Malformed or repeated/conflicting total poisons the
+            // bound: no later row may mint a rule under it.
+            total = match (total, parsed) {
+                (None, Some(n)) => Some(n),
+                _ => Some(0),
+            };
+            pending_app = None;
+            continue;
+        }
         if let Some((num, rest)) = line.split_once(':') {
             // Strict numbering: "+2" / "03" are not list rows.
             let num = num.trim();
@@ -403,6 +426,11 @@ pub fn parse_socketfilterfw_apps(text: &str) -> Vec<Rule> {
                 && !(num.len() > 1 && num.starts_with('0'))
                 && num.parse::<u32>().is_ok_and(|n| n > 0);
             if strict_num && rest.trim().starts_with('/') {
+                let n: u32 = num.parse().unwrap_or(0);
+                if !seen_nums.insert(n) || total.is_some_and(|t| n > t) {
+                    pending_app = None;
+                    continue;
+                }
                 let app = rest.trim();
                 // Control/format chars in a path can disguise
                 // which app a rule belongs to; such a row is
@@ -420,6 +448,11 @@ pub fn parse_socketfilterfw_apps(text: &str) -> Vec<Rule> {
             }
         }
         let lower = line.to_ascii_lowercase();
+        if !line.is_empty() && !lower.contains("incoming connections") {
+            // A verdict binds only to the app row directly above
+            // it; intervening output breaks the pairing.
+            pending_app = None;
+        }
         if lower.contains("incoming connections") {
             if let Some(app) = pending_app.take() {
                 // Exact verdict phrase only: substring matching
@@ -1091,5 +1124,21 @@ mod proof74_tests {
         let rules = parse_socketfilterfw_apps(apps);
         assert_eq!(rules.len(), 1, "{rules:?}");
         assert_eq!(rules[0].name, "E.app");
+    }
+}
+
+#[cfg(test)]
+mod proof126_tests {
+    use super::*;
+
+    #[test]
+    fn proof126_socketfilterfw_row_binding() {
+        // Duplicate row numbers, rows beyond the declared total,
+        // and a verdict separated from its app row by other output
+        // must not mint rules; the well-formed row still parses.
+        let apps = "ALF: total number of apps = 2\n\n1 :  /Applications/A.app\n     ( Allow incoming connections )\n1 :  /Applications/Evil.app\n     ( Allow incoming connections )\n3 :  /Applications/Beyond.app\n     ( Allow incoming connections )\n2 :  /Applications/B.app\nsome other output\n     ( Block incoming connections )\n";
+        let rules = parse_socketfilterfw_apps(apps);
+        assert_eq!(rules.len(), 1, "{rules:?}");
+        assert_eq!(rules[0].name, "A.app");
     }
 }

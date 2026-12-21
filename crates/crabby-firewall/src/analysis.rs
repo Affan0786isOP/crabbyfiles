@@ -784,9 +784,19 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
                     })
                 }
                 "protocol" => {
+                    // Inverse of rule_to_json: exact label spellings
+                    // only, like every other field. Protocol::parse
+                    // leniency (padded/lowercase/aliases) is for
+                    // backend tokens, not this JSON shape.
                     let s = r.string()?;
-                    protocol =
-                        Some(Protocol::parse(&s).ok_or_else(|| format!("unknown protocol {s:?}"))?);
+                    protocol = Some(match s.as_str() {
+                        "TCP" => Protocol::Tcp,
+                        "UDP" => Protocol::Udp,
+                        "TCP+UDP" => Protocol::TcpUdp,
+                        "ICMP" => Protocol::Icmp,
+                        "Any" => Protocol::Any,
+                        _ => return Err(format!("unknown protocol {s:?}")),
+                    });
                 }
                 "ports" => {
                     seen_ports = true;
@@ -1329,5 +1339,35 @@ mod proof74_tests {
             "backend-less rule imported as a template"
         );
         assert!(rule_from_json(&base("x", "ufw")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof126_tests {
+    use super::*;
+
+    #[test]
+    fn proof126_rule_json_protocol_canonical_label_only() {
+        // rule_from_json is the inverse of rule_to_json, whose
+        // protocol spellings are the labels; padded/lowercase/
+        // alias spellings are not that shape (every other field
+        // already requires its exact label).
+        let base = |proto: &str| {
+            // ICMP has no ports; scope it by app instead.
+            let (ports, app) = if proto == "ICMP" {
+                ("null", "\"/usr/bin/ping\"")
+            } else {
+                ("[80,80]", "null")
+            };
+            format!(
+                "{{\"id\":\"x\",\"name\":\"x\",\"enabled\":true,\"action\":\"Allow\",\"direction\":\"Inbound\",\"protocol\":\"{proto}\",\"ports\":{ports},\"app\":{app},\"remote\":null,\"profile\":\"All profiles\",\"backend\":\"ufw\"}}"
+            )
+        };
+        for bad in [" tcp ", "tcp", "both", "all", "TCP/UDP", "icmpv6"] {
+            assert!(rule_from_json(&base(bad)).is_err(), "{bad:?} imported");
+        }
+        for good in ["TCP", "UDP", "TCP+UDP", "ICMP", "Any"] {
+            assert!(rule_from_json(&base(good)).is_ok(), "{good:?} refused");
+        }
     }
 }

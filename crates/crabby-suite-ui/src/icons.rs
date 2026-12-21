@@ -148,7 +148,8 @@ impl IconGlyph {
     }
 
     pub fn from_name(s: &str) -> IconGlyph {
-        let s = s.trim().to_ascii_lowercase();
+        // Exact slug only: a padded/case-folded second spelling
+        // is not the canonical name a manifest/catalog wrote.
         IconGlyph::ALL
             .into_iter()
             .find(|g| g.name() == s)
@@ -1243,7 +1244,8 @@ mod tests {
             assert_eq!(IconGlyph::from_name(g.name()), g);
         }
         assert_eq!(IconGlyph::from_name("nope"), IconGlyph::Generic);
-        assert_eq!(IconGlyph::from_name(" Pin "), IconGlyph::Pin);
+        // proof124: padded/case-folded spellings are not slugs.
+        assert_eq!(IconGlyph::from_name(" Pin "), IconGlyph::Generic);
     }
 
     #[test]
@@ -1355,5 +1357,17 @@ mod tests {
         }
         let svg = svg_icon(IconGlyph::Pin, 0x123456, &"x".repeat(100_000));
         assert!(svg.len() < 2_000, "svg grew to {} bytes", svg.len());
+    }
+}
+
+#[cfg(test)]
+mod proof124_tests {
+    use super::*;
+    #[test]
+    fn proof124_from_name_exact_slug_only() {
+        assert_eq!(IconGlyph::from_name("folder"), IconGlyph::Folder);
+        for bad in [" Folder ", "FOLDER", "folder\n", "fol\u{202e}der", ""] {
+            assert_eq!(IconGlyph::from_name(bad), IconGlyph::Generic, "{bad:?}");
+        }
     }
 }

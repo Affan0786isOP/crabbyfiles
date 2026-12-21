@@ -306,6 +306,50 @@ pub(crate) fn redact_exec(exec: &str) -> String {
     sanitize_text(&out.join(" "), 512)
 }
 
+/// Strip a valid systemd ExecStart prefix run, or `None` for a
+/// duplicated / mutually-exclusive run systemd refuses. Each of
+/// `-`, `:`, `+`, `@` may appear once, `!`/`!!` counts as one
+/// category, and `+` cannot combine with `!` (verified against
+/// systemd-analyze).
+fn strip_exec_prefixes(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    let mut seen = [false; 5]; // - : + @ !
+    let mut i = 0;
+    while i < bytes.len() {
+        let slot = match bytes[i] {
+            b'-' => 0,
+            b':' => 1,
+            b'+' => 2,
+            b'@' => 3,
+            b'!' => 4,
+            _ => break,
+        };
+        if seen[slot] {
+            return None;
+        }
+        seen[slot] = true;
+        i += 1;
+        if slot == 4 && bytes.get(i) == Some(&b'!') {
+            i += 1; // !! is one category, a third ! is refused above
+        }
+    }
+    if seen[2] && seen[4] {
+        return None;
+    }
+    Some(&value[i..])
+}
+
+/// Full systemd boolean set (parse_boolean): 1/yes/y/true/t/on and
+/// 0/no/n/false/f/off, case-insensitive. Missing on/off/y/n/t/f
+/// left the previous verdict standing for a real assignment.
+fn systemd_bool(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "yes" | "y" | "true" | "t" | "on" => Some(true),
+        "0" | "no" | "n" | "false" | "f" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 /// Parse one `.service` unit file. Repeated list keys accumulate
 /// (systemd semantics); an empty assignment resets the list;
 /// `ExecStart=` empty resets, otherwise the last wins for display.
@@ -328,6 +372,7 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
     let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
     let mut section = String::new();
     let mut exec_start_count = 0usize;
+    let mut exec_start_invalid = false;
     for raw in joined.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -375,10 +420,23 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
             ("Service", "ExecStart") => {
                 if value.is_empty() {
                     exec_start_count = 0;
+                    exec_start_invalid = false;
                     u.exec_start.clear();
                 } else {
                     exec_start_count += 1;
-                    u.exec_start = redact_exec(value.trim_start_matches(['-', '+', '!', '@', ':']));
+                    // systemd prefix grammar: each of - : + @ once,
+                    // ! or !! once, + and ! mutually exclusive.
+                    // Stripping every prefix char minted a runnable
+                    // binary for units systemd refuses (--, @@, !+).
+                    match strip_exec_prefixes(value) {
+                        Some(rest) if !exec_start_invalid => {
+                            u.exec_start = redact_exec(rest);
+                        }
+                        _ => {
+                            exec_start_invalid = true;
+                            u.exec_start.clear();
+                        }
+                    }
                 }
             }
             ("Service", "User") => u.user = sanitize_text(value, 64),
@@ -402,10 +460,8 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
             ("Socket", "Accept") => {
                 // An invalid boolean is ignored by systemd; it
                 // must not erase a previously parsed value.
-                match value.to_ascii_lowercase().as_str() {
-                    "yes" | "true" | "1" => u.socket_accept = Some(true),
-                    "no" | "false" | "0" => u.socket_accept = Some(false),
-                    _ => {}
+                if let Some(b) = systemd_bool(value) {
+                    u.socket_accept = Some(b);
                 }
             }
             ("Socket", "Service") | ("Timer", "Unit") | ("Path", "Unit") => {
@@ -437,10 +493,8 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
             }
             ("Timer", "Persistent") => {
                 // Invalid boolean ignored, previous value kept.
-                match value.to_ascii_lowercase().as_str() {
-                    "yes" | "true" | "1" => u.timer_persistent = true,
-                    "no" | "false" | "0" => u.timer_persistent = false,
-                    _ => {}
+                if let Some(b) = systemd_bool(value) {
+                    u.timer_persistent = b;
                 }
             }
             ("Path", "PathExists")
@@ -461,7 +515,7 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
     // Multiple ExecStart= is invalid unless Type=oneshot; systemd
     // refuses such a unit. Keeping the last one would let proc
     // evidence mark a refused unit Running off the wrong binary.
-    if exec_start_count > 1 && u.service_type != "oneshot" {
+    if exec_start_invalid || (exec_start_count > 1 && u.service_type != "oneshot") {
         u.exec_start.clear();
     }
     if u.triggered_unit.is_empty() {
@@ -1236,5 +1290,54 @@ mod proof117_tests {
         ] {
             assert_eq!(proc_pid_from_name(bad), None, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof126_tests {
+    use super::*;
+
+    #[test]
+    fn proof126_exec_start_prefix_grammar_and_systemd_booleans() {
+        // systemd refuses duplicated/mutually-exclusive ExecStart
+        // prefixes; stripping them all minted a runnable binary
+        // (and proc-evidence Running) for a refused unit.
+        for bad in ["--", "@@", "!!!", "::", "++", "!+", "+!"] {
+            let u = parse_unit_file(
+                "x.service",
+                "/x",
+                &format!("[Service]\nExecStart={bad}/bin/true argv0\n"),
+            );
+            assert_eq!(u.exec_start, "", "{bad:?} prefix accepted");
+        }
+        // Valid combinations keep working (verified against
+        // systemd-analyze): each category once, !! as one, @ argv0.
+        for good in ["-", "+", "!", "!!", ":", "@", "-+", ":+", "-!!", "-@"] {
+            let u = parse_unit_file(
+                "x.service",
+                "/x",
+                &format!("[Service]\nExecStart={good}/bin/true argv0\n"),
+            );
+            assert!(u.exec_start.starts_with("/bin/true"), "{good:?}: {u:?}");
+        }
+        // A later invalid ExecStart poisons, an empty reset clears.
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Service]\nType=oneshot\nExecStart=/bin/true\nExecStart=--/bin/evil\n",
+        );
+        assert_eq!(u.exec_start, "");
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Service]\nExecStart=--/bin/evil\nExecStart=\nExecStart=/bin/true\n",
+        );
+        assert_eq!(u.exec_start, "/bin/true");
+        // Full systemd boolean set: on/off/y/n/t/f are real values,
+        // not invalid text that keeps the previous verdict.
+        let sock = parse_unit_file("a.socket", "/x", "[Socket]\nAccept=off\nAccept=on\n");
+        assert_eq!(sock.socket_accept, Some(true));
+        let timer = parse_unit_file("a.timer", "/x", "[Timer]\nPersistent=yes\nPersistent=n\n");
+        assert!(!timer.timer_persistent);
     }
 }

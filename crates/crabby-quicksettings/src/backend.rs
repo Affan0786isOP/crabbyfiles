@@ -142,9 +142,24 @@ const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn clean_reason(raw: &str) -> String {
+    // Canonical extended format set: bidi/format spoof in a
+    // tool's stderr must not reach status/audit text either.
+    let spoof = |c: char| {
+        c.is_control()
+            || (c as u32 & 0xffff) >= 0xfffe
+            || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}')
+    };
     raw.chars()
         .take(4096)
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if spoof(c) { ' ' } else { c })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -458,12 +473,14 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
     // Soft (and, when present at all, Hard) blocked lines.
     // Stray, reordered or duplicated lines make the whole probe
     // unverifiable rather than pairing values across entries.
-    let rfkill = |stdout: &str| -> Option<Vec<(bool, bool)>> {
+    fn rfkill(stdout: &str) -> Option<Vec<(&str, bool, bool)>> {
         let body = stdout.strip_suffix('\n').unwrap_or(stdout);
         if body.is_empty() || body.contains('\r') {
             return None;
         }
-        let mut entries: Vec<(bool, Option<bool>)> = Vec::new();
+        let mut entries: Vec<(&str, bool, Option<bool>)> = Vec::new();
+        let mut names: Vec<&str> = Vec::new();
+        let mut pending_kind: Option<&str> = None;
         let mut last_index: Option<u64> = None;
         // 0 = expect header, 1 = expect soft, 2 = expect hard/header
         let mut state = 0u8;
@@ -475,13 +492,13 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
                 if state != 1 {
                     return None;
                 }
-                entries.push((yes_no(v)?, None));
+                entries.push((pending_kind.take()?, yes_no(v)?, None));
                 state = 2;
             } else if let Some(v) = line.strip_prefix("\tHard blocked:") {
-                if state != 2 || entries.last().is_none_or(|e| e.1.is_some()) {
+                if state != 2 || entries.last().is_none_or(|e| e.2.is_some()) {
                     return None;
                 }
-                entries.last_mut().unwrap().1 = Some(yes_no(v)?);
+                entries.last_mut().unwrap().2 = Some(yes_no(v)?);
                 state = 0;
             } else {
                 // Header: "<index>: <name>: <type>".
@@ -497,12 +514,27 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
                     || !name
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-                    || kind.is_empty()
-                    || kind.trim() != kind
-                    || !kind.bytes().all(|b| b.is_ascii_alphabetic() || b == b' ')
+                    // Exact rfkill type strings only: an unknown
+                    // or double-spaced kind is not a readout,
+                    // and kind is what ties an entry to the
+                    // radio a toggle claims to verify.
+                    || !matches!(
+                        kind,
+                        "Wireless LAN"
+                            | "Bluetooth"
+                            | "Ultra Wideband"
+                            | "WiMAX"
+                            | "Wireless WAN"
+                            | "GPS"
+                            | "FM"
+                            | "NFC"
+                    )
+                    || names.contains(&name)
                 {
                     return None;
                 }
+                names.push(name);
+                pending_kind = Some(kind);
                 let index: u64 = index.parse().ok()?;
                 if last_index.is_some_and(|last| index <= last) {
                     return None;
@@ -517,17 +549,17 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
         // Missing hard lines are unknown=false only when no
         // entry carries one (older rfkill); a partial set is
         // malformed.
-        let any_hard = entries.iter().any(|e| e.1.is_some());
-        if any_hard && entries.iter().any(|e| e.1.is_none()) {
+        let any_hard = entries.iter().any(|e| e.2.is_some());
+        if any_hard && entries.iter().any(|e| e.2.is_none()) {
             return None;
         }
         Some(
             entries
                 .into_iter()
-                .map(|(soft, hard)| (soft, hard.unwrap_or(false)))
+                .map(|(kind, soft, hard)| (kind, soft, hard.unwrap_or(false)))
                 .collect(),
         )
-    };
+    }
     // wpctl prints exactly "Volume: 0.45" or "Volume: 0.45
     // [MUTED]": canonical decimal, no trailing junk.
     let wpctl = |stdout: &str| -> Option<(f64, bool)> {
@@ -555,19 +587,28 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             "disabled" => Some(!*on),
             _ => None,
         },
-        (Change::Toggle(Toggle::Wifi, on), "rfkill")
-        | (Change::Toggle(Toggle::Bluetooth, on), "rfkill") => {
+        (Change::Toggle(toggle @ (Toggle::Wifi | Toggle::Bluetooth), on), "rfkill") => {
+            let want = if *toggle == Toggle::Wifi {
+                "Wireless LAN"
+            } else {
+                "Bluetooth"
+            };
             let radios = rfkill(stdout)?;
+            // `rfkill list wifi|bluetooth` only lists that kind;
+            // another radio's entry verifies nothing here.
+            if radios.iter().any(|(kind, _, _)| *kind != want) {
+                return None;
+            }
             if *on {
                 // Unblocked is not powered on: rfkill alone can
                 // only disprove "on" (blocked), never verify it.
-                if radios.iter().all(|(soft, hard)| *soft || *hard) {
+                if radios.iter().all(|(_, soft, hard)| *soft || *hard) {
                     Some(false)
                 } else {
                     None
                 }
             } else {
-                Some(radios.iter().all(|(soft, hard)| *soft || *hard))
+                Some(radios.iter().all(|(_, soft, hard)| *soft || *hard))
             }
         }
         (Change::Toggle(Toggle::Bluetooth, on), "bluetoothctl") => {
@@ -575,6 +616,9 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             // (contradictory or not) or a non-canonical spelling
             // make the probe unverifiable; first-wins would
             // false-verify.
+            if stdout.contains('\r') {
+                return None;
+            }
             let mut found: Vec<bool> = Vec::new();
             for l in stdout.lines() {
                 if let Some(v) = l.strip_prefix("\tPowered:") {
@@ -591,9 +635,9 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
         (Change::Toggle(Toggle::Airplane, on), "rfkill") => {
             let radios = rfkill(stdout)?;
             if *on {
-                Some(radios.iter().all(|(soft, _)| *soft))
+                Some(radios.iter().all(|(_, soft, _)| *soft))
             } else {
-                Some(radios.iter().all(|(soft, hard)| !*soft && !*hard))
+                Some(radios.iter().all(|(_, soft, hard)| !*soft && !*hard))
             }
         }
         (Change::Toggle(Toggle::Airplane, on), "nmcli") => {
@@ -645,6 +689,11 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
                     || frac.len() != 2
                     || !int.bytes().all(|b| b.is_ascii_digit())
                     || !frac.bytes().all(|b| b.is_ascii_digit())
+                    // Balance is -1.00..=1.00, and -0.00 is not
+                    // a spelling pactl prints.
+                    || (int == "1" && frac != "00")
+                    || int > "1"
+                    || (value.starts_with('-') && int == "0" && frac == "00")
                     || lines.next().is_some()
                 {
                     return None;
@@ -652,8 +701,13 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             }
             let channels = first.strip_prefix("Volume: ")?;
             let mut pcts: Vec<i64> = Vec::new();
+            let mut seen_channels: Vec<&str> = Vec::new();
             for channel in channels.split(",   ") {
                 let (name, rest) = channel.split_once(": ")?;
+                if seen_channels.contains(&name) {
+                    return None;
+                }
+                seen_channels.push(name);
                 if name.is_empty()
                     || name.len() > 32
                     || name.starts_with('-')
@@ -1714,5 +1768,97 @@ mod proof4_tests {
         assert!(resolve_trusted_program("nmcli").is_none_or(|p| p.is_absolute()));
         assert_eq!(resolve_trusted_program("evil-tool"), None);
         assert_eq!(resolve_trusted_program("../nmcli"), None);
+    }
+}
+
+#[cfg(test)]
+mod proof124_tests {
+    use super::*;
+    #[test]
+    fn proof124_rfkill_kind_must_match_radio_and_be_known() {
+        let wifi_off = Change::Toggle(Toggle::Wifi, false);
+        // A Bluetooth entry cannot verify wifi-off; an unknown
+        // or double-spaced kind is not an rfkill readout.
+        for bad in [
+            "0: hci0: Bluetooth\n\tSoft blocked: yes\n\tHard blocked: no\n",
+            "0: phy0: Wireless  LAN\n\tSoft blocked: yes\n\tHard blocked: no\n",
+            "0: phy0: Toaster\n\tSoft blocked: yes\n\tHard blocked: no\n",
+            "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n1: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n",
+        ] {
+            assert_eq!(parse_readback(&wifi_off, "rfkill", bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            parse_readback(
+                &wifi_off,
+                "rfkill",
+                "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n"
+            ),
+            Some(true)
+        );
+        let bt_off = Change::Toggle(Toggle::Bluetooth, false);
+        assert_eq!(
+            parse_readback(
+                &bt_off,
+                "rfkill",
+                "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n"
+            ),
+            None
+        );
+        let air_on = Change::Toggle(Toggle::Airplane, true);
+        assert_eq!(
+            parse_readback(
+                &air_on,
+                "rfkill",
+                "0: phy0: Wireless LAN\n\tSoft blocked: yes\n1: nfc0: NFC\n\tSoft blocked: yes\n"
+            ),
+            Some(true)
+        );
+    }
+    #[test]
+    fn proof124_pactl_duplicate_channel_and_balance_range() {
+        let vol = Change::Slider(Slider::Volume, 45);
+        for bad in [
+            "Volume: front-left: 29491 /  45% / -20.81 dB,   front-left: 29491 /  45% / -20.81 dB\n",
+            "Volume: front-left: 29491 /  45% / -20.81 dB\n        balance 9.99\n",
+            "Volume: front-left: 29491 /  45% / -20.81 dB\n        balance -0.00\n",
+            "Volume: front-left: 29491 /  45% / -20.81 dB\n        balance 1.01\n",
+        ] {
+            assert_eq!(parse_readback(&vol, "pactl", bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            parse_readback(
+                &vol,
+                "pactl",
+                "Volume: front-left: 29491 /  45% / -20.81 dB\n        balance -1.00\n"
+            ),
+            Some(true)
+        );
+    }
+    #[test]
+    fn proof124_clean_reason_strips_format_spoof() {
+        for c in [
+            '\u{202e}',
+            '\u{2066}',
+            '\u{feff}',
+            '\u{200b}',
+            '\u{13430}',
+            '\u{fdd0}',
+        ] {
+            let cleaned = clean_reason(&format!("fail{c}now"));
+            assert!(!cleaned.contains(c), "{cleaned:?}");
+        }
+        assert_eq!(clean_reason("plain failure"), "plain failure");
+    }
+    #[test]
+    fn proof124_bluetoothctl_cr_refused() {
+        let bt_on = Change::Toggle(Toggle::Bluetooth, true);
+        assert_eq!(
+            parse_readback(
+                &bt_on,
+                "bluetoothctl",
+                "Controller AA\r\n\tPowered: yes\r\n"
+            ),
+            None
+        );
     }
 }

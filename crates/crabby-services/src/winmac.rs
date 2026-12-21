@@ -226,7 +226,11 @@ pub fn parse_launchctl_print(text: &str) -> LaunchdPrint {
         if !matches!(key, "state" | "program" | "pid" | "last exit code") || !seen.insert(key) {
             continue;
         }
-        let value = value.trim().trim_end_matches(';').trim();
+        // One trailing ';' is tolerated; ';;' is not launchctl's
+        // spelling and must not mint a pid/state/program verdict.
+        let raw_value = value.trim();
+        let value = raw_value.strip_suffix(';').unwrap_or(raw_value).trim();
+        let value = if value.ends_with(';') { "" } else { value };
         // Canonical pid: digits only, no sign/leading zeros.
         let canonical_u32 = |v: &str| -> Option<u32> {
             if v.is_empty()
@@ -1084,5 +1088,27 @@ mod proof49_tests {
         );
         assert_eq!(cfg.dependencies, vec!["RPCSS", "AFD", "SENS"]);
         assert_eq!(cfg.startup, Startup::Automatic);
+    }
+}
+
+#[cfg(test)]
+mod proof126_tests {
+    use super::*;
+
+    #[test]
+    fn proof126_launchctl_doubled_semicolon_not_canonical() {
+        // One trailing ';' is tolerated; ';;' is not launchctl's
+        // spelling and must not mint a pid/state/program verdict.
+        let p = parse_launchctl_print(
+            "system/com.example = {\n\tstate = running;;\n\tprogram = /usr/sbin/sshd;;\n\tpid = 412;;\n\tlast exit code = 0;;\n}\n",
+        );
+        assert_eq!(p.pid, None);
+        assert_eq!(p.last_exit_code, None);
+        assert_eq!(p.state, "");
+        assert_eq!(p.program, "");
+        let p =
+            parse_launchctl_print("system/com.example = {\n\tstate = running;\n\tpid = 412;\n}\n");
+        assert_eq!(p.pid, Some(412));
+        assert_eq!(p.state, "running");
     }
 }
