@@ -125,7 +125,7 @@ fn extract_lines(lines: &[String], start: usize, end: usize) -> ExtractedText {
         .iter()
         .map(|line| {
             line.chars()
-                .filter(|&c| c == '\t' || !c.is_control())
+                .filter(|&c| (c == '\t' || !c.is_control()) && !crate::proof3::is_spoof_format(c))
                 .collect::<String>()
                 .trim_end()
                 .to_string()
@@ -239,6 +239,12 @@ pub struct TabSession {
     /// yet: bytes are string content, not ground text, until
     /// BEL / ST / an aborting ESC.
     osc_overflow: bool,
+    /// Inside a DCS/APC/PM/SOS string across chunks: payload
+    /// bytes are not ground text (proof round 6).
+    osc_in_string: bool,
+    /// Inside a CSI sequence: an `ESC ]` there is CSI
+    /// parameter/final bytes to the grid, not an OSC.
+    osc_in_csi: bool,
     /// Input not yet accepted by the PTY (child not reading).
     /// Drained on `poll` and on every new write attempt; on
     /// Unix the master is non-blocking so this never stalls
@@ -348,6 +354,8 @@ impl TabSession {
             shell: ShellIntegration::new(),
             osc_carry: Vec::new(),
             osc_overflow: false,
+            osc_in_string: false,
+            osc_in_csi: false,
             write_queue: VecDeque::new(),
             child_exited: false,
             started: Instant::now(),
@@ -480,6 +488,7 @@ impl TabSession {
             .grid
             .title
             .chars()
+            .filter(|c| !crate::proof3::is_spoof_format(*c))
             .map(|c| if c.is_control() { ' ' } else { c })
             .take(256)
             .collect();
@@ -698,9 +707,16 @@ impl TabSession {
     /// Queue input for the PTY, dropping whatever exceeds
     /// `MAX_WRITE_QUEUE` (a child that stopped reading must not
     /// turn pasted/typed input into unbounded memory).
-    fn queue_write(&mut self, bytes: &[u8]) {
+    /// Returns how many bytes were actually queued (the
+    /// queue cap drops the rest). Senders reporting success
+    /// must check this: a full queue otherwise turned
+    /// send_key/paste into false-ready "sent" reports
+    /// (proof round 6).
+    fn queue_write(&mut self, bytes: &[u8]) -> usize {
         let room = MAX_WRITE_QUEUE.saturating_sub(self.write_queue.len());
-        self.write_queue.extend(bytes.iter().take(room).copied());
+        let take = bytes.len().min(room);
+        self.write_queue.extend(bytes.iter().take(take).copied());
+        take
     }
 
     /// Push queued input at the PTY. True when bytes moved.
@@ -757,6 +773,8 @@ impl TabSession {
             &mut self.shell,
             &mut self.osc_carry,
             &mut self.osc_overflow,
+            &mut self.osc_in_string,
+            &mut self.osc_in_csi,
         );
 
         let retained_before = self.grid.scrollback_len();
@@ -892,7 +910,13 @@ impl TabSession {
             };
             return;
         }
-        let notification = if let Some(rest) = payload.strip_prefix("99;") {
+        // Shared OSC grammar: `099;…` is the multipart
+        // notification the classifiers say it is and must
+        // reach the assembler, not the single-shot parser.
+        let notification = if let Some(rest) = crate::proof2::split_osc_command(payload)
+            .filter(|(command, _)| *command == 99)
+            .map(|(_, rest)| rest)
+        {
             self.notification_assembler.feed_osc99(rest)
         } else {
             parse_notification(payload)
@@ -962,27 +986,44 @@ impl TabSession {
         }
     }
 
+    /// Whether input can actually reach a child: a PTY
+    /// exists and the child has not exited. Mode negotiation
+    /// alone (feed_output on a missing-profile tab) must not
+    /// make senders report success for bytes that are
+    /// discarded — the UI tells the user "Pasted" on
+    /// paste_text's Some.
+    fn can_send(&self) -> bool {
+        self.pty.is_some() && !self.exited && !self.child_exited
+    }
+
     /// Send one mouse event to the program, encoded under
     /// the modes it requested. False when the program did
-    /// not ask for this class of event.
+    /// not ask for this class of event, or there is no live
+    /// PTY to send it to.
     pub fn send_mouse(&mut self, event: &MouseEvent) -> bool {
+        if !self.can_send() {
+            return false;
+        }
         let Some(bytes) = encode_mouse(&self.input_modes, event) else {
             return false;
         };
-        self.queue_write(&bytes);
+        let queued = self.queue_write(&bytes);
         self.flush_write_queue();
-        true
+        queued == bytes.len()
     }
 
     /// Send a focus in/out report when the program enabled
     /// DECSET 1004. False when it did not ask.
     pub fn send_focus(&mut self, focused: bool) -> bool {
+        if !self.can_send() {
+            return false;
+        }
         let Some(bytes) = encode_focus(&self.input_modes, focused) else {
             return false;
         };
-        self.queue_write(&bytes);
+        let queued = self.queue_write(&bytes);
         self.flush_write_queue();
-        true
+        queued == bytes.len()
     }
 
     /// Whether the program asked for mouse reports (DECSET
@@ -1038,7 +1079,7 @@ impl TabSession {
     /// cannot express releases, so without the flag this
     /// sends nothing and returns false — never a fake press.
     pub fn send_key_release(&mut self, key: Key, mods: Modifiers) -> bool {
-        if mods.meta {
+        if mods.meta || !self.can_send() {
             return false;
         }
         let flags = self.kitty.current();
@@ -1065,9 +1106,9 @@ impl TabSession {
         let Some(bytes) = encode_report(&report, flags) else {
             return false;
         };
-        self.queue_write(&bytes);
+        let queued = self.queue_write(&bytes);
         self.flush_write_queue();
-        true
+        queued == bytes.len()
     }
 
     /// Whether the foreground program in this pane enabled
@@ -1084,6 +1125,9 @@ impl TabSession {
     /// Input past `MAX_PASTE_BYTES` is truncated on a char
     /// boundary rather than queued without bound.
     pub fn paste_text(&mut self, text: &str) -> Option<bool> {
+        if !self.can_send() {
+            return None;
+        }
         let bracketed = self.grid.bracketed_paste;
         let mut end = text.len().min(MAX_PASTE_BYTES);
         while end > 0 && !text.is_char_boundary(end) {
@@ -1093,14 +1137,21 @@ impl TabSession {
         if prepared.is_empty() {
             return None;
         }
-        self.send_text(&prepared);
-        Some(bracketed)
+        if self.send_text(&prepared) {
+            Some(bracketed)
+        } else {
+            None
+        }
     }
 
-    pub fn send_text(&mut self, text: &str) {
+    /// True when every byte was queued for the PTY; false
+    /// when the write queue was full and some/all of the
+    /// text was dropped.
+    pub fn send_text(&mut self, text: &str) -> bool {
         self.scroll_offset = 0;
-        self.queue_write(text.as_bytes());
+        let queued = self.queue_write(text.as_bytes());
         self.flush_write_queue();
+        queued == text.len()
     }
 
     /// Key event to PTY bytes (printable text arrives via
@@ -1127,6 +1178,12 @@ impl TabSession {
                 _ => {}
             }
         }
+        // Shift+PageUp/Down above is local scroll and stays
+        // available without a PTY; byte-sending keys do not
+        // report success when there is nowhere to send.
+        if !self.can_send() {
+            return false;
+        }
         if let Some(bytes) = self.encode_negotiated_key(key, mods) {
             self.scroll_offset = 0;
             self.queue_write(&bytes);
@@ -1137,9 +1194,9 @@ impl TabSession {
             return false;
         };
         self.scroll_offset = 0;
-        self.queue_write(&bytes);
+        let queued = self.queue_write(&bytes);
         self.flush_write_queue();
-        true
+        queued == bytes.len()
     }
 
     /// Kitty-keyboard / modifyOtherKeys encoding for the keys
@@ -1495,13 +1552,18 @@ fn scan_osc(
     shell: &mut ShellIntegration,
     carry: &mut Vec<u8>,
     overflow: &mut bool,
+    in_string: &mut bool,
+    in_csi: &mut bool,
 ) {
-    // Positions of BEL / ESC: the only bytes that can end or
-    // abort an OSC string.
+    // Positions of BEL / ESC / CAN / SUB: the only bytes
+    // that can end or abort a string in the grid. (The grid
+    // does not honour C1 introducers, so neither does this
+    // scanner: a C1 OSC is text to the grid and must not
+    // dispatch a shell mark here.)
     let stops: Vec<usize> = buf
         .iter()
         .enumerate()
-        .filter(|(_, &b)| b == 0x07 || b == 0x1b)
+        .filter(|(_, &b)| matches!(b, 0x07 | 0x1b | 0x18 | 0x1a))
         .map(|(i, _)| i)
         .collect();
     let next_stop = |from: usize| -> Option<usize> {
@@ -1511,10 +1573,12 @@ fn scan_osc(
     let mut i = 0usize;
     let mut newlines = 0usize;
     if *overflow {
-        // Consume the tail of an over-cap string.
+        // Consume the tail of an over-cap OSC string.
         match next_stop(0) {
             None => return,
-            Some(p) if buf[p] == 0x07 => {
+            Some(p) if buf[p] != 0x1b => {
+                // BEL terminates; CAN/SUB abort. Either way
+                // the over-cap string is over, undispatched.
                 *overflow = false;
                 i = p + 1;
             }
@@ -1537,8 +1601,94 @@ fn scan_osc(
             }
         }
     }
+    // Consume a DCS/APC/PM/SOS string payload starting at
+    // `i`: only ST (ESC \\ or C1 0x9c) ends it, an ESC not
+    // followed by `\\` aborts and is reprocessed. BEL inside
+    // is payload. Returns false when the chunk ends inside
+    // the string (state persists via `in_string`).
+    macro_rules! consume_string {
+        () => {{
+            #[allow(unused_assignments)]
+            let mut done = false;
+            loop {
+                match next_stop(i) {
+                    None => {
+                        *in_string = true;
+                        return;
+                    }
+                    Some(p) if matches!(buf[p], 0x18 | 0x1a) => {
+                        // CAN/SUB abort the string (grid
+                        // semantics); following bytes are ground.
+                        *in_string = false;
+                        i = p + 1;
+                        done = true;
+                        break;
+                    }
+                    Some(p) if buf[p] == 0x07 => {
+                        i = p + 1;
+                    }
+                    Some(p) if p + 1 >= buf.len() => {
+                        // Trailing ESC: carry it; `in_string`
+                        // decides next chunk.
+                        *in_string = true;
+                        *carry = buf[p..].to_vec();
+                        return;
+                    }
+                    Some(p) if buf[p + 1] == b'\\' => {
+                        *in_string = false;
+                        i = p + 2;
+                        done = true;
+                        break;
+                    }
+                    Some(p) => {
+                        // Aborting ESC: reprocess it in ground.
+                        *in_string = false;
+                        i = p;
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            done
+        }};
+    }
+    if *in_string {
+        // A carried trailing ESC sits at position 0.
+        if buf.first() == Some(&0x1b) && buf.len() >= 2 && buf[1] == b'\\' {
+            *in_string = false;
+            i = 2;
+        } else if buf.first() == Some(&0x1b) && buf.len() >= 2 {
+            *in_string = false;
+            i = 0;
+        } else {
+            consume_string!();
+        }
+    }
+    // Consume CSI bytes from `i` to the final byte
+    // (0x40..=0x7e), mirroring the grid: ESC inside a CSI
+    // is a parameter byte, so `ESC [ ... ESC ] 7;...` is a
+    // CSI ending at `]`, not an OSC shell mark (proof
+    // round 6). False when the chunk ends inside the CSI.
+    macro_rules! consume_csi {
+        () => {{
+            match buf[i..].iter().position(|&b| (0x40..=0x7e).contains(&b)) {
+                Some(rel) => {
+                    *in_csi = false;
+                    i += rel + 1;
+                    true
+                }
+                None => {
+                    *in_csi = true;
+                    return;
+                }
+            }
+        }};
+    }
+    if *in_csi {
+        consume_csi!();
+    }
     while i < buf.len() {
-        // Skip ground text to the next newline or escape.
+        // Skip ground text to the next newline or ESC.
         let Some(rel) = buf[i..].iter().position(|&b| b == b'\n' || b == 0x1b) else {
             return;
         };
@@ -1548,17 +1698,42 @@ fn scan_osc(
             i += 1;
             continue;
         }
-        // ESC: a trailing one may be half of `ESC ]` (or of a
-        // terminator) split across chunks — carry it.
+        // A trailing ESC may be half of `ESC ]` split across
+        // chunks — carry it.
         if i + 1 >= buf.len() {
             *carry = buf[i..].to_vec();
             return;
         }
-        if buf[i + 1] != b']' {
-            i += 1;
-            continue;
-        }
-        let payload_start = i + 2;
+        let payload_start = match buf[i + 1] {
+            b']' => i + 2,
+            b'P' | b'_' | b'^' | b'X' => {
+                // DCS/APC/PM/SOS payload until ST; an ESC
+                // inside aborts it and is reprocessed, exactly
+                // as the grid does.
+                i += 2;
+                consume_string!();
+                continue;
+            }
+            b'[' => {
+                i += 2;
+                consume_csi!();
+                continue;
+            }
+            b'(' | b')' | b'*' | b'+' | b'#' => {
+                // Charset designate: one more byte, which the
+                // grid consumes even if it is ESC.
+                if i + 2 >= buf.len() {
+                    *carry = buf[i..].to_vec();
+                    return;
+                }
+                i += 3;
+                continue;
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
         match next_stop(payload_start) {
             None => {
                 if buf.len() - payload_start <= MAX_OSC_PAYLOAD {
@@ -1567,6 +1742,11 @@ fn scan_osc(
                     *overflow = true;
                 }
                 return;
+            }
+            Some(end) if matches!(buf[end], 0x18 | 0x1a) => {
+                // CAN/SUB abort the OSC in the grid; the
+                // payload must not dispatch here either.
+                i = end + 1;
             }
             Some(end) if buf[end] == 0x07 => {
                 if end - payload_start <= MAX_OSC_PAYLOAD {
@@ -1612,8 +1792,20 @@ fn scan_osc(
 }
 
 fn dispatch_osc(payload: &[u8], line: usize, now_ms: u64, shell: &mut ShellIntegration) {
-    const PREFIXES: &[&[u8]] = &[b"133;", b"7;", b"633;", b"9;9;", b"1337;"];
-    if !PREFIXES.iter().any(|p| payload.starts_with(p)) {
+    // One OSC grammar (proof rounds 2-4): the gate must
+    // accept every spelling the acting parser does.
+    // Exact byte prefixes here silently dropped
+    // leading-zero marks/cwd (`OSC 0133;A`, `07;file://…`,
+    // `09;09;…`) that every classifier recognised.
+    let Some((command, rest)) = crate::proof3::split_osc_bytes(payload) else {
+        return;
+    };
+    let wanted = match command {
+        133 | 633 | 7 | 1337 => true,
+        9 => crate::proof3::rest_is_subcommand(rest, 9),
+        _ => false,
+    };
+    if !wanted {
         return;
     }
     if let Ok(text) = std::str::from_utf8(payload) {
@@ -1955,8 +2147,15 @@ mod pty {
     impl Drop for PtySession {
         fn drop(&mut self) {
             self.shutdown.store(true, Ordering::Relaxed);
-            // SAFETY: SIGHUP to our shell.
-            unsafe { kill(self.child, SIGHUP) };
+            // Once poll_exited has reaped the child, its PID
+            // may already belong to an unrelated process:
+            // signalling or waitpid-ing it here could SIGHUP
+            // (then SIGKILL) a stranger when the tab closes
+            // (proof round 6).
+            if !self.exited {
+                // SAFETY: SIGHUP to our shell.
+                unsafe { kill(self.child, SIGHUP) };
+            }
             // Join the reader before closing the master, so it
             // can never poll/read a recycled fd number. Drain
             // the channel while waiting: a reader blocked
@@ -1992,6 +2191,11 @@ mod pty {
             unsafe {
                 if reader_joined {
                     close(self.master);
+                }
+                if self.exited {
+                    // Already reaped by poll_exited; see the
+                    // recycled-PID note above.
+                    return;
                 }
                 let mut status = 0;
                 let mut reaped = false;
@@ -2510,13 +2714,15 @@ mod tests {
         assert!(tab.input_modes.focus_reporting);
         assert_eq!(tab.kitty.current(), KittyFlags::DISAMBIGUATE);
         assert!(tab.input_summary().contains("kitty-keyboard"));
-        // Mouse/focus senders honour the negotiated modes.
-        assert!(tab.send_mouse(&crate::input::MouseEvent::press(
+        // Mouse/focus modes are negotiated, but this tab has
+        // no PTY (missing profile): senders must not report
+        // success for discarded bytes (proof round 5).
+        assert!(!tab.send_mouse(&crate::input::MouseEvent::press(
             crate::input::MouseButtonKind::Left,
             3,
             2
         )));
-        assert!(tab.send_focus(true));
+        assert!(!tab.send_focus(true));
         tab.feed_output(b"\x1b[?1000l\x1b[?1004l\x1b[<u");
         assert!(!tab.send_mouse(&crate::input::MouseEvent::press(
             crate::input::MouseButtonKind::Left,
@@ -2868,11 +3074,12 @@ mod tests {
         assert!(!tab.wants_alternate_scroll(), "tracking wins");
         tab.feed_output(b"\x1b[?1000l\x1b[?1049l");
         assert!(!tab.wants_alternate_scroll());
-        // Key release only under kitty event-type reporting.
+        // Key release only under kitty event-type reporting,
+        // and never claimed sent without a PTY (proof round 5).
         assert!(!tab.send_key_release(Key::Char('a'), none));
         tab.feed_output(b"\x1b[>2u");
-        assert!(tab.send_key_release(Key::Char('a'), none));
-        assert!(tab.send_key_release(Key::Enter, none));
+        assert!(!tab.send_key_release(Key::Char('a'), none));
+        assert!(!tab.send_key_release(Key::Enter, none));
         tab.feed_output(b"\x1b[<u");
         assert!(!tab.send_key_release(Key::Char('a'), none));
         // Notifications switch reaches the gate.

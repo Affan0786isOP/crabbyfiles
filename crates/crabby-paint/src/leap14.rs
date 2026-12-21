@@ -158,6 +158,12 @@ fn sane(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 }
 
 fn rgb(px: u32) -> [f32; 3] {
+    // Fully transparent pixels are canonical transparent
+    // black: stored RGB is invisible and must not drive
+    // analysis (proof round 5).
+    if px >> 24 == 0 {
+        return [0.0; 3];
+    }
     [
         ((px >> 16) & 0xff) as f32 / 255.0,
         ((px >> 8) & 0xff) as f32 / 255.0,
