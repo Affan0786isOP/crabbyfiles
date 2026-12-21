@@ -426,8 +426,17 @@ impl AppManifest {
         if tsv.len() > 262_144 {
             return Err("suite catalog exceeds 262144 bytes".into());
         }
-        for line in tsv.lines() {
-            let line = line.trim_end();
+        // Exact LF grammar (proof166): lines()+trim_end()
+        // repaired CRLF/trailing-whitespace rows other catalog
+        // consumers parse differently. The embedded catalog
+        // ends with a final LF; a missing one is truncated.
+        if !tsv.ends_with('\n') || tsv.contains('\r') {
+            return Err("suite catalog is not LF-terminated text".into());
+        }
+        for line in tsv.split('\n') {
+            if line.ends_with([' ', '\t']) || line.ends_with('\u{a0}') {
+                return Err(format!("catalog line has trailing whitespace: {line:?}"));
+            }
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -3273,6 +3282,35 @@ mod proof144_tests {
             assert!(
                 AppManifest::from_catalog_tsv(&tsv, TargetOs::Linux).is_err(),
                 "{tsv:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof166_tests {
+    use super::*;
+
+    #[test]
+    fn proof166_catalog_tsv_exact_lf_grammar() {
+        // The embedded catalog is LF TSV with no trailing
+        // whitespace; lines()+trim_end() repaired CRLF and
+        // trailing-space/NBSP rows other catalog consumers
+        // parse differently, and whitespace-only lines were
+        // silently skipped.
+        let header = "id\tbinary\tdisplay\tgroup\tnodisplay\tcomment\n";
+        let good = format!("{header}ok\tcrabby-ok\tX\tapps\tfalse\tc\n");
+        assert!(AppManifest::from_catalog_tsv(&good, TargetOs::Linux).is_ok());
+        for bad in [
+            good.replace('\n', "\r\n"),
+            format!("{header}ok\tcrabby-ok\tX\tapps\tfalse\tc \n"),
+            format!("{header}ok\tcrabby-ok\tX\tapps\tfalse\tc\u{a0}\n"),
+            format!("{header}   \nok\tcrabby-ok\tX\tapps\tfalse\tc\n"),
+            format!("{header}ok\tcrabby-ok\tX\tapps\tfalse\tc"),
+        ] {
+            assert!(
+                AppManifest::from_catalog_tsv(&bad, TargetOs::Linux).is_err(),
+                "{bad:?}"
             );
         }
     }

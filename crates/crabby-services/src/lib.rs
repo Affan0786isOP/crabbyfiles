@@ -267,21 +267,29 @@ pub fn parse_systemctl_list_units(text: &str) -> Vec<Service> {
     // descriptions, or a second row spoofing an earlier unit.
     let mut out: Vec<Service> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for line in text.lines().take(8192) {
-        let line = line.trim().trim_start_matches('●').trim();
+    let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // systemctl emits LF with ASCII-space columns and at most
+    // one bullet, only on failed units: split('\n'), not
+    // lines(), and no Unicode-whitespace trim repair — a
+    // CRLF/NBSP/tab row is garbled evidence, not Running.
+    for raw in text.split('\n').take(8192) {
+        if raw.chars().any(|c| c.is_whitespace() && c != ' ') {
+            continue;
+        }
+        let (bullet, line) = match raw.strip_prefix("● ") {
+            Some(rest) => (true, rest),
+            None if raw.starts_with('●') => continue,
+            None => (false, raw.trim_start_matches(' ')),
+        };
         if line.is_empty() {
             continue;
         }
-        let mut parts = line
-            .splitn(5, char::is_whitespace)
-            .filter(|p| !p.is_empty());
-        // splitn on whitespace yields empty fields for column padding;
-        // tokenise properly instead, keeping the description intact.
+        // Tokenise on ASCII spaces, keeping description intact.
         let mut fields: Vec<&str> = Vec::with_capacity(5);
         let mut rest = line;
         for _ in 0..4 {
-            rest = rest.trim_start();
-            match rest.find(char::is_whitespace) {
+            rest = rest.trim_start_matches(' ');
+            match rest.find(' ') {
                 Some(i) => {
                     fields.push(&rest[..i]);
                     rest = &rest[i..];
@@ -298,12 +306,17 @@ pub fn parse_systemctl_list_units(text: &str) -> Vec<Service> {
                 }
             }
         }
-        let _ = parts.next();
         if fields.len() < 4
             || !fields[0].contains('.')
             || validate_service_id(fields[0]).is_err()
-            || !seen.insert(fields[0].to_string())
+            || (bullet && fields[2] != "failed" && fields[3] != "failed")
         {
+            continue;
+        }
+        // A duplicate row poisons the unit whole: first-wins
+        // let a Running row hide a contradicting Failed row.
+        if !seen.insert(fields[0].to_string()) {
+            poisoned.insert(fields[0].to_string());
             continue;
         }
         let mut svc = Service::new(fields[0], Backend::Systemd);
@@ -321,9 +334,10 @@ pub fn parse_systemctl_list_units(text: &str) -> Vec<Service> {
         {
             svc.state = ServiceState::Unknown;
         }
-        svc.description = bundle::sanitize_text(rest.trim(), 300);
+        svc.description = bundle::sanitize_text(rest.trim_matches(' '), 300);
         out.push(svc);
     }
+    out.retain(|svc| !poisoned.contains(&svc.id));
     out
 }
 
@@ -359,8 +373,14 @@ pub(crate) fn parse_canonical_u64(s: &str) -> Option<u64> {
 /// Columns: UNIT FILE STATE [PRESET]. Returns unit -> startup.
 pub fn parse_unit_files(text: &str) -> HashMap<String, Startup> {
     let mut map = HashMap::new();
-    for line in text.lines().take(8192) {
-        let mut it = line.split_whitespace();
+    let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Exact LF/ASCII-space grammar, no leading indent, as
+    // systemctl prints it; duplicates poison (below).
+    for line in text.split('\n').take(8192) {
+        if line.starts_with(' ') || line.chars().any(|c| c.is_whitespace() && c != ' ') {
+            continue;
+        }
+        let mut it = line.split(' ').filter(|f| !f.is_empty());
         if let (Some(unit), Some(state)) = (it.next(), it.next()) {
             // Exactly UNIT STATE [PRESET]: a fourth column or a
             // preset systemctl never prints is garbled/spoofed
@@ -373,11 +393,16 @@ pub fn parse_unit_files(text: &str) -> HashMap<String, Startup> {
                 && validate_service_id(unit).is_ok()
                 && map.len() < 8192
             {
-                // First wins: a duplicate line must not flip startup.
-                map.entry(unit.to_string())
-                    .or_insert_with(|| parse_startup(state));
+                // A duplicate line poisons the unit: first-wins
+                // let an enabled row hide a disabled one.
+                if map.insert(unit.to_string(), parse_startup(state)).is_some() {
+                    poisoned.insert(unit.to_string());
+                }
             }
         }
+    }
+    for unit in &poisoned {
+        map.remove(unit);
     }
     map
 }
@@ -425,7 +450,12 @@ pub fn parse_systemctl_show(text: &str) -> ServiceDetail {
     // key once; a duplicate is spoofing), values sanitised/capped,
     // dependency ids validated and de-duplicated.
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for line in text.lines().take(8192) {
+    for line in text.split('\n').take(8192) {
+        // A CR is not part of systemctl output; lines() would
+        // strip it and launder CRLF evidence.
+        if line.contains('\r') {
+            continue;
+        }
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
@@ -441,8 +471,13 @@ pub fn parse_systemctl_show(text: &str) -> ServiceDetail {
         let deps = |value: &str| -> Vec<String> {
             let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             value
-                .split_whitespace()
-                .filter(|v| v.contains('.') && validate_service_id(v).is_ok() && seen.insert(v))
+                .split(' ')
+                .filter(|v| {
+                    !v.is_empty()
+                        && v.contains('.')
+                        && validate_service_id(v).is_ok()
+                        && seen.insert(v)
+                })
                 .take(256)
                 .map(str::to_string)
                 .collect()
@@ -450,20 +485,22 @@ pub fn parse_systemctl_show(text: &str) -> ServiceDetail {
         match key {
             // An id that is not a plausible unit name is dropped,
             // never carried as the detail's identity.
-            "Id" if validate_service_id(value).is_ok() => d.id = value.to_string(),
+            "Id" if raw_value == value && validate_service_id(value).is_ok() => {
+                d.id = value.to_string()
+            }
             "Description" => d.description = clean(300),
-            "LoadState" => d.load_state = clean(64),
-            "ActiveState" => d.active_state = clean(64),
-            "SubState" => d.sub_state = clean(64),
-            "UnitFileState" => d.unit_file_state = clean(64),
+            "LoadState" if raw_value == value => d.load_state = clean(64),
+            "ActiveState" if raw_value == value => d.active_state = clean(64),
+            "SubState" if raw_value == value => d.sub_state = clean(64),
+            "UnitFileState" if raw_value == value => d.unit_file_state = clean(64),
             "MainPID" => {
                 d.main_pid = parse_canonical_u64(raw_value)
                     .and_then(|p| u32::try_from(p).ok())
                     .filter(|p| *p != 0 && *p <= i32::MAX as u32)
             }
-            "FragmentPath" => d.fragment_path = clean(1024),
-            "User" => d.user = clean(64),
-            "Result" => d.result = clean(64),
+            "FragmentPath" if raw_value == value => d.fragment_path = clean(1024),
+            "User" if raw_value == value => d.user = clean(64),
+            "Result" if raw_value == value => d.result = clean(64),
             "NRestarts" => d.n_restarts = parse_canonical_u64(raw_value),
             // systemd prints UINT64_MAX when cgroup accounting is
             // unset; that sentinel is not a memory/task figure.
@@ -473,8 +510,8 @@ pub fn parse_systemctl_show(text: &str) -> ServiceDetail {
             "TasksCurrent" => {
                 d.tasks_current = parse_canonical_u64(raw_value).filter(|v| *v != u64::MAX)
             }
-            "ActiveEnterTimestamp" => d.active_since = clean(128),
-            "ExecStart" => d.exec_start = parse_exec_start(value),
+            "ActiveEnterTimestamp" if raw_value == value => d.active_since = clean(128),
+            "ExecStart" if raw_value == value => d.exec_start = parse_exec_start(value),
             "Requires" => d.requires = deps(value),
             "Wants" => d.wants = deps(value),
             "After" => d.after = deps(value),
@@ -488,17 +525,26 @@ pub fn parse_systemctl_show(text: &str) -> ServiceDetail {
 
 /// `ExecStart={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D ; ... }`
 fn parse_exec_start(value: &str) -> String {
-    if let Some(start) = value.find("argv[]=") {
-        let rest = &value[start + "argv[]=".len()..];
-        let end = rest.find(';').unwrap_or(rest.len());
-        return unitfiles::redact_exec(rest[..end].trim());
+    // Exact systemctl shape only: `{ path=... ; argv[]=... ; ... }`.
+    // Searching for argv[]=/path= anywhere let junk text mint a
+    // command identity.
+    let Some(inner) = value
+        .strip_prefix("{ path=")
+        .and_then(|v| v.strip_suffix(" }"))
+    else {
+        return String::new();
+    };
+    let Some((path, rest)) = inner.split_once(" ; argv[]=") else {
+        return String::new();
+    };
+    if path.is_empty() || path.contains([' ', ';']) {
+        return String::new();
     }
-    if let Some(start) = value.find("path=") {
-        let rest = &value[start + "path=".len()..];
-        let end = rest.find(|c| c == ';' || c == ' ').unwrap_or(rest.len());
-        return unitfiles::redact_exec(rest[..end].trim());
+    let argv = rest.split(" ; ").next().unwrap_or("");
+    if argv.is_empty() || argv.contains(';') {
+        return String::new();
     }
-    unitfiles::redact_exec(value)
+    unitfiles::redact_exec(argv)
 }
 
 // ---------- SysV init fallback ----------
@@ -543,15 +589,22 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
     // each once); a duplicate must not flip the verdict.
     let mut seen_display = false;
     let mut seen_state = false;
+    let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // sc.exe is CRLF (lines() is right there) but indents with
+    // ASCII spaces only: Unicode trim repaired NBSP indent.
     for line in text.lines().take(32768) {
-        let line = line.trim();
+        let line = line.trim_matches(' ');
         if let Some(name) = line.strip_prefix("SERVICE_NAME:") {
             seen_display = false;
             seen_state = false;
-            let name = bundle::sanitize_text(name.trim(), 255);
+            let name = bundle::sanitize_text(name.trim_matches(' '), 255);
+            // A duplicate block poisons the service whole.
+            if validate_service_id(&name).is_ok() && !seen.insert(name.clone()) {
+                poisoned.insert(name.clone());
+            }
             current_live = !name.is_empty()
                 && validate_service_id(&name).is_ok()
-                && seen.insert(name.clone())
+                && !poisoned.contains(&name)
                 && out.len() < 8192;
             if current_live {
                 out.push(Service::new(&name, Backend::WindowsScm));
@@ -564,13 +617,13 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
             }
             seen_display = true;
             if let Some(svc) = out.last_mut() {
-                let display = bundle::sanitize_text(display.trim(), 300);
+                let display = bundle::sanitize_text(display.trim_matches(' '), 300);
                 svc.name = display.clone();
                 svc.description = display;
             }
         } else if line
             .strip_prefix("STATE")
-            .is_some_and(|rest| rest.trim_start().starts_with(':'))
+            .is_some_and(|rest| rest.trim_start_matches(' ').starts_with(':'))
         {
             if seen_state {
                 continue;
@@ -583,8 +636,11 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
                 // verdict guessed from one half. Trailing text
                 // after a matching label (e.g. `(not RUNNING)`)
                 // does not change the agreed verdict.
-                let rest = line["STATE".len()..].trim_start().trim_start_matches(':');
-                let mut words = rest.split_whitespace();
+                // Exactly one colon: `STATE ::: 4 RUNNING` is
+                // garbled, not a verdict.
+                let rest = line["STATE".len()..].trim_start_matches(' ');
+                let rest = rest.strip_prefix(':').unwrap_or(rest);
+                let mut words = rest.split(' ').filter(|w| !w.is_empty());
                 let code = words
                     .next()
                     .and_then(parse_canonical_u64)
@@ -608,6 +664,7 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
             }
         }
     }
+    out.retain(|svc| !poisoned.contains(&svc.id));
     out
 }
 
@@ -616,12 +673,23 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
 pub fn parse_launchctl_list(text: &str) -> Vec<Service> {
     let mut out: Vec<Service> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for line in text.lines().take(8192) {
-        let mut it = line.split_whitespace();
+    let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // launchctl is tab-separated LF with an exact header row;
+    // space/NBSP/CRLF repair minted Running, and a duplicate
+    // row poisons instead of first-wins.
+    for line in text.split('\n').take(8192) {
+        if line == "PID\tStatus\tLabel" || line.contains('\r') {
+            continue;
+        }
+        let mut it = line.split('\t');
         let (Some(pid), Some(status), Some(label)) = (it.next(), it.next(), it.next()) else {
             continue;
         };
-        if pid == "PID" || validate_service_id(label).is_err() || !seen.insert(label.into()) {
+        if validate_service_id(label).is_err() {
+            continue;
+        }
+        if !seen.insert(label.into()) {
+            poisoned.insert(label.into());
             continue;
         }
         let mut svc = Service::new(label, Backend::Launchd);
@@ -662,6 +730,7 @@ pub fn parse_launchctl_list(text: &str) -> Vec<Service> {
         };
         out.push(svc);
     }
+    out.retain(|svc| !poisoned.contains(&svc.id));
     out
 }
 
@@ -2815,22 +2884,19 @@ mod hostile_tests {
     use super::*;
     #[test]
     fn parsers_reject_spoof_duplicates_and_controls() {
+        // Duplicate rows poison the unit whole (proof166):
+        // first-wins let a Running row hide a contradicting one.
         let svcs = parse_systemctl_list_units("../../etc.service loaded active running Evil\u{202e}\ncron.service loaded active running Cron \u{1b}[31m\ncron.service loaded inactive dead Dupe\n");
-        assert_eq!(svcs.len(), 1);
-        assert_eq!(svcs[0].state, ServiceState::Running);
-        assert!(!svcs[0].description.contains('\u{1b}'));
+        assert!(svcs.is_empty(), "{svcs:?}");
         let d = parse_systemctl_show("Id=real.service\nId=evil.service\nDescription=Real\u{202e}\nDescription=Evil\nMainPID=9999999999\nRequires=ok.service ../../etc ok.service\n");
         assert_eq!(d.id, "real.service");
         assert!(!d.description.contains('\u{202e}'));
         assert_eq!(d.main_pid, None);
         assert_eq!(d.requires, vec!["ok.service"]);
         let mac = parse_launchctl_list("0\t0\tcom.example.zero\n501\t0\tcom.example.zero\n");
-        assert_eq!(mac.len(), 1);
-        assert_eq!(mac[0].state, ServiceState::Stopped);
-        assert_eq!(mac[0].main_pid, None);
+        assert!(mac.is_empty(), "{mac:?}");
         let win = parse_sc_query("SERVICE_NAME: A\nSTATE : 1 STOPPED (not RUNNING)\nSERVICE_NAME: A\nSTATE : 4 RUNNING\n");
-        assert_eq!(win.len(), 1);
-        assert_eq!(win[0].state, ServiceState::Stopped);
+        assert!(win.is_empty(), "{win:?}");
         // Unknown sub-state / unloaded unit must not read Running,
         // and a duplicate STATE line inside one sc block must not
         // flip the first verdict.
@@ -3171,5 +3237,118 @@ mod proof117_tests {
             parse_systemctl_show("TasksCurrent= 3\n").tasks_current,
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod proof166_tests {
+    use super::*;
+
+    #[test]
+    fn proof166_systemctl_rows_exact_grammar_and_duplicates_poison() {
+        // systemctl emits LF, ASCII-space columns, at most one
+        // bullet and only on failed units. CRLF/NBSP/tab repair,
+        // repeated bullets, or a bullet on a running row minted
+        // a Running verdict from garbled evidence; a duplicate
+        // row contradicting the first was silently first-wins.
+        for bad in [
+            "cron.service loaded active running Cron\r\n",
+            "cron.service\u{a0}loaded active running Cron\n",
+            "cron.service\tloaded active running Cron\n",
+            "●● broken.service loaded failed failed Broken\n",
+            "● cron.service loaded active running Cron\n",
+            "\u{a0}cron.service loaded active running Cron\n",
+        ] {
+            assert!(parse_systemctl_list_units(bad).is_empty(), "{bad:?}");
+        }
+        let dup = parse_systemctl_list_units(
+            "cron.service loaded active running Cron\ncron.service loaded failed failed Cron\n",
+        );
+        assert!(
+            dup.iter().all(|s| s.state != ServiceState::Running),
+            "{dup:?}"
+        );
+        // Canonical rows still parse.
+        let ok = parse_systemctl_list_units(
+            "  cron.service loaded active running Cron\n● broken.service loaded failed failed Broken\n",
+        );
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0].state, ServiceState::Running);
+        assert_eq!(ok[1].state, ServiceState::Failed);
+
+        // list-unit-files: same exact grammar; duplicates poison
+        // instead of first-wins enabled.
+        for bad in [
+            "cron.service enabled enabled\r\n",
+            "cron.service\tenabled enabled\n",
+            "cron.service\u{a0}enabled enabled\n",
+            " cron.service enabled enabled\n",
+        ] {
+            assert!(parse_unit_files(bad).is_empty(), "{bad:?}");
+        }
+        let files =
+            parse_unit_files("cron.service enabled enabled\ncron.service disabled disabled\n");
+        assert!(!files.contains_key("cron.service"), "{files:?}");
+    }
+
+    #[test]
+    fn proof166_launchctl_sc_show_exact_grammar() {
+        // launchctl is tab-separated LF with an exact header;
+        // space/NBSP/CRLF repair and duplicate first-wins minted
+        // Running. A fake header row is not a service either.
+        for bad in [
+            "501 0 com.example.a\n",
+            "501\u{a0}0\u{a0}com.example.a\n",
+            "501\t0\tcom.example.a\r\n",
+        ] {
+            let svcs = parse_launchctl_list(bad);
+            assert!(
+                svcs.iter().all(|s| s.state != ServiceState::Running),
+                "{bad:?} {svcs:?}"
+            );
+        }
+        let dup = parse_launchctl_list("501\t0\tcom.example.a\n-\t1\tcom.example.a\n");
+        assert!(
+            dup.iter().all(|s| s.state != ServiceState::Running),
+            "{dup:?}"
+        );
+        assert_eq!(
+            parse_launchctl_list("PID\tStatus\tLabel\n501\t0\tcom.example.a\n")[0].state,
+            ServiceState::Running
+        );
+
+        // sc.exe: single colon, ASCII-space indent only; a
+        // repeated colon or NBSP indent was trim-repaired.
+        for bad in [
+            "SERVICE_NAME: A\nSTATE ::: 4 RUNNING\n",
+            "SERVICE_NAME: A\n\u{a0}STATE : 4 RUNNING\n",
+            "SERVICE_NAME:\u{a0}A\nSTATE : 4 RUNNING\n",
+        ] {
+            let svcs = parse_sc_query(bad);
+            assert!(
+                svcs.iter().all(|s| s.state != ServiceState::Running),
+                "{bad:?} {svcs:?}"
+            );
+        }
+        assert_eq!(
+            parse_sc_query("SERVICE_NAME: A\r\n        STATE              : 4  RUNNING\r\n")[0]
+                .state,
+            ServiceState::Running,
+            "real sc.exe CRLF still parses"
+        );
+
+        // systemctl show: identity/state values are unpadded;
+        // padded spellings were trim-repaired into identity,
+        // and argv[]= anywhere in ExecStart minted a command.
+        let d = parse_systemctl_show("Id= sshd.service \nActiveState= active \n");
+        assert_eq!(d.id, "");
+        assert_eq!(d.active_state, "");
+        let d = parse_systemctl_show("ExecStart=junk argv[]=/bin/evil ;\n");
+        assert_ne!(d.exec_start, "/bin/evil");
+        let d = parse_systemctl_show(
+            "Id=sshd.service\nActiveState=active\nExecStart={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D ; ignore_errors=no }\n",
+        );
+        assert_eq!(d.id, "sshd.service");
+        assert_eq!(d.exec_start, "/usr/sbin/sshd -D");
     }
 }

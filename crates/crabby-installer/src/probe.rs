@@ -2152,26 +2152,20 @@ mod tests {
 /// gate by rounding). `None` when absent/unparseable.
 pub fn parse_memtotal_gib(meminfo: &str) -> Option<u32> {
     let mut found: Option<u64> = None;
-    for line in meminfo.lines() {
+    // Kernel meminfo is LF, space-padded (proof166): CRLF,
+    // tab separators, trailing/double-space-before-unit and
+    // any duplicate MemTotal line are not kernel output.
+    for line in meminfo.split('\n') {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            // The kernel spells this `MemTotal: N kB`. A
-            // missing/different unit (`16 GB`, a bare huge
-            // number) must not be read as KiB and pass the
-            // RAM gate on a unit error, and duplicate lines
-            // that disagree are ambiguous, not first-wins.
-            if !rest.starts_with([' ', '\t']) {
+            if found.is_some() || !rest.starts_with(' ') || rest.contains('\t') {
                 return None;
             }
-            let mut fields = rest.split_ascii_whitespace();
-            let kib: u64 = canonical_u64(fields.next()?)?;
-            if fields.next() != Some("kB") || fields.next().is_some() {
+            let rest = rest.trim_start_matches(' ');
+            let (num, unit) = rest.split_once(' ')?;
+            if unit != "kB" {
                 return None;
             }
-            match found {
-                None => found = Some(kib),
-                Some(prev) if prev != kib => return None,
-                _ => {}
-            }
+            found = Some(canonical_u64(num)?);
         }
     }
     // Saturate, never wrap: a wrapped small value could
@@ -2224,8 +2218,16 @@ pub fn requirements_from_facts(
         .filter(|(t, _)| t == "Mains")
         .map(|(_, online)| *online)
         .collect();
-    let on_ac_power = if mains.iter().any(|o| *o == Some(true)) {
+    // Conflicting mains evidence is not on-AC by any()-wins.
+    let mains_conflict =
+        mains.iter().any(|o| *o == Some(true)) && mains.iter().any(|o| *o == Some(false));
+    if mains_conflict {
+        notes.push("conflicting mains power evidence; power check is a warning".into());
+    }
+    let on_ac_power = if !mains_conflict && mains.iter().any(|o| *o == Some(true)) {
         true
+    } else if mains_conflict {
+        false
     } else {
         if mains.is_empty() {
             notes.push(
@@ -2386,5 +2388,46 @@ mod requirement_tests {
         assert!(req.hard_gates_ok());
         assert!(req.network);
         assert!(!req.on_ac_power, "battery-only view = on battery");
+    }
+}
+
+#[cfg(test)]
+mod proof166_tests {
+    use super::*;
+
+    #[test]
+    fn proof166_memtotal_exact_and_power_conflict_not_ac() {
+        // Kernel meminfo is LF, space-padded, no trailing junk:
+        // CRLF/tab/trailing-space spellings were repaired into
+        // a RAM-gate pass, and a duplicate identical line is
+        // not kernel output either.
+        assert_eq!(
+            parse_memtotal_gib("MemTotal:       16777216 kB\n"),
+            Some(16)
+        );
+        for bad in [
+            "MemTotal: 16777216 kB\r\n",
+            "MemTotal:\t16777216 kB\n",
+            "MemTotal: 16777216 kB \n",
+            "MemTotal: 16777216  kB\n",
+            "MemTotal: 16777216 kB\nMemTotal: 16777216 kB\n",
+        ] {
+            assert_eq!(parse_memtotal_gib(bad), None, "{bad:?}");
+        }
+        // Conflicting mains evidence (one online, one offline)
+        // must not read as on-AC by any()-wins.
+        let facts = RequirementFacts {
+            ram_gib: Some(16),
+            uefi: Some(true),
+            interfaces: vec![("wlan0".into(), "up".into())],
+            power_supplies: vec![
+                ("Mains".into(), Some(true)),
+                ("Mains".into(), Some(false)),
+                ("Battery".into(), None),
+            ],
+            largest_offerable_disk_gib: Some(512),
+        };
+        let (req, _) = requirements_from_facts(&facts);
+        assert!(!req.on_ac_power);
     }
 }

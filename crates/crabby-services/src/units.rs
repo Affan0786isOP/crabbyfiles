@@ -578,9 +578,15 @@ pub fn analyse_graph(units: &[UnitFile]) -> GraphReport {
 /// seconds, `infinity`) into microseconds. `None` for garbage,
 /// negatives or overflow.
 pub fn parse_timespan_us(text: &str) -> Option<u128> {
-    let t = text.trim();
-    if t.eq_ignore_ascii_case("infinity") {
+    // Exact spelling, ASCII-space separators only: Unicode
+    // trim/split repaired NBSP-glued spans and INFINITY
+    // case-folded into the sentinel (proof166).
+    let t = text;
+    if t == "infinity" {
         return Some(u128::MAX);
+    }
+    if t.starts_with(' ') || t.ends_with(' ') {
+        return None;
     }
     if t.is_empty() || t.starts_with('-') {
         return None;
@@ -619,8 +625,8 @@ pub fn parse_timespan_us(text: &str) -> Option<u128> {
     let mut total: u128 = 0;
     let mut rest = t;
     let mut any = false;
-    while !rest.trim().is_empty() {
-        rest = rest.trim_start();
+    while !rest.trim_matches(' ').is_empty() {
+        rest = rest.trim_start_matches(' ');
         let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
         if digits == 0 {
             return None;
@@ -637,7 +643,7 @@ pub fn parse_timespan_us(text: &str) -> Option<u128> {
                 rest = &rest[name.len()..];
                 *mult
             }
-            None if rest.trim().is_empty() => 1_000_000,
+            None if rest.trim_matches(' ').is_empty() => 1_000_000,
             None => return None,
         };
         total = total.checked_add(value.checked_mul(mult)?)?;
@@ -801,7 +807,10 @@ pub fn parse_on_calendar(spec: &str) -> Result<CalendarSpec, String> {
     if spec.len() > 512 {
         return Err("calendar spec is too long".into());
     }
-    let spec = spec.trim();
+    // ASCII-space token grammar only, no trim repair.
+    if spec.starts_with(' ') || spec.ends_with(' ') {
+        return Err("calendar spec is padded".into());
+    }
     if spec.is_empty() {
         // An empty spec defaulted to daily midnight: a truncated
         // timer would silently gain a schedule.
@@ -822,7 +831,10 @@ pub fn parse_on_calendar(spec: &str) -> Result<CalendarSpec, String> {
     let mut weekdays = None;
     let mut date = None;
     let mut time = None;
-    for token in spec.split_whitespace() {
+    for token in spec.split(' ') {
+        if token.is_empty() {
+            return Err("calendar spec has empty token".into());
+        }
         if token.contains(':') {
             if time.is_some() {
                 return Err(format!("duplicate time in calendar spec {spec:?}"));
@@ -1733,5 +1745,40 @@ mod proof64_tests {
         assert!(parse_on_calendar("Mon..Wed,Tue *-*-* 00:00").is_err());
         assert!(parse_on_calendar("*-*-* 00:00/+2").is_err());
         assert!(parse_on_calendar("Mon *-*-* 01,02:00").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof166_tests {
+    use super::*;
+
+    #[test]
+    fn proof166_timespan_calendar_ascii_space_only() {
+        // systemd spans/calendar specs are ASCII-space separated
+        // with exact lowercase infinity; Unicode-whitespace
+        // trim/split repaired NBSP-glued spellings systemd
+        // refuses, and INFINITY case-folded into the sentinel.
+        assert_eq!(parse_timespan_us("1h 30min"), Some(5_400_000_000));
+        assert_eq!(parse_timespan_us("infinity"), Some(u128::MAX));
+        for bad in [
+            "1h\u{a0}30min",
+            "\u{a0}1h",
+            "1h\u{2028}30min",
+            "INFINITY",
+            "Infinity",
+            " infinity",
+            "infinity ",
+        ] {
+            assert_eq!(parse_timespan_us(bad), None, "{bad:?}");
+        }
+        assert!(parse_on_calendar("Mon *-*-* 00:00:00").is_ok());
+        for bad in [
+            "Mon\u{a0}*-*-* 00:00:00",
+            " *-*-* 00:00:00",
+            "*-*-* 00:00:00 ",
+            "*-*-*\t00:00:00",
+        ] {
+            assert!(parse_on_calendar(bad).is_err(), "{bad:?}");
+        }
     }
 }
