@@ -71,12 +71,12 @@ fn cleaned_layout(layout: &StartLayout) -> StartLayout {
         if out.groups.len() >= crate::start::MAX_PIN_GROUPS {
             break;
         }
-        let name = group.name.trim();
+        let name = group.name.trim_matches(' ');
         if name.is_empty()
             || name.chars().count() > crate::start::MAX_GROUP_NAME_CHARS
-            || name
-                .chars()
-                .any(|c| c.is_control() || crate::is_format_spoof(c))
+            || name.chars().any(|c| {
+                c.is_control() || (c.is_whitespace() && c != ' ') || crate::is_format_spoof(c)
+            })
             || out.groups.iter().any(|g| g.name.eq_ignore_ascii_case(name))
         {
             continue;
@@ -276,6 +276,7 @@ impl LauncherPrefs {
         }
         let mut prefs = LauncherPrefs::default();
         let mut saw_header = false;
+        let mut saw_style = false;
         let mut line_count = 0usize;
         for raw in text.lines() {
             line_count += 1;
@@ -284,15 +285,16 @@ impl LauncherPrefs {
                     "launcher store too many lines (limit {MAX_STORE_LINES})"
                 ));
             }
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
+            // Exact writer grammar: blank lines and `#` comments
+            // at column 0 only; records are single-ASCII-space
+            // fields with no indent/padding. Unicode/tab/doubled
+            // separators are a second spelling, never repaired
+            // into a record (proof137).
+            if raw.is_empty() || raw.starts_with('#') {
                 continue;
             }
             if !saw_header {
-                // The header must be the first record, exactly as
-                // written: records before it (or a second header,
-                // or trailing fields) are not a store we trust.
-                if line.split_whitespace().collect::<Vec<_>>() != ["crabby-launcher", "1"] {
+                if raw != "crabby-launcher 1" {
                     return Err("not a crabby-launcher store (header must come first)".into());
                 }
                 saw_header = true;
@@ -330,7 +332,10 @@ impl LauncherPrefs {
                 }
                 continue;
             }
-            let parts: Vec<&str> = line.split_whitespace().collect();
+            let parts: Vec<&str> = raw.split(' ').collect();
+            if parts.iter().any(|f| f.is_empty()) {
+                continue; // doubled/leading/trailing space
+            }
             match parts[0] {
                 "crabby-launcher" => {
                     return Err("duplicate launcher store header".into());
@@ -339,8 +344,13 @@ impl LauncherPrefs {
                 // numbers; anything else is ignored, never
                 // partially applied.
                 "style" if parts.len() == 2 => {
-                    if let Some(style) = StartStyle::from_slug(parts[1]) {
-                        prefs.style = style;
+                    // First style record wins; a spliced second
+                    // style must not silently override it.
+                    if !saw_style {
+                        saw_style = true;
+                        if let Some(style) = StartStyle::from_slug(parts[1]) {
+                            prefs.style = style;
+                        }
                     }
                 }
                 "pin" if parts.len() == 2 => {
@@ -824,5 +834,26 @@ mod proof61_tests {
             ),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod proof137_tests {
+    use super::*;
+    #[test]
+    fn proof137_store_exact_ascii_grammar_and_dup_style() {
+        // Writer emits single ASCII spaces, no indent. Unicode/
+        // tab/doubled separators are a second spelling, not a
+        // record this store wrote.
+        assert!(LauncherPrefs::deserialize("\u{a0}crabby-launcher 1\n").is_err());
+        assert!(LauncherPrefs::deserialize("crabby-launcher\u{a0}1\n").is_err());
+        assert!(LauncherPrefs::deserialize(" crabby-launcher 1\n").is_err());
+        let prefs = LauncherPrefs::deserialize(
+            "crabby-launcher 1\nstyle linux\nstyle windows\npin\tsuite:files\npin\u{a0}suite:clock\npin  suite:mail\n pin suite:notes\nusage suite:files  3 100\nusage suite:clock\t3\t100\npin suite:browser\n",
+        )
+        .unwrap();
+        assert_eq!(prefs.style, StartStyle::Linux, "first style wins");
+        assert_eq!(prefs.pinned, vec!["suite:browser"]);
+        assert!(prefs.usage.is_empty(), "{:?}", prefs.usage);
     }
 }

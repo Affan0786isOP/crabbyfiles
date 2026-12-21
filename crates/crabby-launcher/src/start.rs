@@ -35,7 +35,10 @@ pub struct StartLayout {
 }
 
 fn valid_group_name(name: &str) -> Result<&str, String> {
-    let name = name.trim();
+    // ASCII-space padding only: Unicode whitespace (NBSP etc.)
+    // is not trimmed into a name and never lives inside one,
+    // so a group cannot spoof another by invisible spacing.
+    let name = name.trim_matches(' ');
     if name.is_empty() {
         return Err("group name is empty".into());
     }
@@ -46,7 +49,7 @@ fn valid_group_name(name: &str) -> Result<&str, String> {
     }
     if name
         .chars()
-        .any(|c| c.is_control() || crate::is_format_spoof(c))
+        .any(|c| c.is_control() || (c.is_whitespace() && c != ' ') || crate::is_format_spoof(c))
     {
         return Err("group name contains control or format characters".into());
     }
@@ -188,33 +191,36 @@ impl StartLayout {
         if parts.next()? != "group" {
             return None;
         }
-        let name = unescape(parts.next()?);
-        let name = name.trim();
-        if name.is_empty()
-            || name.chars().count() > MAX_GROUP_NAME_CHARS
-            || name
-                .chars()
-                .any(|c| c.is_control() || crate::is_format_spoof(c))
-        {
-            return None;
-        }
-        let ids = parts.next().unwrap_or("");
+        // Exactly the writer shape: group, escaped name, ids
+        // (ids may be empty, but the field must be present).
+        let name = unescape(parts.next()?)?;
+        let ids = parts.next()?;
         if parts.next().is_some() {
             return None; // extra field: not a line we wrote
+        }
+        if name.is_empty()
+            || name != name.trim_matches(' ')
+            || name.chars().count() > MAX_GROUP_NAME_CHARS
+            || name.chars().any(|c| {
+                c.is_control() || (c.is_whitespace() && c != ' ') || crate::is_format_spoof(c)
+            })
+        {
+            return None;
         }
         let app_ids = if ids.is_empty() {
             Vec::new()
         } else {
-            let mut v = Vec::new();
+            let mut v: Vec<String> = Vec::new();
             for id in ids.split(',') {
-                v.push(crate::persist::clean_app_id(id)?);
+                let id = crate::persist::clean_app_id(id)?;
+                if v.contains(&id) {
+                    return None; // duplicate id: not a line we wrote
+                }
+                v.push(id);
             }
             v
         };
-        Some(PinGroup {
-            name: name.to_string(),
-            app_ids,
-        })
+        Some(PinGroup { name, app_ids })
     }
 }
 
@@ -226,12 +232,32 @@ fn escape(s: &str) -> String {
         .replace(',', "%2C")
 }
 
-fn unescape(s: &str) -> String {
-    s.replace("%2C", ",")
-        .replace("%0A", "\n")
-        .replace("%0D", "\r")
-        .replace("%09", "\t")
-        .replace("%25", "%")
+/// Strict inverse of `escape`: only the five uppercase escapes
+/// the writer emits; a bare/lowercase/unknown `%` escape or a
+/// raw comma (which the writer always escapes) is refused
+/// rather than repaired into a different group name.
+fn unescape(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '%' => {
+                let a = chars.next()?;
+                let b = chars.next()?;
+                out.push(match (a, b) {
+                    ('2', '5') => '%',
+                    ('0', '9') => '\t',
+                    ('0', 'A') => '\n',
+                    ('0', 'D') => '\r',
+                    ('2', 'C') => ',',
+                    _ => return None,
+                });
+            }
+            ',' | '\t' | '\n' | '\r' => return None,
+            c => out.push(c),
+        }
+    }
+    Some(out)
 }
 
 // ---------- Recommended ----------
@@ -681,5 +707,44 @@ mod proof61_tests {
         assert_eq!(rec.len(), 2, "{rec:?}");
         assert_eq!(rec[0].id, "/docs/report.pdf");
         assert_eq!(rec[0].at_unix, 2_000);
+    }
+}
+
+#[cfg(test)]
+mod proof137_tests {
+    use super::*;
+    #[test]
+    fn proof137_group_line_exact_escape_and_name() {
+        assert!(
+            StartLayout::parse_line("group\tWork").is_none(),
+            "ids field required"
+        );
+        assert!(
+            StartLayout::parse_line("group\tWork\ta,a").is_none(),
+            "dup id"
+        );
+        assert!(StartLayout::parse_line("group\tWo%ZZrk\ta").is_none());
+        assert!(
+            StartLayout::parse_line("group\tWo%2crk\ta").is_none(),
+            "lowercase escape"
+        );
+        assert!(
+            StartLayout::parse_line("group\tWo,rk\ta").is_none(),
+            "raw comma"
+        );
+        assert!(StartLayout::parse_line("group\t\u{a0}Work\ta").is_none());
+        assert!(StartLayout::parse_line("group\tMy\u{a0}Work\ta").is_none());
+        assert!(StartLayout::parse_line("group\t Work \ta").is_none());
+        assert!(
+            StartLayout::parse_line("group\tMy%2C Work%\ta,b").is_none(),
+            "trailing bare %"
+        );
+        let ok = StartLayout::parse_line("group\tMy%2C Work\ta,b").unwrap();
+        assert_eq!(ok.name, "My, Work");
+        assert_eq!(ok.app_ids, vec!["a", "b"]);
+        let mut layout = StartLayout::new();
+        assert!(layout.create_group("\u{a0}Work").is_err());
+        assert!(layout.create_group("My\u{a0}Work").is_err());
+        assert!(layout.create_group(" Work ").is_ok());
     }
 }

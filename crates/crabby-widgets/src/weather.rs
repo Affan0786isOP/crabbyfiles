@@ -554,6 +554,15 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
         if headers.len() >= MAX_HEADERS {
             return invalid("too many HTTP headers");
         }
+        // Location is a singleton: duplicates would let two
+        // readers follow different redirect targets.
+        if name.eq_ignore_ascii_case("location")
+            && headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("location"))
+        {
+            return invalid("duplicate Location header");
+        }
         headers.push((name.to_string(), value.to_string()));
     }
     let get_all = |name: &str| -> Vec<&str> {
@@ -611,7 +620,7 @@ fn parse_http_inner(bytes: &[u8], eof: bool) -> HttpParse {
         let mut len: Option<usize> = None;
         for v in &lengths {
             for piece in v.split(',') {
-                let piece = piece.trim();
+                let piece = piece.trim_matches([' ', '\t']);
                 if piece.is_empty()
                     || !piece.bytes().all(|b| b.is_ascii_digit())
                     || (piece.len() > 1 && piece.starts_with('0'))
@@ -845,7 +854,10 @@ fn decode_chunked(bytes: &[u8], eof: bool) -> Result<Option<Vec<u8>>, String> {
 /// Only same-host HTTPS (or path-absolute) targets are
 /// followed; anything else is refused, not chased.
 pub fn redirect_path(host: &str, location: &str) -> Result<String, String> {
-    let location = location.trim();
+    // Judged whole: header OWS was already stripped by the
+    // field parser, so any remaining padding (ASCII or
+    // Unicode) is a second spelling, not to be trimmed away.
+    let location = location;
     if location.is_empty()
         || location.chars().any(|c| {
             c.is_control() || c.is_whitespace() || c == '\\' || is_invisible_format_char(c)
@@ -1193,6 +1205,11 @@ fn parse_json(bytes: &[u8]) -> Result<Json, String> {
 
 /// Open-Meteo error envelope: `{"error":true,"reason":"..."}`.
 fn provider_error(json: &Json) -> Option<String> {
+    // A present-but-non-boolean `error` flag is a malformed
+    // envelope, not a success to read results from.
+    if matches!(json.get("error"), Some(v) if !matches!(v, Json::Bool(_))) {
+        return Some("provider returned a malformed error envelope".into());
+    }
     if json.get("error") == Some(&Json::Bool(true)) {
         let reason = json
             .get("reason")
@@ -1244,14 +1261,20 @@ pub fn parse_geocode(bytes: &[u8]) -> Result<GeoPlace, String> {
         .ok_or_else(|| "geocoding result has implausible longitude".to_string())?;
     let mut parts = vec![name];
     for key in ["admin1", "country"] {
-        if let Some(part) = first
-            .get(key)
-            .and_then(Json::as_str)
-            .map(|p| sanitize_weather_text(p, MAX_PLACE_CHARS))
-            .filter(|p| !p.is_empty())
-        {
-            if !parts.contains(&part) {
-                parts.push(part);
+        // Present-but-wrong-typed (or invisible-only) label
+        // parts are malformed, not silently dropped from the
+        // place the card claims was resolved.
+        match first.get(key) {
+            None | Some(Json::Null) => {}
+            Some(v) => {
+                let part = v
+                    .as_str()
+                    .map(|p| sanitize_weather_text(p, MAX_PLACE_CHARS))
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| format!("geocoding result has malformed {key}"))?;
+                if !parts.contains(&part) {
+                    parts.push(part);
+                }
             }
         }
     }
@@ -2084,5 +2107,39 @@ mod proof108_tests {
                 "{c:?} redirect accepted"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof137_tests {
+    use super::*;
+    #[test]
+    fn proof137_weather_http_redirect_and_provider_shapes() {
+        // Content-Length OWS is SP/HTAB only, never NBSP.
+        let bad = "HTTP/1.1 200 OK\r\nContent-Length: 2\u{a0}\r\n\r\n{}".as_bytes();
+        assert!(parse_http_response(bad).is_err());
+        let bad2 = "HTTP/1.1 200 OK\r\nContent-Length: 2, 2\u{a0}\r\n\r\n{}".as_bytes();
+        assert!(parse_http_response(bad2).is_err());
+        // Duplicate Location: two readers could follow different targets.
+        let dup =
+            b"HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n";
+        assert!(parse_http_response(dup).is_err());
+        // Redirect value is judged whole: no Unicode/ASCII padding repair.
+        assert!(redirect_path("api.open-meteo.com", "\u{a0}/v1/forecast").is_err());
+        assert!(redirect_path("api.open-meteo.com", " /v1/forecast").is_err());
+        assert!(redirect_path("api.open-meteo.com", "/v1/forecast ").is_err());
+        assert_eq!(
+            redirect_path("api.open-meteo.com", "/v1/forecast").unwrap(),
+            "/v1/forecast"
+        );
+        // Provider envelope: a non-boolean error flag is not success.
+        let geo =
+            br#"{"error":"true","results":[{"name":"Oslo","latitude":59.9,"longitude":10.7}]}"#;
+        assert!(parse_geocode(geo).is_err());
+        // Present-but-wrong-typed label parts are not silently dropped.
+        let geo2 = br#"{"results":[{"name":"Oslo","admin1":42,"latitude":59.9,"longitude":10.7}]}"#;
+        assert!(parse_geocode(geo2).is_err());
+        let geo3 = "{\"results\":[{\"name\":\"Oslo\",\"country\":\"\\u200b\",\"latitude\":59.9,\"longitude\":10.7}]}";
+        assert!(parse_geocode(geo3.as_bytes()).is_err());
     }
 }

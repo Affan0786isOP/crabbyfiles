@@ -55,6 +55,22 @@ fn canonical_u64(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
+/// Kernel /proc fields are separated by ASCII spaces (runs of
+/// them, for alignment) and lines end in LF. Any other
+/// whitespace (tab, NBSP, CR) is a forged second spelling of
+/// the file, not a separator to repair (proof137).
+fn proc_fields(line: &str) -> Option<Vec<&str>> {
+    if line.chars().any(|c| c.is_whitespace() && c != ' ') {
+        return None;
+    }
+    Some(line.split(' ').filter(|f| !f.is_empty()).collect())
+}
+
+/// One sysfs value: exact text with at most one trailing LF.
+fn sysfs_value(text: &str) -> &str {
+    text.strip_suffix('\n').unwrap_or(text)
+}
+
 impl CpuTimes {
     pub fn total(&self) -> u64 {
         // Saturating: hostile counters near u64::MAX must
@@ -79,14 +95,28 @@ impl CpuTimes {
 
 /// Parse the aggregate `cpu` line (not `cpu0`, `cpu1`, ...).
 pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
+    if stat.contains('\r') {
+        return None;
+    }
+
     for line in stat.lines() {
-        let mut parts = line.split_whitespace();
-        if parts.next() != Some("cpu") {
+        let Some(parts) = proc_fields(line) else {
+            // A cpu line in a non-kernel spelling poisons the
+            // aggregate rather than being skipped for a later one.
+            if line.starts_with("cpu") {
+                return None;
+            }
+            continue;
+        };
+        if parts.first() != Some(&"cpu") {
             continue;
         }
         // Every field must parse canonically: dropping a bad
         // token would shift all later counters into wrong slots.
-        let nums: Vec<u64> = parts.map(canonical_u64).collect::<Option<Vec<u64>>>()?;
+        let nums: Vec<u64> = parts[1..]
+            .iter()
+            .map(|s| canonical_u64(s))
+            .collect::<Option<Vec<u64>>>()?;
         if !(8..=10).contains(&nums.len()) {
             return None;
         }
@@ -106,13 +136,23 @@ pub fn parse_cpu_times(stat: &str) -> Option<CpuTimes> {
 
 /// Count `cpuN` lines in `/proc/stat`.
 pub fn parse_cpu_count(stat: &str) -> usize {
+    if stat.contains('\r') {
+        return 0;
+    }
+
     let mut seen: Vec<u64> = Vec::new();
     for line in stat.lines().take(8192) {
-        let mut parts = line.split_whitespace();
-        let name = parts.next().unwrap_or("");
+        let Some(parts) = proc_fields(line) else {
+            continue;
+        };
+        let name = parts.first().copied().unwrap_or("");
         if let Some(n) = name.strip_prefix("cpu").and_then(canonical_u64) {
             // A bare `cpu0` with no counters is not a CPU line.
-            let counters: Vec<u64> = match parts.map(canonical_u64).collect::<Option<Vec<u64>>>() {
+            let counters: Vec<u64> = match parts[1..]
+                .iter()
+                .map(|s| canonical_u64(s))
+                .collect::<Option<Vec<u64>>>()
+            {
                 Some(c) if (8..=10).contains(&c.len()) => c,
                 _ => continue,
             };
@@ -171,36 +211,35 @@ impl MemoryInfo {
 }
 
 pub fn parse_meminfo(text: &str) -> Option<MemoryInfo> {
+    if text.contains('\r') {
+        return None;
+    }
+
     let mut total: Option<u64> = None;
     let mut available: Option<u64> = None;
     for line in text.lines().take(512) {
-        let mut parts = line.split_whitespace();
+        // A MemTotal/MemAvailable line in a non-kernel spelling
+        // poisons the readout; other lines are not ours to judge.
+        let Some(parts) = proc_fields(line) else {
+            if line.starts_with("MemTotal:") || line.starts_with("MemAvailable:") {
+                return None;
+            }
+            continue;
+        };
         // First wins; unit must be exactly kB (a `100 MB` line is
         // not 100 kB); malformed first occurrence poisons the field.
-        match parts.next() {
+        match parts.first().copied() {
             Some("MemTotal:") if total.is_none() => {
-                total = Some(
-                    match (
-                        parts.next().and_then(canonical_u64),
-                        parts.next(),
-                        parts.next(),
-                    ) {
-                        (Some(v), Some("kB"), None) => v,
-                        _ => return None,
-                    },
-                );
+                total = Some(match parts[1..] {
+                    [v, "kB"] => canonical_u64(v)?,
+                    _ => return None,
+                });
             }
             Some("MemAvailable:") if available.is_none() => {
-                available = Some(
-                    match (
-                        parts.next().and_then(canonical_u64),
-                        parts.next(),
-                        parts.next(),
-                    ) {
-                        (Some(v), Some("kB"), None) => v,
-                        _ => return None,
-                    },
-                );
+                available = Some(match parts[1..] {
+                    [v, "kB"] => canonical_u64(v)?,
+                    _ => return None,
+                });
             }
             _ => {}
         }
@@ -237,22 +276,18 @@ fn canonical_decimal(s: &str) -> Option<f64> {
 }
 
 pub fn parse_loadavg(text: &str) -> Option<(f32, f32, f32)> {
-    let mut parts = text.split_whitespace();
-    let a = canonical_decimal(parts.next()?)? as f32;
-    let b = canonical_decimal(parts.next()?)? as f32;
-    let c = canonical_decimal(parts.next()?)? as f32;
-    // Remaining fields are running/total and last pid.
-    let run_total = parts.next()?;
+    // Exact kernel shape: five single-space fields, one LF.
+    let parts: Vec<&str> = sysfs_value(text).split(' ').collect();
+    let [a, b, c, run_total, pid] = parts[..] else {
+        return None;
+    };
+    let a = canonical_decimal(a)? as f32;
+    let b = canonical_decimal(b)? as f32;
+    let c = canonical_decimal(c)? as f32;
     let (run, total) = run_total.split_once('/')?;
     let run = canonical_u64(run)?;
     let total = canonical_u64(total)?;
-    if total == 0 || run > total {
-        return None;
-    }
-    if canonical_u64(parts.next()?)? == 0 {
-        return None;
-    }
-    if parts.next().is_some() {
+    if total == 0 || run > total || canonical_u64(pid)? == 0 {
         return None;
     }
     Some((a, b, c))
@@ -260,12 +295,12 @@ pub fn parse_loadavg(text: &str) -> Option<(f32, f32, f32)> {
 
 /// Uptime seconds (first field of `/proc/uptime`).
 pub fn parse_uptime(text: &str) -> Option<f64> {
-    let mut parts = text.split_whitespace();
-    let up = canonical_decimal(parts.next()?)?;
-    canonical_decimal(parts.next()?)?;
-    if parts.next().is_some() {
+    let parts: Vec<&str> = sysfs_value(text).split(' ').collect();
+    let [up, idle] = parts[..] else {
         return None;
-    }
+    };
+    let up = canonical_decimal(up)?;
+    canonical_decimal(idle)?;
     Some(up)
 }
 
@@ -281,12 +316,21 @@ pub struct NetInterface {
 /// Parse `/proc/net/dev`. Header lines are skipped by shape:
 /// data lines carry a `name:` prefix and 16 counters.
 pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
+    if text.contains('\r') {
+        return Vec::new();
+    }
+
     let mut out: Vec<NetInterface> = Vec::new();
     for line in text.lines().take(4096) {
         let Some((name, rest)) = line.split_once(':') else {
             continue;
         };
-        let name = name.trim();
+        // Interface name field is space-padded for alignment;
+        // any other whitespace in the name area is forged.
+        if name.chars().any(|c| c.is_whitespace() && c != ' ') {
+            continue;
+        }
+        let name = name.trim_matches(' ');
         if name.is_empty()
             || name == "."
             || name == ".."
@@ -299,9 +343,12 @@ pub fn parse_net_dev(text: &str) -> Vec<NetInterface> {
         {
             continue;
         }
-        let nums: Vec<u64> = match rest
-            .split_whitespace()
-            .map(canonical_u64)
+        let Some(fields) = proc_fields(rest) else {
+            continue;
+        };
+        let nums: Vec<u64> = match fields
+            .iter()
+            .map(|s| canonical_u64(s))
             .collect::<Option<Vec<u64>>>()
         {
             Some(n) if n.len() == 16 => n,
@@ -359,7 +406,7 @@ pub fn parse_battery(
     capacity_text: &str,
     status_text: &str,
 ) -> Option<BatteryInfo> {
-    if type_text.trim() != "Battery"
+    if sysfs_value(type_text) != "Battery"
         || name.is_empty()
         || name == "."
         || name == ".."
@@ -372,15 +419,15 @@ pub fn parse_battery(
         return None;
     }
     // No clamping: 250% / -5% is a broken source, not 100/0.
-    let percent =
-        canonical_u64(capacity_text.trim_end_matches(['\n', '\r'])).filter(|v| *v <= 100)? as u8;
-    let status = status_text.trim();
-    if status.is_empty()
-        || status.len() > 64
-        || status
-            .chars()
-            .any(|c| c.is_control() || (c.is_whitespace() && c != ' ') || is_format_spoof(c))
-    {
+    let percent = canonical_u64(sysfs_value(capacity_text)).filter(|v| *v <= 100)? as u8;
+    // Exact sysfs status vocabulary (same set crabby-lock
+    // accepts); padded/lowercase/invented statuses are a
+    // broken source, not a charging state to guess at.
+    let status = sysfs_value(status_text);
+    if !matches!(
+        status,
+        "Charging" | "Discharging" | "Full" | "Not charging" | "Unknown"
+    ) {
         return None;
     }
     Some(BatteryInfo {
@@ -763,5 +810,44 @@ mod proof106_tests {
             assert!(is_format_spoof(c), "{c:?} must be format-spoof");
         }
         assert!(!(is_format_spoof('a')));
+    }
+}
+
+#[cfg(test)]
+mod proof137_tests {
+    use super::*;
+    #[test]
+    fn proof137_proc_ascii_grammar_and_battery_exact() {
+        // Kernel /proc uses ASCII spaces + LF only; Unicode/tab/
+        // CRLF separators are a forged second spelling.
+        assert!(parse_cpu_times("cpu\u{a0}1 2 3 4 5 6 7 8\n").is_none());
+        assert!(parse_cpu_times("cpu\t1 2 3 4 5 6 7 8\n").is_none());
+        assert!(parse_cpu_times("cpu 1 2 3 4 5 6 7 8\r\n").is_none());
+        assert_eq!(
+            parse_cpu_count("cpu0\t1 2 3 4 5 6 7 8\ncpu1 1 2 3 4 5 6 7 8\n"),
+            1
+        );
+        assert!(parse_meminfo("MemTotal:\u{a0}100 kB\nMemAvailable: 50 kB\n").is_none());
+        assert!(parse_meminfo("MemTotal: 100 kB\r\nMemAvailable: 50 kB\r\n").is_none());
+        assert!(parse_loadavg("0.1\u{a0}0.2 0.3 1/2 123").is_none());
+        assert!(
+            parse_loadavg("0.1  0.2 0.3 1/2 123\n").is_none(),
+            "doubled space"
+        );
+        assert!(parse_loadavg(" 0.1 0.2 0.3 1/2 123\n").is_none());
+        assert!(parse_uptime("1.0\t2.0\n").is_none());
+        assert!(parse_uptime("1.0 2.0\r\n").is_none());
+        let counters = "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16";
+        assert!(parse_net_dev(&format!("eth0:\t{counters}\n")).is_empty());
+        assert!(parse_net_dev(&format!("\u{a0}eth0: {counters}\n")).is_empty());
+        // sysfs: one trailing LF only, exact status vocabulary.
+        assert!(parse_battery("BAT0", "Battery\r\n", "50\n", "Full\n").is_none());
+        assert!(parse_battery("BAT0", " Battery\n", "50\n", "Full\n").is_none());
+        assert!(parse_battery("BAT0", "Battery\n", "50\n\n", "Full\n").is_none());
+        assert!(parse_battery("BAT0", "Battery\n", "50\r\n", "Full\n").is_none());
+        assert!(parse_battery("BAT0", "Battery\n", "50\n", " Full\n").is_none());
+        assert!(parse_battery("BAT0", "Battery\n", "50\n", "charging\n").is_none());
+        assert!(parse_battery("BAT0", "Battery\n", "50\n", "Plugged in\n").is_none());
+        assert!(parse_battery("BAT0", "Battery\n", "50\n", "Not charging\n").is_some());
     }
 }
