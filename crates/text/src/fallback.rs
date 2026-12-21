@@ -896,7 +896,7 @@ fn normalized_stem(path: &Path) -> String {
 /// differ wildly (Debian `truetype/noto/`, Arch `noto/`, `TTF/`,
 /// `adobe-source-sans/`, `cantarell/`...), so discovery scans
 /// recursively and ranks by name instead of trusting fixed paths.
-fn font_candidate_score(path: &Path, kind: FontKind) -> i32 {
+fn font_candidate_score_weight(path: &Path, kind: FontKind, semibold: bool) -> i32 {
     let name = normalized_stem(path);
     let ext = path
         .extension()
@@ -910,6 +910,26 @@ fn font_candidate_score(path: &Path, kind: FontKind) -> i32 {
         _ => return i32::MIN,
     };
     let preferred: &[&str] = match kind {
+        FontKind::Ui if cfg!(target_os = "windows") => &[
+            "segoeui",
+            "inter",
+            "notosans",
+            "liberationsans",
+            "dejavu",
+            "roboto",
+            "opensans",
+            "arial",
+        ],
+        FontKind::Ui if cfg!(target_os = "macos") => &[
+            "sfns",
+            "helveticaneue",
+            "inter",
+            "notosans",
+            "liberationsans",
+            "dejavu",
+            "helvetica",
+            "arial",
+        ],
         FontKind::Ui => &[
             "notosans",
             "liberationsans",
@@ -993,6 +1013,24 @@ fn font_candidate_score(path: &Path, kind: FontKind) -> i32 {
             score -= 120;
         }
     }
+    if semibold {
+        // A real semibold/demibold face is the WinUI emphasis
+        // weight; bold is the fallback. Regular faces score low
+        // so callers can tell "no bold face exists" apart.
+        if name.contains("semibold") || name.contains("demibold") {
+            score += 500;
+        } else if name.contains("bold") {
+            score += 420;
+        } else if name.contains("medium") {
+            score += 120;
+        } else {
+            score -= 300;
+        }
+    } else if name.contains("semibold") || name.contains("demibold") || name.contains("medium") {
+        // Body text must be the regular weight, not a medium
+        // face that happened to sort first.
+        score -= 150;
+    }
     score
 }
 
@@ -1012,6 +1050,10 @@ fn font_covers_ascii(font: &Font) -> bool {
 /// score first, verifying real ASCII coverage + rasterization.
 /// Bounded: depth 8, 20k files considered, 64 load attempts.
 pub fn discover_font_in_dirs(dirs: &[PathBuf], kind: FontKind) -> Option<Font> {
+    discover_font_in_dirs_weight(dirs, kind, false)
+}
+
+fn discover_font_in_dirs_weight(dirs: &[PathBuf], kind: FontKind, semibold: bool) -> Option<Font> {
     let mut candidates: Vec<(i32, PathBuf)> = Vec::new();
     let mut stack: Vec<(PathBuf, usize)> = dirs.iter().map(|d| (d.clone(), 0usize)).collect();
     let mut seen_files = 0usize;
@@ -1032,7 +1074,20 @@ pub fn discover_font_in_dirs(dirs: &[PathBuf], kind: FontKind) -> Option<Font> {
                 stack.push((path, depth + 1));
             } else if file_type.is_file() {
                 seen_files += 1;
-                let score = font_candidate_score(&path, kind);
+                // Semibold discovery only accepts a genuinely
+                // heavier face; returning the regular face would
+                // silently erase emphasis instead of letting the
+                // caller synthesize it.
+                if semibold {
+                    let name = normalized_stem(&path);
+                    if !["semibold", "demibold", "bold", "medium"]
+                        .iter()
+                        .any(|w| name.contains(w))
+                    {
+                        continue;
+                    }
+                }
+                let score = font_candidate_score_weight(&path, kind, semibold);
                 if score > i32::MIN {
                     candidates.push((score, path));
                 }
@@ -1079,6 +1134,15 @@ fn discovery_dirs() -> Vec<PathBuf> {
 /// practice: blank UI text is the failure this exists to prevent.
 pub fn load_ui_font() -> Option<Font> {
     discover_font_in_dirs(&discovery_dirs(), FontKind::Ui).or_else(embedded_fallback_font)
+}
+
+/// Real semibold/bold UI face matching [`load_ui_font`]'s family
+/// preference, or `None` when the system has no heavier face
+/// (callers then fall back to synthetic emphasis). Headings and
+/// primary actions should use this: double-striking the regular
+/// face reads as blur, not weight.
+pub fn load_ui_font_semibold() -> Option<Font> {
+    discover_font_in_dirs_weight(&discovery_dirs(), FontKind::Ui, true)
 }
 
 /// Best system monospace font (embedded UI font if none exists).

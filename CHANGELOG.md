@@ -38,6 +38,37 @@ version (currently 0.2.0, pre-release; packaging prep on
   size. Regression tests pin the fresh-launch paint decision and
   assert the first-frame scene is non-blank in Light/Dark/Glass.
   Real-Windows retest of a rebuilt standalone is still owed.
+### UI library quality pass: neutral OS design system (2026-12-21)
+- **Palette**: suite chrome moves from navy/cream/orange-everywhere
+  to neutral WinUI/Explorer layering (Light: #f3f3f3 mica chrome,
+  #f9f9f9 nav, white content; Dark: #202020/#2b2b2b/#272727
+  charcoal; Glass: neutral frost over a deep neutral gradient,
+  reading surfaces opaque). Crab orange is reserved for primary
+  actions, selection and focus. New tokens: `accent_ink` (accent
+  as AA text, split from the accent fill), `focus`, `divider`,
+  `disabled_ink`, `shadow`; `ui::Theme` gains `control_pressed`,
+  `accent_hover`/`accent_pressed`, `focus_ring`, `divider`,
+  `text_disabled`, `shadow`. Every text ink now meets WCAG AA on
+  every resting surface in all three themes (pinned by test);
+  previously Light faint text measured 3.2:1 and white on the
+  accent gradient top 3.6:1.
+- **Materials**: flat fills + hairline strokes everywhere; the
+  per-panel gradients, white top sheens, card shadows and orange
+  hairlines are gone. Buttons are flat with a stronger bottom
+  stroke, fields get a WinUI accent underline when focused,
+  segmented controls raise a quiet card segment instead of an
+  orange pill, dialogs keep the only real shadow. Radius scale
+  4/6/8/12, title bar 48px, status bar 28px, integer type scale.
+  App windows no longer paint a wallpaper scene under content.
+- **Text**: emphasis uses a real semibold/bold system face
+  (`load_ui_font_semibold`) instead of double-striking the
+  regular face; bold labels are measured/fitted in the drawn
+  weight. Font discovery prefers Segoe UI on Windows and SF on
+  macOS, and never picks a medium/semibold face for body text.
+- **Widgets**: `ui::Button`/`TextField` paint the same rounded
+  flat control material instead of square fills. Notes' forked
+  chrome (hardcoded white-on-navy title/sidebar/status) migrated
+  to the shared tokens; nav selection is soft tint + accent bar.
 
 ### Community contributors: ezherulutas third round + ItsYoshiSaikono (2026-12-21)
 - **Seven more PRs merged from [ezherulutas](https://github.com/ezherulutas)**

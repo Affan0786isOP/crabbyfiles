@@ -50,8 +50,9 @@ pub use bidi::{
 pub use complex::{arabic_forms, indic_reorder, ArabicForm, JoiningType};
 pub use fallback::{
     discover_font_in_dirs, embedded_fallback_font, fontconfig_dirs_from_conf, load_mono_font,
-    load_ui_font, system_font_dirs, xdg_font_dirs, FallbackRun, FontDatabase, FontFace, FontKind,
-    MAX_FACES, MAX_FONT_FILE_BYTES, MAX_SCAN_DEPTH, MAX_SCAN_FILES,
+    load_ui_font, load_ui_font_semibold, system_font_dirs, xdg_font_dirs, FallbackRun,
+    FontDatabase, FontFace, FontKind, MAX_FACES, MAX_FONT_FILE_BYTES, MAX_SCAN_DEPTH,
+    MAX_SCAN_FILES,
 };
 pub use linebreak::{break_lines, break_lines_with, hyphenation_points, WrapOptions};
 pub use shaping::{ShapedGlyph, Shaper};

@@ -8,9 +8,10 @@
 //! (title bar, min/max/close with hover states, focus dimming,
 //! layered shadow, snap hints) and vector system-tray glyphs.
 //!
-//! Windows-familiar layout, Crabby identity: navy/teal depth with
-//! the crab-orange accent, rounded "squircle" tiles and the drawn
-//! crab mark. No emojis, no image assets, no cloned branding.
+//! Windows-familiar layout, Crabby identity: neutral OS surfaces
+//! with the crab-orange accent reserved for primary actions and
+//! selection, and the drawn crab mark. No emojis, no image
+//! assets, no cloned branding.
 
 use foundation::{Color, Point, Rect};
 use render::Painter;
@@ -19,16 +20,16 @@ use ui::ThemeKind;
 use crate::chrome::{crab_mark, hex, CRAB};
 
 /// Radius scale (logical px).
-pub const RADIUS_SM: f32 = 6.0;
-pub const RADIUS_MD: f32 = 10.0;
-pub const RADIUS_LG: f32 = 14.0;
-pub const RADIUS_XL: f32 = 18.0;
+pub const RADIUS_SM: f32 = 4.0;
+pub const RADIUS_MD: f32 = 6.0;
+pub const RADIUS_LG: f32 = 8.0;
+pub const RADIUS_XL: f32 = 12.0;
 /// Type scale (logical px).
-pub const TYPE_CAPTION: f32 = 11.5;
-pub const TYPE_BODY: f32 = 13.5;
-pub const TYPE_BODY_LG: f32 = 15.0;
-pub const TYPE_TITLE: f32 = 17.0;
-pub const TYPE_DISPLAY: f32 = 28.0;
+pub const TYPE_CAPTION: f32 = 12.0;
+pub const TYPE_BODY: f32 = 14.0;
+pub const TYPE_BODY_LG: f32 = 16.0;
+pub const TYPE_TITLE: f32 = 16.0;
+pub const TYPE_DISPLAY: f32 = 32.0;
 /// Window title-bar height used by [`draw_window_chrome`].
 pub const WINDOW_TITLE_H: f32 = 44.0;
 
@@ -91,20 +92,20 @@ pub fn tokens(kind: ThemeKind, accent: Color) -> OsTokens {
             accent,
             accent_soft: accent.with_alpha(34),
             accent_ink: Color::WHITE,
-            surface0: hex(0xe9eef5),
-            surface1: hex(0xf5f7fb),
+            surface0: hex(0xf3f3f3),
+            surface1: hex(0xf9f9f9),
             surface2: Color::WHITE,
             surface3: Color::WHITE,
             hover: Color::BLACK.with_alpha(14),
             selected: accent.with_alpha(38),
             stroke: Color::BLACK.with_alpha(28),
             stroke_strong: Color::BLACK.with_alpha(52),
-            text: hex(0x17222f),
-            muted: hex(0x51606f),
-            faint: hex(0x7d8b99),
-            acrylic: Color::rgb(0xf4, 0xf7, 0xfb).with_alpha(216),
+            text: hex(0x1b1b1b),
+            muted: hex(0x4d4d4d),
+            faint: hex(0x595959),
+            acrylic: Color::rgb(0xf3, 0xf3, 0xf3).with_alpha(232),
             acrylic_strong: Color::rgb(0xf8, 0xfa, 0xfc).with_alpha(252),
-            shadow: Color::rgb(0x0b, 0x1c, 0x33).with_alpha(72),
+            shadow: Color::BLACK.with_alpha(56),
             danger: hex(0xc42b1c),
         },
         ThemeKind::Dark => OsTokens {
@@ -112,19 +113,19 @@ pub fn tokens(kind: ThemeKind, accent: Color) -> OsTokens {
             accent,
             accent_soft: accent.with_alpha(46),
             accent_ink: Color::WHITE,
-            surface0: hex(0x141a23),
-            surface1: hex(0x1b232f),
-            surface2: hex(0x232e3d),
-            surface3: hex(0x2c3a4d),
+            surface0: hex(0x202020),
+            surface1: hex(0x2b2b2b),
+            surface2: hex(0x2d2d2d),
+            surface3: hex(0x383838),
             hover: Color::WHITE.with_alpha(20),
             selected: accent.with_alpha(56),
             stroke: Color::WHITE.with_alpha(30),
             stroke_strong: Color::WHITE.with_alpha(58),
-            text: hex(0xf2f6fb),
-            muted: hex(0xb4c2d2),
-            faint: hex(0x8496ab),
-            acrylic: Color::rgb(0x18, 0x22, 0x30).with_alpha(222),
-            acrylic_strong: Color::rgb(0x1d, 0x29, 0x3a).with_alpha(250),
+            text: hex(0xffffff),
+            muted: hex(0xd0d0d0),
+            faint: hex(0xb3b3b3),
+            acrylic: Color::rgb(0x20, 0x20, 0x20).with_alpha(236),
+            acrylic_strong: Color::rgb(0x2b, 0x2b, 0x2b).with_alpha(252),
             shadow: Color::BLACK.with_alpha(130),
             danger: hex(0xe81123),
         },
@@ -133,19 +134,19 @@ pub fn tokens(kind: ThemeKind, accent: Color) -> OsTokens {
             accent,
             accent_soft: accent.with_alpha(64),
             accent_ink: Color::WHITE,
-            surface0: Color::rgb(0x12, 0x26, 0x42).with_alpha(150),
-            surface1: Color::rgb(0x18, 0x32, 0x54).with_alpha(168),
+            surface0: Color::rgb(0x20, 0x20, 0x20).with_alpha(150),
+            surface1: Color::rgb(0x28, 0x28, 0x28).with_alpha(168),
             surface2: Color::WHITE.with_alpha(30),
             surface3: Color::WHITE.with_alpha(46),
             hover: Color::WHITE.with_alpha(34),
             selected: accent.with_alpha(84),
             stroke: Color::WHITE.with_alpha(64),
             stroke_strong: Color::WHITE.with_alpha(104),
-            text: hex(0xf5f9fd),
-            muted: hex(0xc9d8e8),
-            faint: hex(0x9db2c7),
-            acrylic: Color::rgb(0x16, 0x2f, 0x4e).with_alpha(196),
-            acrylic_strong: Color::rgb(0x1a, 0x38, 0x5c).with_alpha(228),
+            text: hex(0xffffff),
+            muted: hex(0xd8d8d8),
+            faint: hex(0xbcbcbc),
+            acrylic: Color::rgb(0x20, 0x20, 0x20).with_alpha(210),
+            acrylic_strong: Color::rgb(0x28, 0x28, 0x28).with_alpha(236),
             shadow: Color::BLACK.with_alpha(150),
             danger: hex(0xe81123),
         },
