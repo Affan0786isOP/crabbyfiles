@@ -43,8 +43,9 @@ impl Locale {
     }
 
     fn canonical_script(&self) -> Option<String> {
+        // No padding repair: a padded script field is a spoofed
+        // fragment, not a script identity.
         let s = self.script.as_ref()?;
-        let s = s.trim();
         if s.len() != 4 || !s.bytes().all(|b| b.is_ascii_alphabetic()) {
             return None;
         }
@@ -54,7 +55,7 @@ impl Locale {
     }
 
     fn canonical_region(&self) -> Option<String> {
-        let r = self.region.as_ref()?.trim();
+        let r = self.region.as_ref()?;
         let ok = (r.len() == 2 && r.bytes().all(|b| b.is_ascii_alphabetic()))
             || (r.len() == 3 && r.bytes().all(|b| b.is_ascii_digit()));
         ok.then(|| r.to_ascii_uppercase())
@@ -121,7 +122,7 @@ impl Locale {
 /// `"fr_FR.UTF-8"` all name the same language rules.
 fn primary_language(language: &str) -> String {
     language
-        .trim()
+        .trim_matches(|c: char| c.is_ascii_whitespace())
         .split(['-', '_', '.', '@'])
         .next()
         .unwrap_or("")
@@ -137,7 +138,8 @@ fn primary_language(language: &str) -> String {
 /// `C`/`POSIX` are valid and name English.
 fn parse_locale(tag: &str) -> Option<Locale> {
     // POSIX forms: en_US.UTF-8, de_DE@euro, sr_RS@latin, C, POSIX.
-    let tag = tag.trim();
+    // ASCII padding only: Unicode whitespace is not tag padding.
+    let tag = tag.trim_matches(|c: char| c.is_ascii_whitespace());
     if tag.is_empty() {
         return None;
     }
@@ -171,6 +173,11 @@ fn parse_locale(tag: &str) -> Option<Locale> {
         None => tag,
     };
     if tag.len() > 128 {
+        return None;
+    }
+    // BCP-47 '-' and POSIX '_' separators do not mix in one tag
+    // ("zh_Hans-CN" names no canonical locale).
+    if tag.contains('-') && tag.contains('_') {
         return None;
     }
     if tag.eq_ignore_ascii_case("c") || tag.eq_ignore_ascii_case("posix") {
@@ -1976,5 +1983,43 @@ mod proof108_tests {
         ] {
             assert!(is_format_char(c), "{c:?} allowed");
         }
+    }
+    #[test]
+    fn proof136_locale_no_unicode_padding_or_mixed_separators() {
+        // Unicode whitespace is not tag padding, and BCP-47 '-'
+        // and POSIX '_' separators do not mix in one tag: either
+        // fabricates a locale the input never canonically named,
+        // so the whole tag degrades to English.
+        for bad in [
+            "\u{a0}de-DE",
+            "de-DE\u{2003}",
+            "zh_Hans-CN",
+            "de-DE_posix",
+            "zh-Hans_CN",
+        ] {
+            assert_eq!(Locale::parse(bad).tag(), "en", "{bad:?}");
+        }
+        // Public fields padded with Unicode whitespace mint no
+        // script/region/language identity either.
+        let spoofed = Locale {
+            language: "de\u{a0}".to_string(),
+            script: Some("\u{a0}Hans".to_string()),
+            region: Some("CN\u{a0}".to_string()),
+        };
+        assert_eq!(spoofed.tag(), "en");
+        // A Unicode-padded catalog locale must not pollute de.
+        let mut cat = MessageCatalog::new("en");
+        cat.add("en", "greeting", "Hello");
+        cat.add("\u{a0}de", "greeting", "Hallo");
+        assert_eq!(
+            cat.format(&Locale::parse("de-DE"), "greeting", &[]),
+            "Hello"
+        );
+        // Canonical pins: POSIX underscore form, BCP-47 hyphens,
+        // plain ASCII padding.
+        assert_eq!(Locale::parse("de_DE.UTF-8").tag(), "de-DE");
+        assert_eq!(Locale::parse("sr_RS@latin").tag(), "sr-Latn-RS");
+        assert_eq!(Locale::parse("zh-Hans-CN").tag(), "zh-Hans-CN");
+        assert_eq!(Locale::parse(" de-DE ").tag(), "de-DE");
     }
 }

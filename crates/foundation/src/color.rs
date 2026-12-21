@@ -220,7 +220,15 @@ impl Color {
         if name.trim() != name {
             return None;
         }
-        let inner = inner.strip_suffix(')')?.trim();
+        // CSS whitespace is space/tab/LF/CR/FF only: NBSP and
+        // friends neither pad nor separate components.
+        fn css_ws(c: char) -> bool {
+            matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
+        }
+        fn css_trim(t: &str) -> &str {
+            t.trim_matches(css_ws)
+        }
+        let inner = css_trim(inner.strip_suffix(')')?);
         if inner.contains('(') || inner.contains(')') {
             return None;
         }
@@ -231,29 +239,60 @@ impl Color {
                 if main.contains(',') || alpha.contains('/') {
                     return None;
                 }
-                (main.trim(), Some(alpha.trim()))
+                (css_trim(main), Some(css_trim(alpha)))
             }
             None => (inner, None),
         };
-        let mut parts: Vec<&str> = if main.contains(',') {
-            main.split(',').map(str::trim).collect()
+        let comma_syntax = main.contains(',');
+        let mut parts: Vec<&str> = if comma_syntax {
+            main.split(',').map(|part| css_trim(part)).collect()
         } else {
-            main.split_whitespace().collect()
+            main.split(css_ws).filter(|part| !part.is_empty()).collect()
         };
         if let Some(alpha) = slash_alpha {
-            if alpha.is_empty() || alpha.split_whitespace().count() != 1 {
+            if alpha.is_empty() || alpha.split(css_ws).filter(|p| !p.is_empty()).count() != 1 {
                 return None;
             }
             parts.push(alpha);
+        } else if !comma_syntax && parts.len() > 3 {
+            // Modern space syntax carries alpha only after '/';
+            // a bare fourth component fabricates an alpha.
+            return None;
         }
         // A single trailing '%' only; "50%%" is malformed.
         let num = |p: &str| -> Option<f32> {
-            let p = p.trim();
-            let v: f32 = p.strip_suffix('%').unwrap_or(p).parse().ok()?;
+            let p = css_trim(p);
+            let raw = p.strip_suffix('%').unwrap_or(p);
+            // CSS <number> grammar: optional sign, digits with
+            // an optional fraction (digits required after '.'),
+            // or a bare fraction, then an optional exponent.
+            // Rust's parser also accepts "255.", which CSS does
+            // not -- refuse it rather than repairing the token.
+            let body = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+            let (mantissa, exponent) = match body.split_once(['e', 'E']) {
+                Some((m, e)) => (m, Some(e)),
+                None => (body, None),
+            };
+            let mantissa_ok = match mantissa.split_once('.') {
+                Some((int, frac)) => {
+                    (int.is_empty() || int.bytes().all(|b| b.is_ascii_digit()))
+                        && !frac.is_empty()
+                        && frac.bytes().all(|b| b.is_ascii_digit())
+                }
+                None => !mantissa.is_empty() && mantissa.bytes().all(|b| b.is_ascii_digit()),
+            };
+            let exponent_ok = exponent.is_none_or(|e| {
+                let digits = e.strip_prefix(['+', '-']).unwrap_or(e);
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            });
+            if !mantissa_ok || !exponent_ok {
+                return None;
+            }
+            let v: f32 = raw.parse().ok()?;
             v.is_finite().then_some(v)
         };
         let channel = |p: &str| -> Option<u8> {
-            let p = p.trim();
+            let p = css_trim(p);
             let v = num(p)?;
             let v = if p.ends_with('%') {
                 v * 255.0 / 100.0
@@ -267,7 +306,7 @@ impl Color {
                 None => Some(255),
                 Some(p) => {
                     let v = num(p)?;
-                    let v = if p.trim().ends_with('%') {
+                    let v = if css_trim(p).ends_with('%') {
                         v / 100.0
                     } else {
                         v
@@ -296,7 +335,7 @@ impl Color {
                 // Hue is an angle, never a percentage: `num`
                 // strips a trailing '%', so refuse it here rather
                 // than reading `120%` as 120 degrees.
-                let hue_raw = parts[0].trim();
+                let hue_raw = css_trim(parts[0]);
                 // A CSS dimension has no space before its unit
                 // ("120 deg" is two tokens, not an angle).
                 if hue_raw.contains('%') || hue_raw.chars().any(|c| c.is_whitespace()) {
@@ -318,7 +357,7 @@ impl Color {
                     return None;
                 }
                 // Saturation/lightness are percentages in CSS.
-                if !parts[1].trim().ends_with('%') || !parts[2].trim().ends_with('%') {
+                if !css_trim(parts[1]).ends_with('%') || !css_trim(parts[2]).ends_with('%') {
                     return None;
                 }
                 let sat = num(parts[1])? / 100.0;
@@ -724,5 +763,46 @@ mod tests {
         );
         assert!(Color::rgb(100, 100, 100).lighten(0.2).r > 100);
         assert!(Color::rgb(100, 100, 100).darken(0.2).r < 100);
+    }
+    #[test]
+    fn proof136_css_space_syntax_needs_slash_and_css_whitespace_only() {
+        // Modern space syntax carries alpha only after '/': a
+        // bare fourth component is not rgba. CSS whitespace is
+        // space/tab/LF/CR/FF only -- NBSP neither separates nor
+        // pads components -- and a CSS number needs digits after
+        // a decimal point.
+        for bad in [
+            "rgb(255 0 0 0.5)",
+            "hsl(120 100% 50% 0.5)",
+            "rgb(255\u{a0}0\u{a0}0)",
+            "rgb(\u{a0}255,0,0)",
+            "rgb(255,0,0,0.5\u{a0})",
+            "rgb(255.,0,0)",
+            "rgba(255,0,0,.5e)",
+            "rgb(255 0 0 / 0.5\u{a0})",
+        ] {
+            assert_eq!(Color::from_css(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            Color::from_css("rgb(255 0 0 / 0.5)"),
+            Some(Color::rgba(255, 0, 0, 128))
+        );
+        assert_eq!(
+            Color::from_css("hsl(120 100% 50% / 50%)"),
+            Some(Color::rgba(0, 255, 0, 128))
+        );
+        // CSS number grammar pins: sign, bare fraction, exponent.
+        assert_eq!(
+            Color::from_css("rgb(+255,0,0)"),
+            Some(Color::rgb(255, 0, 0))
+        );
+        assert_eq!(
+            Color::from_css("rgba(255,0,0,.5)"),
+            Some(Color::rgba(255, 0, 0, 128))
+        );
+        assert_eq!(
+            Color::from_css("rgb(2.55e2,0,0)"),
+            Some(Color::rgb(255, 0, 0))
+        );
     }
 }
