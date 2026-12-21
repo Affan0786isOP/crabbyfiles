@@ -595,8 +595,71 @@ fn decode_entities(text: &str) -> Result<String> {
 
 // ------------------------------------------------------------ values
 
+/// CSS whitespace only (space/tab/CR/LF/FF): Unicode spaces such
+/// as NBSP or U+1680 are not separators a CSS reader accepts, so
+/// they must not trim a value into validity here either.
+fn is_css_ws(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n' | '\u{c}')
+}
+
+fn css_trim(text: &str) -> &str {
+    text.trim_matches(is_css_ws)
+}
+
+/// A strict CSS/SVG number token, finite only (no inf/NaN
+/// spellings, no units, no junk suffix).
+fn parse_css_number(text: &str) -> Option<f32> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    if matches!(chars.get(i), Some('+' | '-')) {
+        i += 1;
+    }
+    let mut digits = false;
+    while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+        digits = true;
+        i += 1;
+    }
+    if chars.get(i) == Some(&'.') {
+        i += 1;
+        while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            digits = true;
+            i += 1;
+        }
+    }
+    if !digits {
+        return None;
+    }
+    if matches!(chars.get(i), Some('e' | 'E')) {
+        i += 1;
+        if matches!(chars.get(i), Some('+' | '-')) {
+            i += 1;
+        }
+        if !chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        while chars.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            i += 1;
+        }
+    }
+    if i != chars.len() {
+        return None;
+    }
+    text.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+/// CSS alpha value: a number or percentage, clamped to 0..=1.
+/// NaN/inf spellings are invalid declarations and drop (None).
+fn parse_css_alpha(text: &str) -> Option<f32> {
+    let text = css_trim(text);
+    let value = match text.strip_suffix('%') {
+        Some(pct) => parse_css_number(pct)? / 100.0,
+        None => parse_css_number(text)?,
+    };
+    Some(value.clamp(0.0, 1.0))
+}
+
 fn parse_length(text: &str) -> Option<f32> {
-    let text = text.trim();
+    let text = css_trim(text);
     // Percentages are resolved by callers that know the basis;
     // here a bare % length is treated as its number (viewBox
     // units), which matches width="100%" on the root fallback.
@@ -611,15 +674,18 @@ fn parse_length(text: &str) -> Option<f32> {
         ("em", 16.0),
         ("rem", 16.0),
     ] {
-        if let Some(num) = text.strip_suffix(suffix) {
-            return num
-                .parse::<f32>()
-                .ok()
+        // CSS units are ASCII case-insensitive.
+        if text.len() > suffix.len()
+            && text
+                .get(text.len() - suffix.len()..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+        {
+            return parse_css_number(&text[..text.len() - suffix.len()])
                 .map(|n| n * factor)
                 .filter(|n| n.is_finite());
         }
     }
-    text.parse::<f32>().ok().filter(|n| n.is_finite())
+    parse_css_number(text)
 }
 
 /// An SVG number list (viewBox, points) judged whole: numbers
@@ -702,7 +768,7 @@ fn parse_numbers(text: &str) -> Option<Vec<f32>> {
     }
 }
 fn parse_color(text: &str) -> Option<Color> {
-    let text = text.trim().to_ascii_lowercase();
+    let text = css_trim(text).to_ascii_lowercase();
     if text == "none" || text == "transparent" {
         return Some(Color {
             r: 0.0,
@@ -751,30 +817,21 @@ fn parse_color(text: &str) -> Option<Color> {
         .or_else(|| text.strip_prefix("rgba("))
         .and_then(|s| s.strip_suffix(')'))
     {
-        let parts: Vec<&str> = inner.split([',', '/']).collect();
+        // Legacy comma grammar only, judged whole: slash/space
+        // syntax and mixed separators drop rather than repair.
+        let parts: Vec<&str> = inner.split(',').collect();
         if !(3..=4).contains(&parts.len()) {
             return None;
         }
         let channel = |part: &str| -> Option<f32> {
-            let part = part.trim();
-            let value = if let Some(pct) = part.strip_suffix('%') {
-                pct.parse::<f32>().ok().map(|v| v * 255.0 / 100.0)
-            } else {
-                part.parse::<f32>().ok()
-            }?;
-            value.is_finite().then_some(value)
+            let part = css_trim(part);
+            match part.strip_suffix('%') {
+                Some(pct) => parse_css_number(pct).map(|v| v * 255.0 / 100.0),
+                None => parse_css_number(part),
+            }
         };
         let alpha = if parts.len() > 3 {
-            let part = parts[3].trim();
-            let value = if let Some(pct) = part.strip_suffix('%') {
-                pct.parse::<f32>().ok()? / 100.0
-            } else {
-                part.parse::<f32>().ok()?
-            };
-            if !value.is_finite() {
-                return None;
-            }
-            value
+            parse_css_alpha(parts[3])?
         } else {
             1.0
         };
@@ -782,7 +839,7 @@ fn parse_color(text: &str) -> Option<Color> {
             r: channel(parts[0])?.clamp(0.0, 255.0),
             g: channel(parts[1])?.clamp(0.0, 255.0),
             b: channel(parts[2])?.clamp(0.0, 255.0),
-            a: alpha.clamp(0.0, 1.0),
+            a: alpha,
         });
     }
     let (r, g, b) = named_color(&text)?;
@@ -844,7 +901,7 @@ fn named_color(name: &str) -> Option<(u8, u8, u8)> {
 }
 
 fn parse_paint(text: &str) -> Option<Paint> {
-    let text = text.trim();
+    let text = css_trim(text);
     if text.eq_ignore_ascii_case("none") {
         return Some(Paint::None);
     }
@@ -858,11 +915,11 @@ fn parse_paint(text: &str) -> Option<Paint> {
     if text.len() >= 4 && text[..4].eq_ignore_ascii_case("url(") {
         let rest = &text[4..];
         let close = rest.find(')')?;
-        let inner = rest[..close].trim();
-        let tail = rest[close + 1..].trim();
+        let inner = css_trim(&rest[..close]);
+        let tail = css_trim(&rest[close + 1..]);
         let fallback = if tail.is_empty() {
             None
-        } else if rest[close + 1..].starts_with(|c: char| c.is_whitespace()) {
+        } else if rest[close + 1..].starts_with(is_css_ws) {
             Some(parse_color(tail)?)
         } else {
             return None;
@@ -884,7 +941,12 @@ fn parse_paint(text: &str) -> Option<Paint> {
             }
             Some(_) => None,
             None if unquoted.is_empty() => None,
-            None => Some(Paint::None),
+            // External reference: never fetched, so the fallback
+            // color (if any) is what paints.
+            None => Some(match fallback {
+                Some(color) => Paint::Solid(color),
+                None => Paint::None,
+            }),
         };
     }
     parse_color(text).map(Paint::Solid)
@@ -901,7 +963,7 @@ fn parse_transform_strict(text: &str) -> Option<Transform> {
     let chars: Vec<char> = text.chars().collect();
     let mut pos = 0usize;
     let skip_ws = |pos: &mut usize| {
-        while chars.get(*pos).is_some_and(|c| c.is_whitespace()) {
+        while chars.get(*pos).is_some_and(|c| is_css_ws(*c)) {
             *pos += 1;
         }
     };
@@ -1128,7 +1190,7 @@ fn collect_defs(
             let radial = el.tag == "radialGradient";
             let coord = |name: &str, default: f32| -> f32 {
                 match el.attr(name) {
-                    Some(raw) if raw.trim().ends_with('%') => {
+                    Some(raw) if css_trim(raw).ends_with('%') => {
                         parse_length(raw).unwrap_or(default * 100.0) / 100.0
                     }
                     Some(raw) => parse_length(raw).unwrap_or(default),
@@ -1151,29 +1213,23 @@ fn collect_defs(
                 .filter(|child| child.tag == "stop")
                 .map(|stop| {
                     let offset = match stop.attr("offset") {
-                        Some(raw) if raw.trim().ends_with('%') => {
+                        Some(raw) if css_trim(raw).ends_with('%') => {
                             parse_length(raw).unwrap_or(0.0) / 100.0
                         }
                         Some(raw) => parse_length(raw).unwrap_or(0.0),
                         None => 0.0,
                     }
                     .clamp(0.0, 1.0);
-                    let mut color = decls(stop)
-                        .iter()
-                        .find(|(k, _)| k == "stop-color")
-                        .and_then(|(_, v)| parse_color(v))
+                    let stop_decls = decls(stop);
+                    let mut color = decl_value(&stop_decls, "stop-color")
+                        .and_then(parse_color)
                         .or_else(|| stop.attr("stop-color").and_then(parse_color))
                         .unwrap_or(Color::BLACK);
-                    let stop_opacity = decls(stop)
-                        .iter()
-                        .find(|(k, _)| k == "stop-opacity")
-                        .and_then(|(_, v)| v.trim().parse::<f32>().ok())
-                        .or_else(|| {
-                            stop.attr("stop-opacity")
-                                .and_then(|v| v.trim().parse::<f32>().ok())
-                        })
+                    let stop_opacity = decl_value(&stop_decls, "stop-opacity")
+                        .and_then(parse_css_alpha)
+                        .or_else(|| stop.attr("stop-opacity").and_then(parse_css_alpha))
                         .unwrap_or(1.0);
-                    color.a *= stop_opacity.clamp(0.0, 1.0);
+                    color.a *= stop_opacity;
                     (offset, color)
                 })
                 .collect();
@@ -1199,28 +1255,94 @@ fn collect_defs(
 
 /// Inline `style="..."` declarations (presentation attributes in
 /// `style` win over the same presentation attribute, per spec).
-fn decls(el: &Element) -> Vec<(String, String)> {
-    el.attr("style")
-        .map(|style| {
-            style
-                .split(';')
-                .filter_map(|decl| {
-                    let (name, value) = decl.split_once(':')?;
-                    Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
-                })
-                .collect()
+/// Returns `(name, value, important)` in source order; cascade
+/// (last wins, `!important` beats normal) is applied by callers
+/// via [`decl_value`]. Declarations split on top-level `;` only
+/// (parentheses/quotes protect `url(data:...;base64)` values),
+/// names/values trim CSS whitespace only, and a stray `!` drops
+/// the declaration instead of minting a repaired value.
+fn decls(el: &Element) -> Vec<(String, String, bool)> {
+    let Some(style) = el.attr("style") else {
+        return Vec::new();
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for ch in style.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                current.push(ch);
+            }
+            Some(_) => current.push(ch),
+            None => match ch {
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    current.push(ch);
+                }
+                '(' => {
+                    depth += 1;
+                    current.push(ch);
+                }
+                ')' => {
+                    depth -= 1;
+                    current.push(ch);
+                }
+                ';' if depth <= 0 => parts.push(std::mem::take(&mut current)),
+                _ => current.push(ch),
+            },
+        }
+    }
+    parts.push(current);
+    parts
+        .iter()
+        .filter_map(|decl| {
+            let (name, value) = decl.split_once(':')?;
+            let name = css_trim(name).to_ascii_lowercase();
+            let name_ok = !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                && !name.chars().next().is_some_and(|c| c.is_ascii_digit());
+            if !name_ok {
+                return None;
+            }
+            let mut value = css_trim(value);
+            let mut important = false;
+            if let Some(bang) = value.rfind('!') {
+                let tail = css_trim(&value[bang + 1..]);
+                if !tail.eq_ignore_ascii_case("important") {
+                    return None;
+                }
+                important = true;
+                value = css_trim(&value[..bang]);
+            }
+            if value.is_empty() {
+                return None;
+            }
+            Some((name, value.to_string(), important))
         })
-        .unwrap_or_default()
+        .collect()
+}
+
+/// Cascaded value of one property: the last `!important`
+/// declaration wins over every normal one; otherwise last wins.
+fn decl_value<'a>(decls: &'a [(String, String, bool)], name: &str) -> Option<&'a str> {
+    decls
+        .iter()
+        .rev()
+        .find(|(k, _, important)| k == name && *important)
+        .or_else(|| decls.iter().rev().find(|(k, _, _)| k == name))
+        .map(|(_, v, _)| v.as_str())
 }
 
 fn styled(el: &Element, parent: &Style) -> Style {
     let mut style = parent.clone();
     let declarations = decls(el);
     let get = |name: &str| -> Option<String> {
-        declarations
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.clone())
+        decl_value(&declarations, name)
+            .map(|v| v.to_string())
             .or_else(|| el.attr(name).map(|v| v.to_string()))
     };
     if let Some(fill) = get("fill").and_then(|v| parse_paint(&v)) {
@@ -1232,30 +1354,33 @@ fn styled(el: &Element, parent: &Style) -> Style {
     if let Some(width) = get("stroke-width").and_then(|v| parse_length(&v)) {
         style.stroke_width = width.max(0.0);
     }
-    if let Some(opacity) = get("opacity").and_then(|v| v.trim().parse::<f32>().ok()) {
+    if let Some(opacity) = get("opacity").and_then(|v| parse_css_alpha(&v)) {
         // Group opacity multiplies down the tree in this subset
         // (true group compositing needs an offscreen pass).
-        style.opacity *= opacity.clamp(0.0, 1.0);
+        style.opacity *= opacity;
     }
-    if let Some(opacity) = get("fill-opacity").and_then(|v| v.trim().parse::<f32>().ok()) {
-        style.fill_opacity = opacity.clamp(0.0, 1.0);
+    if let Some(opacity) = get("fill-opacity").and_then(|v| parse_css_alpha(&v)) {
+        style.fill_opacity = opacity;
     }
-    if let Some(opacity) = get("stroke-opacity").and_then(|v| v.trim().parse::<f32>().ok()) {
-        style.stroke_opacity = opacity.clamp(0.0, 1.0);
+    if let Some(opacity) = get("stroke-opacity").and_then(|v| parse_css_alpha(&v)) {
+        style.stroke_opacity = opacity;
     }
+    // CSS keywords are ASCII case-insensitive.
     if let Some(rule) = get("fill-rule") {
-        style.even_odd = rule.trim() == "evenodd";
+        style.even_odd = css_trim(&rule).eq_ignore_ascii_case("evenodd");
     }
     if let Some(cap) = get("stroke-linecap") {
-        style.round_cap = cap.trim() == "round";
+        style.round_cap = css_trim(&cap).eq_ignore_ascii_case("round");
     }
     if let Some(display) = get("display") {
-        if display.trim() == "none" {
+        if css_trim(&display).eq_ignore_ascii_case("none") {
             style.hidden = true;
         }
     }
     if let Some(visibility) = get("visibility") {
-        if matches!(visibility.trim(), "hidden" | "collapse") {
+        let visibility = css_trim(&visibility);
+        if visibility.eq_ignore_ascii_case("hidden") || visibility.eq_ignore_ascii_case("collapse")
+        {
             style.hidden = true;
         }
     }
@@ -1345,92 +1470,166 @@ fn parse_points(text: &str) -> Vec<Point> {
 }
 
 /// SVG path data (M/L/H/V/C/S/Q/T/A/Z, absolute + relative,
-/// implicit lineto after moveto, repeated argument groups).
+/// implicit lineto after moveto, repeated argument groups),
+/// judged whole: junk characters are not skipped over, numbers
+/// are finite SVG numbers, arc flags are exactly `0`/`1` (packed
+/// flags included), separators are comma-wsp, and the path must
+/// start with a moveto. Any malformation paints nothing instead
+/// of a repaired or partial shape.
 fn parse_path(text: &str) -> Vec<Subpath> {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Tok {
-        Cmd(char),
-        Num(f32),
+    struct Parser {
+        chars: Vec<char>,
+        pos: usize,
     }
-    let chars: Vec<char> = text.chars().collect();
-    let mut toks: Vec<Tok> = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch.is_ascii_alphabetic() {
-            toks.push(Tok::Cmd(ch));
-            i += 1;
-        } else if ch.is_ascii_digit()
-            || ((ch == '-' || ch == '+' || ch == '.')
-                && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()))
-        {
-            let start = i;
-            if ch == '-' || ch == '+' {
-                i += 1;
-            }
-            let mut seen_dot = false;
-            while i < chars.len()
-                && (chars[i].is_ascii_digit()
-                    || (chars[i] == '.' && !seen_dot)
-                    || chars[i] == 'e'
-                    || chars[i] == 'E'
-                    || ((chars[i] == '-' || chars[i] == '+') && matches!(chars[i - 1], 'e' | 'E')))
+    impl Parser {
+        fn peek(&self) -> Option<char> {
+            self.chars.get(self.pos).copied()
+        }
+        fn skip_ws(&mut self) -> bool {
+            let start = self.pos;
+            while self
+                .peek()
+                .is_some_and(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
             {
-                if chars[i] == '.' {
-                    seen_dot = true;
+                self.pos += 1;
+            }
+            self.pos > start
+        }
+        fn number(&mut self) -> Option<f32> {
+            let start = self.pos;
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.pos += 1;
+            }
+            let mut digits = false;
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                digits = true;
+                self.pos += 1;
+            }
+            if self.peek() == Some('.') {
+                self.pos += 1;
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    digits = true;
+                    self.pos += 1;
                 }
-                i += 1;
             }
-            let token: String = chars[start..i].iter().collect();
-            if let Ok(value) = token.parse::<f32>() {
-                toks.push(Tok::Num(value));
+            if !digits {
+                return None;
             }
-        } else {
-            i += 1;
+            if matches!(self.peek(), Some('e' | 'E')) {
+                // An exponent marker with no digits is malformed,
+                // not a command letter starting here.
+                let mut look = self.pos + 1;
+                if matches!(self.chars.get(look), Some('+' | '-')) {
+                    look += 1;
+                }
+                if !self.chars.get(look).is_some_and(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                self.pos = look;
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            let token: String = self.chars[start..self.pos].iter().collect();
+            token.parse::<f32>().ok().filter(|v| v.is_finite())
+        }
+        /// One argument. `first` arguments may not be preceded by
+        /// a comma; later arguments need comma-wsp, whitespace, a
+        /// sign/dot starting the next number, or (after an arc
+        /// flag) a packed digit.
+        fn arg(&mut self, first: bool, packed_digit: bool) -> Option<f32> {
+            let had_ws = self.skip_ws();
+            if self.peek() == Some(',') {
+                if first {
+                    return None;
+                }
+                self.pos += 1;
+                self.skip_ws();
+                return self.number();
+            }
+            if !first && !had_ws && !packed_digit && !matches!(self.peek(), Some('+' | '-' | '.')) {
+                return None;
+            }
+            self.number()
+        }
+        fn flag(&mut self) -> Option<bool> {
+            let had_ws = self.skip_ws();
+            if self.peek() == Some(',') {
+                self.pos += 1;
+                self.skip_ws();
+            } else if !had_ws && !matches!(self.peek(), Some('0' | '1')) {
+                return None;
+            }
+            match self.peek() {
+                Some('0') => {
+                    self.pos += 1;
+                    Some(false)
+                }
+                Some('1') => {
+                    self.pos += 1;
+                    Some(true)
+                }
+                _ => None,
+            }
         }
     }
 
+    let mut parser = Parser {
+        chars: text.chars().collect(),
+        pos: 0,
+    };
     let mut subpaths: Vec<Subpath> = Vec::new();
     let mut current: Vec<Point> = Vec::new();
+    let mut total_points = 0usize;
     let mut pos: Point = (0.0, 0.0);
     let mut start: Point = (0.0, 0.0);
     let mut prev_cubic_ctrl: Option<Point> = None;
     let mut prev_quad_ctrl: Option<Point> = None;
-    let mut cmd = 'M';
-    let mut idx = 0usize;
-    let take = |toks: &[Tok], idx: &mut usize| -> Option<f32> {
-        match toks.get(*idx) {
-            Some(Tok::Num(value)) => {
-                *idx += 1;
-                Some(*value)
+    let mut seen_moveto = false;
+
+    macro_rules! finish {
+        ($closed:expr) => {
+            if current.len() >= 2 {
+                total_points += current.len();
+                subpaths.push(Subpath {
+                    points: std::mem::take(&mut current),
+                    closed: $closed,
+                });
+            } else {
+                current.clear();
             }
-            _ => None,
-        }
-    };
-    let finish = |current: &mut Vec<Point>, closed: bool, subpaths: &mut Vec<Subpath>| {
-        if current.len() >= 2 {
-            subpaths.push(Subpath {
-                points: std::mem::take(current),
-                closed,
-            });
-        } else {
-            current.clear();
-        }
-    };
-    while idx < toks.len() {
-        if let Tok::Cmd(next) = toks[idx] {
-            cmd = next;
-            idx += 1;
-            if cmd == 'Z' || cmd == 'z' {
-                if !current.is_empty() {
-                    current.push(start);
-                }
-                finish(&mut current, true, &mut subpaths);
-                pos = start;
-                prev_cubic_ctrl = None;
-                prev_quad_ctrl = None;
-                continue;
+        };
+    }
+    macro_rules! ensure_current {
+        () => {
+            if current.is_empty() {
+                current.push(pos);
+                start = pos;
             }
+        };
+    }
+
+    loop {
+        parser.skip_ws();
+        let Some(cmd) = parser.peek() else {
+            break;
+        };
+        if !cmd.is_ascii_alphabetic() {
+            return Vec::new();
+        }
+        parser.pos += 1;
+        if !seen_moveto && !matches!(cmd, 'M' | 'm') {
+            return Vec::new();
+        }
+        if cmd == 'Z' || cmd == 'z' {
+            if !current.is_empty() {
+                current.push(start);
+            }
+            finish!(true);
+            pos = start;
+            prev_cubic_ctrl = None;
+            prev_quad_ctrl = None;
+            continue;
         }
         let relative = cmd.is_ascii_lowercase();
         let rel = |p: Point, pos: Point| -> Point {
@@ -1440,134 +1639,164 @@ fn parse_path(text: &str) -> Vec<Subpath> {
                 p
             }
         };
-        match cmd.to_ascii_uppercase() {
-            'M' => {
-                let (Some(x), Some(y)) = (take(&toks, &mut idx), take(&toks, &mut idx)) else {
-                    break;
-                };
-                finish(&mut current, false, &mut subpaths);
-                pos = rel((x, y), pos);
-                start = pos;
-                current = vec![pos];
-                // Subsequent coordinate pairs are implicit lineto.
-                cmd = if relative { 'l' } else { 'L' };
-                prev_cubic_ctrl = None;
-                prev_quad_ctrl = None;
-            }
-            'L' => {
-                let (Some(x), Some(y)) = (take(&toks, &mut idx), take(&toks, &mut idx)) else {
-                    break;
-                };
-                pos = rel((x, y), pos);
-                if current.is_empty() {
-                    current.push(pos);
-                    start = pos;
+        let arity = match cmd.to_ascii_uppercase() {
+            'M' | 'L' | 'T' => 2,
+            'H' | 'V' => 1,
+            'C' => 6,
+            'S' | 'Q' => 4,
+            'A' => 7,
+            _ => return Vec::new(),
+        };
+        let mut first_group = true;
+        loop {
+            // Argument group: arc flags are single 0/1 digits and
+            // may pack against the following coordinate.
+            let mut vals: Vec<f32> = Vec::with_capacity(arity);
+            let mut flags = (false, false);
+            for i in 0..arity {
+                if cmd.to_ascii_uppercase() == 'A' && (i == 3 || i == 4) {
+                    let Some(flag) = parser.flag() else {
+                        return Vec::new();
+                    };
+                    if i == 3 {
+                        flags.0 = flag;
+                    } else {
+                        flags.1 = flag;
+                    }
+                    vals.push(0.0);
                 } else {
+                    let packed = cmd.to_ascii_uppercase() == 'A' && i == 5;
+                    let Some(value) = parser.arg(i == 0, packed) else {
+                        return Vec::new();
+                    };
+                    vals.push(value);
+                }
+            }
+            match cmd.to_ascii_uppercase() {
+                'M' if first_group => {
+                    finish!(false);
+                    pos = rel((vals[0], vals[1]), pos);
+                    start = pos;
+                    current = vec![pos];
+                    seen_moveto = true;
+                    prev_cubic_ctrl = None;
+                    prev_quad_ctrl = None;
+                }
+                'M' | 'L' => {
+                    ensure_current!();
+                    pos = rel((vals[0], vals[1]), pos);
                     current.push(pos);
+                    prev_cubic_ctrl = None;
+                    prev_quad_ctrl = None;
                 }
-                prev_cubic_ctrl = None;
-                prev_quad_ctrl = None;
-            }
-            'H' => {
-                let Some(x) = take(&toks, &mut idx) else {
-                    break;
-                };
-                pos = (if relative { pos.0 + x } else { x }, pos.1);
-                current.push(pos);
-                prev_cubic_ctrl = None;
-                prev_quad_ctrl = None;
-            }
-            'V' => {
-                let Some(y) = take(&toks, &mut idx) else {
-                    break;
-                };
-                pos = (pos.0, if relative { pos.1 + y } else { y });
-                current.push(pos);
-                prev_cubic_ctrl = None;
-                prev_quad_ctrl = None;
-            }
-            'C' => {
-                let vals: Vec<f32> = (0..6).filter_map(|_| take(&toks, &mut idx)).collect();
-                if vals.len() < 6 {
-                    break;
+                'H' => {
+                    ensure_current!();
+                    pos = (if relative { pos.0 + vals[0] } else { vals[0] }, pos.1);
+                    current.push(pos);
+                    prev_cubic_ctrl = None;
+                    prev_quad_ctrl = None;
                 }
-                let c1 = rel((vals[0], vals[1]), pos);
-                let c2 = rel((vals[2], vals[3]), pos);
-                let end = rel((vals[4], vals[5]), pos);
-                flatten_cubic(pos, c1, c2, end, &mut current);
-                prev_cubic_ctrl = Some(c2);
-                prev_quad_ctrl = None;
-                pos = end;
-            }
-            'S' => {
-                let vals: Vec<f32> = (0..4).filter_map(|_| take(&toks, &mut idx)).collect();
-                if vals.len() < 4 {
-                    break;
+                'V' => {
+                    ensure_current!();
+                    pos = (pos.0, if relative { pos.1 + vals[0] } else { vals[0] });
+                    current.push(pos);
+                    prev_cubic_ctrl = None;
+                    prev_quad_ctrl = None;
                 }
-                let c1 = match prev_cubic_ctrl {
-                    Some(ctrl) => (2.0 * pos.0 - ctrl.0, 2.0 * pos.1 - ctrl.1),
-                    None => pos,
-                };
-                let c2 = rel((vals[0], vals[1]), pos);
-                let end = rel((vals[2], vals[3]), pos);
-                flatten_cubic(pos, c1, c2, end, &mut current);
-                prev_cubic_ctrl = Some(c2);
-                prev_quad_ctrl = None;
-                pos = end;
-            }
-            'Q' => {
-                let vals: Vec<f32> = (0..4).filter_map(|_| take(&toks, &mut idx)).collect();
-                if vals.len() < 4 {
-                    break;
+                'C' => {
+                    ensure_current!();
+                    let c1 = rel((vals[0], vals[1]), pos);
+                    let c2 = rel((vals[2], vals[3]), pos);
+                    let end = rel((vals[4], vals[5]), pos);
+                    flatten_cubic(pos, c1, c2, end, &mut current);
+                    prev_cubic_ctrl = Some(c2);
+                    prev_quad_ctrl = None;
+                    pos = end;
                 }
-                let ctrl = rel((vals[0], vals[1]), pos);
-                let end = rel((vals[2], vals[3]), pos);
-                flatten_quad(pos, ctrl, end, &mut current);
-                prev_quad_ctrl = Some(ctrl);
-                prev_cubic_ctrl = None;
-                pos = end;
-            }
-            'T' => {
-                let (Some(x), Some(y)) = (take(&toks, &mut idx), take(&toks, &mut idx)) else {
-                    break;
-                };
-                let ctrl = match prev_quad_ctrl {
-                    Some(ctrl) => (2.0 * pos.0 - ctrl.0, 2.0 * pos.1 - ctrl.1),
-                    None => pos,
-                };
-                let end = rel((x, y), pos);
-                flatten_quad(pos, ctrl, end, &mut current);
-                prev_quad_ctrl = Some(ctrl);
-                prev_cubic_ctrl = None;
-                pos = end;
-            }
-            'A' => {
-                let vals: Vec<f32> = (0..7).filter_map(|_| take(&toks, &mut idx)).collect();
-                if vals.len() < 7 {
-                    break;
+                'S' => {
+                    ensure_current!();
+                    let c1 = match prev_cubic_ctrl {
+                        Some(ctrl) => (2.0 * pos.0 - ctrl.0, 2.0 * pos.1 - ctrl.1),
+                        None => pos,
+                    };
+                    let c2 = rel((vals[0], vals[1]), pos);
+                    let end = rel((vals[2], vals[3]), pos);
+                    flatten_cubic(pos, c1, c2, end, &mut current);
+                    prev_cubic_ctrl = Some(c2);
+                    prev_quad_ctrl = None;
+                    pos = end;
                 }
-                let end = rel((vals[5], vals[6]), pos);
-                flatten_arc(
-                    pos,
-                    vals[0].abs(),
-                    vals[1].abs(),
-                    vals[2],
-                    vals[3] != 0.0,
-                    vals[4] != 0.0,
-                    end,
-                    &mut current,
-                );
-                prev_cubic_ctrl = None;
-                prev_quad_ctrl = None;
-                pos = end;
+                'Q' => {
+                    ensure_current!();
+                    let ctrl = rel((vals[0], vals[1]), pos);
+                    let end = rel((vals[2], vals[3]), pos);
+                    flatten_quad(pos, ctrl, end, &mut current);
+                    prev_quad_ctrl = Some(ctrl);
+                    prev_cubic_ctrl = None;
+                    pos = end;
+                }
+                'T' => {
+                    ensure_current!();
+                    let ctrl = match prev_quad_ctrl {
+                        Some(ctrl) => (2.0 * pos.0 - ctrl.0, 2.0 * pos.1 - ctrl.1),
+                        None => pos,
+                    };
+                    let end = rel((vals[0], vals[1]), pos);
+                    flatten_quad(pos, ctrl, end, &mut current);
+                    prev_quad_ctrl = Some(ctrl);
+                    prev_cubic_ctrl = None;
+                    pos = end;
+                }
+                'A' => {
+                    ensure_current!();
+                    let end = rel((vals[5], vals[6]), pos);
+                    flatten_arc(
+                        pos,
+                        vals[0].abs(),
+                        vals[1].abs(),
+                        vals[2],
+                        flags.0,
+                        flags.1,
+                        end,
+                        &mut current,
+                    );
+                    prev_cubic_ctrl = None;
+                    prev_quad_ctrl = None;
+                    pos = end;
+                }
+                _ => return Vec::new(),
             }
-            _ => break,
-        }
-        if current.len() > 100_000 {
-            break; // pathological path cap
+            if !pos.0.is_finite() || !pos.1.is_finite() {
+                return Vec::new();
+            }
+            if total_points + current.len() > 100_000 {
+                return Vec::new(); // pathological path cap, judged whole
+            }
+            first_group = false;
+            // Repeat group, next command, or end. A comma must be
+            // followed by another argument group of this command.
+            let had_ws = parser.skip_ws();
+            match parser.peek() {
+                None => break,
+                Some(',') => {
+                    parser.pos += 1;
+                    parser.skip_ws();
+                    match parser.peek() {
+                        Some(c) if c.is_ascii_digit() || matches!(c, '+' | '-' | '.') => {}
+                        _ => return Vec::new(),
+                    }
+                }
+                Some(c) if c.is_ascii_alphabetic() => break,
+                Some(c) if had_ws || matches!(c, '+' | '-' | '.') => {}
+                _ => return Vec::new(),
+            }
         }
     }
-    finish(&mut current, false, &mut subpaths);
+    if !seen_moveto {
+        return Vec::new();
+    }
+    finish!(false);
+    let _ = total_points;
     subpaths
 }
 
@@ -2148,7 +2377,7 @@ fn rasterize(root: &Element) -> Result<Image> {
     let dim = |name: &str| -> Result<Option<f32>> {
         match root.attr(name) {
             None => Ok(None),
-            Some(raw) if raw.trim().ends_with('%') || raw.trim() == "auto" => Ok(None),
+            Some(raw) if css_trim(raw).ends_with('%') || raw.trim() == "auto" => Ok(None),
             Some(raw) => match parse_length(raw) {
                 Some(v) if v > 0.0 => Ok(Some(v)),
                 _ => Err(ImageError::Corrupt("malformed SVG width/height")),
@@ -2639,6 +2868,130 @@ mod proof142_tests {
             "\u{a0}<svg width=\"4\" height=\"4\"/>",
         ] {
             assert!(decode_svg(doc.as_bytes()).is_err(), "name/ws junk: {doc:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof159_tests {
+    use super::*;
+
+    fn alpha_of(doc: &str) -> u32 {
+        decode_svg(doc.as_bytes()).unwrap().pixels[5] >> 24
+    }
+
+    #[test]
+    fn proof159_svg_css_whitespace_keywords_and_decls() {
+        // CSS whitespace is space/tab/CR/LF/FF only: Unicode-space
+        // padding must not mint a length/color/paint/transform
+        // another CSS reader would drop.
+        assert_eq!(parse_length(" 10px "), Some(10.0));
+        assert_eq!(parse_length("10PX"), Some(10.0), "unit case pin");
+        for bad in [
+            "\u{a0}10",
+            "10\u{a0}",
+            "10\u{1680}",
+            "\u{2003}10px",
+            "10 px",
+        ] {
+            assert_eq!(parse_length(bad), None, "length junk: {bad:?}");
+        }
+        assert!(parse_color("RED").is_some(), "color case pin");
+        for bad in [
+            "\u{a0}red",
+            "red\u{3000}",
+            "rgb(\u{a0}255,0,0)",
+            "rgb(255,\u{a0}0,0)",
+            "rgb(1,2,3/0.5)",
+            "rgb(1/2/3/0.5)",
+            "rgb(1 2 3)",
+        ] {
+            assert!(parse_color(bad).is_none(), "color junk: {bad:?}");
+        }
+        // External paint server is never fetched, so its fallback
+        // color paints; an NBSP is not the fallback separator.
+        assert!(matches!(
+            parse_paint("url(https://example.com/g) red"),
+            Some(Paint::Solid(c)) if c.r == 255.0 && c.a == 1.0
+        ));
+        assert!(parse_paint("url(#g)\u{a0}red").is_none());
+        assert!(parse_paint("\u{a0}url(#g)").is_none());
+        let t = parse_transform("translate(5\u{a0}5)");
+        assert_eq!((t.e, t.f), (0.0, 0.0), "NBSP transform separator");
+        // Declaration cascade: last wins, !important beats later
+        // normal declarations, keywords are case-insensitive.
+        let rect = |style: &str| {
+            format!(
+                "<svg width=\"4\" height=\"4\"><rect width=\"4\" height=\"4\" style=\"{style}\"/></svg>"
+            )
+        };
+        assert_eq!(alpha_of(&rect("fill:red;fill:none")), 0, "last decl wins");
+        assert_eq!(
+            alpha_of(&rect("fill:none;fill:red")),
+            255,
+            "last decl wins 2"
+        );
+        assert_eq!(
+            alpha_of(&rect("fill:none !important;fill:red")),
+            0,
+            "important wins"
+        );
+        assert_eq!(alpha_of(&rect("fill:red;display:NONE")), 0, "display case");
+        assert_eq!(
+            alpha_of(&rect("fill:red;visibility:Hidden")),
+            0,
+            "visibility case"
+        );
+        // Opacity is a CSS alpha value: percent works, NaN/inf
+        // spellings are invalid declarations and drop.
+        let pct = alpha_of(&rect("fill:red;opacity:50%"));
+        assert!((100..=160).contains(&pct), "percent opacity: {pct}");
+        assert_eq!(alpha_of(&rect("fill:red;opacity:NaN")), 255, "NaN opacity");
+        assert_eq!(alpha_of(&rect("fill:red;opacity:inf")), 255, "inf opacity");
+        // fill-rule keyword case-insensitivity (donut hole).
+        let donut = "<svg width=\"10\" height=\"10\"><path fill=\"red\" fill-rule=\"EVENODD\" \
+                     d=\"M0 0 H10 V10 H0 Z M3 3 H7 V7 H3 Z\"/></svg>";
+        assert_eq!(
+            decode_svg(donut.as_bytes()).unwrap().pixels[55] >> 24,
+            0,
+            "EVENODD hole"
+        );
+    }
+
+    #[test]
+    fn proof159_svg_path_judged_whole() {
+        // Pins: implicit lineto, relative commands, packed arc flags.
+        assert!(!parse_path("M0 0 10 0 10 10 Z").is_empty(), "implicit pin");
+        assert!(!parse_path("m1 1 l8 0 0 8 z").is_empty(), "relative pin");
+        assert!(!parse_path("M0 0H10V10H0Z").is_empty(), "H/V pin");
+        let arc = parse_path("M0 5 A5 5 0 0110 5 Z");
+        assert!(!arc.is_empty(), "packed arc flags pin");
+        assert!(
+            arc.iter()
+                .flat_map(|s| &s.points)
+                .all(|p| p.0.is_finite() && p.1.is_finite()),
+            "arc points finite"
+        );
+        // Junk is not skipped over, numbers are finite SVG numbers,
+        // arc flags are exactly 0/1, and a path starts with moveto:
+        // any of these poison the whole path instead of painting a
+        // repaired/partial shape.
+        for bad in [
+            "M0 0 @ L10 0 L10 10 Z",
+            "M0 0 L1e999 0 L10 10 Z",
+            "M0 0 L1e 0 L10 10 Z",
+            "L10 10 L0 10 Z",
+            "M0 0 A5 5 0 2 1 10 10",
+            "M0 0 A5 5 0 0 1 10",
+            "M0 0 L10 0,",
+            "M,0 0 L10 10",
+            "M0 0 Z 10 10",
+            "M0\u{a0}0 L10 10",
+            "M0 0 X10 10",
+            "M0 0 L10",
+            "M0 0 L10 10; L0 10 Z",
+        ] {
+            assert!(parse_path(bad).is_empty(), "path junk: {bad:?}");
         }
     }
 }

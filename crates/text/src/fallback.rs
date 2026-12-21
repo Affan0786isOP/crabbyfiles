@@ -500,9 +500,12 @@ pub fn xdg_font_dirs(value: &str) -> Vec<PathBuf> {
         // font search), de-duplicated.
         if !entry.starts_with('/')
             || entry.chars().any(|c| c.is_control() || is_format_char(c))
-            || Path::new(entry)
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || Path::new(entry).components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
         {
             continue;
         }
@@ -517,57 +520,125 @@ pub fn xdg_font_dirs(value: &str) -> Vec<PathBuf> {
 /// Extract `<dir>` entries from fontconfig XML. Handles the common
 /// shapes: absolute paths, `~/...`, `$HOME/...`, and
 /// `<dir prefix="xdg">fonts</dir>` (= `$XDG_DATA_HOME/fonts`).
+/// The scan is tag-aware: `<dir>` lookalikes inside comments,
+/// CDATA, processing instructions, a doctype subset, or another
+/// tag's quoted attribute are not dir elements, and a `>` inside
+/// a quoted attribute does not end a tag.
 pub fn fontconfig_dirs_from_conf(
     xml: &str,
     home: Option<&str>,
     xdg_data_home: Option<&str>,
 ) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    // Strip XML comments so commented-out <dir> entries stay out.
-    let mut cleaned = String::with_capacity(xml.len());
-    let mut rest0 = xml;
-    while let Some(start) = rest0.find("<!--") {
-        cleaned.push_str(&rest0[..start]);
-        match rest0[start..].find("-->") {
-            Some(end) => rest0 = &rest0[start + end + 3..],
-            None => {
-                rest0 = "";
-                break;
+    // End of the tag starting at `rest[0] == '<'`: index just past
+    // the closing '>', respecting quoted attribute values and,
+    // for declarations, an internal subset [...].
+    fn tag_end(rest: &str) -> Option<usize> {
+        let mut depth = 0i32;
+        let mut quote: Option<char> = None;
+        for (i, ch) in rest.char_indices() {
+            match quote {
+                Some(q) if ch == q => quote = None,
+                Some(_) => {}
+                None => match ch {
+                    '"' | '\'' => quote = Some(ch),
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    '>' if depth <= 0 => return Some(i + 1),
+                    _ => {}
+                },
             }
         }
+        None
     }
-    cleaned.push_str(rest0);
-    let mut rest = cleaned.as_str();
-    while let Some(start) = rest.find("<dir") {
-        // "<directory", "<dir-foo", "<dir:foo" etc. are not
-        // fontconfig dir elements: the tag name must end here.
-        let after = &rest[start + 4..];
-        if after.chars().next().map_or(false, |c| {
-            !(matches!(c, ' ' | '\t' | '\r' | '\n') || c == '>' || c == '/')
-        }) {
-            rest = after;
+    fn trim_xml_ws(text: &str) -> &str {
+        text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+    }
+
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix("<!--") {
+            match after.find("-->") {
+                Some(end) => rest = &after[end + 3..],
+                None => break,
+            }
             continue;
         }
-        rest = &rest[start + 4..];
-        let Some(tag_end) = rest.find('>') else { break };
-        let attrs = &rest[..tag_end];
-        rest = &rest[tag_end + 1..];
-        if attrs.trim_end().ends_with('/') {
-            continue; // self-closing <dir/> carries no path
+        if let Some(after) = rest.strip_prefix("<![CDATA[") {
+            match after.find("]]>") {
+                Some(end) => rest = &after[end + 3..],
+                None => break,
+            }
+            continue;
         }
-        let Some(end) = rest.find("</dir>") else {
-            break;
+        if let Some(after) = rest.strip_prefix("<?") {
+            match after.find("?>") {
+                Some(end) => rest = &after[end + 2..],
+                None => break,
+            }
+            continue;
+        }
+        // Tag name (empty for </...>, <!...>, or junk).
+        let name_len = rest[1..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')))
+            .unwrap_or(rest.len() - 1);
+        let name = &rest[1..1 + name_len];
+        let Some(end) = tag_end(rest) else { break };
+        let attrs = &rest[1 + name_len..end - 1];
+        rest = &rest[end..];
+        if name != "dir" {
+            continue;
+        }
+        let Some((is_xdg, self_closing)) = parse_dir_attrs(attrs) else {
+            // Malformed attribute list: the element mints no
+            // directory; skip its content so a nested lookalike
+            // cannot mint one either.
+            match rest.find("</dir") {
+                Some(close) => rest = &rest[close..],
+                None => break,
+            }
+            continue;
         };
-        let raw_owned = xml_unescape(rest[..end].trim());
+        if self_closing {
+            continue;
+        }
+        // Content up to the matching </dir> (XML whitespace may
+        // precede its '>').
+        let mut content = None;
+        let mut search = rest;
+        loop {
+            let Some(close) = search.find("</dir") else {
+                break;
+            };
+            let after_name = &search[close + 5..];
+            let after_ws = after_name.trim_start_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+            if after_ws.starts_with('>') {
+                content = Some(&rest[..rest.len() - search.len() + close]);
+                rest = &after_ws[1..];
+                break;
+            }
+            search = &search[close + 5..];
+        }
+        let Some(content) = content else { break };
+        let trimmed = trim_xml_ws(content);
+        // A whole-content CDATA section is literal text; anything
+        // else entity-decodes, and an unknown/bare entity refuses
+        // the entry instead of surviving as a literal path name.
+        let raw_owned = match trimmed
+            .strip_prefix("<![CDATA[")
+            .and_then(|t| t.strip_suffix("]]>"))
+        {
+            Some(literal) => trim_xml_ws(literal).to_string(),
+            None => match xml_unescape_checked(trimmed) {
+                Some(decoded) => decoded,
+                None => continue,
+            },
+        };
         let raw = raw_owned.as_str();
-        rest = &rest[end + 6..];
         if raw.is_empty() {
             continue;
         }
-        // Parsed attributes only: `xprefix="xdg"`, a prefix-looking
-        // token inside another attribute's quoted value, or a
-        // duplicated prefix attribute must not select the xdg base.
-        let is_xdg = dir_prefix_is_xdg(attrs);
         let path = if is_xdg {
             let base = xdg_data_home
                 .map(PathBuf::from)
@@ -580,13 +651,16 @@ pub fn fontconfig_dirs_from_conf(
         } else if raw.starts_with('/')
             && !raw
                 .chars()
-                .any(|c| c.is_control() || is_format_char(c) || c == '<')
-            // `.`/`..` components alias the named tree to a
+                .any(|c| c.is_control() || is_format_char(c) || matches!(c, '<' | '>'))
+            // `.`/`..`/empty components alias the named tree to a
             // different one (and defeat dedup); refused, never
             // resolved into a directory the config did not name.
+            // One trailing slash is the common spelling and stays.
             && !raw
+                .trim_end_matches('/')
                 .split('/')
-                .any(|component| matches!(component, "." | ".."))
+                .skip(1)
+                .any(|component| matches!(component, "" | "." | ".."))
         {
             Some(PathBuf::from(raw))
         } else {
@@ -601,11 +675,12 @@ pub fn fontconfig_dirs_from_conf(
     out
 }
 
-/// True only when `attrs` is a well-formed attribute list with
-/// exactly one `prefix` attribute whose quoted value is `xdg`.
-/// Anything unparseable (unquoted values, valueless attributes,
-/// duplicate names) selects nothing.
-fn dir_prefix_is_xdg(attrs: &str) -> bool {
+/// Parse a `<dir>` attribute list: `(prefix_is_xdg, self_closing)`,
+/// or None when the list is not well-formed XML attributes
+/// (unquoted/valueless/duplicate attributes, `<` in a value,
+/// junk after the self-closing slash). A malformed list selects
+/// nothing and mints no directory.
+fn parse_dir_attrs(attrs: &str) -> Option<(bool, bool)> {
     let chars: Vec<char> = attrs.chars().collect();
     let mut pos = 0usize;
     let mut seen: Vec<String> = Vec::new();
@@ -623,10 +698,12 @@ fn dir_prefix_is_xdg(attrs: &str) -> bool {
     loop {
         skip_ws(&chars, &mut pos);
         match chars.get(pos) {
-            None => return is_xdg,
-            // A '/' is only the self-closing marker at the very
-            // end; junk after it poisons the attribute list.
-            Some('/') => return pos + 1 == chars.len() && is_xdg,
+            None => return Some((is_xdg, false)),
+            // A '/' is only the self-closing marker immediately
+            // before the tag's '>' (the end of this slice).
+            Some('/') => {
+                return (pos + 1 == chars.len()).then_some((is_xdg, true));
+            }
             _ => {}
         }
         let start = pos;
@@ -637,48 +714,58 @@ fn dir_prefix_is_xdg(attrs: &str) -> bool {
             pos += 1;
         }
         if start == pos || !(chars[start].is_ascii_alphabetic() || chars[start] == '_') {
-            return false;
+            return None;
         }
         let name: String = chars[start..pos].iter().collect();
-        if seen.contains(&name) {
-            return false;
+        if name.matches(':').count() > 1
+            || name.starts_with(':')
+            || name.ends_with(':')
+            || seen.contains(&name)
+        {
+            return None;
         }
         seen.push(name.clone());
         skip_ws(&chars, &mut pos);
         if chars.get(pos) != Some(&'=') {
-            return false;
+            return None;
         }
         pos += 1;
         skip_ws(&chars, &mut pos);
         let Some(&quote) = chars.get(pos).filter(|c| **c == '"' || **c == '\'') else {
-            return false;
+            return None;
         };
         pos += 1;
         let value_start = pos;
         while chars.get(pos).is_some_and(|c| *c != quote) {
+            if chars[pos] == '<' {
+                return None;
+            }
             pos += 1;
         }
         if pos >= chars.len() {
-            return false;
+            return None;
         }
         let value: String = chars[value_start..pos].iter().collect();
         pos += 1;
         if name == "prefix" {
-            // Attribute values entity-decode as XML requires.
-            is_xdg = xml_unescape(&value) == "xdg";
+            // Attribute values entity-decode as XML requires; an
+            // unknown entity poisons the list.
+            is_xdg = xml_unescape_checked(&value)? == "xdg";
         }
     }
 }
+
 fn is_format_char(c: char) -> bool {
-    // Canonical extended set (proof93/94/95 parity): the narrower
-    // list let Mongolian separators, Hangul fillers, deprecated
-    // formats, tag chars and variation-selector supplement spoof
-    // an identity past this check.
+    // Canonical extended set (proof93/94/95/157 parity): the
+    // narrower list let Mongolian separators, Hangul fillers,
+    // deprecated formats, tag chars, variation-selector
+    // supplement, and Unicode-space lookalikes (NBSP, Ogham,
+    // em/ideographic spaces) spoof an identity past this check.
     (c as u32 & 0xffff) >= 0xfffe
-        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
-        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
-        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        || matches!(c, '\u{00a0}' | '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{1680}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{2000}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{202f}' | '\u{205f}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3000}' | '\u{3164}'
         | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
         | '\u{fff9}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
         | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
@@ -686,33 +773,39 @@ fn is_format_char(c: char) -> bool {
 }
 
 /// Join a config-supplied relative path under `base`, refusing
-/// absolute paths and `..` escapes (a crafted fonts.conf must not
-/// redirect the font search outside the home/xdg tree).
+/// absolute paths, `.`/`..`/empty components, and markup (a
+/// crafted fonts.conf must not redirect the font search outside
+/// the home/xdg tree or alias it to a different tree).
 fn safe_join(base: PathBuf, rel: &str) -> Option<PathBuf> {
     use std::path::Component;
     if rel.is_empty()
-        || rel.chars().any(|c| c.is_control() || is_format_char(c))
+        || rel
+            .chars()
+            .any(|c| c.is_control() || is_format_char(c) || matches!(c, '<' | '>'))
         || Path::new(rel)
             .components()
-            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+            .any(|c| !matches!(c, Component::Normal(_)))
+        // components() normalizes interior `.` away, so judge
+        // the raw spelling: no empty, `.`, or `..` component.
+        || rel
+            .trim_end_matches('/')
+            .split('/')
+            .any(|component| matches!(component, "" | "." | ".."))
     {
         return None;
     }
     Some(base.join(rel))
 }
 
-fn xml_unescape(s: &str) -> String {
-    let s = s
-        .strip_prefix("<![CDATA[")
-        .and_then(|t| t.strip_suffix("]]>"))
-        .unwrap_or(s);
+/// Entity-decode XML text, or None on an unknown/bare entity or
+/// a character reference to a control/format character (never
+/// smuggled into a font directory path).
+fn xml_unescape_checked(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
-        let Some(semi) = rest[amp..].find(';') else {
-            break;
-        };
+        let semi = rest[amp..].find(';')?;
         let entity = &rest[amp + 1..amp + semi];
         let decoded = match entity {
             "lt" => Some('<'),
@@ -721,9 +814,8 @@ fn xml_unescape(s: &str) -> String {
             "apos" => Some('\''),
             "amp" => Some('&'),
             _ => {
-                // Canonical digits only (`&#+47;` must not decode),
-                // and never a control/format character smuggled
-                // into a font directory path.
+                // Canonical digits only (`&#+47;` and `&#X2f;`
+                // must not decode).
                 let value = if let Some(h) = entity.strip_prefix("#x") {
                     (!h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
                         .then(|| u32::from_str_radix(h, 16).ok())
@@ -739,20 +831,12 @@ fn xml_unescape(s: &str) -> String {
                     .and_then(char::from_u32)
                     .filter(|c| !c.is_control() && !is_format_char(*c))
             }
-        };
-        match decoded {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[amp + semi + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[amp + 1..];
-            }
-        }
+        }?;
+        out.push(decoded);
+        rest = &rest[amp + semi + 1..];
     }
     out.push_str(rest);
-    out
+    Some(out)
 }
 
 /// Font directories named by the system fontconfig configuration.
@@ -1341,12 +1425,13 @@ mod proof40_tests {
     use super::*;
     #[test]
     fn proof40_entity_and_dir_traversal_refused() {
-        // Non-canonical / control entities stay literal, never decode.
-        assert_eq!(xml_unescape("/a&#+47;b"), "/a&#+47;b");
-        assert_eq!(xml_unescape("/a&#x+2f;b"), "/a&#x+2f;b");
-        assert_eq!(xml_unescape("/a&#0;b"), "/a&#0;b");
-        assert_eq!(xml_unescape("/a&#x202e;b"), "/a&#x202e;b");
-        assert_eq!(xml_unescape("/a&#47;b"), "/a/b");
+        // Non-canonical / control entities poison the entry,
+        // never decode and never survive as a literal path name.
+        assert_eq!(xml_unescape_checked("/a&#+47;b"), None);
+        assert_eq!(xml_unescape_checked("/a&#x+2f;b"), None);
+        assert_eq!(xml_unescape_checked("/a&#0;b"), None);
+        assert_eq!(xml_unescape_checked("/a&#x202e;b"), None);
+        assert_eq!(xml_unescape_checked("/a&#47;b"), Some("/a/b".to_string()));
         // Home/xdg joins must not escape via .. or absolute raw.
         let xml = "<dir prefix=\"xdg\">../../etc</dir><dir>~/../../etc</dir><dir prefix=\"xdg\">/etc</dir><dir prefix=\"xdg\">fonts</dir>";
         let dirs = fontconfig_dirs_from_conf(xml, Some("/home/u"), Some("/home/u/.local/share"));
@@ -1376,7 +1461,7 @@ mod proof64_tests {
         let xml = "<dir>/tmp/\u{061c}evil</dir><dir>/tmp/<b>evil</dir><dir xprefix=\"xdg\">fonts</dir><dir>/usr/share/fonts</dir>";
         let dirs = fontconfig_dirs_from_conf(xml, Some("/home/u"), Some("/home/u/.local/share"));
         assert_eq!(dirs, vec![PathBuf::from("/usr/share/fonts")]);
-        assert_eq!(xml_unescape("/a&#x2061;b"), "/a&#x2061;b");
+        assert_eq!(xml_unescape_checked("/a&#x2061;b"), None);
     }
 }
 
@@ -1529,6 +1614,93 @@ mod proof142_tests {
             fontconfig_dirs_from_conf("<dir prefix=\"x&#100;g\">fonts</dir>", home, xdg),
             vec![PathBuf::from("/home/u/.local/share/fonts")],
             "entity prefix pin"
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof159_tests {
+    use super::*;
+
+    #[test]
+    fn proof159_fontconfig_extraction_exact() {
+        let home = Some("/home/u");
+        let xdg = Some("/home/u/.local/share");
+        let good = vec![PathBuf::from("/good")];
+        // <dir> lookalikes inside CDATA, a PI, or another tag's
+        // quoted attribute are not fontconfig dir elements.
+        for xml in [
+            "<![CDATA[<dir>/evil</dir>]]><dir>/good</dir>",
+            "<?pi <dir>/evil</dir> ?><dir>/good</dir>",
+            "<x a=\"<dir>/evil</dir>\"><dir>/good</dir>",
+            "<!-- <dir>/evil</dir> --><dir>/good</dir>",
+        ] {
+            assert_eq!(fontconfig_dirs_from_conf(xml, home, xdg), good, "{xml}");
+        }
+        // XML whitespace before the closing tag's '>' is legal, and
+        // a '>' inside a quoted attribute does not end the tag.
+        assert_eq!(
+            fontconfig_dirs_from_conf("<dir>/good</dir ><dir>/also</dir>", home, xdg),
+            vec![PathBuf::from("/good"), PathBuf::from("/also")],
+            "closing-tag whitespace"
+        );
+        assert_eq!(
+            fontconfig_dirs_from_conf("<dir foo=\"a>b\">/good</dir>", home, xdg),
+            good,
+            "quoted > in attribute"
+        );
+        assert_eq!(
+            fontconfig_dirs_from_conf("<dir foo=\"a/\">/good</dir>", home, xdg),
+            good,
+            "quoted slash is not self-closing"
+        );
+        // Only XML whitespace trims the path text.
+        assert_eq!(
+            fontconfig_dirs_from_conf("<dir> /good </dir>", home, xdg),
+            good,
+            "XML whitespace trim pin"
+        );
+        assert!(
+            fontconfig_dirs_from_conf("<dir>\u{a0}/good</dir>", home, xdg).is_empty(),
+            "NBSP is not XML whitespace"
+        );
+        // Canonical format/space spoof set (proof157 parity):
+        // Ogham/NBSP/em/ideographic spaces never mint a directory.
+        for xml in [
+            "<dir>/usr/share/fonts\u{1680}x</dir><dir>/good</dir>",
+            "<dir>/usr/share/\u{a0}fonts</dir><dir>/good</dir>",
+            "<dir>/usr/share/fonts\u{2003}</dir><dir>/good</dir>",
+            "<dir>/usr/share/fonts\u{3000}</dir><dir>/good</dir>",
+        ] {
+            assert_eq!(fontconfig_dirs_from_conf(xml, home, xdg), good, "{xml:?}");
+        }
+        assert_eq!(
+            xdg_font_dirs("/usr/share:/opt/\u{1680}evil:/var/lib"),
+            vec![
+                PathBuf::from("/usr/share/fonts"),
+                PathBuf::from("/var/lib/fonts")
+            ],
+            "xdg format-space entry refused"
+        );
+        // Relative joins: no `.` aliasing, no empty components, no
+        // markup smuggled into the joined path.
+        for xml in [
+            "<dir prefix=\"xdg\">fonts/./sub</dir><dir>/good</dir>",
+            "<dir prefix=\"xdg\">fonts//sub</dir><dir>/good</dir>",
+            "<dir prefix=\"xdg\">fonts<dir>/sub</dir><dir>/good</dir>",
+            "<dir>~/fonts/./sub</dir><dir>/good</dir>",
+        ] {
+            assert_eq!(fontconfig_dirs_from_conf(xml, home, xdg), good, "{xml}");
+        }
+        assert_eq!(
+            fontconfig_dirs_from_conf("<dir prefix=\"xdg\">fonts/sub</dir>", home, xdg),
+            vec![PathBuf::from("/home/u/.local/share/fonts/sub")],
+            "relative join pin"
+        );
+        assert_eq!(
+            fontconfig_dirs_from_conf("<dir>/usr/share/fonts/</dir>", home, xdg),
+            vec![PathBuf::from("/usr/share/fonts")],
+            "trailing slash pin"
         );
     }
 }

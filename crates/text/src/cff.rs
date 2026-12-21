@@ -82,7 +82,7 @@ fn u16_at(data: &[u8], at: usize) -> Result<u16> {
 /// A parsed DICT: operator -> operands. Two-byte operators are keyed
 /// as `1200 + second_byte` (the conventional encoding).
 #[cfg(test)]
-fn parse_dict(data: &[u8]) -> Vec<(u16, Vec<f32>)> {
+fn parse_dict(data: &[u8]) -> Vec<(u16, Vec<f64>)> {
     parse_dict_strict(data).unwrap_or_default()
 }
 
@@ -92,9 +92,9 @@ fn parse_dict(data: &[u8]) -> Vec<(u16, Vec<f32>)> {
 /// entries parsed so far let a hostile tail hide a second
 /// CharStrings/Private operator from this reader while another
 /// reader saw it (or vice versa).
-fn parse_dict_strict(data: &[u8]) -> Option<Vec<(u16, Vec<f32>)>> {
+fn parse_dict_strict(data: &[u8]) -> Option<Vec<(u16, Vec<f64>)>> {
     let mut entries = Vec::new();
-    let mut stack: Vec<f32> = Vec::new();
+    let mut stack: Vec<f64> = Vec::new();
     // A malformed operand poisons its entry: the operator drops it
     // instead of recording a false-ready 0.0 value.
     let mut poisoned = false;
@@ -114,13 +114,13 @@ fn parse_dict_strict(data: &[u8]) -> Option<Vec<(u16, Vec<f32>)>> {
                     let Some(&b2) = data.get(i + 1) else {
                         return None;
                     };
-                    if poisoned {
+                    if poisoned || entries.iter().any(|(op, _)| *op == 1200 + b2 as u16) {
                         return None;
                     }
                     entries.push((1200 + b2 as u16, operands));
                     i += 2;
                 } else {
-                    if poisoned {
+                    if poisoned || entries.iter().any(|(op, _)| *op == b as u16) {
                         return None;
                     }
                     entries.push((b as u16, operands));
@@ -132,14 +132,14 @@ fn parse_dict_strict(data: &[u8]) -> Option<Vec<(u16, Vec<f32>)>> {
                 let Some(bytes) = data.get(i + 1..i + 3) else {
                     return None;
                 };
-                stack.push(i16::from_be_bytes([bytes[0], bytes[1]]) as f32);
+                stack.push(i16::from_be_bytes([bytes[0], bytes[1]]) as f64);
                 i += 3;
             }
             29 => {
                 let Some(bytes) = data.get(i + 1..i + 5) else {
                     return None;
                 };
-                stack.push(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32);
+                stack.push(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64);
                 i += 5;
             }
             30 => {
@@ -171,27 +171,27 @@ fn parse_dict_strict(data: &[u8]) -> Option<Vec<(u16, Vec<f32>)>> {
                         }
                     }
                 }
-                match text.parse::<f32>() {
+                match text.parse::<f64>() {
                     Ok(v) if valid && terminated && v.is_finite() => stack.push(v),
                     _ => poisoned = true,
                 }
             }
             32..=246 => {
-                stack.push(b as f32 - 139.0);
+                stack.push(b as f64 - 139.0);
                 i += 1;
             }
             247..=250 => {
                 let Some(&b2) = data.get(i + 1) else {
                     return None;
                 };
-                stack.push((b as f32 - 247.0) * 256.0 + b2 as f32 + 108.0);
+                stack.push((b as f64 - 247.0) * 256.0 + b2 as f64 + 108.0);
                 i += 2;
             }
             251..=254 => {
                 let Some(&b2) = data.get(i + 1) else {
                     return None;
                 };
-                stack.push(-(b as f32 - 251.0) * 256.0 - b2 as f32 - 108.0);
+                stack.push(-(b as f64 - 251.0) * 256.0 - b2 as f64 - 108.0);
                 i += 2;
             }
             _ => return None, // 22..=27, 31, 255 are reserved in DICTs
@@ -204,9 +204,10 @@ fn parse_dict_strict(data: &[u8]) -> Option<Vec<(u16, Vec<f32>)>> {
 }
 
 /// DICT operand as a byte offset: must be finite, non-negative,
-/// integral-ish and inside the table (negative/huge f32 operands
-/// previously saturated silently to 0 / usize::MAX).
-fn dict_offset(dict: &[(u16, Vec<f32>)], op: u16, len: usize) -> Option<usize> {
+/// integral and inside the table. Operands are f64 so an i32
+/// offset past 2^24 keeps its exact value instead of rounding
+/// to a neighbouring table.
+fn dict_offset(dict: &[(u16, Vec<f64>)], op: u16, len: usize) -> Option<usize> {
     // Exactly one operator entry with exactly one operand: a
     // duplicate CharStrings/FDArray/FDSelect operator or an
     // extra operand must not first-win into a different table
@@ -220,7 +221,7 @@ fn dict_offset(dict: &[(u16, Vec<f32>)], op: u16, len: usize) -> Option<usize> {
         return None;
     };
     let v = *v;
-    if !v.is_finite() || v < 0.0 || v > len as f32 || v.fract() != 0.0 {
+    if !v.is_finite() || v < 0.0 || v > len as f64 || v.fract() != 0.0 {
         return None;
     }
     Some(v as usize)
@@ -264,8 +265,13 @@ impl Cff {
         if header_size < 4 || header_size > data.len() {
             return Err(FontError::Malformed("CFF header size"));
         }
+        // Header offSize (byte 3) is 1..=4 in every conforming
+        // CFF; 0 or 5+ names a layout no other reader would use.
+        if !(1..=4).contains(&data[3]) {
+            return Err(FontError::Malformed("CFF header offSize"));
+        }
         let name_index = parse_index(data, header_size)?;
-        if name_index.objects.len() != 1 {
+        if name_index.objects.len() != 1 || name_index.objects[0].0 == name_index.objects[0].1 {
             return Err(FontError::Malformed("CFF Name INDEX count"));
         }
         let top_index = parse_index(data, name_index.end)?;
@@ -278,7 +284,12 @@ impl Cff {
         let string_index = parse_index(data, top_index.end)?;
         let global_index = parse_index(data, string_index.end)?;
 
+        // Tables after the Global Subr INDEX only: an offset
+        // aliasing the header/Name/Top/String/Global INDEXes
+        // would read a different table than it names.
+        let tables_at = global_index.end;
         let charstrings_at = dict_offset(&top, 17, data.len())
+            .filter(|at| *at >= tables_at)
             .ok_or(FontError::Malformed("CFF CharStrings offset missing"))?;
         let charstrings = parse_index(data, charstrings_at)?.objects;
         if charstrings.is_empty() {
@@ -289,22 +300,36 @@ impl Cff {
         // each FDArray Font DICT's Private (CID-keyed, e.g. Noto CJK).
         let mut local_subrs = Vec::new();
         let mut fd_select = Vec::new();
-        if let Some(fd_array_at) = dict_offset(&top, 1236, data.len()) {
+        // A present FDArray/FDSelect operator that is duplicate,
+        // fractional, or aliasing the header INDEXes is
+        // malformed -- never a silent fall back to name-keyed
+        // Private or FD 0 for every glyph.
+        let has_fd_array = top.iter().any(|(op, _)| *op == 1236);
+        let has_fd_select = top.iter().any(|(op, _)| *op == 1237);
+        if has_fd_array {
+            let fd_array_at = dict_offset(&top, 1236, data.len())
+                .filter(|at| *at >= tables_at)
+                .ok_or(FontError::Malformed("CFF FDArray offset malformed"))?;
             let fd_index = parse_index(data, fd_array_at)?;
             for &(start, end) in &fd_index.objects {
                 let font_dict = parse_dict_strict(&data[start..end])
                     .ok_or(FontError::Malformed("CFF Font DICT malformed"))?;
-                local_subrs.push(private_subrs(data, &font_dict)?);
+                local_subrs.push(private_subrs(data, &font_dict, tables_at)?);
             }
             if local_subrs.is_empty() {
                 return Err(FontError::Malformed("CFF FDArray empty"));
             }
-            if let Some(fd_select_at) = dict_offset(&top, 1237, data.len()) {
+            if has_fd_select {
+                let fd_select_at = dict_offset(&top, 1237, data.len())
+                    .filter(|at| *at >= tables_at)
+                    .ok_or(FontError::Malformed("CFF FDSelect offset malformed"))?;
                 fd_select =
                     parse_fd_select(data, fd_select_at, charstrings.len(), local_subrs.len())?;
             }
+        } else if has_fd_select {
+            return Err(FontError::Malformed("CFF FDSelect without FDArray"));
         } else {
-            local_subrs.push(private_subrs(data, &top)?);
+            local_subrs.push(private_subrs(data, &top, tables_at)?);
         }
 
         Ok(Cff {
@@ -362,12 +387,16 @@ impl Cff {
 /// Local subrs from a DICT's Private entry (op 18: size, offset).
 /// The Subrs offset (Private op 19) is relative to the Private
 /// DICT's own start.
-fn private_subrs(data: &[u8], dict: &[(u16, Vec<f32>)]) -> Result<Vec<(usize, usize)>> {
+fn private_subrs(
+    data: &[u8],
+    dict: &[(u16, Vec<f64>)],
+    tables_at: usize,
+) -> Result<Vec<(usize, usize)>> {
     // Exactly one Private operator with exactly (size, offset),
     // both integral: a duplicate, extra operand, or fractional
     // value must not be truncated/first-wins into a different
     // Private DICT than another reader would use.
-    let privates: Vec<&[f32]> = dict
+    let privates: Vec<&[f64]> = dict
         .iter()
         .filter(|(op, _)| *op == 18)
         .map(|(_, v)| v.as_slice())
@@ -387,8 +416,9 @@ fn private_subrs(data: &[u8], dict: &[(u16, Vec<f32>)]) -> Result<Vec<(usize, us
         || offset < 0.0
         || size.fract() != 0.0
         || offset.fract() != 0.0
-        || size > data.len() as f32
-        || offset > data.len() as f32
+        || size > data.len() as f64
+        || offset > data.len() as f64
+        || offset < tables_at as f64
     {
         return Err(FontError::Malformed("CFF Private DICT out of range"));
     }
@@ -398,7 +428,7 @@ fn private_subrs(data: &[u8], dict: &[(u16, Vec<f32>)]) -> Result<Vec<(usize, us
     };
     let private_dict = parse_dict_strict(private_bytes)
         .ok_or(FontError::Malformed("CFF Private DICT malformed"))?;
-    let subrs: Vec<&[f32]> = private_dict
+    let subrs: Vec<&[f64]> = private_dict
         .iter()
         .filter(|(op, _)| *op == 19)
         .map(|(_, v)| v.as_slice())
@@ -414,7 +444,7 @@ fn private_subrs(data: &[u8], dict: &[(u16, Vec<f32>)]) -> Result<Vec<(usize, us
     }
     let at = offset
         .checked_add(subrs_rel as usize)
-        .filter(|at| *at <= data.len())
+        .filter(|at| *at >= tables_at && *at <= data.len())
         .ok_or(FontError::Malformed("CFF Subrs offset out of range"))?;
     Ok(parse_index(data, at)?.objects)
 }
@@ -1170,25 +1200,25 @@ mod proof139_tests {
         // truncated into a different Private DICT.
         let mut data = vec![0u8; 64];
         assert!(
-            private_subrs(&data, &[(18, vec![2.5, 10.0])]).is_err(),
+            private_subrs(&data, &[(18, vec![2.5, 10.0])], 0).is_err(),
             "fractional size"
         );
         assert!(
-            private_subrs(&data, &[(18, vec![2.0, 10.5])]).is_err(),
+            private_subrs(&data, &[(18, vec![2.0, 10.5])], 0).is_err(),
             "fractional offset"
         );
         assert!(
-            private_subrs(&data, &[(18, vec![2.0, 10.0, 99.0])]).is_err(),
+            private_subrs(&data, &[(18, vec![2.0, 10.0, 99.0])], 0).is_err(),
             "extra operand"
         );
         assert!(
-            private_subrs(&data, &[(18, vec![2.0, 10.0]), (18, vec![2.0, 20.0])]).is_err(),
+            private_subrs(&data, &[(18, vec![2.0, 10.0]), (18, vec![2.0, 20.0])], 0).is_err(),
             "duplicate Private operator"
         );
         // Subrs offset (Private op 19) fractional: real 5.5 then op 19.
         data[10..14].copy_from_slice(&[30, 0x5A, 0x5F, 19]);
         assert!(
-            private_subrs(&data, &[(18, vec![4.0, 10.0])]).is_err(),
+            private_subrs(&data, &[(18, vec![4.0, 10.0])], 0).is_err(),
             "fractional Subrs"
         );
     }
@@ -1227,7 +1257,7 @@ mod proof142_tests {
             d
         };
         let build = |charstrings_at: i32| {
-            let mut data = vec![1u8, 0, 4, 0];
+            let mut data = vec![1u8, 0, 4, 4];
             data.extend(index(name));
             let tops: Vec<Vec<u8>> = top
                 .iter()
@@ -1300,5 +1330,156 @@ mod proof142_tests {
             Cff::parse(&minimal_cff(&[b"F"], &[b"", b""])).is_err(),
             "two Top DICTs"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof159_tests {
+    use super::*;
+
+    fn index(objects: &[&[u8]]) -> Vec<u8> {
+        let mut out = (objects.len() as u16).to_be_bytes().to_vec();
+        if objects.is_empty() {
+            return out;
+        }
+        out.push(1);
+        let mut at = 1u8;
+        out.push(at);
+        for obj in objects {
+            at += obj.len() as u8;
+            out.push(at);
+        }
+        for obj in objects {
+            out.extend_from_slice(obj);
+        }
+        out
+    }
+
+    fn i32_op(value: i32, op: &[u8]) -> Vec<u8> {
+        let mut d = vec![29u8];
+        d.extend_from_slice(&value.to_be_bytes());
+        d.extend_from_slice(op);
+        d
+    }
+
+    /// CFF with a caller-built Top DICT. `top` receives the offsets
+    /// of the CharStrings INDEX and of a trailing FDArray INDEX
+    /// (one empty Font DICT), both placed after the Global Subr
+    /// INDEX; the FDSelect bytes follow the FDArray.
+    fn build_cff(header: [u8; 4], name: &[u8], top: impl Fn(i32, i32, i32) -> Vec<u8>) -> Vec<u8> {
+        let assemble = |cs: i32, fd: i32, sel: i32| {
+            let mut data = header.to_vec();
+            data.extend(index(&[name]));
+            data.extend(index(&[&top(cs, fd, sel)]));
+            data.extend(index(&[]));
+            data.extend(index(&[]));
+            data
+        };
+        let probe = assemble(0, 0, 0);
+        let cs_at = probe.len() as i32;
+        let fd_at = cs_at + index(&[&[14u8]]).len() as i32;
+        let sel_at = fd_at + index(&[&[]]).len() as i32;
+        let mut data = assemble(cs_at, fd_at, sel_at);
+        data.extend(index(&[&[14u8]]));
+        data.extend(index(&[&[]]));
+        data.extend_from_slice(&[0, 0]); // FDSelect format 0, glyph 0 -> FD 0
+        data
+    }
+
+    #[test]
+    fn proof159_cff_dict_dup_and_fd_fallback_refused() {
+        // A duplicate DICT operator poisons the DICT whole; the
+        // first entry must not win into a different table.
+        assert_eq!(parse_dict(&[139, 17]), vec![(17, vec![0.0])], "dict pin");
+        assert!(
+            parse_dict(&[139, 17, 140, 17]).is_empty(),
+            "duplicate operator"
+        );
+        assert!(
+            parse_dict(&[139, 12, 30, 140, 12, 30]).is_empty(),
+            "duplicate two-byte operator"
+        );
+        // DICT operands keep i32 precision: 2^24+1 must not round
+        // to a different offset.
+        assert_eq!(
+            dict_offset(&[(17, vec![16_777_217.0])], 17, 20_000_000),
+            Some(16_777_217),
+            "operand precision"
+        );
+        let header = [1u8, 0, 4, 4];
+        // Pin: CharStrings only, and CharStrings + FDArray +
+        // FDSelect, both parse.
+        assert!(
+            Cff::parse(&build_cff(header, b"F", |cs, _, _| i32_op(cs, &[17]))).is_ok(),
+            "name-keyed pin"
+        );
+        assert!(
+            Cff::parse(&build_cff(header, b"F", |cs, fd, sel| {
+                let mut d = i32_op(cs, &[17]);
+                d.extend(i32_op(fd, &[12, 36]));
+                d.extend(i32_op(sel, &[12, 37]));
+                d
+            }))
+            .is_ok(),
+            "CID pin"
+        );
+        // A present-but-duplicate/malformed FDArray or FDSelect
+        // operator is malformed, never a silent fall back to
+        // name-keyed / FD 0 rendering.
+        for (label, data) in [
+            (
+                "duplicate FDArray",
+                build_cff(header, b"F", |cs, fd, _| {
+                    let mut d = i32_op(cs, &[17]);
+                    d.extend(i32_op(fd, &[12, 36]));
+                    d.extend(i32_op(fd, &[12, 36]));
+                    d
+                }),
+            ),
+            (
+                "fractional FDArray",
+                build_cff(header, b"F", |cs, _, _| {
+                    let mut d = i32_op(cs, &[17]);
+                    d.extend_from_slice(&[30, 0x1A, 0x5F, 12, 36]); // real 1.5
+                    d
+                }),
+            ),
+            (
+                "FDSelect without FDArray",
+                build_cff(header, b"F", |cs, _, sel| {
+                    let mut d = i32_op(cs, &[17]);
+                    d.extend(i32_op(sel, &[12, 37]));
+                    d
+                }),
+            ),
+            (
+                "duplicate FDSelect",
+                build_cff(header, b"F", |cs, fd, sel| {
+                    let mut d = i32_op(cs, &[17]);
+                    d.extend(i32_op(fd, &[12, 36]));
+                    d.extend(i32_op(sel, &[12, 37]));
+                    d.extend(i32_op(sel, &[12, 37]));
+                    d
+                }),
+            ),
+            (
+                "CharStrings aliasing Name INDEX",
+                build_cff(header, b"F", |_, _, _| i32_op(4, &[17])),
+            ),
+            (
+                "empty Name",
+                build_cff(header, b"", |cs, _, _| i32_op(cs, &[17])),
+            ),
+            (
+                "header offSize 0",
+                build_cff([1, 0, 4, 0], b"F", |cs, _, _| i32_op(cs, &[17])),
+            ),
+            (
+                "header offSize 5",
+                build_cff([1, 0, 4, 5], b"F", |cs, _, _| i32_op(cs, &[17])),
+            ),
+        ] {
+            assert!(Cff::parse(&data).is_err(), "{label}");
+        }
     }
 }
