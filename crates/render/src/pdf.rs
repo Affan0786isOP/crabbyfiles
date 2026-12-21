@@ -6282,16 +6282,26 @@ fn cmap_remainder_is_trivia(data: &[u8], mut i: usize) -> bool {
 }
 
 /// A CMap name claim canonicalised for identity
-/// comparison (proof189): ASCII case folded, every run
-/// of non-alphanumeric separators collapsed to one
-/// `-`, leading/trailing separators dropped. A
-/// separator variant (`Identity_H`, `UniGB.UCS2.H`)
-/// evokes the same table as the canonical spelling, so
-/// identity is compared in this form, never raw.
+/// comparison (proof189, fullwidth letterforms
+/// proof190): ASCII case folded, fullwidth ASCII
+/// folded to ASCII, every run of non-alphanumeric
+/// separators collapsed to one `-`, leading/trailing
+/// separators dropped. A separator or letterform
+/// variant (`Identity_H`, `UniGB.UCS2.H`, a fullwidth
+/// `Ｉdentity-H`) evokes the same table as the
+/// canonical spelling, so identity is compared in
+/// this form, never raw.
 fn canonical_cmap_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut separator = false;
     for c in name.chars() {
+        // Fullwidth ASCII (U+FF01..=U+FF5E) is the same
+        // letter/digit/punctuation in another width.
+        let c = if ('\u{ff01}'..='\u{ff5e}').contains(&c) {
+            char::from_u32(c as u32 - 0xff01 + 0x21).unwrap_or(c)
+        } else {
+            c
+        };
         if c.is_ascii_alphanumeric() {
             if separator && !out.is_empty() {
                 out.push('-');
@@ -6307,35 +6317,84 @@ fn canonical_cmap_name(name: &str) -> String {
 
 /// Known Adobe predefined CMap names (proof187,
 /// expanded proof188, canonical/suffix variants
-/// proof189). No predefined tables are carried: a
-/// named Encoding other than Identity-H/V poisons
-/// whole regardless of this list, and a stream
-/// claiming one of these names claims a table its
-/// embedded content cannot be verified as. Matching
-/// is on the canonicalised name (case and separator
-/// variants evoke the same table and are identity
-/// confusion, not a custom name), the
+/// proof189, remaining shapes proof190). No
+/// predefined tables are carried: a named Encoding
+/// other than Identity-H/V poisons whole regardless
+/// of this list, and a stream claiming one of these
+/// names claims a table its embedded content cannot
+/// be verified as. Matching is on the canonicalised
+/// name (case, separator and letterform variants
+/// evoke the same table and are identity confusion,
+/// not a custom name), the
 /// Adobe-<collection>-<supplement> and
 /// Uni<collection>-<encoding> families match by
-/// shape, and a suffix variant of a known name
+/// shape, a suffix variant of a known name
 /// (`Identity-Hx`, `UniGB-UCS2-H2`, `Roman2`) claims
-/// the same unverifiable table. The list is the
-/// common Adobe set, not claimed exhaustive -- an
-/// unlisted custom name's stream content is decoded
-/// as written, which is the exact map either way.
+/// the same unverifiable table, and so does a known
+/// name behind a prefix segment or concatenated
+/// prefix (`Acme-Identity-H`, `AcmeIdentity-H`), or
+/// with its separators moved inside a segment or
+/// omitted (`Uni-GB-UCS2-H`, `UniGBUCS2H`). A custom
+/// name merely containing a known word inside a
+/// longer segment (`Romance-H`, `Identityish-H`)
+/// keeps. The list is the common Adobe set, not
+/// claimed exhaustive -- an unlisted custom name's
+/// stream content is decoded as written, which is
+/// the exact map either way.
 fn predefined_cmap_name(name: &str) -> bool {
     let canonical = canonical_cmap_name(name);
-    // The candidate, then the candidate with trailing
-    // name segments stripped: `identity-h-0` and
-    // `roman-custom` still claim the known table.
-    let mut candidate = canonical.as_str();
+    if predefined_name_variant(&canonical) {
+        return true;
+    }
+    // A known name as a contiguous run of segments
+    // behind (or before) custom segments:
+    // `acme-identity-h`, `acme-roman-h`. A lone `h`/`v`
+    // segment is the ordinary custom-name writing-mode
+    // suffix, never a predefined claim by itself.
+    let segments: Vec<&str> = canonical.split('-').collect();
+    for start in 0..segments.len() {
+        for end in start + 1..=segments.len() {
+            let joined = segments[start..end].join("-");
+            if joined != "h" && joined != "v" && predefined_name_variant(&joined) {
+                return true;
+            }
+        }
+    }
+    // The squashed shape: separators moved inside a
+    // segment or omitted altogether spell the same
+    // name (`uni-gb-ucs2-h`, `unigbucs2h`,
+    // `i-dentity-h`), and a distinctive known name
+    // concatenated behind a prefix (`acmeidentityh`)
+    // still claims its table. Short known names are
+    // not substring-matched: `roman` inside `romance`
+    // is a longer segment, not a claim.
+    let squashed: String = canonical.chars().filter(|c| *c != '-').collect();
+    if squashed_predefined_cmap_name(&squashed)
+        || squashed.contains("identityh")
+        || squashed.contains("identityv")
+    {
+        return true;
+    }
+    KNOWN_PREDEFINED_CMAP_NAMES.iter().any(|known| {
+        let known_squashed: String = known.chars().filter(|c| *c != '-').collect();
+        (known_squashed.len() >= 7
+            || (known_squashed.len() == 6 && (known.ends_with("-h") || known.ends_with("-v"))))
+            && squashed.contains(&known_squashed)
+    })
+}
+
+/// A canonicalised candidate, then the candidate with
+/// trailing name segments stripped (`identity-h-0`
+/// and `roman-custom` still claim the known table),
+/// each also as a suffix variant: trailing digits
+/// (`roman2`, `h2`), or one trailing letter then
+/// digits (`hankakux`).
+fn predefined_name_variant(candidate: &str) -> bool {
+    let mut candidate = candidate;
     loop {
         if known_predefined_cmap_name(candidate) {
             return true;
         }
-        // Suffix variants of the candidate itself:
-        // trailing digits (`roman2`, `h2`), or one
-        // trailing letter then digits (`hankakux`).
         let trimmed = candidate.trim_end_matches(|c: char| c.is_ascii_digit());
         if known_predefined_cmap_name(trimmed) {
             return true;
@@ -6351,6 +6410,187 @@ fn predefined_cmap_name(name: &str) -> bool {
         }
     }
 }
+
+/// A separator-free name that is exactly a known
+/// predefined name squashed, an Identity continuation,
+/// or a family shape squashed (`adobejapan16`,
+/// `unigbutf32h`), each also as a suffix variant.
+fn squashed_predefined_cmap_name(squashed: &str) -> bool {
+    let exact = |candidate: &str| {
+        candidate == "identity"
+            || candidate.starts_with("identityh")
+            || candidate.starts_with("identityv")
+            || matches!(
+                candidate,
+                "unicns" | "unigb" | "unijis" | "unijis2004" | "uniks"
+            )
+            || KNOWN_PREDEFINED_CMAP_NAMES
+                .iter()
+                .any(|known| known.chars().filter(|c| *c != '-').collect::<String>() == candidate)
+            // Adobe-<collection>-<supplement> squashed:
+            // the supplement is the trailing digits.
+            || [
+                "adobecns1",
+                "adobegb1",
+                "adobejapan1",
+                "adobekorea1",
+                "adobeidentity",
+            ]
+            .iter()
+            .any(|prefix| {
+                candidate
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| {
+                        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
+            // Uni<collection>-<encoding> squashed: a
+            // known encoding follows the collection.
+            || ["unicns", "unigb", "unijis2004", "unijis", "uniks"]
+                .iter()
+                .any(|prefix| {
+                    candidate.strip_prefix(prefix).is_some_and(|rest| {
+                        ["ucs2", "utf8", "utf16", "utf32"]
+                            .iter()
+                            .any(|encoding| rest.starts_with(encoding))
+                    })
+                })
+    };
+    if exact(squashed) {
+        return true;
+    }
+    let trimmed = squashed.trim_end_matches(|c: char| c.is_ascii_digit());
+    if exact(trimmed) {
+        return true;
+    }
+    match trimmed.strip_suffix(|c: char| c.is_ascii_alphabetic()) {
+        Some(stripped) => exact(stripped.trim_end_matches(|c: char| c.is_ascii_digit())),
+        None => false,
+    }
+}
+
+/// The known predefined names in canonical form, kept
+/// as a table so the squashed (separator-free) shape
+/// can be compared against the same names (proof190).
+const KNOWN_PREDEFINED_CMAP_NAMES: &[&str] = &[
+    "adobe-cns1",
+    "adobe-gb1",
+    "adobe-japan1",
+    "adobe-korea1",
+    "adobe-identity",
+    "b5pc-h",
+    "b5pc-v",
+    "cns-euc-h",
+    "cns-euc-v",
+    "eten-b5-h",
+    "eten-b5-v",
+    "etenms-b5-h",
+    "etenms-b5-v",
+    "hkdla-b5-h",
+    "hkdla-b5-v",
+    "hkdlb-b5-h",
+    "hkdlb-b5-v",
+    "hkgccs-b5-h",
+    "hkgccs-b5-v",
+    "hkm314-b5-h",
+    "hkm314-b5-v",
+    "hkm471-b5-h",
+    "hkm471-b5-v",
+    "hkscs-b5-h",
+    "hkscs-b5-v",
+    "unicns-ucs2-h",
+    "unicns-ucs2-v",
+    "unicns-utf8-h",
+    "unicns-utf8-v",
+    "unicns-utf16-h",
+    "unicns-utf16-v",
+    "unicns-utf32-h",
+    "unicns-utf32-v",
+    "gb-euc-h",
+    "gb-euc-v",
+    "gbpc-euc-h",
+    "gbpc-euc-v",
+    "gbk-euc-h",
+    "gbk-euc-v",
+    "gbkp-euc-h",
+    "gbkp-euc-v",
+    "gbt-euc-h",
+    "gbt-euc-v",
+    "gbtpc-euc-h",
+    "gbtpc-euc-v",
+    "gbk2k-h",
+    "gbk2k-v",
+    "unigb-ucs2-h",
+    "unigb-ucs2-v",
+    "unigb-utf8-h",
+    "unigb-utf8-v",
+    "unigb-utf16-h",
+    "unigb-utf16-v",
+    "unigb-utf32-h",
+    "unigb-utf32-v",
+    "h",
+    "v",
+    "78-euc-h",
+    "78-euc-v",
+    "78-h",
+    "78-v",
+    "78-rksj-h",
+    "78-rksj-v",
+    "78ms-rksj-h",
+    "78ms-rksj-v",
+    "83pv-rksj-h",
+    "90ms-rksj-h",
+    "90ms-rksj-v",
+    "90msp-rksj-h",
+    "90msp-rksj-v",
+    "90pv-rksj-h",
+    "90pv-rksj-v",
+    "add-rksj-h",
+    "add-rksj-v",
+    "euc-h",
+    "euc-v",
+    "ext-rksj-h",
+    "ext-rksj-v",
+    "hankaku",
+    "hiragana",
+    "katakana",
+    "roman",
+    "wp-symbol",
+    "unijis-ucs2-h",
+    "unijis-ucs2-v",
+    "unijis-utf8-h",
+    "unijis-utf8-v",
+    "unijis-utf16-h",
+    "unijis-utf16-v",
+    "unijis-utf32-h",
+    "unijis-utf32-v",
+    "unijis2004-utf8-h",
+    "unijis2004-utf8-v",
+    "unijis2004-utf16-h",
+    "unijis2004-utf16-v",
+    "unijis2004-utf32-h",
+    "unijis2004-utf32-v",
+    "ksc-euc-h",
+    "ksc-euc-v",
+    "ksc-h",
+    "ksc-v",
+    "ksc-johab-h",
+    "ksc-johab-v",
+    "kscms-uhc-h",
+    "kscms-uhc-v",
+    "kscms-uhc-hw-h",
+    "kscms-uhc-hw-v",
+    "kscpc-euc-h",
+    "kscpc-euc-v",
+    "uniks-ucs2-h",
+    "uniks-ucs2-v",
+    "uniks-utf8-h",
+    "uniks-utf8-v",
+    "uniks-utf16-h",
+    "uniks-utf16-v",
+    "uniks-utf32-h",
+    "uniks-utf32-v",
+];
 
 /// A canonicalised name that is exactly a known
 /// predefined (or Identity) CMap name, or a member of
@@ -6389,122 +6629,7 @@ fn known_predefined_cmap_name(canonical: &str) -> bool {
             }
         }
     }
-    matches!(canonical, |"adobe-cns1"| "adobe-gb1"
-        | "adobe-japan1"
-        | "adobe-korea1"
-        | "adobe-identity"
-        | "b5pc-h"
-        | "b5pc-v"
-        | "cns-euc-h"
-        | "cns-euc-v"
-        | "eten-b5-h"
-        | "eten-b5-v"
-        | "etenms-b5-h"
-        | "etenms-b5-v"
-        | "hkdla-b5-h"
-        | "hkdla-b5-v"
-        | "hkdlb-b5-h"
-        | "hkdlb-b5-v"
-        | "hkgccs-b5-h"
-        | "hkgccs-b5-v"
-        | "hkm314-b5-h"
-        | "hkm314-b5-v"
-        | "hkm471-b5-h"
-        | "hkm471-b5-v"
-        | "hkscs-b5-h"
-        | "hkscs-b5-v"
-        | "unicns-ucs2-h"
-        | "unicns-ucs2-v"
-        | "unicns-utf8-h"
-        | "unicns-utf8-v"
-        | "unicns-utf16-h"
-        | "unicns-utf16-v"
-        | "unicns-utf32-h"
-        | "unicns-utf32-v"
-        | "gb-euc-h"
-        | "gb-euc-v"
-        | "gbpc-euc-h"
-        | "gbpc-euc-v"
-        | "gbk-euc-h"
-        | "gbk-euc-v"
-        | "gbkp-euc-h"
-        | "gbkp-euc-v"
-        | "gbt-euc-h"
-        | "gbt-euc-v"
-        | "gbtpc-euc-h"
-        | "gbtpc-euc-v"
-        | "gbk2k-h"
-        | "gbk2k-v"
-        | "unigb-ucs2-h"
-        | "unigb-ucs2-v"
-        | "unigb-utf8-h"
-        | "unigb-utf8-v"
-        | "unigb-utf16-h"
-        | "unigb-utf16-v"
-        | "unigb-utf32-h"
-        | "unigb-utf32-v"
-        | "h"
-        | "v"
-        | "78-euc-h"
-        | "78-euc-v"
-        | "78-h"
-        | "78-v"
-        | "78-rksj-h"
-        | "78-rksj-v"
-        | "78ms-rksj-h"
-        | "78ms-rksj-v"
-        | "83pv-rksj-h"
-        | "90ms-rksj-h"
-        | "90ms-rksj-v"
-        | "90msp-rksj-h"
-        | "90msp-rksj-v"
-        | "90pv-rksj-h"
-        | "90pv-rksj-v"
-        | "add-rksj-h"
-        | "add-rksj-v"
-        | "euc-h"
-        | "euc-v"
-        | "ext-rksj-h"
-        | "ext-rksj-v"
-        | "hankaku"
-        | "hiragana"
-        | "katakana"
-        | "roman"
-        | "wp-symbol"
-        | "unijis-ucs2-h"
-        | "unijis-ucs2-v"
-        | "unijis-utf8-h"
-        | "unijis-utf8-v"
-        | "unijis-utf16-h"
-        | "unijis-utf16-v"
-        | "unijis-utf32-h"
-        | "unijis-utf32-v"
-        | "unijis2004-utf8-h"
-        | "unijis2004-utf8-v"
-        | "unijis2004-utf16-h"
-        | "unijis2004-utf16-v"
-        | "unijis2004-utf32-h"
-        | "unijis2004-utf32-v"
-        | "ksc-euc-h"
-        | "ksc-euc-v"
-        | "ksc-h"
-        | "ksc-v"
-        | "ksc-johab-h"
-        | "ksc-johab-v"
-        | "kscms-uhc-h"
-        | "kscms-uhc-v"
-        | "kscms-uhc-hw-h"
-        | "kscms-uhc-hw-v"
-        | "kscpc-euc-h"
-        | "kscpc-euc-v"
-        | "uniks-ucs2-h"
-        | "uniks-ucs2-v"
-        | "uniks-utf8-h"
-        | "uniks-utf8-v"
-        | "uniks-utf16-h"
-        | "uniks-utf16-v"
-        | "uniks-utf32-h"
-        | "uniks-utf32-v")
+    KNOWN_PREDEFINED_CMAP_NAMES.contains(&canonical)
 }
 
 /// A decoded Encoding CMap: written code (keyed by
@@ -6554,6 +6679,9 @@ struct EncodingCmap {
 /// code); unmapped in-codespace codes fall through to
 /// .notdef (CID 0) at lookup. A content-free map (no
 /// codespace, or no surviving mapping) mints nothing.
+/// Name `#xx` escapes are decoded before identity is
+/// compared (proof190); a malformed escape is an
+/// unreadable name claim and makes the map unusable.
 fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
     #[derive(Clone, Debug, PartialEq)]
     enum Tok {
@@ -6570,6 +6698,7 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
     const MAX_TOKENS: usize = 1_200_000;
 
     let mut toks: Vec<Tok> = Vec::new();
+    let mut malformed_name = false;
     let mut i = 0;
     while i < data.len() && toks.len() < MAX_TOKENS {
         match data[i] {
@@ -6718,6 +6847,42 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
                         String::from_utf8_lossy(&data[i..i + 1]).into_owned(),
                     ));
                     i += 1;
+                } else if data[start] == b'/' {
+                    // A name token, decoded whole
+                    // (proof189) with its `#xx` escapes
+                    // resolved (proof190): `/Identit#79-H`
+                    // and `/W#4Dode` are the identity
+                    // claims they spell, agreeing with a
+                    // dict spelling of the same name. A
+                    // malformed escape is an unreadable
+                    // name claim, never a different
+                    // custom name.
+                    let mut name = vec![b'/'];
+                    let mut j = start + 1;
+                    while j < i {
+                        if data[j] == b'#' {
+                            let hex = |k: usize| {
+                                data.get(k)
+                                    .filter(|_| k < i)
+                                    .and_then(|b| (*b as char).to_digit(16))
+                            };
+                            match (hex(j + 1), hex(j + 2)) {
+                                (Some(hi), Some(lo)) => {
+                                    name.push((hi * 16 + lo) as u8);
+                                    j += 3;
+                                }
+                                _ => {
+                                    malformed_name = true;
+                                    name.push(data[j]);
+                                    j += 1;
+                                }
+                            }
+                        } else {
+                            name.push(data[j]);
+                            j += 1;
+                        }
+                    }
+                    toks.push(Tok::Word(String::from_utf8_lossy(&name).into_owned()));
                 } else {
                     // The word whole, never truncated
                     // (proof189): a truncated CMapName
@@ -6731,7 +6896,7 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
             }
         }
     }
-    if toks.len() >= MAX_TOKENS && !cmap_remainder_is_trivia(data, i) {
+    if malformed_name || (toks.len() >= MAX_TOKENS && !cmap_remainder_is_trivia(data, i)) {
         return None;
     }
 
@@ -7163,7 +7328,13 @@ fn parse_encoding_cmap(data: &[u8]) -> Option<EncodingCmap> {
 /// is identity (proof189): a 5+-byte, mixed-length,
 /// reversed, malformed, count-less, short/past-count or
 /// unterminated codespace section, or a stream past the
-/// token cap, makes the whole CMap unusable.
+/// token cap, makes the whole CMap unusable. It also
+/// gates its source codes (proof190): a bfchar/bfrange
+/// source outside the declared ranges, or of a length
+/// no declared range carries, is poisoned rather than
+/// minted or resurrected by a fallback, wherever the
+/// codespace section sits; the declared range count is
+/// bounded like the Encoding parser's.
 #[cfg(test)]
 fn parse_tounicode(data: &[u8]) -> HashMap<u64, String> {
     parse_tounicode_full(data).0
@@ -7335,6 +7506,9 @@ fn parse_tounicode_full(data: &[u8]) -> (HashMap<u64, String>, HashSet<u64>, boo
     // end so order cannot resurrect them.
     let mut extra_poison: Vec<u64> = Vec::new();
     let mut extra_poison_ranges: Vec<(u64, u64)> = Vec::new();
+    // Declared codespace ranges in written-code keys,
+    // retained to gate source codes (proof190).
+    let mut codespace: Vec<(u64, u64)> = Vec::new();
     let mut unusable = truncated;
     let mut insert = |map: &mut HashMap<u64, String>, code: u64, units: &[u16]| {
         if units.is_empty() || units.len() > MAX_DST_UNITS {
@@ -7489,24 +7663,36 @@ fn parse_tounicode_full(data: &[u8]) -> (HashMap<u64, String>, HashSet<u64>, boo
                 // malformed or past-count range makes
                 // the whole CMap unusable rather than
                 // being consumed token by token while
-                // bfchar neighbours mint. Which codes
-                // the ranges cover does not otherwise
-                // gate the code-keyed map.
+                // bfchar neighbours mint. The readable
+                // ranges are retained (bounded, like the
+                // Encoding parser's) and gate every
+                // source code below (proof190).
                 "begincodespacerange" => match (toks.get(i), toks.get(i + 1)) {
                     (Some(Tok::Hex(lo)), Some(Tok::Hex(hi))) => {
-                        let readable = match (lo, hi) {
-                            (Some(lo), Some(hi)) => {
-                                lo.len() == hi.len()
-                                    && code_value(lo).is_some()
-                                    && code_value(hi).is_some()
-                                    && lo <= hi
+                        let range = match (lo, hi) {
+                            (Some(lo), Some(hi)) if lo.len() == hi.len() && lo <= hi => {
+                                match (code_value(lo), code_value(hi)) {
+                                    (Some(lo), Some(hi)) => Some((lo, hi)),
+                                    _ => None,
+                                }
                             }
-                            _ => false,
+                            _ => None,
                         };
-                        if !readable || budget == 0 {
-                            unusable = true;
-                        } else {
-                            budget -= 1;
+                        match range {
+                            Some(range) if budget > 0 => {
+                                budget -= 1;
+                                if codespace.len() >= 1024 {
+                                    // Past the bound the
+                                    // declaration cannot be
+                                    // retained whole, so
+                                    // no partial prefix of
+                                    // it may gate sources.
+                                    unusable = true;
+                                } else {
+                                    codespace.push(range);
+                                }
+                            }
+                            _ => unusable = true,
                         }
                         i += 2;
                     }
@@ -7739,6 +7925,26 @@ fn parse_tounicode_full(data: &[u8]) -> (HashMap<u64, String>, HashSet<u64>, boo
     }
     for (lo, hi) in extra_poison_ranges {
         for code in lo..=hi {
+            map.remove(&code);
+            poisoned.insert(code);
+        }
+    }
+    // A declared codespace gates its source codes
+    // (proof190), applied after the whole stream is
+    // read so section order cannot bypass it: a source
+    // outside every declared range -- including a
+    // length no declared range carries, since keys are
+    // length-exact -- is poisoned, never minted and
+    // never resurrected by the encoding fallback,
+    // while in-codespace neighbours keep. No declared
+    // codespace keeps the established reading.
+    if !codespace.is_empty() {
+        let outside: Vec<u64> = map
+            .keys()
+            .filter(|code| !codespace.iter().any(|&(lo, hi)| (lo..=hi).contains(code)))
+            .copied()
+            .collect();
+        for code in outside {
             map.remove(&code);
             poisoned.insert(code);
         }
@@ -8217,15 +8423,21 @@ impl<'a> Interp<'a> {
                                 other => {
                                     if let Some(adj) = other.as_f32() {
                                         // TJ numbers are in thousandths of em,
-                                        // subtracted from the advance along
-                                        // the writing direction: horizontal
-                                        // fonts move left, vertical fonts
-                                        // move up (less downward advance).
+                                        // subtracted from the current
+                                        // horizontal or vertical coordinate
+                                        // (ISO 32000 9.4.3, audited
+                                        // proof190): a positive adjustment
+                                        // moves the next glyph left in
+                                        // horizontal writing and down --
+                                        // a smaller vertical coordinate,
+                                        // the vertical writing direction --
+                                        // in vertical writing. Horizontal
+                                        // scaling applies horizontally only.
                                         let vertical = self
                                             .font_info(resources, &state.font_name.clone())
                                             .is_some_and(|f| f.vertical);
                                         if vertical {
-                                            let ty = adj / 1000.0 * state.font_size;
+                                            let ty = -adj / 1000.0 * state.font_size;
                                             text_matrix = Matrix([1.0, 0.0, 0.0, 1.0, 0.0, ty])
                                                 .mul(text_matrix);
                                         } else {
@@ -15161,7 +15373,9 @@ mod tests {
         // or count-less codespace declaration makes the
         // whole CMap unusable, so exact neighbours do not
         // mint from a partially consumed declaration. A
-        // readable 1- to 4-byte codespace keeps.
+        // readable 1- to 4-byte codespace keeps (its
+        // source length matching the declaration;
+        // proof190 gates a mismatched source).
         let font_with = |body: &str| {
             proof180_font(vec![
                 proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
@@ -15169,7 +15383,7 @@ mod tests {
             ])
         };
         let info = font_with(
-            "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+            "1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
              1 beginbfchar\n<41> <03B1>\nendbfchar",
         );
         assert_eq!(
@@ -15474,6 +15688,347 @@ mod tests {
             None,
             "ToUnicode past token cap neighbour fell back"
         );
+    }
+
+    #[test]
+    fn proof190_tounicode_src_outside_declared_codespace() {
+        // A declared ToUnicode codespace gates its source
+        // codes (proof189 owed): a bfchar source outside
+        // the declared ranges, or of a length no declared
+        // range carries, is poisoned -- never minted, and
+        // never resurrected by the encoding fallback --
+        // while in-codespace neighbours keep. The gate
+        // applies wherever the codespace section sits and
+        // over the union of its ranges. No declared
+        // codespace keeps the established reading (pin).
+        let font_with = |body: &str| {
+            proof180_font(vec![
+                proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
+                proof180_kv("ToUnicode", proof181_stream(body.as_bytes())),
+            ])
+        };
+        // Range gate: <80> is outside <00>..<7F>.
+        let info = font_with(
+            "1 begincodespacerange\n<00> <7F>\nendcodespacerange\n\
+             2 beginbfchar\n<41> <03B1>\n<80> <03B2>\nendbfchar",
+        );
+        assert_eq!(info.unicode_of(65).as_deref(), Some("\u{03b1}"), "in range");
+        assert_eq!(info.unicode_of(128), None, "outside range minted/fell back");
+        // Length gate, both ways: a 1-byte source under a
+        // 2-byte codespace, and a 2-byte source under a
+        // 1-byte codespace, claim codes the declaration
+        // does not carry.
+        let info = font_with(
+            "1 begincodespacerange\n<0000> <00FF>\nendcodespacerange\n\
+             2 beginbfchar\n<41> <03B1>\n<0042> <03B2>\nendbfchar",
+        );
+        assert_eq!(info.unicode_of(65), None, "1-byte src, 2-byte codespace");
+        assert_eq!(
+            info.unicode_of(66).as_deref(),
+            Some("\u{03b2}"),
+            "2-byte src"
+        );
+        let info = font_with(
+            "1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+             2 beginbfchar\n<0041> <03B1>\n<42> <03B2>\nendbfchar",
+        );
+        assert_eq!(info.unicode_of(65), None, "2-byte src, 1-byte codespace");
+        assert_eq!(
+            info.unicode_of(66).as_deref(),
+            Some("\u{03b2}"),
+            "1-byte src"
+        );
+        // Codespace declared after the bfchar section
+        // still gates it: section order is not a bypass.
+        let info = font_with(
+            "2 beginbfchar\n<41> <03B1>\n<80> <03B2>\nendbfchar\n\
+             1 begincodespacerange\n<00> <7F>\nendcodespacerange",
+        );
+        assert_eq!(info.unicode_of(65).as_deref(), Some("\u{03b1}"));
+        assert_eq!(info.unicode_of(128), None, "late codespace did not gate");
+        // Union of ranges: the gap between them is outside.
+        let info = font_with(
+            "2 begincodespacerange\n<00> <3F>\n<80> <BF>\nendcodespacerange\n\
+             3 beginbfchar\n<41> <03B1>\n<80> <03B2>\n<20> <03B3>\nendbfchar",
+        );
+        assert_eq!(info.unicode_of(65), None, "codespace gap minted");
+        assert_eq!(
+            info.unicode_of(128).as_deref(),
+            Some("\u{03b2}"),
+            "second range"
+        );
+        assert_eq!(
+            info.unicode_of(32).as_deref(),
+            Some("\u{03b3}"),
+            "first range"
+        );
+        // No declared codespace: established reading keeps.
+        let info = font_with("1 beginbfchar\n<80> <03B2>\nendbfchar");
+        assert_eq!(
+            info.unicode_of(128).as_deref(),
+            Some("\u{03b2}"),
+            "no codespace"
+        );
+    }
+
+    #[test]
+    fn proof190_tounicode_bfrange_crossing_declared_codespace() {
+        // A bfrange span crossing the declared codespace
+        // boundary mints only its in-codespace part; the
+        // outside part is poisoned, in sequential and
+        // array destination forms alike.
+        let font_with = |body: &str| {
+            proof180_font(vec![
+                proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
+                proof180_kv("ToUnicode", proof181_stream(body.as_bytes())),
+            ])
+        };
+        let info = font_with(
+            "1 begincodespacerange\n<00> <7F>\nendcodespacerange\n\
+             1 beginbfrange\n<7E> <82> <03B1>\nendbfrange",
+        );
+        assert_eq!(info.unicode_of(126).as_deref(), Some("\u{03b1}"));
+        assert_eq!(info.unicode_of(127).as_deref(), Some("\u{03b2}"));
+        assert_eq!(
+            info.unicode_of(128),
+            None,
+            "sequential span crossed codespace"
+        );
+        assert_eq!(
+            info.unicode_of(130),
+            None,
+            "sequential span crossed codespace"
+        );
+        assert_eq!(
+            info.unicode_of(65).as_deref(),
+            Some("A"),
+            "unmapped fallback"
+        );
+        let info = font_with(
+            "1 begincodespacerange\n<00> <7F>\nendcodespacerange\n\
+             1 beginbfrange\n<7F> <81> [<03B1> <03B2> <03B3>]\nendbfrange",
+        );
+        assert_eq!(info.unicode_of(127).as_deref(), Some("\u{03b1}"));
+        assert_eq!(info.unicode_of(128), None, "array span crossed codespace");
+        assert_eq!(info.unicode_of(129), None, "array span crossed codespace");
+        // A span wholly outside, beside an in-range entry.
+        let info = font_with(
+            "1 begincodespacerange\n<0000> <007F>\nendcodespacerange\n\
+             1 beginbfchar\n<0041> <03B1>\nendbfchar\n\
+             1 beginbfrange\n<0080> <0082> <03B2>\nendbfrange",
+        );
+        assert_eq!(info.unicode_of(65).as_deref(), Some("\u{03b1}"));
+        assert_eq!(info.unicode_of(128), None, "outside span minted");
+    }
+
+    #[test]
+    fn proof190_tounicode_codespace_range_cap() {
+        // The declared codespace is retained to gate
+        // sources, so its range count is bounded like the
+        // Encoding parser's: past the bound the whole
+        // CMap is unusable, never gated by a partial
+        // prefix of its declaration.
+        let ranges = "<00> <FF>\n".repeat(1025);
+        let body = format!(
+            "1025 begincodespacerange\n{ranges}endcodespacerange\n\
+             1 beginbfchar\n<41> <03B1>\nendbfchar"
+        );
+        let info = proof180_font(vec![
+            proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
+            proof180_kv("ToUnicode", proof181_stream(body.as_bytes())),
+        ]);
+        assert_eq!(info.unicode_of(65), None, "oversize codespace minted");
+        assert_eq!(info.unicode_of(66), None, "oversize codespace fell back");
+    }
+
+    #[test]
+    fn proof190_vertical_tj_adjustment_sign() {
+        // TJ numbers are subtracted from the current
+        // horizontal or vertical coordinate (ISO 32000
+        // 9.4.3): a positive adjustment moves the next
+        // glyph left in horizontal writing and down --
+        // the vertical writing direction, a smaller
+        // vertical coordinate -- in vertical writing.
+        // Horizontal scaling applies to the horizontal
+        // adjustment only, never the vertical one.
+        let bbox = |parent: Vec<(String, Obj)>, content: &str| -> (i32, i32, i32, i32) {
+            let doc = PdfDocument {
+                data: Vec::new(),
+                xref: HashMap::new(),
+                trailer: Vec::new(),
+                pages: Vec::new(),
+                objstm_cache: std::cell::RefCell::new(HashMap::new()),
+                version: String::new(),
+                optional_content: OptionalContentState::default(),
+                oc_warnings: std::cell::RefCell::new(Vec::new()),
+            };
+            let resources = Obj::Dict(vec![proof180_kv(
+                "Font",
+                Obj::Dict(vec![proof180_kv("F1", Obj::Dict(parent))]),
+            )]);
+            let mut state = GState::new(Matrix::IDENTITY);
+            let mut canvas = Canvas::new(200, 200);
+            {
+                let mut interp = Interp::new(&doc, &mut canvas);
+                interp.run(content.as_bytes(), &resources, &mut state, 0, 0, false);
+            }
+            let mut box_ = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+            for (idx, pixel) in canvas.pixels.iter().enumerate() {
+                if *pixel != 0xFF_FF_FFFF {
+                    let x = (idx as u32 % canvas.w) as i32;
+                    let y = (idx as u32 / canvas.w) as i32;
+                    box_.0 = box_.0.min(x);
+                    box_.1 = box_.1.min(y);
+                    box_.2 = box_.2.max(x);
+                    box_.3 = box_.3.max(y);
+                }
+            }
+            assert!(box_.0 != i32::MAX, "nothing painted for {content}");
+            box_
+        };
+        let vertical = || {
+            proof185_set(
+                proof185_parent_entries(),
+                "Encoding",
+                Some(Obj::Name("Identity-V".into())),
+            )
+        };
+        let show =
+            |tz: u32, adj: i32| format!("0 g BT /F1 10 Tf {tz} Tz 50 100 Td [{adj} <0042>] TJ ET");
+        let base = bbox(vertical(), &show(100, 0));
+        let down = bbox(vertical(), &show(100, 1000));
+        let up = bbox(vertical(), &show(100, -1000));
+        assert_eq!(down.0, base.0, "vertical TJ moved glyph horizontally");
+        assert!(
+            (-11..=-9).contains(&(down.1 - base.1)),
+            "positive vertical TJ did not move down: base {base:?} down {down:?}"
+        );
+        assert!(
+            (9..=11).contains(&(up.1 - base.1)),
+            "negative vertical TJ did not move up: base {base:?} up {up:?}"
+        );
+        // Tz scales the horizontal coordinate only: the
+        // vertical adjustment is unscaled at 50 Tz.
+        let scaled = bbox(vertical(), &show(50, 1000));
+        assert!(
+            (-11..=-9).contains(&(scaled.1 - base.1)),
+            "vertical TJ scaled by Tz: base {base:?} scaled {scaled:?}"
+        );
+        // Horizontal pin: positive moves left, Tz scales.
+        let h_base = bbox(proof185_parent_entries(), &show(100, 0));
+        let h_left = bbox(proof185_parent_entries(), &show(100, 1000));
+        assert!(
+            (-11..=-9).contains(&(h_left.0 - h_base.0)),
+            "positive horizontal TJ did not move left: {h_base:?} {h_left:?}"
+        );
+        assert_eq!(h_left.1, h_base.1, "horizontal TJ moved glyph vertically");
+        let h_scaled = bbox(proof185_parent_entries(), &show(50, 1000));
+        assert!(
+            (-6..=-4).contains(&(h_scaled.0 - h_base.0)),
+            "horizontal TJ not scaled by Tz: {h_base:?} {h_scaled:?}"
+        );
+    }
+
+    #[test]
+    fn proof190_predefined_cmap_name_remaining_shapes() {
+        // Remaining predefined/Identity name shapes claim
+        // the same unverifiable table (proof189 owed):
+        // separator placement inside a segment or omitted
+        // entirely, a known name behind a custom prefix
+        // segment or concatenated prefix, and fullwidth
+        // letterforms. Genuinely custom names -- including
+        // ones merely containing a known word as part of
+        // a longer segment -- keep.
+        let named = |name: &str| {
+            Obj::Stream(
+                vec![proof180_kv("CMapName", Obj::Name(name.into()))],
+                format!(
+                    "begincmap\n/CMapName /{name} def\n\
+                     1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+                     1 begincidchar\n<0042> 65\nendcidchar\nendcmap"
+                )
+                .into_bytes(),
+            )
+        };
+        for name in [
+            "Uni-GB-UCS2-H",
+            "UniGBUCS2H",
+            "Adobe-Japan-1-6",
+            "I-dentity-H",
+            "Ident-ity-V",
+            "GB-EU-C-H",
+            "Acme-Identity-H",
+            "Acme-UniGB-UCS2-H",
+            "Acme-Roman",
+            "Acme-Roman-H",
+            "Acme-Hankaku",
+            "AcmeIdentity-H",
+            "AcmeUniGBUCS2H",
+            "\u{ff29}dentity-H",
+            "Uni\u{ff27}B-UCS2-H",
+            "Custom-\u{ff36}",
+        ] {
+            let info = proof180_font(proof186_parent(named(name)));
+            proof185_assert_poisoned(&info, &format!("stream claiming {name}"));
+        }
+        for name in [
+            "Acme-Custom-H",
+            "Romance-H",
+            "Acme-Romance-H",
+            "Identityish-H",
+            "Unigbee-H",
+            "Acme-H",
+        ] {
+            let info = proof180_font(proof186_parent(named(name)));
+            assert!(info.embedded.is_some(), "custom {name} refused");
+            assert_eq!(info.width_of(0x42, None), 600.0, "custom {name} W");
+        }
+    }
+
+    #[test]
+    fn proof190_cmap_name_hex_escapes() {
+        // PDF name #xx escapes in CMap content are name
+        // grammar, decoded before identity is compared:
+        // an escaped predefined name or identity key is
+        // the claim it spells, an escaped custom name
+        // agrees with its dict spelling, and a malformed
+        // escape is an unreadable claim, never a
+        // different custom name.
+        let body = |inner: &str| {
+            format!(
+                "begincmap\n{inner}\n\
+                 1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+                 1 begincidchar\n<0042> 65\nendcidchar\nendcmap"
+            )
+        };
+        for (what, inner) in [
+            ("escaped Identity", "/CMapName /Identit#79-H def"),
+            ("escaped UniGB", "/CMapName /UniG#42-UCS2-H def"),
+            ("escaped CMapName key", "/CMap#4Eame /Identity-H def"),
+            ("malformed escape", "/CMapName /Custom#2GH def"),
+            ("truncated escape", "/CMapName /Custom#2 def"),
+        ] {
+            let info = proof180_font(proof186_parent(proof186_cmap(&body(inner))));
+            proof185_assert_poisoned(&info, what);
+        }
+        // An escaped /WMode key is the writing-mode claim
+        // it spells: WMode 1 agreeing with a -V name is
+        // vertical, not a horizontal map contradicting it.
+        let info = proof180_font(proof186_parent(proof186_cmap(&body(
+            "/CMapName /Custom-V def\n/W#4Dode 1 def",
+        ))));
+        assert!(info.embedded.is_some(), "escaped WMode key refused");
+        assert!(info.vertical, "escaped WMode key not vertical");
+        assert_eq!(info.width_of(0x42, None), 600.0);
+        // An escaped custom name agrees with the dict
+        // spelling of the same name.
+        let stream = Obj::Stream(
+            vec![proof180_kv("CMapName", Obj::Name("Custom-H".into()))],
+            body("/CMapName /Custom#2DH def").into_bytes(),
+        );
+        let info = proof180_font(proof186_parent(stream));
+        assert!(info.embedded.is_some(), "escaped custom name refused");
+        assert_eq!(info.width_of(0x42, None), 600.0);
     }
 
     fn proof181_cid_font(map: Option<Obj>) -> FontInfo {
