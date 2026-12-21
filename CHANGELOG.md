@@ -7,6 +7,29 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Browser: URLPattern spec vectors + semantics fixes (#828)
+- 50+ WHATWG URLPattern spec vectors (string patterns, init
+  dictionaries, base-URL inheritance, getters, invalid
+  patterns, pathological-pattern bounds) in
+  `crates/crabby-browser/src/urlpattern.rs`, cross-checked
+  against a spec-conformant implementation.
+- Fixes: optional/repeated groups claim their preceding
+  `/`/`.` prefix and repeated captures join with it;
+  absent port/pathname/search/hash default per spec
+  (default port `""`, pathname/search/hash `*`, hash-only
+  pins search `""`); default-port, dot-segment and
+  percent-encoding canonicalization; init delimiter
+  stripping (`https:`, `?q`, `#h`) and base-inheritance
+  matrix; duplicate/invalid group names, empty/non-ASCII/
+  capturing custom-regex groups, stray braces and doubled
+  modifiers are constructor errors; `hasRegExpGroups` only
+  for custom-regex groups; `ignoreCase` option wired
+  through the JS `URLPattern` binding, with spec
+  init-input and `inputs` echo behaviour.
+- Known gaps: no IDNA/punycode; pathname-only string
+  pattern without a base and IPv6 literals in constructor
+  strings are accepted where the spec throws.
+
 ### Community contributors: ezherulutas third round + ItsYoshiSaikono (2026-12-21)
 - **Seven more PRs merged from [ezherulutas](https://github.com/ezherulutas)**
   (with Claude / Claude Code, human-reviewed), detailed below:
