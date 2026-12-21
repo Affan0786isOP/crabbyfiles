@@ -643,6 +643,19 @@ fn action_word(w: &str) -> Option<Action> {
     }
 }
 
+/// Exact ufw action column tokens. `action_word` stays lenient
+/// for nft/iptables/pf, whose real vocabularies are lowercase;
+/// ufw prints ALLOW/DENY/LIMIT/LOG/REJECT uppercase only.
+fn ufw_action_word(w: &str) -> Option<Action> {
+    match w {
+        "ALLOW" => Some(Action::Allow),
+        "DENY" | "REJECT" => Some(Action::Block),
+        "LIMIT" => Some(Action::Limit),
+        "LOG" => Some(Action::Log),
+        _ => None,
+    }
+}
+
 /// Parse `ufw status numbered` (also accepts plain `ufw status verbose`).
 /// Real sample lines:
 ///   Status: active
@@ -670,7 +683,7 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
     let mut seen_status = false;
     let mut seen_default = false;
     let mut capped = false;
-    for raw_line in text.lines() {
+    for raw_line in text.split('\n') {
         if raw_line.len() > MAX_BACKEND_LINE_BYTES {
             warn(
                 &mut snap,
@@ -679,7 +692,13 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
             );
             continue;
         }
-        let line = raw_line.trim();
+        // ufw columns are ASCII-space separated and lines are
+        // LF-terminated: tab/NBSP/CR spellings are foreign text,
+        // never trim/split-repaired into a verdict or rule.
+        if raw_line.chars().any(|c| c.is_whitespace() && c != ' ') {
+            continue;
+        }
+        let line = raw_line.trim_end_matches(' ');
         if let Some(rest) = line.strip_prefix("Status:") {
             if seen_status {
                 warn(
@@ -692,9 +711,9 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
             seen_status = true;
             snap.status.available = true;
             snap.status.detail = "Read from ufw".into();
-            snap.status.enabled = match rest.trim().to_ascii_lowercase().as_str() {
-                "active" => Some(true),
-                "inactive" => Some(false),
+            snap.status.enabled = match rest {
+                " active" => Some(true),
+                " inactive" => Some(false),
                 _ => {
                     warn(
                         &mut snap,
@@ -720,10 +739,33 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
             // one Default line is a conflict (unknown), never
             // last-wins widening of the default policy.
             let (mut in_seen, mut out_seen) = (false, false);
-            for part in rest.split(',') {
-                let part = part.trim();
-                let act = action_word(part.split_whitespace().next().unwrap_or(""));
-                if part.contains("(incoming)") {
+            for (i, part) in rest.split(',').enumerate() {
+                // Exact `Default: deny (incoming), allow (outgoing)`
+                // grammar: one space after the colon/comma, exact
+                // lowercase action, exact parenthesised direction.
+                let part = if i == 0 {
+                    part.strip_prefix(' ')
+                } else {
+                    part.strip_prefix(' ')
+                };
+                let Some(part) = part else { continue };
+                let (word, dir) = match part.split_once(' ') {
+                    Some((w, d)) => (w, d),
+                    None => continue,
+                };
+                if dir.contains(' ') {
+                    continue;
+                }
+                let act = match word {
+                    "allow" => Some(Action::Allow),
+                    "deny" | "reject" => Some(Action::Block),
+                    "limit" => Some(Action::Limit),
+                    "log" => Some(Action::Log),
+                    "disabled" => None,
+                    _ => continue,
+                };
+                let part = dir;
+                if part == "(incoming)" {
                     if in_seen && snap.status.default_inbound != act {
                         snap.status.default_inbound = None;
                         warn(
@@ -735,7 +777,7 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
                         snap.status.default_inbound = act;
                     }
                     in_seen = true;
-                } else if part.contains("(outgoing)") {
+                } else if part == "(outgoing)" {
                     if out_seen && snap.status.default_outbound != act {
                         snap.status.default_outbound = None;
                         warn(
@@ -777,18 +819,23 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
             canonical_u64(line[1..close].strip_prefix(' ').unwrap_or(&line[1..close]))
                 .and_then(|n| u32::try_from(n).ok())
                 .filter(|n| *n > 0);
-        let body = line[close + 1..].trim();
-        let cols: Vec<&str> = body.split_whitespace().collect();
-        // Find the action column; everything before it is "To".
-        let Some(ai) = cols.iter().position(|c| action_word(c).is_some()) else {
+        let Some(body) = line[close + 1..].strip_prefix(' ') else {
             continue;
         };
-        let action = action_word(cols[ai]).unwrap();
+        if body.starts_with(' ') || body.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = body.split(' ').filter(|c| !c.is_empty()).collect();
+        // Find the action column; everything before it is "To".
+        let Some(ai) = cols.iter().position(|c| ufw_action_word(c).is_some()) else {
+            continue;
+        };
+        let action = ufw_action_word(cols[ai]).unwrap();
         // A truncated line (no IN/OUT column) is skipped, never
         // sliced past the end and never guessed as inbound.
         let direction = match cols.get(ai + 1) {
-            Some(d) if d.eq_ignore_ascii_case("out") => Direction::Outbound,
-            Some(d) if d.eq_ignore_ascii_case("in") => Direction::Inbound,
+            Some(&"OUT") => Direction::Outbound,
+            Some(&"IN") => Direction::Inbound,
             _ => continue,
         };
         // ufw marks IPv6 rows with a trailing `(v6)` on both the
@@ -817,7 +864,17 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
         };
         let (to, to_v6) = strip_v6(&to_raw);
         let (from, from_v6) = strip_v6(&from_raw);
-        let is_v6 = to_v6 || from_v6;
+        // ufw marks both columns or neither; a one-sided marker
+        // is garbled evidence, not a v4/v6 rule to guess at.
+        if to_v6 != from_v6 {
+            warn(
+                &mut snap,
+                &mut suppressed,
+                "ufw rule row has a one-sided (v6) marker; row skipped".into(),
+            );
+            continue;
+        }
+        let is_v6 = to_v6;
         let (ports, protocol, app, lossy) = parse_ufw_target(&to);
         if lossy {
             warn(
@@ -829,7 +886,18 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
                 ),
             );
         }
-        let remote = if from.is_empty() || from.eq_ignore_ascii_case("anywhere") {
+        // From is exactly `Anywhere` or an IP/CIDR: a case
+        // variant or garbage word is not a scoped remote to
+        // present (nor Anywhere to widen to).
+        if from != "Anywhere" && !valid_remote(&from) {
+            warn(
+                &mut snap,
+                &mut suppressed,
+                "ufw rule row From column is not Anywhere or an IP/CIDR; row skipped".into(),
+            );
+            continue;
+        }
+        let remote = if from == "Anywhere" {
             None
         } else {
             Some(from.clone())
@@ -916,7 +984,8 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
 fn parse_ufw_target(to: &str) -> (Option<(u16, u16)>, Protocol, Option<String>, bool) {
     let to = to.trim();
     let (spec, proto) = match to.rsplit_once('/') {
-        Some((s, p)) if Protocol::parse(p).is_some() => (s, Protocol::parse(p).unwrap()),
+        Some((s, "tcp")) => (s, Protocol::Tcp),
+        Some((s, "udp")) => (s, Protocol::Udp),
         _ => (to, Protocol::TcpUdp),
     };
     let mut lossy = false;
@@ -971,7 +1040,7 @@ fn parse_ufw_target(to: &str) -> (Option<(u16, u16)>, Protocol, Option<String>, 
     match ports {
         Some(p) => (Some(p), proto, None, lossy),
         None => {
-            if to.eq_ignore_ascii_case("anywhere") {
+            if to == "Anywhere" {
                 (None, Protocol::Any, None, lossy)
             } else if lossy && spec.bytes().next().is_some_and(|c| c.is_ascii_digit()) {
                 // A numeric spec that did not parse (incl. list-cap)
@@ -6676,5 +6745,47 @@ mod proof161_tests {
         ] {
             assert_eq!(parse_netsh_rule(&bad), None, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof177_tests {
+    use super::*;
+
+    #[test]
+    fn proof177_ufw_exact_grammar() {
+        let good = parse_ufw_status(
+            "Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n[ 1] 22/tcp ALLOW IN Anywhere\n[ 2] Anywhere ALLOW OUT 10.0.0.5\n",
+        );
+        assert_eq!(good.status.enabled, Some(true));
+        assert_eq!(good.status.default_inbound, Some(Action::Block));
+        assert_eq!(good.rules.len(), 2);
+        assert_eq!(good.rules[0].remote, None);
+        for bad in [
+            "Status:\u{a0}active\n[ 1] 22/tcp ALLOW IN Anywhere\n",
+            "Status: Active\n[ 1] 22/tcp ALLOW IN Anywhere\n",
+            "\u{a0}Status: active\n[ 1] 22/tcp ALLOW IN Anywhere\n",
+            "Status: active\r\n[ 1] 22/tcp ALLOW IN Anywhere\r\n",
+        ] {
+            let snap = parse_ufw_status(bad);
+            assert_ne!(snap.status.enabled, Some(true), "{bad:?}");
+            assert!(snap.rules.iter().all(|r| !r.enabled), "{bad:?}");
+        }
+        for row in [
+            "[ 1] 22/tcp allow IN Anywhere",
+            "[ 1] 22/tcp ALLOW in Anywhere",
+            "[ 1] 22/tcp ALLOW IN anywhere",
+            "[ 1] 22/tcp\tALLOW IN Anywhere",
+            "[ 1] 22/tcp\u{a0}ALLOW IN Anywhere",
+            "[ 1] 22/tcp ALLOW IN Anywhere (v6)",
+            "[ 1] 22/tcp (v6) ALLOW IN Anywhere",
+        ] {
+            let snap = parse_ufw_status(&format!("Status: active\n{row}\n"));
+            assert!(snap.rules.is_empty(), "{row:?} -> {:?}", snap.rules);
+        }
+        let bad_default =
+            parse_ufw_status("Status: active\nDefault: Deny (incoming), Allow (outgoing)\n");
+        assert_eq!(bad_default.status.default_inbound, None);
+        assert_eq!(bad_default.status.default_outbound, None);
     }
 }

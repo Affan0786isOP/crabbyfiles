@@ -348,8 +348,14 @@ impl QuietHours {
         }
     }
     pub fn label(&self) -> String {
-        let start = self.start_min % 1440;
-        let end = self.end_min % 1440;
+        // Out-of-range/equal minutes are invalid, never
+        // modulo-repaired into a window nobody configured
+        // (is_active already fails closed on them).
+        if self.start_min >= 1440 || self.end_min >= 1440 || self.start_min == self.end_min {
+            return "invalid".into();
+        }
+        let start = self.start_min;
+        let end = self.end_min;
         format!(
             "{:02}:{:02}-{:02}:{:02}",
             start / 60,
@@ -1412,7 +1418,14 @@ impl Center {
         self.history = history;
         self.permissions = deduped;
         self.focus = focus;
-        self.quiet_hours = quiet_hours;
+        self.quiet_hours = if quiet_hours.start_min >= 1440
+            || quiet_hours.end_min >= 1440
+            || quiet_hours.start_min == quiet_hours.end_min
+        {
+            QuietHours::default()
+        } else {
+            quiet_hours
+        };
     }
 }
 
@@ -2247,5 +2260,40 @@ mod proof108_tests {
                 "{c:?} kept"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof177_tests {
+    use super::*;
+    use crate::schedule::{days_label, FocusSchedule};
+
+    #[test]
+    fn proof177_invalid_quiet_and_schedule_never_labelled_valid() {
+        let bad = QuietHours {
+            start_min: 2040,
+            end_min: 420,
+            enabled: true,
+        };
+        assert!(!bad.is_active(600));
+        assert_eq!(bad.label(), "invalid");
+        let same = QuietHours {
+            start_min: 600,
+            end_min: 600,
+            enabled: true,
+        };
+        assert_eq!(same.label(), "invalid");
+        // Restore normalizes an invalid quiet window to disabled
+        // defaults instead of carrying a modulo-repaired window.
+        let mut center = Center::default();
+        center.restore(Vec::new(), Vec::new(), Vec::new(), FocusMode::Off, bad);
+        assert!(!center.quiet_hours.enabled);
+        assert_eq!(center.quiet_hours.label(), "22:00-07:00");
+
+        let mut sched = FocusSchedule::work_focus();
+        sched.start_min = 2040;
+        assert!(sched.label().contains("invalid"), "{}", sched.label());
+        assert_eq!(days_label(0x80), "No days");
+        assert_eq!(days_label(0xFF), "Every day");
     }
 }

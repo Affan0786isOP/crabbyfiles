@@ -206,8 +206,19 @@ impl FocusSchedule {
         // oversized/control names or out-of-range minutes;
         // labels head for UI/audit, so bound them here.
         let name = crate::model::sanitize_text(&self.name, MAX_SCHEDULE_NAME_CHARS, false);
-        let start = self.start_min % MINUTES_PER_DAY;
-        let end = self.end_min % MINUTES_PER_DAY;
+        if self.start_min >= MINUTES_PER_DAY
+            || self.end_min >= MINUTES_PER_DAY
+            || self.start_min == self.end_min
+        {
+            return format!(
+                "{name} - {}, {} invalid{}",
+                self.mode.label(),
+                days_label(self.days),
+                if self.enabled { "" } else { " (off)" }
+            );
+        }
+        let start = self.start_min;
+        let end = self.end_min;
         format!(
             "{} - {}, {} {:02}:{:02}-{:02}:{:02}{}",
             name,
