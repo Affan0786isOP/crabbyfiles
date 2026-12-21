@@ -414,6 +414,7 @@ impl SmartFolderResult {
 
 fn bad_text(v: &str, max: usize) -> bool {
     v.trim().is_empty()
+        || v.trim() != v
         || v.chars().count() > max
         || v.chars()
             .any(|c| c.is_control() || crate::model::is_format_char(c))
@@ -469,7 +470,8 @@ pub fn validate_smart_folder(folder: &SmartFolder) -> Vec<String> {
             "name is empty, too long (max {MAX_NAME_CHARS}), or contains control characters"
         ));
     }
-    if folder.description.chars().count() > MAX_DESCRIPTION_CHARS
+    if folder.description.trim() != folder.description
+        || folder.description.chars().count() > MAX_DESCRIPTION_CHARS
         || folder
             .description
             .chars()
@@ -642,6 +644,34 @@ fn path_under(path: &str, prefix: &str) -> bool {
     // `/home/u/../etc` is not under `/home/u`, however it is
     // spelled. (Symlinks are the host's concern; this is a
     // pure planner over caller-supplied paths.)
+    //
+    // Root kind must also match: relative, POSIX-absolute,
+    // UNC (`//server/share`) and drive (`C:/...`) paths with
+    // identical components are different places, and judging
+    // them "under" each other leaks scope across roots.
+    #[derive(PartialEq, Eq)]
+    enum Root {
+        Relative,
+        Posix,
+        Unc,
+        Drive,
+    }
+    fn classify(s: &str) -> Root {
+        let b = s.as_bytes();
+        if (s.starts_with("//") && !s.starts_with("///")) || s.starts_with("\\\\") {
+            Root::Unc
+        } else if b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'/' | b'\\')
+        {
+            Root::Drive
+        } else if s.starts_with(['/', '\\']) {
+            Root::Posix
+        } else {
+            Root::Relative
+        }
+    }
     fn normalize(s: &str) -> Vec<String> {
         let mut parts: Vec<String> = Vec::new();
         for part in s.replace('\\', "/").split('/') {
@@ -655,16 +685,19 @@ fn path_under(path: &str, prefix: &str) -> bool {
         }
         parts
     }
+    if classify(path) != classify(prefix) {
+        return false;
+    }
     let (path_parts, prefix_parts) = (normalize(path), normalize(prefix));
-    // An empty prefix is the filesystem root: everything
-    // absolute is under it. A relative prefix with no
-    // components ("." / "") matches nothing.
+    // An empty prefix under an absolute/UNC root is that
+    // root itself: everything under the same root kind is
+    // under it. A relative prefix with no components
+    // ("." / "") matches nothing.
     if prefix_parts.is_empty() {
-        return prefix.trim().starts_with(['/', '\\']);
+        return classify(prefix) != Root::Relative;
     }
     path_parts.len() >= prefix_parts.len() && path_parts[..prefix_parts.len()] == prefix_parts[..]
 }
-
 /// Criterion with its needle normalized once. Evaluation used
 /// to re-lowercase the needle (and the entry fields) for every
 /// entry x criterion pair: up to 16k entries x 32 criteria of
@@ -935,59 +968,40 @@ pub fn smart_folder_from_text(text: &str) -> Result<SmartFolder, String> {
     if text.len() > MAX_IMPORT_BYTES {
         return Err(format!("import exceeds {MAX_IMPORT_BYTES} bytes"));
     }
-    let mut lines = text.lines();
-    if lines.next() != Some(EXPORT_HEADER) {
+    // Exact writer grammar: LF endings (a CRLF file is
+    // foreign, not repaired by lines()), a final newline, no
+    // blank lines, and the five singleton keys present once
+    // each in writer order before any criterion. Missing or
+    // reordered singletons used to be silently defaulted /
+    // accepted, minting a folder the export never described.
+    if !text.ends_with('\n') || text.contains('\r') {
         return Err("not a crabby-smart-folder v1 export".into());
     }
-    let (mut name, mut description) = (None, String::new());
-    let (mut mode, mut sort, mut limit) = (MatchMode::All, SmartSort::ModifiedDesc, DEFAULT_LIMIT);
-    // Singleton keys appear at most once: a duplicate is
-    // ambiguous evidence, never last-wins.
-    let (mut seen_description, mut seen_match, mut seen_sort, mut seen_limit) =
-        (false, false, false, false);
-    let mut criteria = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
+    let lines: Vec<&str> = text[..text.len() - 1].split('\n').collect();
+    if lines.first() != Some(&EXPORT_HEADER) || lines.iter().any(|l| l.is_empty()) {
+        return Err("not a crabby-smart-folder v1 export".into());
+    }
+    let singleton = |idx: usize, key: &str| -> Result<&str, String> {
+        match lines.get(idx).map(|l| l.split('\t').collect::<Vec<_>>()) {
+            Some(parts) if parts.len() == 2 && parts[0] == key => Ok(parts[1]),
+            _ => Err(format!("expected {key} line")),
         }
+    };
+    let name = unescape(singleton(1, "name")?).ok_or("bad escape in name")?;
+    let description = unescape(singleton(2, "description")?).ok_or("bad escape in description")?;
+    let mode_v = singleton(3, "match")?;
+    let mode =
+        MatchMode::from_id(mode_v).ok_or_else(|| format!("unknown match mode {mode_v:?}"))?;
+    let sort_v = singleton(4, "sort")?;
+    let sort = SmartSort::from_id(sort_v).ok_or_else(|| format!("unknown sort {sort_v:?}"))?;
+    let limit_v = singleton(5, "limit")?;
+    let limit = crate::model::canonical_u64(limit_v)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| format!("bad limit {limit_v:?}"))?;
+    let mut criteria = Vec::new();
+    for line in &lines[6.min(lines.len())..] {
         let parts: Vec<&str> = line.split('\t').collect();
         match parts.as_slice() {
-            ["name", v] => {
-                if name.is_some() {
-                    return Err("duplicate name".into());
-                }
-                name = Some(unescape(v).ok_or("bad escape in name")?);
-            }
-            ["description", v] => {
-                if seen_description {
-                    return Err("duplicate description".into());
-                }
-                seen_description = true;
-                description = unescape(v).ok_or("bad escape in description")?;
-            }
-            ["match", v] => {
-                if seen_match {
-                    return Err("duplicate match".into());
-                }
-                seen_match = true;
-                mode = MatchMode::from_id(v).ok_or_else(|| format!("unknown match mode {v:?}"))?;
-            }
-            ["sort", v] => {
-                if seen_sort {
-                    return Err("duplicate sort".into());
-                }
-                seen_sort = true;
-                sort = SmartSort::from_id(v).ok_or_else(|| format!("unknown sort {v:?}"))?;
-            }
-            ["limit", v] => {
-                if seen_limit {
-                    return Err("duplicate limit".into());
-                }
-                seen_limit = true;
-                limit = crate::model::canonical_u64(v)
-                    .and_then(|n| usize::try_from(n).ok())
-                    .ok_or_else(|| format!("bad limit {v:?}"))?;
-            }
             ["criterion", kind, v] => {
                 if criteria.len() >= MAX_CRITERIA {
                     return Err(format!("too many criteria (max {MAX_CRITERIA})"));
@@ -1044,7 +1058,7 @@ pub fn smart_folder_from_text(text: &str) -> Result<SmartFolder, String> {
         }
     }
     let folder = SmartFolder {
-        name: name.ok_or("missing name")?,
+        name,
         description,
         match_mode: mode,
         criteria,
@@ -1058,7 +1072,6 @@ pub fn smart_folder_from_text(text: &str) -> Result<SmartFolder, String> {
         Err(errors.join("; "))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1466,4 +1479,61 @@ mod proof82_tests {
         assert_eq!(r.matched_total, 0);
     }
     const NOW: i64 = 1_700_000_000;
+}
+
+#[cfg(test)]
+mod chief0025_lane5_tests {
+    use super::*;
+    const NOW: i64 = 1_700_000_000;
+    #[test]
+    fn chief0025_path_under_root_kind() {
+        // Relative, POSIX-absolute, UNC and drive paths are
+        // different roots: identical components under a
+        // different root kind are not "under" the prefix.
+        let cases: &[(&str, &str, bool)] = &[
+            ("/home/u", "home/u/a.txt", false),
+            ("/home/u", "/home/u/a.txt", true),
+            ("home/u", "/home/u/a.txt", false),
+            ("home/u", "home/u/a.txt", true),
+            ("/server/share", "//server/share/a.txt", false),
+            ("//server/share", "/server/share/a.txt", false),
+            ("//server/share", "//server/share/a.txt", true),
+            ("C:/Users/u", "c:/users/u/a.txt", true),
+            ("C:/Users/u", "/Users/u/a.txt", false),
+            ("/", "a/b.txt", false),
+            ("/", "/a/b.txt", true),
+            ("//", "//server/share/a.txt", true),
+            ("//", "/server/share/a.txt", false),
+        ];
+        for (prefix, path, want) in cases {
+            let folder = SmartFolder::new("x", vec![Criterion::PathUnder(prefix.to_string())]);
+            let r = evaluate_smart_folder(&folder, &[FileEntry::new(path, 1, NOW)], NOW);
+            assert_eq!(r.matched_total == 1, *want, "{prefix:?} vs {path:?}");
+        }
+    }
+    #[test]
+    fn chief0025_smart_import_exact_writer_grammar() {
+        let good = format!(
+            "{EXPORT_HEADER}\nname\tX\ndescription\t\nmatch\tall\nsort\tmodified-desc\nlimit\t100\ncriterion\thidden\tfalse\n"
+        );
+        assert!(smart_folder_from_text(&good).is_ok());
+        for bad in [
+            good.replace('\n', "\r\n"),
+            good.replace("name\tX\n", "name\tX\n\n"),
+            good.replace("limit\t100\n", ""),
+            good.replace("match\tall\n", ""),
+            good.replace("description\t\n", ""),
+            good.trim_end_matches('\n').to_string(),
+            // Singleton order is the writer's order, not any order.
+            good.replace("name\tX\ndescription\t\n", "description\t\nname\tX\n"),
+            // Padded values are not trim-repaired into identity.
+            good.replace("name\tX", "name\t X "),
+            good.replace(
+                "criterion\thidden\tfalse",
+                "criterion\tname-contains\t pdf ",
+            ),
+        ] {
+            assert!(smart_folder_from_text(&bad).is_err(), "{bad:?}");
+        }
+    }
 }

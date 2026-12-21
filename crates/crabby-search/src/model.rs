@@ -700,7 +700,14 @@ fn valid_history_id(id: &str) -> bool {
     !id.is_empty()
         && id.trim() == id
         && id.chars().count() <= MAX_ITEM_ID_CHARS
-        && !id.chars().any(|c| c.is_control() || is_format_char(c))
+        && !id.chars().any(|c| {
+            c.is_control()
+                || is_format_char(c)
+                // Unicode-space spoof: only a plain space may
+                // appear inside an id, or identity and display
+                // split (NBSP/ideographic-space lookalikes).
+                || (c.is_whitespace() && c != ' ')
+        })
 }
 
 pub(crate) fn canonical_i64(s: &str) -> Option<i64> {
@@ -805,18 +812,23 @@ impl History {
     }
     /// Parse the line format, tolerating corruption: bad
     /// lines, control-character ids, and entries past the
-    /// cap are skipped, duplicate ids merge by max
-    /// uses/last-used instead of whichever line came last,
+    /// cap are skipped, duplicate ids are ambiguous evidence
+    /// and poison the id whole (merging max uses with max
+    /// last-used would synthesise a record no line asserted),
     /// and only a bounded number of lines is scanned so a
     /// hostile history file cannot stall startup.
     pub fn deserialize(text: &str) -> History {
         let mut h = History::default();
-        let mut lines = text.lines();
+        // split('\n'), not lines(): lines() also strips a
+        // trailing '\r', repairing a CRLF foreign file into
+        // the LF writer grammar.
+        let mut lines = text.split('\n');
         // Exact v1 header: a foreign/legacy file's lines are
         // not history evidence, however well-formed they look.
         if lines.next() != Some("# crabby-search history v1") {
             return h;
         }
+        let mut poisoned: std::collections::HashSet<String> = std::collections::HashSet::new();
         for line in lines.take(MAX_HISTORY_ENTRIES * 2) {
             if line.is_empty() {
                 continue;
@@ -833,9 +845,11 @@ impl History {
                     .filter(|u| *u >= 1)
                     .zip(canonical_i64(last).filter(|t| *t >= 0));
                 if let Some((uses, last)) = parsed {
-                    if let Some(e) = h.entries.get_mut(*id) {
-                        e.uses = e.uses.max(uses);
-                        e.last_used_unix = e.last_used_unix.max(last);
+                    if poisoned.contains(*id) {
+                        continue;
+                    }
+                    if h.entries.remove(*id).is_some() {
+                        poisoned.insert(id.to_string());
                     } else if h.entries.len() < MAX_HISTORY_ENTRIES {
                         h.entries.insert(
                             id.to_string(),
@@ -1441,13 +1455,13 @@ mod tests {
         h.record("apps:terminal", 1_000);
         h.record("apps:terminal", 500); // clock skew: no rewind
         assert_eq!(h.get("apps:terminal").unwrap().last_used_unix, 1_000);
-        // Duplicate lines merge by max; corrupt lines skipped.
-        let text =
-            "# crabby-search history v1\napps:a\t2\t100\napps:a\t5\t50\ngarbage\napps:b\tx\t1\n";
+        // Duplicate lines poison the id (no max-merge
+        // synthesis); corrupt lines skipped, valid lines kept.
+        let text = "# crabby-search history v1\napps:a\t2\t100\napps:a\t5\t50\ngarbage\napps:b\tx\t1\napps:c\t3\t7\n";
         let h = History::deserialize(text);
-        assert_eq!(h.get("apps:a").unwrap().uses, 5);
-        assert_eq!(h.get("apps:a").unwrap().last_used_unix, 100);
+        assert!(h.get("apps:a").is_none());
         assert!(h.get("apps:b").is_none());
+        assert_eq!(h.get("apps:c").unwrap().uses, 3);
         // Cap: recording past capacity evicts the oldest.
         let mut h = History::default();
         for i in 0..MAX_HISTORY_ENTRIES {
@@ -1633,5 +1647,29 @@ mod proof106_tests {
             assert!(is_format_char(c), "{c:?} must be format-spoof");
         }
         assert!(!(is_format_char('a')));
+    }
+}
+
+#[cfg(test)]
+mod chief0025_lane5_tests {
+    use super::*;
+    #[test]
+    fn chief0025_history_duplicate_synthesis_crlf_and_space_spoof() {
+        // Duplicate lines must not synthesise a frecency record
+        // (max uses from one line, max time from another) that
+        // no single line asserted; the id is ambiguous, drop it.
+        let h = History::deserialize(
+            "# crabby-search history v1\napps:a\t100\t1\napps:a\t1\t999999\napps:b\t2\t3\n",
+        );
+        assert!(h.get("apps:a").is_none(), "{:?}", h.entries);
+        assert!(h.get("apps:b").is_some());
+        // CRLF is a foreign file, not the LF writer grammar.
+        let h = History::deserialize("# crabby-search history v1\r\napps:a\t1\t2\r\n");
+        assert_eq!(h.entries.len(), 0);
+        // Unicode-space spoof inside an id splits identity from
+        // display; only plain spaces may appear inside an id.
+        assert!(!valid_history_id("apps:my\u{a0}app"));
+        assert!(!valid_history_id("apps:my\u{3000}app"));
+        assert!(valid_history_id("apps:my app"));
     }
 }
