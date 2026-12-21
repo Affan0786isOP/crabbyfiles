@@ -39,7 +39,7 @@
 //! drawn glyph-by-glyph (no shaping/bidi), which matches how PDF itself
 //! positions glyphs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crabby_text::Font;
@@ -4024,30 +4024,78 @@ impl<'a> Interp<'a> {
     }
 }
 
+/// Expanded-entry cap shared by the ToUnicode map and CID
+/// widths (a 2-byte CID space is 65536; this leaves room for
+/// several codespaces, nothing unbounded).
+const MAX_FONT_ENTRIES: usize = 262_144;
+
 fn parse_cid_widths(array: &[Obj], doc: &PdfDocument, out: &mut HashMap<u32, f32>) {
+    // Differing duplicate widths are ambiguous: poison the
+    // code (fall back to the default width) instead of
+    // last-wins. Identical duplicates keep.
+    let mut poisoned: HashSet<u32> = HashSet::new();
+    let mut insert = |out: &mut HashMap<u32, f32>, code: u32, w: f32| {
+        if poisoned.contains(&code) {
+            return;
+        }
+        if out.len() >= MAX_FONT_ENTRIES && !out.contains_key(&code) {
+            return;
+        }
+        match out.get(&code) {
+            Some(existing) if *existing == w => {}
+            Some(_) => {
+                out.remove(&code);
+                poisoned.insert(code);
+            }
+            None => {
+                out.insert(code, w);
+            }
+        }
+    };
+    // A CID is a non-negative integer; a real truncating to
+    // one, a negative wrapping to a huge code, or a value
+    // past u32 is not a CID and mints nothing. Widths are
+    // finite (as_f32) and non-negative.
+    let cid = |o: &Obj| -> Option<u32> {
+        match doc.resolve(o) {
+            Obj::Int(i) => u32::try_from(i).ok(),
+            _ => None,
+        }
+    };
+    let width = |o: &Obj| doc.resolve(o).as_f32().filter(|w| *w >= 0.0);
     let mut i = 0;
     while i < array.len() {
-        let Some(c) = doc.resolve(&array[i]).as_i64() else {
+        let Some(c) = cid(&array[i]) else {
             i += 1;
             continue;
         };
         match array.get(i + 1).map(|o| doc.resolve(o)) {
             Some(Obj::Array(widths)) => {
                 for (j, w) in widths.iter().enumerate() {
-                    if let Some(w) = doc.resolve(w).as_f32() {
-                        out.insert((c + j as i64) as u32, w);
+                    if let (Some(code), Some(w)) = (c.checked_add(j as u32), width(w)) {
+                        insert(out, code, w);
                     }
                 }
                 i += 2;
             }
             Some(Obj::Int(_)) | Some(Obj::Real(_)) => {
-                let c_last = doc.resolve(&array[i + 1]).as_i64().unwrap_or(c);
-                let w = array
-                    .get(i + 2)
-                    .and_then(|o| doc.resolve(o).as_f32())
-                    .unwrap_or(1000.0);
-                for cid in c..=c_last.min(c + 65535) {
-                    out.insert(cid as u32, w);
+                // c c_last w: all three must be in grammar; a
+                // missing/invalid width mints nothing rather
+                // than inventing the 1000 default.
+                if let (Some(c_last), Some(w)) = (
+                    array.get(i + 1).and_then(|o| cid(o)),
+                    array.get(i + 2).and_then(|o| width(o)),
+                ) {
+                    if c_last >= c {
+                        // Bounded by the entry cap in insert;
+                        // stop expanding once full and past
+                        // every retained code is impossible to
+                        // know, so cap the span itself too.
+                        let hi = c_last.min(c.saturating_add(MAX_FONT_ENTRIES as u32));
+                        for code in c..=hi {
+                            insert(out, code, w);
+                        }
+                    }
                 }
                 i += 3;
             }
@@ -4057,81 +4105,349 @@ fn parse_cid_widths(array: &[Obj], doc: &PdfDocument, out: &mut HashMap<u32, f32
 }
 
 /// Parse a ToUnicode CMap (bfchar / bfrange sections).
+///
+/// Parity with `crabby-pdf`'s CMap parser (proof178): the
+/// count prefix is section grammar (`n beginbfchar`) — a
+/// missing/malformed count drops the section, entries past
+/// the declared count mint nothing, and a huge count
+/// saturates as budget without allocating. Keywords are
+/// exact tokens (no substring/comment/Unicode-whitespace
+/// spoofing), malformed hex mints nothing, destinations are
+/// bounded UTF-16BE with control/bidi/format characters
+/// neutralised, differing duplicates poison the code, and
+/// total expanded entries are capped.
 fn parse_tounicode(data: &[u8]) -> HashMap<u32, String> {
-    let text = String::from_utf8_lossy(data);
-    let mut map = HashMap::new();
-    let hex_to_u32 = |s: &str| -> Option<u32> {
-        u32::from_str_radix(s.trim_matches(|c| c == '<' || c == '>'), 16).ok()
-    };
-    let hex_to_string = |s: &str| -> Option<String> {
-        let hex = s.trim_matches(|c| c == '<' || c == '>');
-        let bytes: Vec<u8> = (0..hex.len())
-            .step_by(2)
-            .filter_map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
-            .collect();
-        // UTF-16BE.
-        let units: Vec<u16> = bytes
-            .chunks(2)
-            .map(|p| {
-                if p.len() == 2 {
-                    ((p[0] as u16) << 8) | p[1] as u16
+    #[derive(Clone, Debug, PartialEq)]
+    enum Tok {
+        /// Decoded hex bytes; `None` is a malformed or
+        /// oversize hex string, dropped downstream and never
+        /// filtered/truncated into a valid-looking mapping.
+        Hex(Option<Vec<u8>>),
+        Word(String),
+        OpenArray,
+        CloseArray,
+    }
+    const MAX_TOKENS: usize = 1_200_000;
+    const MAX_TOKEN_BYTES: usize = 128;
+    const MAX_DST_UNITS: usize = 32;
+
+    let mut toks: Vec<Tok> = Vec::new();
+    let mut i = 0;
+    while i < data.len() && toks.len() < MAX_TOKENS {
+        match data[i] {
+            b'%' => {
+                while i < data.len() && !matches!(data[i], b'\n' | b'\r') {
+                    i += 1;
+                }
+            }
+            b'<' if data.get(i + 1) == Some(&b'<') => {
+                toks.push(Tok::Word("<<".into()));
+                i += 2;
+            }
+            b'>' if data.get(i + 1) == Some(&b'>') => {
+                toks.push(Tok::Word(">>".into()));
+                i += 2;
+            }
+            b'<' => {
+                let close = data[i..].iter().position(|&c| c == b'>').map(|e| i + e);
+                let end = close.unwrap_or(data.len());
+                let raw = &data[i + 1..end];
+                let digits = raw.iter().filter(|b| b.is_ascii_hexdigit()).count();
+                let junk = !raw.iter().all(|b| b.is_ascii_hexdigit() || is_ws(*b));
+                toks.push(Tok::Hex(
+                    if close.is_none() || junk || digits > MAX_TOKEN_BYTES * 2 {
+                        None
+                    } else {
+                        // Odd digit count pads a trailing
+                        // zero (PDF 7.3.4.1).
+                        let mut nibbles = raw
+                            .iter()
+                            .filter(|b| b.is_ascii_hexdigit())
+                            .map(|b| (*b as char).to_digit(16).unwrap_or(0) as u8);
+                        let mut bytes = Vec::with_capacity(digits.div_ceil(2));
+                        while let Some(hi) = nibbles.next() {
+                            bytes.push(hi * 16 + nibbles.next().unwrap_or(0));
+                        }
+                        Some(bytes)
+                    },
+                ));
+                i = (end + 1).min(data.len());
+            }
+            b'(' => {
+                // Literal string: not CMap destination
+                // grammar here, but skip it whole (escapes
+                // and nesting) so keywords inside it cannot
+                // open a section.
+                let mut depth = 1usize;
+                i += 1;
+                while i < data.len() && depth > 0 {
+                    match data[i] {
+                        b'\\' => i += 1,
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                toks.push(Tok::Word("()".into()));
+            }
+            b'[' => {
+                toks.push(Tok::OpenArray);
+                i += 1;
+            }
+            b']' => {
+                toks.push(Tok::CloseArray);
+                i += 1;
+            }
+            b if is_ws(b) => i += 1,
+            _ => {
+                let start = i;
+                while i < data.len() && !is_ws(data[i]) && !is_delim(data[i]) {
+                    i += 1;
+                }
+                if start == i {
+                    // Stray delimiter byte (/ name, {, }, >):
+                    // a one-byte word, never a keyword.
+                    toks.push(Tok::Word(
+                        String::from_utf8_lossy(&data[i..i + 1]).into_owned(),
+                    ));
+                    i += 1;
+                    // A name token runs to the next delimiter.
+                    if data[start] == b'/' {
+                        while i < data.len() && !is_ws(data[i]) && !is_delim(data[i]) {
+                            i += 1;
+                        }
+                    }
                 } else {
-                    p[0] as u16
+                    toks.push(Tok::Word(
+                        String::from_utf8_lossy(&data[start..i.min(start + 64)]).into_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn code_value(bytes: &[u8]) -> u32 {
+        bytes.iter().fold(0u32, |v, &b| (v << 8) | b as u32)
+    }
+    /// UTF-16BE bytes -> units; odd byte count is not
+    /// UTF-16BE and yields empty (rejected downstream).
+    fn utf16_units(bytes: &[u8]) -> Vec<u16> {
+        if bytes.len() % 2 != 0 {
+            return Vec::new();
+        }
+        bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect()
+    }
+    /// Sequential bfrange destination plus offset, carry
+    /// propagating left (<00FF> + 1 is <0100>).
+    fn dst_plus(base: &[u16], offset: u32) -> Vec<u16> {
+        let mut units = base.to_vec();
+        let mut carry = offset;
+        for unit in units.iter_mut().rev() {
+            let sum = *unit as u32 + (carry & 0xffff);
+            *unit = (sum & 0xffff) as u16;
+            carry = (carry >> 16) + (sum >> 16);
+            if carry == 0 {
+                break;
+            }
+        }
+        units
+    }
+
+    let mut map: HashMap<u32, String> = HashMap::new();
+    let mut poisoned: HashSet<u32> = HashSet::new();
+    let mut insert = |map: &mut HashMap<u32, String>, code: u32, units: &[u16]| {
+        if units.is_empty() || units.len() > MAX_DST_UNITS {
+            return;
+        }
+        if poisoned.contains(&code) {
+            return;
+        }
+        if map.len() >= MAX_FONT_ENTRIES && !map.contains_key(&code) {
+            return;
+        }
+        // A producer-supplied destination must not inject
+        // control or bidi/format spoofing characters into
+        // extracted text; tab/newline/CR and ZWNJ/ZWJ are
+        // legitimate text.
+        let text: String = String::from_utf16_lossy(units)
+            .chars()
+            .map(|c| {
+                let spoofing_format = matches!(c,
+                    '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}'
+                    | '\u{206a}'..='\u{206f}' | '\u{feff}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}');
+                if spoofing_format || (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) {
+                    '\u{fffd}'
+                } else {
+                    c
                 }
             })
             .collect();
-        Some(String::from_utf16_lossy(&units))
+        match map.get(&code) {
+            Some(existing) if *existing == text => {}
+            Some(_) => {
+                map.remove(&code);
+                poisoned.insert(code);
+            }
+            None => {
+                map.insert(code, text);
+            }
+        }
     };
-    let mut mode = "";
-    for line in text.lines() {
-        let line = line.trim();
-        if line.contains("beginbfchar") {
-            mode = "char";
-            continue;
-        }
-        if line.contains("beginbfrange") {
-            mode = "range";
-            continue;
-        }
-        if line.contains("endbf") {
-            mode = "";
-            continue;
-        }
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        match mode {
-            "char" if tokens.len() >= 2 => {
-                if let (Some(code), Some(s)) = (hex_to_u32(tokens[0]), hex_to_string(tokens[1])) {
-                    map.insert(code, s);
+    let skip_destination = |toks: &[Tok], mut i: usize| -> usize {
+        match toks.get(i) {
+            Some(Tok::Hex(_)) => i + 1,
+            Some(Tok::OpenArray) => {
+                i += 1;
+                while i < toks.len() && toks[i] != Tok::CloseArray {
+                    i += 1;
                 }
+                (i + 1).min(toks.len())
             }
-            "range" if tokens.len() >= 3 => {
-                let (Some(lo), Some(hi)) = (hex_to_u32(tokens[0]), hex_to_u32(tokens[1])) else {
-                    continue;
-                };
-                if tokens[2].starts_with('[') {
-                    // Array form may span tokens; collect hex strings.
-                    let joined = tokens[2..].join(" ");
-                    for (i, part) in joined
-                        .split(|c: char| c == '[' || c == ']' || c.is_whitespace())
-                        .filter(|p| p.starts_with('<'))
-                        .enumerate()
+            _ => i,
+        }
+    };
+
+    // Total sequential-range expansion work: the entry cap
+    // bounds distinct codes, but overwriting ranges must not
+    // each iterate a full codespace.
+    let mut expansion_budget = MAX_FONT_ENTRIES * 4;
+    let mut i = 0;
+    while i < toks.len() {
+        let section = match &toks[i] {
+            Tok::Word(w) => w.as_str(),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let end_word = match section {
+            "begincodespacerange" => "endcodespacerange",
+            "beginbfchar" => "endbfchar",
+            "beginbfrange" => "endbfrange",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let mut budget = match i.checked_sub(1).and_then(|p| toks.get(p)) {
+            Some(Tok::Word(w)) if !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()) => {
+                w.bytes().fold(0u64, |v, b| {
+                    v.saturating_mul(10).saturating_add((b - b'0') as u64)
+                })
+            }
+            _ => {
+                i += 1;
+                while i < toks.len() && !matches!(&toks[i], Tok::Word(w) if w == end_word) {
+                    i += 1;
+                }
+                i = (i + 1).min(toks.len());
+                continue;
+            }
+        };
+        i += 1;
+        while i < toks.len() {
+            if matches!(&toks[i], Tok::Word(w) if w == end_word) {
+                i += 1;
+                break;
+            }
+            match section {
+                // Codespaces do not affect this renderer's
+                // code-keyed map; consume the section so
+                // nothing inside it mints.
+                "begincodespacerange" => i += 1,
+                "beginbfchar" => {
+                    if let (Some(Tok::Hex(src)), Some(Tok::Hex(dst))) =
+                        (toks.get(i), toks.get(i + 1))
                     {
-                        if let Some(s) = hex_to_string(part) {
-                            map.insert(lo + i as u32, s);
+                        if budget > 0 {
+                            budget -= 1;
+                            if let (Some(src), Some(dst)) = (src, dst) {
+                                if !src.is_empty() && src.len() <= 4 {
+                                    let (code, units) = (code_value(src), utf16_units(dst));
+                                    insert(&mut map, code, &units);
+                                }
+                            }
                         }
+                        i += 2;
+                    } else {
+                        i += 1;
                     }
-                } else if let Some(base) = hex_to_string(tokens[2]) {
-                    // Increment last code unit per code.
-                    let mut units: Vec<u16> = base.encode_utf16().collect();
-                    for code in lo..=hi.min(lo + 65535) {
-                        map.insert(code, String::from_utf16_lossy(&units));
-                        if let Some(last) = units.last_mut() {
-                            *last = last.wrapping_add(1);
+                }
+                _ => {
+                    let (Some(Tok::Hex(lo)), Some(Tok::Hex(hi))) = (toks.get(i), toks.get(i + 1))
+                    else {
+                        i += 1;
+                        continue;
+                    };
+                    let (lo, hi) = (lo.clone(), hi.clone());
+                    i += 2;
+                    if budget == 0 {
+                        i = skip_destination(&toks, i);
+                        continue;
+                    }
+                    budget -= 1;
+                    let (Some(lo), Some(hi)) = (lo, hi) else {
+                        i = skip_destination(&toks, i);
+                        continue;
+                    };
+                    if lo.is_empty() || lo.len() > 4 || lo.len() != hi.len() {
+                        i = skip_destination(&toks, i);
+                        continue;
+                    }
+                    let (lo_v, hi_v) = (code_value(&lo), code_value(&hi));
+                    match toks.get(i) {
+                        Some(Tok::Hex(dst)) => {
+                            let base = dst.as_deref().map(utf16_units);
+                            i += 1;
+                            let Some(base) = base else { continue };
+                            if hi_v < lo_v || base.is_empty() || base.len() > MAX_DST_UNITS {
+                                continue;
+                            }
+                            let count = (hi_v - lo_v) as u64 + 1;
+                            let room = MAX_FONT_ENTRIES.saturating_sub(map.len()) as u64;
+                            let take = count.min(room).min(expansion_budget as u64);
+                            expansion_budget -= take as usize;
+                            for offset in 0..take {
+                                insert(
+                                    &mut map,
+                                    lo_v + offset as u32,
+                                    &dst_plus(&base, offset as u32),
+                                );
+                            }
                         }
+                        Some(Tok::OpenArray) => {
+                            i += 1;
+                            let mut code = lo_v as u64;
+                            while i < toks.len() {
+                                match &toks[i] {
+                                    Tok::Hex(dst) => {
+                                        if code <= hi_v as u64 {
+                                            if let Some(dst) = dst {
+                                                let units = utf16_units(dst);
+                                                insert(&mut map, code as u32, &units);
+                                            }
+                                        }
+                                        code += 1;
+                                        i += 1;
+                                    }
+                                    Tok::CloseArray => {
+                                        i += 1;
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
-            _ => {}
         }
     }
     map
@@ -5990,8 +6306,9 @@ mod tests {
 
     #[test]
     fn tounicode_and_glyph_names() {
-        let cmap = b"beginbfchar\n<0001> <0041>\n<0002> <00660069>\nendbfchar\n\
-                     beginbfrange\n<0010> <0012> <0030>\nendbfrange";
+        // Count prefixes are section grammar (proof179).
+        let cmap = b"2 beginbfchar\n<0001> <0041>\n<0002> <00660069>\nendbfchar\n\
+                     1 beginbfrange\n<0010> <0012> <0030>\nendbfrange";
         let map = parse_tounicode(cmap);
         assert_eq!(map.get(&1).map(|s| s.as_str()), Some("A"));
         assert_eq!(map.get(&2).map(|s| s.as_str()), Some("fi"));
@@ -6375,5 +6692,251 @@ mod tests {
             }
         }
         assert!(fails.is_empty(), "proof91 failures: {fails:?}");
+    }
+    #[test]
+    fn proof179_cmap_count_prefix_is_section_grammar() {
+        // Missing / malformed count drops the section (parity
+        // with crabby-pdf proof178); a count is not decoration.
+        for bad in [
+            &b"beginbfchar\n<0001> <0041>\nendbfchar"[..],
+            b"0 beginbfchar\n<0001> <0041>\nendbfchar",
+            b"-1 beginbfchar\n<0001> <0041>\nendbfchar",
+            b"+1 beginbfchar\n<0001> <0041>\nendbfchar",
+            b"1.0 beginbfchar\n<0001> <0041>\nendbfchar",
+            b"NaN beginbfchar\n<0001> <0041>\nendbfchar",
+            b"1e3 beginbfchar\n<0001> <0041>\nendbfchar",
+            b"beginbfrange\n<0010> <0012> <0030>\nendbfrange",
+            b"0 beginbfrange\n<0010> <0012> <0030>\nendbfrange",
+        ] {
+            assert!(parse_tounicode(bad).is_empty(), "minted from {bad:?}");
+        }
+        // Entries past the declared count mint nothing.
+        let map = parse_tounicode(
+            b"1 beginbfchar\n<0001> <0041>\n<0002> <0042>\nendbfchar \
+              1 beginbfrange\n<0010> <0011> <0030>\n<0020> <0021> <0040>\nendbfrange",
+        );
+        assert_eq!(map.get(&1).map(String::as_str), Some("A"));
+        assert!(!map.contains_key(&2), "bfchar past count minted");
+        assert_eq!(map.get(&0x10).map(String::as_str), Some("0"));
+        assert!(!map.contains_key(&0x20), "bfrange past count minted");
+        // Huge count saturates as budget: entries mint, no
+        // allocation/iteration from the declared number.
+        let map = parse_tounicode(
+            b"9999999999999999999999999999999999999999 beginbfchar\n<0001> <0041>\nendbfchar",
+        );
+        assert_eq!(map.get(&1).map(String::as_str), Some("A"));
+        // A dropped section does not poison the next one.
+        let map = parse_tounicode(
+            b"beginbfchar\n<0001> <0041>\nendbfchar 1 beginbfchar\n<0002> <0042>\nendbfchar",
+        );
+        assert!(!map.contains_key(&1));
+        assert_eq!(map.get(&2).map(String::as_str), Some("B"));
+    }
+
+    #[test]
+    fn proof179_cmap_keyword_spoofing_and_unicode_ws() {
+        // Keywords are exact tokens, not substrings; comments
+        // and glued words open no section.
+        for bad in [
+            &b"1 xbeginbfchar\n<0001> <0041>\nendbfchar"[..],
+            b"1 beginbfcharX\n<0001> <0041>\nendbfchar",
+            b"% 1 beginbfchar\n<0001> <0041>\nendbfchar",
+            b"1 BEGINBFCHAR <0001> <0041> ENDBFCHAR",
+            "1\u{a0}beginbfchar\n<0001> <0041>\nendbfchar".as_bytes(),
+            "1 beginbfchar\n<0001>\u{a0}<0041>\nendbfchar".as_bytes(),
+        ] {
+            assert!(parse_tounicode(bad).is_empty(), "minted from {bad:?}");
+        }
+        // A spoofed end keyword does not close the section.
+        let map =
+            parse_tounicode(b"2 beginbfchar\n<0001> <0041>\nendbfcharX\n<0002> <0042>\nendbfchar");
+        assert_eq!(map.get(&1).map(String::as_str), Some("A"));
+        assert_eq!(map.get(&2).map(String::as_str), Some("B"));
+        // CRLF / tab are ordinary PDF whitespace and still work.
+        let map = parse_tounicode(b"1\tbeginbfchar\r\n<0001>\t<0041>\r\nendbfchar");
+        assert_eq!(map.get(&1).map(String::as_str), Some("A"));
+    }
+
+    #[test]
+    fn proof179_cmap_malformed_hex_mints_nothing() {
+        for bad in [
+            &b"1 beginbfchar\n0001 0041\nendbfchar"[..],
+            b"1 beginbfchar\n<<0001>> <0041>\nendbfchar",
+            b"1 beginbfchar\n<0001> <<0041>>\nendbfchar",
+            b"1 beginbfchar\n<0001> <00ZZ41>\nendbfchar",
+            b"1 beginbfchar\n<00ZZ01> <0041>\nendbfchar",
+            b"1 beginbfchar\n<0001> <41>\nendbfchar",
+            b"1 beginbfchar\n<0001> <>\nendbfchar",
+            b"1 beginbfchar\n<> <0041>\nendbfchar",
+            b"1 beginbfchar\n<0000000001> <0041>\nendbfchar",
+            b"1 beginbfchar\n<0001> <0041",
+        ] {
+            assert!(parse_tounicode(bad).is_empty(), "minted from {bad:?}");
+        }
+        // Oversize destination (>32 UTF-16 units) is rejected
+        // whole, not retained or truncated into a mapping.
+        let mut data = b"1 beginbfchar\n<0001> <".to_vec();
+        data.extend(std::iter::repeat(b'0').take(200));
+        data.extend_from_slice(b"41>\nendbfchar");
+        assert!(parse_tounicode(&data).is_empty());
+        // Odd hex digit count pads a trailing zero (PDF
+        // 7.3.4.1): <004> is the UTF-16BE unit U+0040.
+        let map = parse_tounicode(b"1 beginbfchar\n<0001> <004>\nendbfchar");
+        assert_eq!(map.get(&1).map(String::as_str), Some("@"));
+        // Whitespace inside a hex string is PDF grammar.
+        let map = parse_tounicode(b"1 beginbfchar\n<00 01> <00 41>\nendbfchar");
+        assert_eq!(map.get(&1).map(String::as_str), Some("A"));
+    }
+
+    #[test]
+    fn proof179_cmap_duplicate_differing_poisons() {
+        // Identical duplicate keeps; differing duplicate
+        // poisons and a later entry never remints.
+        let map = parse_tounicode(b"2 beginbfchar\n<0001> <0041>\n<0001> <0041>\nendbfchar");
+        assert_eq!(map.get(&1).map(String::as_str), Some("A"));
+        let map = parse_tounicode(
+            b"3 beginbfchar\n<0001> <0041>\n<0001> <0042>\n<0001> <0041>\nendbfchar",
+        );
+        assert!(
+            !map.contains_key(&1),
+            "differing duplicate last-won: {map:?}"
+        );
+        // Overlap across bfchar/bfrange poisons too.
+        let map = parse_tounicode(
+            b"1 beginbfchar\n<0010> <0041>\nendbfchar \
+              1 beginbfrange\n<0010> <0011> <0030>\nendbfrange",
+        );
+        assert!(!map.contains_key(&0x10));
+        assert_eq!(map.get(&0x11).map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn proof179_cmap_destination_spoofing_and_range_bounds() {
+        // Control / bidi / format destinations cannot inject
+        // spoofing characters into extracted text; tab and
+        // newline are legitimate text.
+        let map = parse_tounicode(
+            b"1 beginbfchar\n<0001> <001B0000202E0041>\nendbfchar \
+              1 beginbfchar\n<0002> <0009000A>\nendbfchar",
+        );
+        let text = map.get(&1).cloned().unwrap_or_default();
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\0') && !text.contains('\u{202e}'),
+            "spoofing destination survived: {text:?}"
+        );
+        assert!(text.ends_with('A'), "{text:?}");
+        assert_eq!(map.get(&2).map(String::as_str), Some("\t\n"));
+        // Array destinations past hi mint nothing; lo > hi
+        // mints nothing in either form.
+        let map = parse_tounicode(
+            b"1 beginbfrange\n<0010> <0011> [<0041> <0042> <0043>]\nendbfrange \
+              1 beginbfrange\n<0020> <0010> <0030>\nendbfrange \
+              1 beginbfrange\n<0030> <0020> [<0041>]\nendbfrange",
+        );
+        assert_eq!(map.get(&0x10).map(String::as_str), Some("A"));
+        assert_eq!(map.get(&0x11).map(String::as_str), Some("B"));
+        assert!(!map.contains_key(&0x12), "array past hi minted");
+        assert!(!map.contains_key(&0x20) && !map.contains_key(&0x30));
+        // Sequential destination increments with carry.
+        let map = parse_tounicode(b"1 beginbfrange\n<0001> <0002> <00FF>\nendbfrange");
+        assert_eq!(map.get(&1).map(String::as_str), Some("\u{ff}"));
+        assert_eq!(map.get(&2).map(String::as_str), Some("\u{100}"));
+        // Codes near u32::MAX: no overflow, exact entries.
+        let map = parse_tounicode(b"1 beginbfrange\n<FFFFFFFE> <FFFFFFFF> <0041>\nendbfrange");
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&u32::MAX).map(String::as_str), Some("B"));
+        // Total expanded entries are capped across sections.
+        let mut data = String::from("5 beginbfrange ");
+        for i in 0..5u32 {
+            data.push_str(&format!(
+                "<{:08X}> <{:08X}> <0041> ",
+                i * 0x10000,
+                i * 0x10000 + 0xffff
+            ));
+        }
+        data.push_str("endbfrange");
+        let map = parse_tounicode(data.as_bytes());
+        assert!(map.len() <= 262_144, "uncapped expansion: {}", map.len());
+    }
+
+    #[test]
+    fn proof179_cid_widths_hostile() {
+        let doc = PdfDocument {
+            data: Vec::new(),
+            xref: HashMap::new(),
+            trailer: Vec::new(),
+            pages: Vec::new(),
+            objstm_cache: std::cell::RefCell::new(HashMap::new()),
+            version: String::new(),
+            optional_content: OptionalContentState::default(),
+            oc_warnings: std::cell::RefCell::new(Vec::new()),
+        };
+        let run = |array: Vec<Obj>| {
+            let mut out = HashMap::new();
+            parse_cid_widths(&array, &doc, &mut out);
+            out
+        };
+        // Well-formed forms still work.
+        let out = run(vec![
+            Obj::Int(10),
+            Obj::Array(vec![Obj::Int(500), Obj::Real(600.5)]),
+            Obj::Int(20),
+            Obj::Int(22),
+            Obj::Int(700),
+        ]);
+        assert_eq!(out.get(&10), Some(&500.0));
+        assert_eq!(out.get(&11), Some(&600.5));
+        assert_eq!(out.get(&22), Some(&700.0));
+        // Negative / reversed / overflowing CIDs mint nothing
+        // (no wrapping cast to a huge code).
+        let out = run(vec![
+            Obj::Int(-5),
+            Obj::Array(vec![Obj::Int(500)]),
+            Obj::Int(30),
+            Obj::Int(20),
+            Obj::Int(700),
+            Obj::Int(i64::MAX),
+            Obj::Int(i64::MAX),
+            Obj::Int(700),
+        ]);
+        assert!(out.is_empty(), "hostile CID minted: {out:?}");
+        // A real CID truncates in as_i64; it is not a CID.
+        let out = run(vec![Obj::Real(40.5), Obj::Array(vec![Obj::Int(500)])]);
+        assert!(out.is_empty(), "real CID minted: {out:?}");
+        // Negative widths mint nothing.
+        let out = run(vec![
+            Obj::Int(10),
+            Obj::Array(vec![Obj::Int(-500), Obj::Int(600)]),
+            Obj::Int(20),
+            Obj::Int(21),
+            Obj::Int(-700),
+        ]);
+        assert!(!out.contains_key(&10));
+        assert_eq!(out.get(&11), Some(&600.0));
+        assert!(!out.contains_key(&20) && !out.contains_key(&21));
+        // Differing duplicate width poisons; identical keeps.
+        let out = run(vec![
+            Obj::Int(10),
+            Obj::Array(vec![Obj::Int(500)]),
+            Obj::Int(10),
+            Obj::Array(vec![Obj::Int(500)]),
+            Obj::Int(11),
+            Obj::Array(vec![Obj::Int(500)]),
+            Obj::Int(11),
+            Obj::Array(vec![Obj::Int(600)]),
+            Obj::Int(11),
+            Obj::Array(vec![Obj::Int(500)]),
+        ]);
+        assert_eq!(out.get(&10), Some(&500.0));
+        assert!(!out.contains_key(&11), "differing width last-won");
+        // Range expansion is capped in total.
+        let mut array = Vec::new();
+        for i in 0..5i64 {
+            array.push(Obj::Int(i * 0x10000));
+            array.push(Obj::Int(i * 0x10000 + 0xffff));
+            array.push(Obj::Int(500));
+        }
+        let out = run(array);
+        assert!(out.len() <= 262_144, "uncapped widths: {}", out.len());
     }
 }
