@@ -433,7 +433,11 @@ impl Config {
             }
             let mut full_path = current_path.clone();
             full_path.extend(keys);
-            if full_path.len() > MAX_DEPTH {
+            if full_path.len() > MAX_DEPTH || full_path.len() + value.depth() > MAX_DEPTH {
+                // One depth budget for the whole tree: a deep
+                // section plus a deep inline value otherwise
+                // parses into a tree serialize()/flatten()
+                // silently truncate at their own caps.
                 return Err(err(line_no, "key path nested too deeply"));
             }
             if (1..full_path.len()).any(|n| sealed_tables.contains(&full_path[..n])) {
@@ -477,13 +481,10 @@ impl Config {
 
     /// Look up by dotted path, e.g. `config.get("ui.theme")`.
     pub fn get(&self, path: &str) -> Option<&Value> {
-        let parts: Vec<&str> = path.split('.').collect();
-        if parts.iter().any(|p| p.is_empty()) {
-            return None;
-        }
+        let parts = split_config_path(path)?;
         let mut table = &self.root;
         for (i, part) in parts.iter().enumerate() {
-            let value = table.get(*part)?;
+            let value = table.get(part.as_str())?;
             if i + 1 == parts.len() {
                 return Some(value);
             }
@@ -523,11 +524,11 @@ impl Config {
         if path.is_empty() {
             return;
         }
-        let keys: Vec<String> = path.split('.').map(|s| s.to_string()).collect();
-        if keys.iter().any(|k| {
-            is_invisible_only_key(k) || k.chars().any(|c| c.is_control() || is_format_char(c))
-        }) {
-            return; // empty/invisible/spoofable segment
+        let Some(keys) = split_config_path(path) else {
+            return;
+        };
+        if keys.iter().any(|k| !is_valid_key_segment(k)) || !value_table_keys_valid(&value) {
+            return; // empty/invisible/spoofable segment or table key
         }
         if keys.len() > MAX_DEPTH || keys.len() + value.depth() > MAX_DEPTH {
             // Never silently set a truncated (wrong) key, nor a
@@ -613,9 +614,7 @@ impl Config {
                 return;
             }
             for (key, value) in src {
-                if is_invisible_only_key(key)
-                    || key.chars().any(|c| c.is_control() || is_format_char(c))
-                {
+                if !is_valid_key_segment(key) || !value_table_keys_valid(value) {
                     continue;
                 }
                 match (dst.get_mut(key), value) {
@@ -623,7 +622,7 @@ impl Config {
                         merge_into(dst_inner, src_inner, depth + 1);
                     }
                     _ => {
-                        if depth + value.depth() <= MAX_DEPTH {
+                        if depth + 1 + value.depth() <= MAX_DEPTH {
                             dst.insert(key.clone(), value.clone());
                         }
                     }
@@ -687,8 +686,13 @@ impl Config {
             }
             removed
         }
-        let parts: Vec<&str> = path.split('.').collect();
-        !parts.iter().any(|p| p.is_empty()) && remove_from(&mut self.root, &parts)
+        match split_config_path(path) {
+            Some(parts) => {
+                let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+                remove_from(&mut self.root, &refs)
+            }
+            None => false,
+        }
     }
 
     /// Deterministic serialization: root scalars first, then sections
@@ -904,6 +908,61 @@ fn bracket_depth(text: &str) -> i32 {
 fn is_invisible_only_key(key: &str) -> bool {
     key.chars()
         .all(|c| c.is_whitespace() || c.is_control() || is_format_char(c))
+}
+
+/// A key segment identity parse() would accept: visible, and
+/// free of control/format characters.
+fn is_valid_key_segment(key: &str) -> bool {
+    !is_invisible_only_key(key) && !key.chars().any(|c| c.is_control() || is_format_char(c))
+}
+
+/// Every table key inside a programmatic value (any depth,
+/// including tables nested in arrays) must be a segment parse()
+/// would accept, or serialize() emits a document parse() then
+/// rejects and the setting silently drops on next load.
+fn value_table_keys_valid(value: &Value) -> bool {
+    let mut stack: Vec<&Value> = vec![value];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Array(items) => stack.extend(items.iter()),
+            Value::Table(map) => {
+                for (k, inner) in map {
+                    if !is_valid_key_segment(k) {
+                        return false;
+                    }
+                    stack.push(inner);
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Split a dotted accessor path, decoding the `\\.` / `\\\\`
+/// escapes flatten() emits for a literal dot/backslash inside
+/// one segment, so flatten -> get/set/remove addresses the same
+/// leaf. Any other escape, an empty segment, or a path deeper
+/// than the tree budget is refused rather than read literally.
+fn split_config_path(path: &str) -> Option<Vec<String>> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = path.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(esc @ ('.' | '\\')) => cur.push(esc),
+                _ => return None,
+            },
+            '.' => parts.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    parts.push(cur);
+    if parts.len() > MAX_DEPTH || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    Some(parts)
 }
 
 fn parse_key_path(text: &str) -> Option<Vec<String>> {
@@ -1740,5 +1799,113 @@ mod proof108_tests {
         ] {
             assert!(is_format_char(c), "{c:?} allowed");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof127_tests {
+    use super::*;
+
+    #[test]
+    fn proof127_flatten_escaped_path_round_trips_through_accessors() {
+        // flatten() escapes a literal dot/backslash in one segment
+        // (proof56); every accessor taking that dotted path must
+        // decode the same escapes, or dirty-diff consumers
+        // (flatten -> get/set) read/write a different nested key.
+        let mut c = Config::parse("\"a.b\" = 1\na.b = 2\n\"c\\\\d\" = 3\n").unwrap();
+        for (key, value) in c.flatten() {
+            assert_eq!(c.get(&key), Some(&value), "flatten key {key:?}");
+            assert!(c.contains(&key), "flatten key {key:?}");
+        }
+        assert_eq!(c.get_int("a\\.b"), Some(1));
+        assert_eq!(c.get_int("a.b"), Some(2));
+        assert_eq!(c.get_int("c\\\\d"), Some(3));
+        // set through the escaped spelling updates the same leaf,
+        // never a nested a\ -> b table.
+        c.set("a\\.b", Value::Integer(9));
+        assert_eq!(c.get_int("a\\.b"), Some(9));
+        assert_eq!(c.get_int("a.b"), Some(2));
+        assert_eq!(c.flatten().len(), 3);
+        assert!(c.remove("a\\.b"));
+        assert_eq!(c.get_int("a.b"), Some(2));
+        assert!(!c.contains("a\\.b"));
+        // A leading escaped dot is one segment ".a", not empty.
+        let mut fresh = Config::new();
+        fresh.set("\\.a", Value::Integer(4));
+        assert_eq!(fresh.get_int("\\.a"), Some(4));
+        assert_eq!(fresh.flatten()[0].0, "\\.a");
+        // Invalid escapes are refused, not read as literal segments.
+        for bad in ["a\\xb", "a\\", "a.", ".a", "a..b", ""] {
+            assert_eq!(c.get(bad), None, "{bad:?}");
+            assert!(!c.remove(bad), "{bad:?}");
+            let mut fresh = Config::new();
+            fresh.set(bad, Value::Integer(1));
+            assert!(fresh.is_empty(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn proof127_remove_deep_path_is_capped_not_recursive() {
+        let mut c = Config::parse("a = 1\n").unwrap();
+        let deep = vec!["a"; 100_000].join(".");
+        assert!(!c.remove(&deep));
+        assert_eq!(c.get_int("a"), Some(1));
+        assert_eq!(c.get(&deep), None);
+    }
+
+    #[test]
+    fn proof127_programmatic_table_keys_must_be_parseable() {
+        // set()/merge() must not admit inline-table keys (at any
+        // depth, incl. inside arrays) that parse() refuses: the
+        // serializer would emit a document parse() then rejects,
+        // silently dropping the setting on next load.
+        for bad_key in ["", " ", "\u{200b}", "x\u{202e}y", "x\ty", "x\u{7}y"] {
+            let mut table = BTreeMap::new();
+            table.insert(bad_key.to_string(), Value::Integer(1));
+            let mut c = Config::new();
+            c.set("items", Value::Array(vec![Value::Table(table.clone())]));
+            assert!(c.is_empty(), "set array table key {bad_key:?}");
+            c.set("point", Value::Table(table));
+            assert!(c.is_empty(), "set table key {bad_key:?}");
+        }
+        // merge(): a source built by hand (root is private, so go
+        // through set on a wrapper the old code admitted) — use a
+        // parsed source plus a hand-built array value via set on
+        // the destination side is covered above; merge of a valid
+        // dotted inline key still works and round-trips.
+        let mut c = Config::new();
+        let mut table = BTreeMap::new();
+        table.insert("a.b".to_string(), Value::Integer(1));
+        c.set("items", Value::Array(vec![Value::Table(table)]));
+        assert_eq!(Config::parse(&c.serialize()).unwrap(), c);
+    }
+
+    #[test]
+    fn proof127_merge_and_total_depth_identity() {
+        // Hand-built source (root is module-private): merge must
+        // not admit keys parse() refuses, at any depth.
+        let mut bad_table = BTreeMap::new();
+        bad_table.insert("x\u{202e}y".to_string(), Value::Integer(1));
+        let mut root = BTreeMap::new();
+        root.insert("point".to_string(), Value::Table(bad_table));
+        let mut dst = Config::new();
+        dst.merge(&Config { root });
+        assert!(dst.is_empty());
+        // Total tree depth is one budget: a deep section plus a
+        // deep inline table must not parse into a tree that
+        // serialize()/flatten() then silently truncate.
+        let section = vec!["a"; 40].join(".");
+        let mut inline = "1".to_string();
+        for _ in 0..40 {
+            inline = format!("{{b = {inline}}}");
+        }
+        assert!(Config::parse(&format!("[{section}]\nx = {inline}\n")).is_err());
+        let mut inline = "1".to_string();
+        for _ in 0..20 {
+            inline = format!("{{b = {inline}}}");
+        }
+        let c = Config::parse(&format!("[{section}]\nx = {inline}\n")).unwrap();
+        assert_eq!(Config::parse(&c.serialize()).unwrap(), c);
+        assert_eq!(c.flatten().len(), 1);
     }
 }
