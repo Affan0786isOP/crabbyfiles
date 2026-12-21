@@ -3432,11 +3432,42 @@ fn winansi_char(b: u8) -> char {
     }
 }
 
+/// Bidi/format characters that must never be minted into
+/// extracted text or font identity (same set the ToUnicode
+/// parser neutralises, proof179).
+fn is_spoofing_format(c: char) -> bool {
+    matches!(c,
+        '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}'
+        | '\u{206a}'..='\u{206f}' | '\u{feff}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+
 /// Adobe glyph name -> unicode (common names + uniXXXX/uXXXXX forms).
+///
+/// A name resolving to control or bidi/format characters
+/// (e.g. `/uni202E`) mints no text at all: the glyph name
+/// is an identity claim, so it is refused whole rather
+/// than neutralised into a different-looking string.
 fn glyph_name_unicode(name: &str) -> Option<String> {
+    let text = glyph_name_unicode_raw(name)?;
+    let clean = !text.is_empty()
+        && text.chars().all(|c| {
+            !is_spoofing_format(c) && (!c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+        });
+    clean.then_some(text)
+}
+
+fn glyph_name_unicode_raw(name: &str) -> Option<String> {
     let base = name.split('.').next().unwrap_or(name);
     if let Some(hex) = base.strip_prefix("uni") {
-        if hex.len() % 4 == 0 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        // Bounded like a ToUnicode destination (32 units);
+        // an empty or oversize hex tail is not a name.
+        if !hex.is_empty()
+            && hex.len() <= 128
+            && hex.len() % 4 == 0
+            && hex.chars().all(|c| c.is_ascii_hexdigit())
+        {
             let mut s = String::new();
             for chunk in hex.as_bytes().chunks(4) {
                 let v = u32::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
@@ -3898,16 +3929,42 @@ impl<'a> Interp<'a> {
     }
 
     fn build_font_info(&self, dict: &[(String, Obj)]) -> FontInfo {
-        let subtype = self
-            .doc
-            .dict_resolved(dict, "Subtype")
-            .and_then(|o| o.as_name().map(|s| s.to_string()))
-            .unwrap_or_default();
-        let base_font = self
-            .doc
-            .dict_resolved(dict, "BaseFont")
-            .and_then(|o| o.as_name().map(|s| s.to_string()))
-            .unwrap_or_default();
+        // Differing duplicate keys are ambiguous identity:
+        // the value is refused (treated as absent), never
+        // last-wins. Identical duplicates keep.
+        let unique = |d: &[(String, Obj)], key: &str| -> Option<Obj> {
+            let mut found: Option<Obj> = None;
+            for (k, v) in d {
+                if k == key {
+                    let resolved = self.doc.resolve(v);
+                    match &found {
+                        None => found = Some(resolved),
+                        Some(prev) if *prev == resolved => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
+            found
+        };
+        // A font name carrying control or bidi/format
+        // characters mints no identity.
+        let clean_name = |o: Option<Obj>| -> String {
+            o.and_then(|o| o.as_name().map(|s| s.to_string()))
+                .filter(|s| {
+                    !s.is_empty() && s.chars().all(|c| !c.is_control() && !is_spoofing_format(c))
+                })
+                .unwrap_or_default()
+        };
+        // Widths are finite (checked after the f32 cast,
+        // which can overflow a finite f64) and non-negative.
+        let valid_width = |o: &Obj| {
+            self.doc
+                .resolve(o)
+                .as_f32()
+                .filter(|w| w.is_finite() && *w >= 0.0)
+        };
+        let subtype = clean_name(unique(dict, "Subtype"));
+        let base_font = clean_name(unique(dict, "BaseFont"));
         let mut info = FontInfo {
             base_font,
             cid: subtype == "Type0",
@@ -3920,54 +3977,92 @@ impl<'a> Interp<'a> {
             cid_to_gid: None,
             system: std::cell::RefCell::new(None),
         };
-        // Encoding differences.
-        if let Some(Obj::Dict(enc)) = self.doc.dict_resolved(dict, "Encoding") {
-            if let Some(Obj::Array(diffs)) = self.doc.dict_resolved(&enc, "Differences") {
-                let mut code: i64 = 0;
+        // Encoding differences. A simple-font code is one
+        // byte: a negative, wrapping or out-of-range start
+        // mints nothing (never an alias onto a real code),
+        // names before the first integer have no code, and
+        // a malformed element breaks the run until the next
+        // integer. Differing duplicate codes poison.
+        if let Some(Obj::Dict(enc)) = unique(dict, "Encoding") {
+            if let Some(Obj::Array(diffs)) = unique(&enc, "Differences") {
+                let mut code: Option<i64> = None;
+                let mut poisoned: HashSet<u32> = HashSet::new();
                 for item in &diffs {
                     match self.doc.resolve(item) {
-                        Obj::Int(i) => code = i,
-                        Obj::Name(n) => {
-                            info.differences.insert(code as u32, n);
-                            code += 1;
+                        Obj::Int(i) => {
+                            code = (0..=255).contains(&i).then_some(i);
                         }
-                        _ => {}
+                        Obj::Name(n) => {
+                            if let Some(c) = code {
+                                if (0..=255).contains(&c) {
+                                    let c = c as u32;
+                                    if !poisoned.contains(&c) {
+                                        match info.differences.get(&c) {
+                                            Some(existing) if *existing == n => {}
+                                            Some(_) => {
+                                                info.differences.remove(&c);
+                                                poisoned.insert(c);
+                                            }
+                                            None => {
+                                                info.differences.insert(c, n);
+                                            }
+                                        }
+                                    }
+                                }
+                                code = c.checked_add(1);
+                            }
+                        }
+                        _ => code = None,
                     }
                 }
             }
         }
-        // Simple widths.
-        let first_char = self
-            .doc
-            .dict_resolved(dict, "FirstChar")
-            .and_then(|o| o.as_i64())
-            .unwrap_or(0);
-        if let Some(Obj::Array(widths)) = self.doc.dict_resolved(dict, "Widths") {
-            for (i, w) in widths.iter().enumerate() {
-                if let Some(w) = self.doc.resolve(w).as_f32() {
-                    info.widths.insert((first_char + i as i64) as u32, w);
+        // Simple widths. FirstChar must be a byte-code
+        // integer (a real truncates to nothing, a missing
+        // or wrapping value has no position to mint from);
+        // a present LastChar must be a valid byte code at
+        // or after FirstChar and bounds the array.
+        let byte_code = |o: Option<Obj>| match o {
+            Some(Obj::Int(i)) if (0..=255).contains(&i) => Some(i as u32),
+            _ => None,
+        };
+        let first_char = byte_code(unique(dict, "FirstChar"));
+        let last_present = dict.iter().any(|(k, _)| k == "LastChar");
+        let last_char = byte_code(unique(dict, "LastChar"));
+        if let (Some(first), Some(Obj::Array(widths))) = (first_char, unique(dict, "Widths")) {
+            if !last_present || last_char.map_or(false, |last| last >= first) {
+                let hi = last_char.unwrap_or(255);
+                for (i, w) in widths.iter().enumerate() {
+                    let Some(code) = u32::try_from(i).ok().and_then(|i| first.checked_add(i))
+                    else {
+                        break;
+                    };
+                    if code > hi {
+                        break;
+                    }
+                    if let Some(w) = valid_width(w) {
+                        info.widths.insert(code, w);
+                    }
                 }
             }
         }
         // ToUnicode CMap.
-        if let Some(Obj::Stream(d, raw)) = self.doc.dict_resolved(dict, "ToUnicode") {
+        if let Some(Obj::Stream(d, raw)) = unique(dict, "ToUnicode") {
             if let Ok(bytes) = self.doc.decode_stream(&d, &raw) {
                 info.to_unicode = parse_tounicode(&bytes);
             }
         }
         // Font descriptor (direct or via descendant for Type0).
+        // DescendantFonts names exactly one descendant; any
+        // other count makes the descendant untrusted.
         let mut descriptor_dict: Option<Vec<(String, Obj)>> = None;
         let mut descendant_dict: Option<Vec<(String, Obj)>> = None;
         if info.cid {
-            if let Some(Obj::Array(desc)) = self.doc.dict_resolved(dict, "DescendantFonts") {
-                if let Some(first) = desc.first() {
-                    if let Some(d) = self.doc.resolve(first).as_dict().cloned() {
+            if let Some(Obj::Array(desc)) = unique(dict, "DescendantFonts") {
+                if desc.len() == 1 {
+                    if let Some(d) = self.doc.resolve(&desc[0]).as_dict().cloned() {
                         if info.base_font.is_empty() {
-                            info.base_font = self
-                                .doc
-                                .dict_resolved(&d, "BaseFont")
-                                .and_then(|o| o.as_name().map(|s| s.to_string()))
-                                .unwrap_or_default();
+                            info.base_font = clean_name(unique(&d, "BaseFont"));
                         }
                         descendant_dict = Some(d);
                     }
@@ -3975,21 +4070,17 @@ impl<'a> Interp<'a> {
             }
         }
         let width_source = descendant_dict.clone().unwrap_or_else(|| dict.to_vec());
-        if let Some(dw) = self
-            .doc
-            .dict_resolved(&width_source, "DW")
-            .and_then(|o| o.as_f32())
-        {
+        if let Some(dw) = unique(&width_source, "DW").and_then(|o| valid_width(&o)) {
             info.default_width = dw;
         }
-        if let Some(Obj::Array(w)) = self.doc.dict_resolved(&width_source, "W") {
+        if let Some(Obj::Array(w)) = unique(&width_source, "W") {
             parse_cid_widths(&w, self.doc, &mut info.cid_widths);
         }
-        if let Some(Obj::Dict(fd)) = self.doc.dict_resolved(&width_source, "FontDescriptor") {
+        if let Some(Obj::Dict(fd)) = unique(&width_source, "FontDescriptor") {
             descriptor_dict = Some(fd);
         }
         if let Some(fd) = descriptor_dict {
-            if let Some(Obj::Stream(d, raw)) = self.doc.dict_resolved(&fd, "FontFile2") {
+            if let Some(Obj::Stream(d, raw)) = unique(&fd, "FontFile2") {
                 if let Ok(bytes) = self.doc.decode_stream(&d, &raw) {
                     if let Ok(font) = Font::load(bytes) {
                         info.embedded = Some(Rc::new(font));
@@ -4000,24 +4091,21 @@ impl<'a> Interp<'a> {
             // by name/unicode is used instead.
         }
         if let Some(dd) = &descendant_dict {
-            match self.doc.dict_resolved(dd, "CIDToGIDMap") {
-                Some(Obj::Stream(d, raw)) => {
-                    if let Ok(bytes) = self.doc.decode_stream(&d, &raw) {
-                        info.cid_to_gid = Some(
-                            bytes
-                                .chunks(2)
-                                .map(|p| {
-                                    if p.len() == 2 {
-                                        ((p[0] as u16) << 8) | p[1] as u16
-                                    } else {
-                                        0
-                                    }
-                                })
-                                .collect(),
-                        );
-                    }
+            if let Some(Obj::Stream(d, raw)) = unique(dd, "CIDToGIDMap") {
+                if let Ok(bytes) = self.doc.decode_stream(&d, &raw) {
+                    info.cid_to_gid = Some(
+                        bytes
+                            .chunks(2)
+                            .map(|p| {
+                                if p.len() == 2 {
+                                    ((p[0] as u16) << 8) | p[1] as u16
+                                } else {
+                                    0
+                                }
+                            })
+                            .collect(),
+                    );
                 }
-                _ => {}
             }
         }
         info
@@ -4062,7 +4150,13 @@ fn parse_cid_widths(array: &[Obj], doc: &PdfDocument, out: &mut HashMap<u32, f32
             _ => None,
         }
     };
-    let width = |o: &Obj| doc.resolve(o).as_f32().filter(|w| *w >= 0.0);
+    // Finite is checked after the f32 cast: a finite f64
+    // past f32 range would otherwise mint an infinite width.
+    let width = |o: &Obj| {
+        doc.resolve(o)
+            .as_f32()
+            .filter(|w| w.is_finite() && *w >= 0.0)
+    };
     let mut i = 0;
     while i < array.len() {
         let Some(c) = cid(&array[i]) else {
@@ -6938,5 +7032,339 @@ mod tests {
         }
         let out = run(array);
         assert!(out.len() <= 262_144, "uncapped widths: {}", out.len());
+    }
+
+    fn proof180_font(dict: Vec<(String, Obj)>) -> FontInfo {
+        let doc = PdfDocument {
+            data: Vec::new(),
+            xref: HashMap::new(),
+            trailer: Vec::new(),
+            pages: Vec::new(),
+            objstm_cache: std::cell::RefCell::new(HashMap::new()),
+            version: String::new(),
+            optional_content: OptionalContentState::default(),
+            oc_warnings: std::cell::RefCell::new(Vec::new()),
+        };
+        let mut canvas = Canvas::new(4, 4);
+        let interp = Interp::new(&doc, &mut canvas);
+        interp.build_font_info(&dict)
+    }
+
+    fn proof180_kv(key: &str, value: Obj) -> (String, Obj) {
+        (key.to_string(), value)
+    }
+
+    fn proof180_diffs(items: Vec<Obj>) -> FontInfo {
+        proof180_font(vec![proof180_kv(
+            "Encoding",
+            Obj::Dict(vec![proof180_kv("Differences", Obj::Array(items))]),
+        )])
+    }
+
+    #[test]
+    fn proof180_differences_code_bounds() {
+        // Well-formed differences still work.
+        let info = proof180_diffs(vec![
+            Obj::Int(65),
+            Obj::Name("A".into()),
+            Obj::Name("B".into()),
+            Obj::Int(97),
+            Obj::Name("a".into()),
+        ]);
+        assert_eq!(info.differences.get(&65).map(String::as_str), Some("A"));
+        assert_eq!(info.differences.get(&66).map(String::as_str), Some("B"));
+        assert_eq!(info.differences.get(&97).map(String::as_str), Some("a"));
+        // Negative / wrapping / out-of-byte codes mint nothing:
+        // a simple font code is one byte, never an alias.
+        for bad in [-1i64, 256, 4_294_967_361, i64::MAX, i64::MIN] {
+            let info = proof180_diffs(vec![Obj::Int(bad), Obj::Name("A".into())]);
+            assert!(
+                info.differences.is_empty(),
+                "code {bad} minted {:?}",
+                info.differences
+            );
+        }
+        // Running past 255 drops the tail, keeps the prefix.
+        let info = proof180_diffs(vec![
+            Obj::Int(255),
+            Obj::Name("A".into()),
+            Obj::Name("B".into()),
+        ]);
+        assert_eq!(info.differences.len(), 1);
+        assert!(info.differences.contains_key(&255));
+        // Names before the first code integer have no code;
+        // they are not minted from an invented zero.
+        let info = proof180_diffs(vec![
+            Obj::Name("A".into()),
+            Obj::Int(66),
+            Obj::Name("B".into()),
+        ]);
+        assert!(!info.differences.contains_key(&0));
+        assert_eq!(info.differences.get(&66).map(String::as_str), Some("B"));
+        // A real is not a code (no truncation), and a
+        // malformed element breaks the run: following names
+        // have unknown codes until the next integer.
+        let info = proof180_diffs(vec![Obj::Real(65.9), Obj::Name("A".into())]);
+        assert!(info.differences.is_empty(), "{:?}", info.differences);
+        let info = proof180_diffs(vec![
+            Obj::Int(65),
+            Obj::Name("A".into()),
+            Obj::Str(b"junk".to_vec()),
+            Obj::Name("B".into()),
+            Obj::Int(67),
+            Obj::Name("C".into()),
+        ]);
+        assert_eq!(info.differences.get(&65).map(String::as_str), Some("A"));
+        assert!(
+            !info.differences.contains_key(&66),
+            "name after malformed element minted at stale code"
+        );
+        assert_eq!(info.differences.get(&67).map(String::as_str), Some("C"));
+        // Differing duplicate code poisons; identical keeps;
+        // a later entry never remints a poisoned code.
+        let info = proof180_diffs(vec![
+            Obj::Int(65),
+            Obj::Name("A".into()),
+            Obj::Int(65),
+            Obj::Name("A".into()),
+            Obj::Int(66),
+            Obj::Name("B".into()),
+            Obj::Int(66),
+            Obj::Name("C".into()),
+            Obj::Int(66),
+            Obj::Name("B".into()),
+        ]);
+        assert_eq!(info.differences.get(&65).map(String::as_str), Some("A"));
+        assert!(
+            !info.differences.contains_key(&66),
+            "differing duplicate last-won: {:?}",
+            info.differences
+        );
+    }
+
+    #[test]
+    fn proof180_widths_first_last_bounds() {
+        let widths = |pairs: Vec<(String, Obj)>| proof180_font(pairs).widths;
+        // Well-formed widths still work, malformed entries
+        // keep their position and mint nothing.
+        let w = widths(vec![
+            proof180_kv("FirstChar", Obj::Int(65)),
+            proof180_kv("LastChar", Obj::Int(67)),
+            proof180_kv(
+                "Widths",
+                Obj::Array(vec![Obj::Int(500), Obj::Name("x".into()), Obj::Real(600.5)]),
+            ),
+        ]);
+        assert_eq!(w.get(&65), Some(&500.0));
+        assert!(!w.contains_key(&66));
+        assert_eq!(w.get(&67), Some(&600.5));
+        // Negative / wrapping / real FirstChar mints nothing
+        // (no alias onto a real code, no truncation).
+        for first in [Obj::Int(-1), Obj::Int(4_294_967_361), Obj::Real(65.9)] {
+            let w = widths(vec![
+                proof180_kv("FirstChar", first),
+                proof180_kv("Widths", Obj::Array(vec![Obj::Int(500)])),
+            ]);
+            assert!(w.is_empty(), "hostile FirstChar minted {w:?}");
+        }
+        // Widths without FirstChar have unknown position.
+        let w = widths(vec![proof180_kv("Widths", Obj::Array(vec![Obj::Int(500)]))]);
+        assert!(w.is_empty(), "widths minted from invented zero: {w:?}");
+        // LastChar bounds the array; an invalid or reversed
+        // LastChar makes the widths untrusted.
+        let w = widths(vec![
+            proof180_kv("FirstChar", Obj::Int(65)),
+            proof180_kv("LastChar", Obj::Int(65)),
+            proof180_kv("Widths", Obj::Array(vec![Obj::Int(500), Obj::Int(600)])),
+        ]);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w.get(&65), Some(&500.0));
+        for last in [Obj::Int(64), Obj::Int(256), Obj::Int(-1), Obj::Real(66.5)] {
+            let w = widths(vec![
+                proof180_kv("FirstChar", Obj::Int(65)),
+                proof180_kv("LastChar", last),
+                proof180_kv("Widths", Obj::Array(vec![Obj::Int(500)])),
+            ]);
+            assert!(w.is_empty(), "hostile LastChar minted {w:?}");
+        }
+        // No LastChar: the byte-code cap still applies.
+        let w = widths(vec![
+            proof180_kv("FirstChar", Obj::Int(254)),
+            proof180_kv(
+                "Widths",
+                Obj::Array(vec![Obj::Int(500), Obj::Int(600), Obj::Int(700)]),
+            ),
+        ]);
+        assert_eq!(w.len(), 2);
+        assert!(!w.contains_key(&256));
+        // Negative and non-finite-after-cast widths mint
+        // nothing; neighbours keep.
+        let w = widths(vec![
+            proof180_kv("FirstChar", Obj::Int(65)),
+            proof180_kv(
+                "Widths",
+                Obj::Array(vec![Obj::Int(-500), Obj::Real(1e39), Obj::Int(600)]),
+            ),
+        ]);
+        assert!(!w.contains_key(&65), "negative width minted: {w:?}");
+        assert!(!w.contains_key(&66), "infinite width minted: {w:?}");
+        assert_eq!(w.get(&67), Some(&600.0));
+        // Same cast overflow in CID widths (proof179 surface).
+        let doc = PdfDocument {
+            data: Vec::new(),
+            xref: HashMap::new(),
+            trailer: Vec::new(),
+            pages: Vec::new(),
+            objstm_cache: std::cell::RefCell::new(HashMap::new()),
+            version: String::new(),
+            optional_content: OptionalContentState::default(),
+            oc_warnings: std::cell::RefCell::new(Vec::new()),
+        };
+        let mut out = HashMap::new();
+        parse_cid_widths(
+            &[
+                Obj::Int(10),
+                Obj::Array(vec![Obj::Real(1e39), Obj::Int(600)]),
+            ],
+            &doc,
+            &mut out,
+        );
+        assert!(!out.contains_key(&10), "infinite CID width minted");
+        assert_eq!(out.get(&11), Some(&600.0));
+    }
+
+    #[test]
+    fn proof180_duplicate_differing_font_keys() {
+        // Differing duplicate keys are ambiguous: the value
+        // is refused, never last-wins. Identical duplicates
+        // keep.
+        let info = proof180_font(vec![
+            proof180_kv("FirstChar", Obj::Int(65)),
+            proof180_kv("Widths", Obj::Array(vec![Obj::Int(500)])),
+            proof180_kv("Widths", Obj::Array(vec![Obj::Int(600)])),
+        ]);
+        assert!(info.widths.is_empty(), "duplicate Widths last-won");
+        let info = proof180_font(vec![
+            proof180_kv("FirstChar", Obj::Int(65)),
+            proof180_kv("FirstChar", Obj::Int(66)),
+            proof180_kv("Widths", Obj::Array(vec![Obj::Int(500)])),
+        ]);
+        assert!(info.widths.is_empty(), "duplicate FirstChar last-won");
+        let info = proof180_font(vec![
+            proof180_kv("FirstChar", Obj::Int(65)),
+            proof180_kv("FirstChar", Obj::Int(65)),
+            proof180_kv("Widths", Obj::Array(vec![Obj::Int(500)])),
+        ]);
+        assert_eq!(info.widths.get(&65), Some(&500.0));
+        let enc = |name: &str| {
+            Obj::Dict(vec![proof180_kv(
+                "Differences",
+                Obj::Array(vec![Obj::Int(65), Obj::Name(name.into())]),
+            )])
+        };
+        let info = proof180_font(vec![
+            proof180_kv("Encoding", enc("A")),
+            proof180_kv("Encoding", enc("B")),
+        ]);
+        assert!(
+            info.differences.is_empty(),
+            "duplicate Encoding last-won: {:?}",
+            info.differences
+        );
+        // Duplicate Differences inside one Encoding dict.
+        let info = proof180_font(vec![proof180_kv(
+            "Encoding",
+            Obj::Dict(vec![
+                proof180_kv(
+                    "Differences",
+                    Obj::Array(vec![Obj::Int(65), Obj::Name("A".into())]),
+                ),
+                proof180_kv(
+                    "Differences",
+                    Obj::Array(vec![Obj::Int(65), Obj::Name("B".into())]),
+                ),
+            ]),
+        )]);
+        assert!(
+            info.differences.is_empty(),
+            "duplicate Differences last-won"
+        );
+        // Identity keys: differing Subtype/BaseFont mint no
+        // identity at all.
+        let info = proof180_font(vec![
+            proof180_kv("Subtype", Obj::Name("Type1".into())),
+            proof180_kv("Subtype", Obj::Name("Type0".into())),
+            proof180_kv("BaseFont", Obj::Name("Courier".into())),
+            proof180_kv("BaseFont", Obj::Name("Helvetica".into())),
+        ]);
+        assert!(!info.cid, "duplicate Subtype minted CID identity");
+        assert!(info.base_font.is_empty(), "duplicate BaseFont last-won");
+        // DW: differing duplicates, negative and
+        // infinite-after-cast values keep the default.
+        for dw in [
+            vec![
+                proof180_kv("DW", Obj::Int(500)),
+                proof180_kv("DW", Obj::Int(600)),
+            ],
+            vec![proof180_kv("DW", Obj::Int(-500))],
+            vec![proof180_kv("DW", Obj::Real(1e39))],
+        ] {
+            let info = proof180_font(dw);
+            assert_eq!(info.default_width, 1000.0, "hostile DW accepted");
+        }
+        let info = proof180_font(vec![proof180_kv("DW", Obj::Int(500))]);
+        assert_eq!(info.default_width, 500.0);
+        // DescendantFonts must name exactly one descendant;
+        // a second entry makes the descendant untrusted.
+        let descendant = Obj::Dict(vec![proof180_kv("DW", Obj::Int(500))]);
+        let info = proof180_font(vec![
+            proof180_kv("Subtype", Obj::Name("Type0".into())),
+            proof180_kv(
+                "DescendantFonts",
+                Obj::Array(vec![descendant.clone(), descendant]),
+            ),
+        ]);
+        assert_eq!(
+            info.default_width, 1000.0,
+            "multi-descendant font trusted first entry"
+        );
+    }
+
+    #[test]
+    fn proof180_glyph_name_spoofing() {
+        // Control / bidi / format glyph names mint no text
+        // (parity with ToUnicode destination handling).
+        for bad in [
+            "uni202E",
+            "uni0000",
+            "uni001B",
+            "uni0041202E",
+            "u202E",
+            "u0000",
+            "uni",
+            "\u{1b}",
+            "\u{202e}",
+            "\u{200b}",
+        ] {
+            assert_eq!(
+                glyph_name_unicode(bad),
+                None,
+                "spoofing glyph name {bad:?} minted text"
+            );
+        }
+        // Legitimate names still resolve.
+        assert_eq!(glyph_name_unicode("A"), Some("A".into()));
+        assert_eq!(glyph_name_unicode("uni20AC"), Some("€".into()));
+        assert_eq!(glyph_name_unicode("u1F600"), Some("\u{1f600}".into()));
+        // Through Differences: no spoofing text is extracted.
+        let info = proof180_diffs(vec![Obj::Int(65), Obj::Name("uni202E".into())]);
+        assert_eq!(info.unicode_of(65), None);
+        // A BaseFont carrying spoofing characters mints no
+        // font identity.
+        let info = proof180_font(vec![proof180_kv(
+            "BaseFont",
+            Obj::Name("Courier\u{202e}evil".into()),
+        )]);
+        assert!(info.base_font.is_empty(), "spoofing BaseFont kept");
     }
 }
