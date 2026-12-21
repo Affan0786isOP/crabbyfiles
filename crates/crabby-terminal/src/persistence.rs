@@ -675,6 +675,7 @@ fn unescape(s: &str) -> String {
 fn sanitize_title(title: &str) -> String {
     title
         .chars()
+        .filter(|c| !crate::proof3::is_spoof_format(*c))
         .map(|c| {
             if c != '\t' && (c.is_control() || ('\u{7f}'..='\u{9f}').contains(&c)) {
                 ' '

@@ -200,12 +200,24 @@ impl Default for LockPolicy {
     }
 }
 
+/// The only boolean spellings `to_text` emits.
+fn parse_flag(v: &str) -> Option<bool> {
+    match v {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
 impl LockPolicy {
     /// Human warnings for risky-but-allowed combinations. These
     /// never silently "fix" the user's choice; Settings shows them.
     pub fn warnings(&self) -> Vec<String> {
         let mut w = Vec::new();
-        if self.idle_timeout_secs == 0 {
+        // `<= 0`, not just `== 0`: a forged/hand-edited
+        // negative timeout also disables auto-lock
+        // (`tick_idle` requires `> 0`) and must warn too.
+        if self.idle_timeout_secs <= 0 {
             w.push("Auto-lock is off: the session stays unlocked until you lock it".into());
         }
         if !self.lock_on_sleep {
@@ -262,22 +274,53 @@ impl LockPolicy {
     /// cannot disable lockout or enable previews by accident.
     pub fn from_text(text: &str) -> LockPolicy {
         let mut p = LockPolicy::default();
+        // First occurrence of each key stands: a later
+        // duplicate line must not weaken an earlier strict
+        // one (`idle 60` then `idle 0`, `require always`
+        // then `require never`) in a hand-edited/merged file.
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
         for line in text.lines().take(256) {
             let parts: Vec<&str> = line.split('\t').collect();
+            if let Some(key) = parts.first() {
+                if matches!(
+                    *key,
+                    "idle"
+                        | "lock_on_sleep"
+                        | "require"
+                        | "dynamic"
+                        | "attempts"
+                        | "methods"
+                        | "preview"
+                        | "media"
+                        | "widgets"
+                ) && !seen.insert(key)
+                {
+                    continue;
+                }
+            }
             match parts.as_slice() {
                 ["idle", v] => {
                     if let Ok(n) = v.parse::<i64>() {
                         p.idle_timeout_secs = n.clamp(0, MAX_IDLE_TIMEOUT_SECS);
                     }
                 }
-                ["lock_on_sleep", v] => p.lock_on_sleep = *v != "0",
+                // Strict booleans only: a non-"0"/"1" value is
+                // corrupt and keeps the safe default, it does
+                // not flip the flag either way.
+                ["lock_on_sleep", v] => {
+                    if let Some(b) = parse_flag(v) {
+                        p.lock_on_sleep = b;
+                    }
+                }
                 ["require", v] => {
                     if let Some(r) = RequireSignIn::parse(v) {
                         p.require_sign_in_after_sleep = r;
                     }
                 }
                 ["dynamic", on, rssi, grace] => {
-                    p.dynamic_lock = *on == "1";
+                    if let Some(b) = parse_flag(on) {
+                        p.dynamic_lock = b;
+                    }
                     if let Ok(n) = rssi.parse::<i32>() {
                         p.dynamic_lock_rssi_dbm = n.clamp(-120, -30);
                     }
@@ -305,8 +348,16 @@ impl LockPolicy {
                         p.preview_mode = m;
                     }
                 }
-                ["media", v] => p.media_controls_on_lock = *v == "1",
-                ["widgets", v] => p.widgets_on_lock = *v == "1",
+                ["media", v] => {
+                    if let Some(b) = parse_flag(v) {
+                        p.media_controls_on_lock = b;
+                    }
+                }
+                ["widgets", v] => {
+                    if let Some(b) = parse_flag(v) {
+                        p.widgets_on_lock = b;
+                    }
+                }
                 _ => {}
             }
         }
@@ -314,10 +365,10 @@ impl LockPolicy {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, self.to_text())
+        // Atomic replace, 0600 on Unix (shared surface store
+        // writer): a crash mid-write never leaves a torn
+        // policy crabby-lock/login would half-trust.
+        crate::shell_surfaces::write_atomic(path, &self.to_text())
     }
     pub fn load_from(path: &Path) -> LockPolicy {
         std::fs::read_to_string(path)
@@ -471,11 +522,14 @@ impl LockSession {
     }
 
     fn register_failure(&mut self, now_unix: i64, tag: &str) -> AttemptVerdict {
-        self.consecutive_failures += 1;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         self.log(now_unix, &format!("refused:{tag}"));
         if self.consecutive_failures >= self.policy.max_attempts.max(1) {
-            self.lockouts += 1;
-            let until = now_unix + self.policy.lockout_secs(self.lockouts);
+            self.lockouts = self.lockouts.saturating_add(1);
+            // Saturating: an attempt stamped near i64::MAX
+            // (hostile/forged clock) must still lock out,
+            // not overflow-panic or wrap into the past.
+            let until = now_unix.saturating_add(self.policy.lockout_secs(self.lockouts));
             self.state = LockState::Lockout { until_unix: until };
             self.consecutive_failures = 0;
             self.log(now_unix, "lockout-started");
@@ -535,7 +589,15 @@ impl LockSession {
             return false;
         }
         let since = *self.weak_since_unix.get_or_insert(now_unix);
-        if now_unix - since >= self.policy.dynamic_lock_grace_secs {
+        // Saturating subtraction: a clock step (or forged
+        // stamp) from i64::MAX to i64::MIN must not
+        // overflow; a backwards step reads as "not yet"
+        // rather than a huge elapsed span. A negative
+        // (forged) grace clamps to 0, i.e. lock at once —
+        // the fail-closed direction.
+        if now_unix.saturating_sub(since) >= self.policy.dynamic_lock_grace_secs.max(0)
+            && now_unix >= since
+        {
             self.lock(LockReason::DynamicLock, now_unix);
             true
         } else {
@@ -745,5 +807,67 @@ mod tests {
         }
         assert!(s.audit().len() <= MAX_AUDIT);
         assert!(s.audit().iter().all(|e| !e.event.contains("password=")));
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    #[test]
+    fn duplicate_lines_cannot_weaken_lock_policy() {
+        let text = "crabby-lock-policy\t1\nidle\t60\nidle\t0\nattempts\t3\t30\nattempts\t20\t1\nrequire\talways\nrequire\tnever\nlock_on_sleep\t1\nlock_on_sleep\t0\n";
+        let p = LockPolicy::from_text(text);
+        assert_eq!(p.idle_timeout_secs, 60);
+        assert_eq!(p.max_attempts, 3);
+        assert_eq!(p.require_sign_in_after_sleep, RequireSignIn::Always);
+        assert!(p.lock_on_sleep);
+    }
+    #[test]
+    fn non_boolean_flag_values_keep_safe_default() {
+        // "yes"/"2"/"" are not booleans the writer emits; they
+        // must not flip a flag either way.
+        let p = LockPolicy::from_text(
+            "lock_on_sleep\tyes\nmedia\tyes\nwidgets\tyes\ndynamic\tyes\t-80\t30\n",
+        );
+        assert!(p.lock_on_sleep, "default true stands");
+        assert!(p.media_controls_on_lock, "default true stands");
+        assert!(!p.widgets_on_lock, "default false stands");
+        assert!(!p.dynamic_lock);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_lockout_and_proximity_extreme_timestamps_no_panic() {
+        let mut p = LockPolicy::default();
+        p.max_attempts = 1;
+        p.configured_methods = [AuthMethod::Password].into_iter().collect();
+        let avail: BTreeSet<AuthMethod> = [AuthMethod::Password].into_iter().collect();
+        let mut s = LockSession::new(p.clone(), 0);
+        let v = s.attempt(
+            AuthMethod::Password,
+            AuthOutcome::WrongCredential,
+            &avail,
+            i64::MAX - 1,
+        );
+        assert!(matches!(v, AttemptVerdict::LockedOut { .. }), "{v:?}");
+        assert!(s.is_locked());
+        // Proximity with a clock step backwards/forwards.
+        p.dynamic_lock = true;
+        p.dynamic_lock_grace_secs = 30;
+        let mut s = LockSession::new(p, 0);
+        s.state = LockState::Unlocked;
+        assert!(!s.proximity_sample(None, i64::MAX));
+        let _ = s.proximity_sample(None, i64::MIN);
+        // Negative idle timeout disables auto-lock: must warn.
+        let mut p = LockPolicy::default();
+        p.idle_timeout_secs = -1;
+        assert!(
+            p.warnings().iter().any(|w| w.contains("Auto-lock is off")),
+            "{:?}",
+            p.warnings()
+        );
     }
 }

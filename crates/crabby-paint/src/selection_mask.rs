@@ -129,18 +129,34 @@ impl SelectionMask {
     }
 
     /// Number of pixels at least half selected.
+    /// Coverage inside the mask rectangle; a hand-built
+    /// buffer longer than `width * height` has its junk tail
+    /// ignored by every count/area/emptiness report.
+    fn bounded_coverage(&self) -> &[u8] {
+        let area = (self.width as u64).saturating_mul(self.height as u64);
+        let n = (self.coverage.len() as u64).min(area) as usize;
+        &self.coverage[..n]
+    }
+
     pub fn selected_count(&self) -> u64 {
-        self.coverage.iter().filter(|&&c| c >= 128).count() as u64
+        self.bounded_coverage()
+            .iter()
+            .filter(|&&c| c >= 128)
+            .count() as u64
     }
 
     /// Sum of coverage / 255: the effective selected area,
     /// counting feathered edges fractionally.
     pub fn effective_area(&self) -> f64 {
-        self.coverage.iter().map(|&c| c as f64).sum::<f64>() / 255.0
+        self.bounded_coverage()
+            .iter()
+            .map(|&c| c as f64)
+            .sum::<f64>()
+            / 255.0
     }
 
     pub fn is_empty(&self) -> bool {
-        self.coverage.iter().all(|&c| c == 0)
+        self.bounded_coverage().iter().all(|&c| c == 0)
     }
 
     /// Bounding box of pixels with any coverage, or `None`
@@ -261,8 +277,13 @@ impl SelectionMask {
             crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             for pair in crossings.chunks_exact(2) {
                 // Pixel centres strictly between the pair.
-                let start = ((pair[0] - 0.5).floor() as i32 + 1).max(x_lo);
-                let end = ((pair[1] - 0.5).ceil() as i32 - 1).min(x_hi);
+                // Clamp in f64 first: crossings can lie far
+                // outside i32 range for extreme vertices, and
+                // `as i32 + 1` overflowed there.
+                let start =
+                    ((pair[0] - 0.5).floor() + 1.0).clamp(x_lo as f64, x_hi as f64 + 1.0) as i32;
+                let end =
+                    ((pair[1] - 0.5).ceil() - 1.0).clamp(x_lo as f64 - 1.0, x_hi as f64) as i32;
                 for x in start..=end {
                     let idx = (y as u32 * mask.width + x as u32) as usize;
                     mask.coverage[idx] = 255;
@@ -288,7 +309,12 @@ impl SelectionMask {
         let Some(seed) = canvas.get(x, y) else {
             return mask;
         };
+        // Alpha-0 stored RGB is invisible: canonicalise both
+        // sides so transparent pixels match each other.
+        let canon = |px: u32| if px >> 24 == 0 { 0 } else { px };
+        let seed = canon(seed);
         let close = |px: u32| -> bool {
+            let px = canon(px);
             [24u32, 16, 8, 0].iter().all(|shift| {
                 let a = ((px >> shift) & 0xff) as i32;
                 let b = ((seed >> shift) & 0xff) as i32;
@@ -546,10 +572,15 @@ impl Canvas {
     /// replacement identical to a matched pixel still counts
     /// as matched only when it actually differs.
     pub fn replace_color_global(&mut self, target: u32, replacement: u32, tolerance: u8) -> usize {
+        // Alpha-0 stored RGB is invisible on both sides, and a
+        // transparent replacement writes canonical transparent.
+        let canon = |px: u32| if px >> 24 == 0 { 0 } else { px };
+        let (target, replacement) = (canon(target), canon(replacement));
         let mut changed = 0;
         for px in &mut self.pixels {
+            let cur = canon(*px);
             let close = [24u32, 16, 8, 0].iter().all(|shift| {
-                let a = ((*px >> shift) & 0xff) as i32;
+                let a = ((cur >> shift) & 0xff) as i32;
                 let b = ((target >> shift) & 0xff) as i32;
                 (a - b).abs() <= tolerance as i32
             });

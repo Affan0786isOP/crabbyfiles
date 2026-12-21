@@ -60,6 +60,12 @@ impl Stopwatch {
     /// Record a lap; only meaningful while running (or paused
     /// with elapsed time). Returns the lap.
     pub fn lap(&mut self, now_ms: i64) -> Option<Lap> {
+        // The store refuses more than persist::MAX_LAPS laps;
+        // recording one more would report success while
+        // making the stopwatch unpersistable.
+        if self.laps.len() >= crate::persist::MAX_LAPS {
+            return None;
+        }
         let total = self.elapsed_ms(now_ms);
         if total == 0 {
             return None;
@@ -394,7 +400,10 @@ impl Alarm {
     /// Next trigger strictly after `now_unix`, at the given
     /// fixed offset. `None` when disabled.
     pub fn next_trigger(&self, now_unix: i64, offset_min: i32) -> Option<i64> {
-        if !self.enabled || !self.is_valid_time() {
+        if !self.enabled
+            || !self.is_valid_time()
+            || !(crate::time::MIN_OFFSET_MIN..=crate::time::MAX_OFFSET_MIN).contains(&offset_min)
+        {
             return None;
         }
         if let Some(snooze) = self.snooze_until_unix {
@@ -428,12 +437,18 @@ impl Alarm {
     /// fell inside the window. Used by the GUI tick so a ring
     /// is never missed between frames.
     pub fn triggered_between(&self, from_unix: i64, to_unix: i64, offset_min: i32) -> bool {
-        if !self.enabled || !self.is_valid_time() || to_unix <= from_unix {
+        if !self.enabled
+            || !self.is_valid_time()
+            || to_unix <= from_unix
+            || !(crate::time::MIN_OFFSET_MIN..=crate::time::MAX_OFFSET_MIN).contains(&offset_min)
+        {
             return false;
         }
         if let Some(snooze) = self.snooze_until_unix {
-            if snooze > from_unix && snooze <= to_unix {
-                return true;
+            if snooze > from_unix {
+                // A pending snooze overrides the schedule:
+                // only the snooze instant itself can trigger.
+                return snooze <= to_unix;
             }
         }
         // Walk candidate days covering the window.
@@ -1279,7 +1294,7 @@ impl Stopwatch {
     /// Lap-time spread: (fastest, slowest, mean, stdev) in ms.
     /// None with no laps; stdev is population.
     pub fn lap_stats(&self) -> Option<(i64, i64, i64, i64)> {
-        if self.laps.is_empty() {
+        if self.laps.is_empty() || self.laps.iter().any(|l| l.lap_ms < 0) {
             return None;
         }
         let times: Vec<f64> = self.laps.iter().map(|l| l.lap_ms as f64).collect();
@@ -1306,10 +1321,13 @@ impl Stopwatch {
     /// Projected total for `target_laps` at the current average
     /// pace. None before the first lap.
     pub fn projected_total_ms(&self, target_laps: usize) -> Option<i64> {
-        self.average_lap_ms().map(|avg| {
-            avg.max(0)
-                .saturating_mul(i64::try_from(target_laps).unwrap_or(i64::MAX))
-        })
+        // An absurd lap count must not saturate into a
+        // plausible projection; overflow is None.
+        let avg = self.average_lap_ms()?;
+        if avg < 0 {
+            return None;
+        }
+        avg.checked_mul(i64::try_from(target_laps).ok()?)
     }
 }
 
@@ -1368,8 +1386,18 @@ pub fn parse_duration(text: &str) -> Result<i64, String> {
         }
         let mut secs: i64 = 0;
         for (i, part) in parts.iter().enumerate() {
+            // Canonical colon form: unsigned digits only, no
+            // inner spaces/signs, and minute/second fields
+            // exactly two digits (`1:2`, `+1:30`, `1 :30`
+            // are not silently normalised).
+            if part.is_empty()
+                || !part.bytes().all(|b| b.is_ascii_digit())
+                || (i > 0 && part.len() != 2)
+                || (i == 0 && part.len() > 6)
+            {
+                return Err(format!("{part:?} is not a number"));
+            }
             let v: i64 = part
-                .trim()
                 .parse()
                 .map_err(|_| format!("{part:?} is not a number"))?;
             if v < 0 || (i > 0 && v >= 60) {
@@ -1389,6 +1417,7 @@ pub fn parse_duration(text: &str) -> Result<i64, String> {
         let mut rest = t.as_str();
         let mut total: i64 = 0;
         let mut any = false;
+        let mut seen_units: Vec<&'static str> = Vec::new();
         while !rest.trim().is_empty() {
             rest = rest.trim_start();
             let num_len = rest
@@ -1405,17 +1434,27 @@ pub fn parse_duration(text: &str) -> Result<i64, String> {
                 .find(|c: char| !c.is_ascii_alphabetic())
                 .unwrap_or(rest.len());
             let unit = &rest[..unit_len];
-            let factor_ms: f64 = match unit {
-                "" | "s" | "sec" | "secs" | "second" | "seconds" => 1000.0,
-                "m" | "min" | "mins" | "minute" | "minutes" => 60_000.0,
-                "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000.0,
-                "d" | "day" | "days" => 86_400_000.0,
+            let (unit_class, factor_ms): (&'static str, f64) = match unit {
+                "" | "s" | "sec" | "secs" | "second" | "seconds" => ("s", 1000.0),
+                "m" | "min" | "mins" | "minute" | "minutes" => ("m", 60_000.0),
+                "h" | "hr" | "hrs" | "hour" | "hours" => ("h", 3_600_000.0),
+                "d" | "day" | "days" => ("d", 86_400_000.0),
                 other => return Err(format!("unknown unit {other:?}; use s, m or h")),
             };
+            if seen_units.contains(&unit_class) {
+                return Err(format!("duplicate unit {unit:?} in duration"));
+            }
+            seen_units.push(unit_class);
             if value < 0.0 {
                 return Err("duration cannot be negative".into());
             }
-            let contribution = (value * factor_ms).round();
+            let raw_contribution = value * factor_ms;
+            let contribution = raw_contribution.round();
+            // A sub-millisecond remainder must not be dropped
+            // or rounded into a different duration.
+            if (raw_contribution - contribution).abs() > 1e-6 {
+                return Err("duration is finer than one millisecond".into());
+            }
             if !contribution.is_finite() || contribution > (7 * 86_400_000) as f64 {
                 return Err("duration is over 7 days".into());
             }
@@ -1867,6 +1906,13 @@ impl FocusSession {
         self.short_break_minutes = short.clamp(1, 120);
         self.long_break_minutes = long.clamp(1, 180);
         self.cycles_before_long = cycles.clamp(1, 12);
+        // Shrinking the set below the completed count must
+        // not leave completed_in_set >= cycles_before_long:
+        // persistence refuses that state, so every save
+        // would fail (proof round 3).
+        if self.completed_in_set >= self.cycles_before_long {
+            self.completed_in_set = self.cycles_before_long - 1;
+        }
         match self.state {
             TimerState::Running => {}
             TimerState::Paused => {
@@ -2873,7 +2919,9 @@ impl Stopwatch {
             return None;
         }
         let banked = self.laps.last().map(|l| l.total_ms).unwrap_or(0);
-        let rem = remaining as i64;
+        // `remaining as i64` wraps negative for absurd
+        // targets, inverting the range below the banked time.
+        let rem = i64::try_from(remaining).ok()?;
         let low = banked.saturating_add(mean.saturating_sub(stdev).max(0).saturating_mul(rem));
         let high = banked.saturating_add(mean.saturating_add(stdev).saturating_mul(rem));
         Some((low, high))
@@ -3891,7 +3939,9 @@ mod proof_tests {
         let mut sw = Stopwatch::new();
         sw.start(0);
         sw.lap(10_000);
-        assert_eq!(sw.projected_total_ms(usize::MAX), Some(i64::MAX));
+        // Proof round 6: overflow is None, not a saturated
+        // plausible projection.
+        assert_eq!(sw.projected_total_ms(usize::MAX), None);
     }
 
     #[test]
