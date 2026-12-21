@@ -7,6 +7,246 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Community contributors: ezherulutas third round + ItsYoshiSaikono (2026-12-21)
+- **Seven more PRs merged from [ezherulutas](https://github.com/ezherulutas)**
+  (with Claude / Claude Code, human-reviewed), detailed below:
+  Terminal VT chunk-boundary equivalence (PR #812), Editor rope
+  model sweep (PR #813), Calculator numeric corpus (PR #814),
+  Office formula corpus (PR #815), Browser CSS fixtures (PR #816),
+  Clock DST vs tzdata (PR #817), Calendar RRULE reference cases
+  (PR #818). Nineteen merged PRs total; credited in
+  `CONTRIBUTORS.md` and `README.md`.
+- **Two PRs merged from [ItsYoshiSaikono](https://github.com/ItsYoshiSaikono)**:
+  Notes search on a 5,000-note corpus (PR #802) and ZIP/TAR
+  extraction verified with Python (PR #819); credited in
+  `CONTRIBUTORS.md` and `README.md`.
+- Remy proof round 5 (hostile/false-ready depth) merged across
+  Paint, Calculator, Clock, Text Editor, Shell, Archive, Terminal,
+  Clipboard, and Image Viewer (PRs #803–#811).
+
+### Office formula corpus: *IFS, MATCH/INDEX, wildcards (#759)
+- `sheet` tests pin 72 formula cases against Excel/LibreOffice
+  documented semantics (hand-computed, not run in either):
+  SUMIFS/COUNTIFS/AVERAGEIFS criteria operators (`>=`, `<>`, text,
+  concatenated), `*`/`?`/`~` wildcard escapes, empty ranges, shape
+  and type mismatches, error cells; MATCH exact/approximate
+  (ascending and descending)/wildcard; INDEX 2-D; error propagation.
+  Four known gaps are pinned at their current result for follow-up
+  (blank cells vs numeric and `<>` criteria, `"#N/A"` text
+  criteria, 2-D MATCH).
+- Fix: an error in a matched value cell of SUMIF/AVERAGEIF/SUMIFS/
+  AVERAGEIFS/MAXIFS/MINIFS is now the result (as in Excel); before,
+  it was silently skipped, so `SUMIFS` over a `#N/A` returned a
+  partial sum.
+
+### Clock DST rules vs system tzdata (#769)
+- `dst.rs` tests now check 2024-2027 DST transitions for 10 catalogue
+  zones (Europe/London, America/New_York, Africa/Cairo,
+  Australia/Sydney, Australia/Adelaide, Pacific/Auckland,
+  Asia/Jerusalem, America/Santiago, America/Havana, America/St_Johns):
+  78 instants to the second with offsets before/after and the DST
+  flag, plus 312 wall-time probes that pin the gap/fold policy
+  (`Nonexistent` names the spring-forward instant, `Ambiguous` lists
+  the daylight occurrence first, one hour apart). Expected values were
+  generated with Python `zoneinfo` against system tzdata 2026f.
+- Fix: Havana no longer falls back on 2026-11-01. tzdata 2026f keeps
+  Cuba on -04 until 2027-11-07; the engine had it back on -05 from
+  November 2026 to March 2027.
+- Known gaps, documented in the tests: Australia/Lord_Howe (30-minute
+  DST), Pacific/Chatham (+12:45) and Asia/Beirut (no Lebanon rule
+  family) are not in the catalogue and cannot be represented by this
+  rule engine.
+
+### Calendar RRULE reference cases (#763)
+- `ics` tests pin 31 dated recurrence expansions against
+  python-dateutil output (BYWEEKNO, BYYEARDAY, BYSETPOS, WKST,
+  leap-year Feb 29 series, EXDATE removing the first instance, and
+  DST-adjacent New York / Berlin local times with UTC instants),
+  including the RFC 5545 section 3.8.5.3 examples they reproduce,
+  plus COUNT+UNTIL in one rule (refused per RFC; the event imports
+  without recurrence, documented as a known gap).
+- Fix: a UTC `UNTIL` (the form RFC 5545 requires with a `TZID`
+  DTSTART) and UTC `EXDATE`/`RDATE` values on a zoned series were
+  compared as wall times, so `UNTIL=...T130000Z` on a New York 09:00
+  series kept one occurrence too many and a UTC EXDATE never removed
+  its instance. They are now converted into the series' zone.
+
+### Community contributor: ezherulutas, second round (2026-12-20)
+- **Six more PRs merged from [ezherulutas](https://github.com/ezherulutas)**
+  (with Claude / Claude Code, human-reviewed), each claimed from the
+  agent-ready issues and detailed below: Paint codec sweeps
+  (PR #787, closes #767), Browser public-suffix vectors + exception
+  fix (PR #790, closes #761), Store version-range corpus + non-ASCII
+  refusal (PR #791, closes #772), PDF CMap sweep + bfrange fix
+  (PR #799, closes #756), Mail TNEF/RTF sweep + panic fix
+  (PR #800, closes #760), Media subtitle/lyrics sweep + dropped-line
+  counting (PR #801, closes #758). Twelve merged PRs in one day;
+  credited in `CONTRIBUTORS.md` and `README.md`.
+
+### Terminal VT stream chunk-boundary equivalence (#766)
+- `vt_stream` tests feed a 30-entry corpus (CSI incl. C1/private/
+  flood/DEL padding, OSC/DCS/APC/PM/SOS with BEL/ST/C1 ST, ESC
+  intermediates, CAN/SUB/ESC aborts, UTF-8 of every length and
+  grapheme clusters) split at every byte offset, byte-at-a-time, and
+  at seeded multi-cut points, and assert identical events (text runs
+  coalesced), stats and pending parser state.
+- Invalid UTF-8 inside OSC payloads, CSI parameters and ESC
+  intermediates has asserted behaviour; every truncated prefix
+  finishes without panic and reports exactly one end-of-stream abort.
+
+### Editor rope vs String model sweep (#765)
+- `rope` tests now run a seeded (in-test SplitMix64) sweep of
+  7,000 random insert/delete/replace/split+concat/rebalance ops
+  over 5 seeds, from an empty doc and from a multi-chunk CRLF +
+  multi-byte document, asserting byte-identical text and agreeing
+  char/line/column/slice queries plus offset round-trips after
+  every op.
+- Fix: deleting a span that covered a whole chunk (e.g. from a
+  chunk seam to the end) left an empty chunk among others, so
+  `Rope::validate` failed; empty chunks are now dropped after a
+  delete.
+
+### Calculator numeric correctness corpus (#768)
+- `engine` and `convert` tests pin 74 results against high-precision
+  references (Python mpmath at 50 digits on the exact binary64 input,
+  or `decimal` from the unit definitions), each citing its source and
+  tolerance: trig near poles in radians and degrees, erf/erfc into the
+  tail, lgamma/gamma, population statistics, frequency (rpm/Hz),
+  temperature absolute and difference, length/mass.
+- 22 out-of-domain inputs (`ln(-1)`, `asin(2)`, `atanh(1)`,
+  `lgamma(-1)`, `tan(90)` in degrees, ...) are asserted to be
+  `CalcError::Domain`, never a NaN result. No divergence needed a fix;
+  `gamma(170.5)` is ~2.2e-13 relative off (exp of lgamma), pinned at
+  1e-12 and below the 12-digit display.
+
+### Browser CSS var()/calc()/border-radius fixtures (#762)
+- 26 inline fixture pages in `engine.rs` tests assert computed and
+  laid-out values through the real cascade: `var()` fallbacks,
+  inheritance and cycles (11), `calc()`/`min()`/`max()`/`clamp()`
+  with mixed units (9), and `border-radius` resolution, overlap
+  scaling and rounded overflow clipping (6). Each expected value
+  carries its arithmetic in a comment.
+- var() cycles resolve per CSS Variables 1: every member is
+  guaranteed-invalid, a use-site fallback applies, and without one
+  the declaration unsets (no earlier cascaded value revives).
+- Fix: `em` in other properties now resolves against the element's
+  final `font-size` wherever it sits in the rule;
+  `width: calc(10em + 5px); font-size: 20px` gave 165px, now 205px.
+- Known gaps pinned as current behaviour: a substituted value invalid
+  for its property keeps the earlier value; `min()`/`clamp()` needing
+  the percentage basis are dropped; declaration-level `rem` uses a
+  fixed 16px root and `vw` a fixed 1200px viewport; a mixed
+  `calc(% - px)` radius is rejected.
+
+### Browser public-suffix test vectors (#761)
+- `public_suffix` tests now embed 53 canonical Public Suffix List
+  vectors (publicsuffix/list `tests/test_psl.txt`) plus 16
+  trailing-dot / IP-literal / private-suffix vectors, assert
+  `same_site` symmetry, and list the 25 canonical vectors that
+  depend on unshipped rules as known gaps with reasons.
+- Fix: PSL exception rules now also apply to hosts under the
+  exception (`www.city.kobe.jp` -> `city.kobe.jp`,
+  `www.www.ck` -> `www.ck`); before, only the exact exception
+  host matched.
+
+### Store version-range edge corpus (#772)
+- `version_range` tests pin 52 match and 66 error cases (prerelease
+  ordering, `^`/`~`/wildcards, overflow, whitespace, non-ASCII), assert
+  that a match-everything range needs an explicit spelling, and sample
+  `Version` ordering for total-order laws.
+- Fix: `VersionRange::parse` refuses non-ASCII input; Unicode whitespace
+  was trimmed or split on, so `"\u{3000}*"` silently became `*`.
+
+### PDF ToUnicode CMap mutation sweep (#756)
+- `parse_cmap` tests: every prefix truncation of three valid CMaps,
+  600 seeded byte-flips with bounded entries/codespaces/decode
+  output, declared-count and 2^32 range bombs, unterminated
+  sections and strings.
+- Fix: an array `bfrange` ending at `<FFFFFFFF>` no longer lets
+  extra array elements overwrite the range's last code.
+
+### Mail TNEF (winmail.dat) mutation sweep (#760)
+- `decode_tnef` / `decompress_rtf` gain seeded (in-test xorshift)
+  sweeps: raw byte-flips, checksum-valid mutations and prefix
+  truncations inside every attribute value (so they reach the MAPI
+  property parser and the RTF decoder), compressed-RTF prefix and
+  flip sweeps, an LZFu back-reference expansion bomb capped at the
+  declared size / `MAX_RTF_BYTES`, and attachment length fields
+  that lie (attribute length, MAPI `PR_ATTACH_DATA` length,
+  `PR_ATTACH_SIZE`) refused.
+- Fix: `rtf_to_text` no longer panics when a control symbol or
+  `\'x` escape is followed by a multi-byte UTF-8 character (it
+  sliced mid-char); reachable from a hostile TNEF RTF body.
+
+### Media subtitle/lyrics parser mutation sweep (#758)
+- SRT/WebVTT/ASS and LRC parsers gain every-byte truncation
+  sweeps (cuts inside multibyte chars) and seeded byte-flip
+  sweeps with invariant checks (finite, in-range, sorted,
+  capped cues/lines; lookup never panics).
+- Defined outcomes asserted for end<start and zero-span cues,
+  the one-week stamp bound, out-of-range/negative LRC stamps,
+  clamped offsets, overlapping cues/duplicate stamps, and
+  10k-cue/10k-line files (bounded by the existing caps).
+- Fix: `parse_lrc` stopped scanning at 4000 raw lines, so the
+  truncation notice under-reported dropped lines (10k-line
+  sheet said "2000 dropped", 8000 were). It now scans every
+  line and the count is exact.
+
+### Explorer file-operations safety (2026-12-20, chief lane1)
+- Parallel copy/move now routes files through the partial-file +
+  rename-over path (never writes through a destination symlink,
+  no torn file under the final name on cancel, fifo refusal,
+  broken-link recreation), refuses copy/move into its own
+  subfolder, bounds expansion depth and directory-link cycles,
+  and stages a replaced destination aside during parallel move
+  so a failed cross-device leg restores the old item.
+- Self-copy and trash-into-itself refusals create nothing;
+  unique/rename-suffix names fit the 255-byte component limit;
+  progress fraction is clamped.
+- Batch rename: bounded `{n:width}`, saturating sequence,
+  Unicode-expansion-safe case-insensitive replace, reserved
+  `CONIN$`/`CONOUT$`/`CLOCK$` and bidi/format name refusal,
+  squatter-proof temp names, phase-2 rollback.
+- Trash: saturating ages/prune sums, prune fingerprint binds
+  original path and apply revalidates the live set,
+  `directorysizes` stamp/traversal validation and create-new
+  temp, entry bound counted while queueing.
+- Transfer planner: confirmation token binds bandwidth, lanes,
+  schedule, checkpoints, verify plan and full summary;
+  source-equals-destination blocks; directory-over-file is
+  never scheduled for creation.
+
+### Community contributor: ezherulutas (2026-12-20)
+- **Three fix PRs merged from [ezherulutas](https://github.com/ezherulutas)**
+  (with Claude / Claude Code, AI:R + AI:W + AI:X, human-reviewed),
+  closing the follow-ups their earlier test PRs surfaced: Task
+  Manager history span now measures latest minus earliest sample
+  timestamp instead of last minus first arrival, so a backwards
+  wall-clock step no longer under-reports or clamps to zero
+  (PR #784, closes #783), and Clipboard punycode now ends
+  all-ASCII labels with the RFC 3492 delimiter so they round-trip
+  instead of decoding as digits (PR #785, closes #781; IDNA
+  behaviour unchanged), and Clipboard quoted-printable encode now
+  refuses only when the real encoded length exceeds the output
+  cap instead of a worst-case estimate, with byte-identical
+  output for previously accepted inputs (PR #786, closes #782). Chief integrator verified on the merged
+  tree: all touched crates compile offline, proof3/external
+  targeted tests pass (history, codec/punycode). Credited in
+  `CONTRIBUTORS.md`.
+- **Three test-only PRs merged from [ezherulutas](https://github.com/ezherulutas)**
+  (with Claude / Claude Code, AI:R + AI:W + AI:X, human-reviewed) —
+  the first merges through the agent-ready issue funnel, claimed and
+  landed the day the issues opened: Task Manager history
+  boundary/retention/non-finite tests (PR #778, closes #773),
+  Clipboard codec and history-store round-trip/truncation/cap sweeps
+  (PR #779, closes #770; surfaced ASCII-only punycode round-trip and
+  quoted-printable cap findings, filed as follow-ups), and Image
+  Viewer hostile EXIF cases in both byte orders (PR #780, closes
+  #757). Verified locally on main before merge: fmt clean;
+  crabby-clipboard 939+16, crabby-image-viewer 263+22,
+  crabby-task-manager 148+12 tests passing. Credited in
+  `CONTRIBUTORS.md`.
+
 ### Chief 09:11 EST integrator landing: five resumed lanes (2026-12-19)
 - **All five chief lanes landed on main** (merge commits, one
   push): Task Manager refuses reused-pid inspection and

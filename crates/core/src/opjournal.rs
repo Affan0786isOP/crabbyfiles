@@ -300,10 +300,13 @@ fn key_of(path: &Path, mode: CaseMode) -> String {
     // Lossy is deliberate for comparison keys: two distinct
     // non-UTF-8 names that lossy-render identically are treated
     // as colliding, which is the safe direction.
-    let text = path.to_string_lossy();
+    // Separator-normalized: a snapshot path spelled with `/`
+    // and a generated candidate joined with `\\` (Windows)
+    // are the same destination and must collide as one.
+    let text = path.to_string_lossy().replace('\\', "/");
     match mode {
         CaseMode::Insensitive => text.to_lowercase(),
-        CaseMode::Sensitive => text.into_owned(),
+        CaseMode::Sensitive => text,
     }
 }
 
@@ -410,11 +413,18 @@ pub fn plan_batch_renames(
             row.issue = Some(RenameIssue::BadTarget);
             continue;
         }
-        let name = row
-            .requested_to
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        // Last raw segment, not file_name(): on Windows
+        // Path::file_name() of a destination built from the
+        // invalid name "a:b" reports "b" (drive-relative
+        // parsing), hiding the colon validate_new_name must
+        // reject. The raw segment keeps it visible.
+        let raw = row.requested_to.to_string_lossy();
+        let name = raw
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_string();
         if let Err(why) = validate_new_name(&name) {
             row.issue = Some(RenameIssue::InvalidName(why));
             continue;

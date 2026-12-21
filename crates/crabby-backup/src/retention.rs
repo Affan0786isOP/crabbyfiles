@@ -543,12 +543,35 @@ fn year_bucket(created: u64) -> i64 {
     civil_from_unix(created).0
 }
 
+/// Escape a snapshot id for one-line dry-run text: control,
+/// bidi/format and line-separator characters in a hostile id
+/// must not forge extra explanation lines (e.g. a fake
+/// BLOCKED verdict) or spoof the id a human reviews. The
+/// decision's `snapshot_id` itself stays byte-exact for the
+/// caller; only the rendered explanation is escaped, and
+/// over-long ids are truncated in the rendering.
+fn sanitize_id_for_explain(id: &str) -> String {
+    let mut out = String::new();
+    for c in id.chars().take(128) {
+        if c.is_control() || crate::has_invisible_format(&c.to_string()) {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    if id.chars().count() > 128 {
+        out.push_str("...");
+    }
+    out
+}
+
 /// Merge duplicate ids keep-wins: protections OR together, the
 /// newest timestamp wins (safer for age math), byte figures
 /// take the max, and every merge is an anomaly. Empty ids are
 /// never merged (they are distinct unidentifiable entries).
 fn merge_duplicates(input: &[SnapshotMeta]) -> (Vec<SnapshotMeta>, Vec<String>) {
     let mut by_id: HashMap<&str, usize> = HashMap::new();
+    let mut parent_conflicts: HashSet<&str> = HashSet::new();
     let mut out: Vec<SnapshotMeta> = Vec::with_capacity(input.len());
     let mut anomalies = Vec::new();
     for snap in input {
@@ -588,8 +611,22 @@ fn merge_duplicates(input: &[SnapshotMeta]) -> (Vec<SnapshotMeta>, Vec<String>) 
                     (Some(a), _) => Some(a),
                     (None, b) => b,
                 };
-                if kept.parent_id.is_none() {
-                    kept.parent_id = snap.parent_id.clone();
+                match (&kept.parent_id, &snap.parent_id) {
+                    (Some(a), Some(b)) if a != b => {
+                        // Ambiguous chain link: report it and
+                        // treat the parent as unknown rather
+                        // than silently keeping the first.
+                        anomalies.push(format!(
+                            "snapshot {:?} has conflicting parent ids; parent treated as unknown",
+                            snap.id
+                        ));
+                        kept.parent_id = None;
+                        parent_conflicts.insert(snap.id.as_str());
+                    }
+                    (None, Some(_)) if !parent_conflicts.contains(snap.id.as_str()) => {
+                        kept.parent_id = snap.parent_id.clone();
+                    }
+                    _ => {}
                 }
             }
         }
@@ -757,7 +794,7 @@ pub fn plan_prune(
         let explanation = match action {
             PruneAction::Keep => format!(
                 "keep {} ({}d old): {}",
-                snap.id,
+                sanitize_id_for_explain(&snap.id),
                 age_days,
                 reasons[i]
                     .iter()
@@ -767,11 +804,13 @@ pub fn plan_prune(
             ),
             PruneAction::Prune => format!(
                 "prune {} ({}d old): no tier or protection keeps it",
-                snap.id, age_days
+                sanitize_id_for_explain(&snap.id),
+                age_days
             ),
             PruneAction::Deferred => format!(
                 "defer {} ({}d old): prunable, but the per-run cap defers it",
-                snap.id, age_days
+                sanitize_id_for_explain(&snap.id),
+                age_days
             ),
         };
         decisions.push(PruneDecision {
@@ -975,7 +1014,9 @@ pub fn compare_policies(
     let kept = |plan: &PrunePlan| -> BTreeSet<String> {
         plan.decisions
             .iter()
-            .filter(|d| d.action == PruneAction::Keep)
+            // Deferred is kept-for-now (and counted in
+            // a_kept/b_kept): it must not read as pruned here.
+            .filter(|d| d.action != PruneAction::Prune)
             .map(|d| d.snapshot_id.clone())
             .collect()
     };
@@ -1438,5 +1479,48 @@ mod tests {
         assert!(PrunePolicy::from_text("keep_last=03").is_err());
         assert!(PrunePolicy::from_text("keep_last=3").is_ok());
         assert!(PrunePolicy::from_text("keep_last=0").is_ok());
+    }
+
+    #[test]
+    fn proof33_deferred_parent_conflict_and_explain_sanitized() {
+        let snaps = vec![meta("z", 101), meta("x", 100), meta("y", 0)];
+        let a = PrunePolicy {
+            keep_last: 3,
+            keep_daily: 0,
+            keep_weekly: 0,
+            keep_monthly: 0,
+            keep_yearly: 0,
+            min_age_days: 0,
+            max_prune_per_run: None,
+            max_prune_percent: 100,
+            ..PrunePolicy::default()
+        };
+        let b = PrunePolicy {
+            keep_last: 1,
+            max_prune_per_run: Some(1),
+            ..a.clone()
+        };
+        let diff = compare_policies(&snaps, &a, &b, NOW).unwrap();
+        assert_eq!(diff.only_a_keeps, ["z"], "{diff:?}");
+        // Duplicate parent conflict is an anomaly, not silent first-wins.
+        let mut s1 = meta("s", 1);
+        s1.parent_id = Some("p1".into());
+        let mut s2 = meta("s", 1);
+        s2.parent_id = Some("p2".into());
+        let plan = plan_prune(&[s1, s2], &PrunePolicy::default(), NOW).unwrap();
+        assert!(
+            plan.anomalies.iter().any(|a| a.contains("parent")),
+            "{:?}",
+            plan.anomalies
+        );
+        // Hostile id cannot forge explain lines / bidi-spoof.
+        let evil = meta("evil\nBLOCKED fake\u{202e}\u{1b}[31m", 0);
+        let plan = plan_prune(&[evil], &PrunePolicy::default(), NOW).unwrap();
+        for line in plan.explain_lines() {
+            assert!(
+                !line.contains('\n') && !line.contains('\u{202e}') && !line.contains('\u{1b}'),
+                "{line:?}"
+            );
+        }
     }
 }

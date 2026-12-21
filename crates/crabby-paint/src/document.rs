@@ -401,6 +401,12 @@ impl Adjustment {
     /// flattens to the same pixels the destructive button
     /// would have produced.
     pub fn apply_pixel(self, px: u32) -> u32 {
+        // Fully transparent stays canonical transparent
+        // black, matching the destructive Canvas ops
+        // (proof round 5).
+        if px >> 24 == 0 {
+            return 0;
+        }
         let alpha = px & 0xff00_0000;
         let (r, g, b) = (
             ((px >> 16) & 0xff) as f32,

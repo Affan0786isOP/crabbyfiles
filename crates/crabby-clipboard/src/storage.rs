@@ -616,18 +616,26 @@ pub struct QuotaPlan {
 }
 
 pub fn plan_quota(history: &History, quota_bytes: u64, policy: EvictionPolicy) -> QuotaPlan {
+    // No entry cap here: truncating silently reported
+    // `already_within_quota` for histories past the cap
+    // whose ignored tail was over quota. Entries are
+    // already materialised; counting all of them is
+    // linear and honest. Sums saturate on forged
+    // histories instead of overflowing.
     let entries: Vec<&Entry> = history
         .entries
         .iter()
         .filter(|e| !e.is_sensitive())
-        .take(MAX_STORAGE_ENTRIES)
         .collect();
-    let current: u64 = entries.iter().map(|e| e.text.len() as u64).sum();
+    let current: u64 = entries
+        .iter()
+        .map(|e| e.text.len() as u64)
+        .fold(0u64, u64::saturating_add);
     let pinned: u64 = entries
         .iter()
         .filter(|e| e.pinned)
         .map(|e| e.text.len() as u64)
-        .sum();
+        .fold(0u64, u64::saturating_add);
     if current <= quota_bytes {
         return QuotaPlan {
             quota_bytes,
@@ -777,14 +785,27 @@ pub fn plan_compaction(
 /// regardless of history order. Empty history hashes the
 /// empty string. Planning fingerprint only.
 pub fn merkle_root(history: &History) -> [u8; 32] {
+    // Every non-sensitive entry is a leaf: capping the
+    // tree made `verify_merkle_root` return true after
+    // an entry past the cap was modified.
+    // Leaves bind the entry id, and the root binds the
+    // leaf count: with bare content hashes and odd-leaf
+    // duplication, adding a duplicate of the odd leaf
+    // produced the identical tree, so verification passed
+    // after an entry was added.
     let mut leaves: Vec<(u64, [u8; 32])> = history
         .entries
         .iter()
         .filter(|e| !e.is_sensitive())
-        .take(MAX_STORAGE_ENTRIES)
-        .map(|e| (e.id, sha256(e.text.as_bytes())))
+        .map(|e| {
+            let mut buf = Vec::with_capacity(8 + e.text.len());
+            buf.extend_from_slice(&e.id.to_be_bytes());
+            buf.extend_from_slice(e.text.as_bytes());
+            (e.id, sha256(&buf))
+        })
         .collect();
     leaves.sort_by_key(|(id, _)| *id);
+    let leaf_count = leaves.len() as u64;
     if leaves.is_empty() {
         return sha256(b"");
     }
@@ -800,7 +821,10 @@ pub fn merkle_root(history: &History) -> [u8; 32] {
         }
         level = next;
     }
-    level[0]
+    let mut buf = [0u8; 40];
+    buf[..8].copy_from_slice(&leaf_count.to_be_bytes());
+    buf[8..].copy_from_slice(&level[0]);
+    sha256(&buf)
 }
 
 pub fn merkle_root_hex(history: &History) -> String {
@@ -833,12 +857,7 @@ pub fn plan_scrub(history: &History, sample_permille: u32, seed: u64) -> ScrubPl
     let mut sample_ids = Vec::new();
     let mut sample_bytes: u64 = 0;
     let mut leaves = 0usize;
-    for entry in history
-        .entries
-        .iter()
-        .filter(|e| !e.is_sensitive())
-        .take(MAX_STORAGE_ENTRIES)
-    {
+    for entry in history.entries.iter().filter(|e| !e.is_sensitive()) {
         leaves += 1;
         let roll = fnv1a64(&entry.id.to_le_bytes()) ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         if (roll % 1000) < permille as u64 {
