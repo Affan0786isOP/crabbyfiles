@@ -356,12 +356,21 @@ impl RelyingParty {
         // domain and cannot be an RP id; "localhost" is the one
         // single-label exception (development secure context).
         let labels: Vec<&str> = id.split('.').collect();
-        if id != "localhost"
-            && (labels.len() < 2
-                || labels
-                    .last()
-                    .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit())))
-        {
+        // The TLD must have a real TLD shape: at least two
+        // letters, or an xn-- punycode label. A one-letter or
+        // digit-bearing TLD ("example.c", "example.1a") is not
+        // a registrable domain a browser would scope to.
+        let tld_ok = labels.last().is_some_and(|tld| {
+            tld.len() >= 2
+                && (tld.bytes().all(|b| b.is_ascii_lowercase())
+                    || tld.strip_prefix("xn--").is_some_and(|rest| {
+                        !rest.is_empty()
+                            && rest
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    }))
+        });
+        if id != "localhost" && (labels.len() < 2 || !tld_ok) {
             return Err(PasskeyError::Validation(
                 "RP id must be a domain name, not an IP or single label".into(),
             ));
@@ -2677,5 +2686,49 @@ mod tests {
         let mut good = auth;
         good.extend_from_slice(&[0xa1, 0x61, b'a', 0x01]);
         assert!(parse_authenticator_data(&good).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof173_tests {
+    use super::*;
+    #[test]
+    fn proof173_rp_tld_is_a_real_tld_shape() {
+        for bad in [
+            "example.c",
+            "example.1a",
+            "example.a1",
+            "example.123abc",
+            "login.example.x",
+        ] {
+            assert!(
+                RelyingParty {
+                    id: bad.into(),
+                    name: "x".into()
+                }
+                .validate()
+                .is_err(),
+                "{bad} must be refused"
+            );
+            assert!(
+                !RelyingParty {
+                    id: "example.com".into(),
+                    name: "x".into()
+                }
+                .origin_in_scope(&format!("https://{bad}")),
+                "origin {bad} out of scope"
+            );
+        }
+        for good in ["example.com", "example.co.uk", "example.xn--p1ai"] {
+            assert!(
+                RelyingParty {
+                    id: good.into(),
+                    name: "x".into()
+                }
+                .validate()
+                .is_ok(),
+                "{good} must validate"
+            );
+        }
     }
 }

@@ -83,9 +83,11 @@ pub fn weekday_from_days(days: i64) -> u32 {
 
 /// Civil time at a fixed offset (minutes east of UTC).
 pub fn civil_from_unix(unix_secs: i64, offset_min: i32) -> Civil {
-    // Offsets outside the real-world range are clamped rather
-    // than overflowing the conversion.
-    let offset_min = offset_min.clamp(-14 * 60, 14 * 60);
+    // Offsets outside the real-world range (-12:00..=+14:00,
+    // as parse_offset_hhmm enforces) are clamped rather than
+    // overflowing the conversion or honouring a -14:00 zone
+    // that does not exist.
+    let offset_min = offset_min.clamp(-12 * 60, 14 * 60);
     let local = unix_secs.saturating_add(offset_min as i64 * 60);
     let days = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
@@ -405,5 +407,20 @@ mod proof57_tests {
         ] {
             assert_eq!(parse_offset_hhmm(bad), None, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof173_tests {
+    use super::*;
+    #[test]
+    fn proof173_civil_offset_clamp_is_real_world_asymmetric() {
+        // Real offsets run -12:00..=+14:00 (parse_offset_hhmm
+        // already refuses -12:01); the civil conversion must
+        // not silently honour -14:00 as a zone.
+        assert_eq!(civil_from_unix(0, -840), civil_from_unix(0, -720));
+        assert_eq!(civil_from_unix(0, -721), civil_from_unix(0, -720));
+        assert_eq!(civil_from_unix(0, 900), civil_from_unix(0, 840));
+        assert_ne!(civil_from_unix(0, -720), civil_from_unix(0, 840));
     }
 }

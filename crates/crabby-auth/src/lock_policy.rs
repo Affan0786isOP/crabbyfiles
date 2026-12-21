@@ -135,7 +135,7 @@ impl EnforcedLockPolicy {
         // a weakened row from one is exactly the forgery shape.
         if text.contains('\r')
             || !text.ends_with('\n')
-            || text.lines().count() > 257
+            || !(2..=257).contains(&text.lines().count())
             || text.lines().skip(1).any(|l| l.is_empty())
         {
             return EnforcedLockPolicy::default();
@@ -150,10 +150,12 @@ impl EnforcedLockPolicy {
             from_file: true,
             ..EnforcedLockPolicy::default()
         };
-        // First value wins per key, even when malformed: an
-        // appended forged row must not override the policy
-        // the writer first declared (idle-off, previews shown).
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        // The writer emits each key once. A differing duplicate
+        // is a splice of two policies: neither first-wins nor
+        // last-wins may honour a weakened row (idle-off,
+        // previews shown) from it, so defaults whole.
+        // Identical duplicates carry no ambiguity.
+        let mut seen: Vec<(&str, Vec<&str>)> = Vec::new();
         for line in lines.take(256) {
             let parts: Vec<&str> = line.split('\t').collect();
             let Some(key) = parts.first().copied() else {
@@ -183,9 +185,13 @@ impl EnforcedLockPolicy {
             if !arity_ok {
                 return EnforcedLockPolicy::default();
             }
-            if !seen.insert(key) {
+            if let Some((_, prior)) = seen.iter().find(|(k, _)| *k == key) {
+                if *prior != parts {
+                    return EnforcedLockPolicy::default();
+                }
                 continue;
             }
+            seen.push((key, parts.clone()));
             match parts.as_slice() {
                 ["idle", v] => {
                     // Out-of-range is not writer output: keep the
@@ -407,7 +413,15 @@ impl EnforcedLockPolicy {
                         .trim()
                         .to_string()
                 };
-                (clean(title, 80), clean(body, 280))
+                let title = clean(title, 80);
+                (
+                    if title.is_empty() {
+                        "Notification".into()
+                    } else {
+                        title
+                    },
+                    clean(body, 280),
+                )
             }
         }
     }
@@ -556,12 +570,15 @@ mod tests {
 
     #[test]
     fn proof37_appended_rows_cannot_weaken_policy() {
-        // Duplicate keys: first wins, an appended forged row
-        // cannot disable idle/sleep locking or show previews.
+        // Differing duplicate keys poison the file whole
+        // (proof173): an appended forged row cannot disable
+        // idle/sleep locking or show previews, and neither
+        // can the strict rows it was spliced onto be honoured.
         let p = EnforcedLockPolicy::from_text(
             "crabby-lock-policy\t1\nidle\t300\nlock_on_sleep\t1\nrequire\talways\npreview\thide\nmethods\tpassword\nidle\t0\nlock_on_sleep\t0\nrequire\tnever\npreview\tshow\nmethods\tpin\n",
         );
-        assert_eq!(p.idle_timeout_secs, 300);
+        assert!(!p.from_file);
+        assert_eq!(p.idle_timeout_secs, 900);
         assert!(p.lock_on_sleep);
         assert_eq!(p.require_sign_in_after_sleep, RequireSignIn::Always);
         assert_eq!(p.preview_mode, PreviewMode::HideAll);
@@ -680,5 +697,51 @@ mod proof70_tests {
             (p.idle_timeout_secs, p.max_attempts, p.base_lockout_secs),
             (86400, 20, 3600)
         );
+    }
+}
+
+#[cfg(test)]
+mod proof173_tests {
+    use super::*;
+    #[test]
+    fn proof173_differing_duplicates_and_header_only_poison_whole() {
+        // Differing duplicate rows are a splice of two policies:
+        // neither first-wins nor last-wins may honour a weakened
+        // row from it; defaults whole.
+        for text in [
+            "crabby-lock-policy\t1\nidle\t300\nidle\t0\npreview\tshow\n",
+            "crabby-lock-policy\t1\npreview\thide\npreview\tshow\nidle\t0\n",
+            "crabby-lock-policy\t1\nrequire\talways\nrequire\tnever\n",
+            "crabby-lock-policy\t1\nmethods\tpassword\nmethods\tpin\n",
+            "crabby-lock-policy\t1\nattempts\t3\t10\nattempts\t20\t1\n",
+        ] {
+            let p = EnforcedLockPolicy::from_text(text);
+            assert!(!p.from_file, "{text:?}");
+            assert_eq!(p.idle_timeout_secs, 900, "{text:?}");
+            assert_eq!(p.preview_mode, PreviewMode::HideAll, "{text:?}");
+            assert_eq!(p.require_sign_in_after_sleep, RequireSignIn::Always);
+            assert!(p.method_allowed("password") && !p.method_allowed("pin"));
+        }
+        // Identical duplicates carry no splice ambiguity.
+        let p = EnforcedLockPolicy::from_text(
+            "crabby-lock-policy\t1\nidle\t300\nidle\t300\npreview\thide\n",
+        );
+        assert!(p.from_file);
+        assert_eq!(p.idle_timeout_secs, 300);
+        // Header alone is not a policy the writer emitted.
+        let p = EnforcedLockPolicy::from_text("crabby-lock-policy\t1\n");
+        assert!(!p.from_file);
+        assert_eq!(p.idle_timeout_secs, 900);
+    }
+    #[test]
+    fn proof173_showall_redact_empty_title_falls_back() {
+        let mut p = EnforcedLockPolicy::default();
+        p.preview_mode = PreviewMode::ShowAll;
+        assert_eq!(
+            p.redact("Mail", "\u{202e}\u{2800}", "body"),
+            ("Notification".into(), "body".into())
+        );
+        assert_eq!(p.redact("Mail", "  ", "body").0, "Notification");
+        assert_eq!(p.redact("Mail", "Hi", "body").0, "Hi");
     }
 }

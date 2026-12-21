@@ -298,6 +298,7 @@ fn validate_username(username: &str) -> Result<()> {
     if username.is_empty()
         || username.len() > MAX_USERNAME
         || username.starts_with('-')
+        || username.bytes().all(|b| b == b'.')
         || username.chars().any(|c| {
             c.is_control()
                 || c.is_whitespace()
@@ -1842,6 +1843,20 @@ mod proof157_euid_tests {
             "NoUid:\t1000\t1001\t1001\t1001\n",
         ] {
             assert_eq!(parse_euid(bad), None, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof173_tests {
+    use super::validate_username;
+    #[test]
+    fn proof173_dot_only_usernames_refused() {
+        for bad in [".", "..", "..."] {
+            assert!(validate_username(bad).is_err(), "{bad:?} is not a user");
+        }
+        for good in ["roshan", "first.last", "user@domain"] {
+            assert!(validate_username(good).is_ok(), "{good:?}");
         }
     }
 }
