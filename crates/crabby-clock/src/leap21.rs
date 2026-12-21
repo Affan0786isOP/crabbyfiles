@@ -148,7 +148,8 @@ pub fn pulsar_characteristic_age_years21(period_secs: f64, pdot: f64) -> Option<
     if !positive21(period_secs, 1.0e6) || !positive21(pdot, 1.0e-3) {
         return None;
     }
-    Some(period_secs / (2.0 * pdot) / JULIAN_YEAR_SECS21)
+    let age = period_secs / (2.0 * pdot) / JULIAN_YEAR_SECS21;
+    age.is_finite().then_some(age)
 }
 
 /// Equatorial surface magnetic field estimate in gauss:
@@ -754,6 +755,12 @@ pub fn redshift_of_scale_factor21(scale_factor: f64) -> Option<f64> {
 /// 5.9 Gyr at z = 1.
 pub fn age_at_redshift_gyr21(cosmo: Cosmology21, redshift: f64) -> Option<f64> {
     let cosmo = cosmo_ok21(cosmo)?;
+    // Without matter or radiation the age integral
+    // diverges at a=0 (de Sitter-like): a finite Simpson
+    // sum would be a fabricated age.
+    if cosmo.omega_m == 0.0 && cosmo.omega_r == 0.0 {
+        return None;
+    }
     if !nonnegative21(redshift, MAX_REDSHIFT21) {
         return None;
     }
@@ -883,6 +890,9 @@ pub fn angular_scale_kpc_per_arcsec21(cosmo: Cosmology21, redshift: f64) -> Opti
 /// Planck parameters, against a 13.8 Gyr age).
 pub fn particle_horizon_mpc21(cosmo: Cosmology21) -> Option<f64> {
     let cosmo = cosmo_ok21(cosmo)?;
+    if cosmo.omega_m == 0.0 && cosmo.omega_r == 0.0 {
+        return None;
+    }
     let integrand = |x: f64| {
         let inside = cosmo.omega_m * x
             + cosmo.omega_r
@@ -1151,16 +1161,31 @@ pub fn servers_for_service_level21(arrival: f64, service: f64, t: f64, target: f
     {
         return None;
     }
-    let floor = (arrival / service).floor() as u64 + 1;
+    let offered = arrival / service;
+    if !offered.is_finite() || offered >= MAX_SERVERS21 as f64 {
+        return None;
+    }
+    let floor = offered.floor() as u64 + 1;
     if floor > MAX_SERVERS21 as u64 {
         return None;
     }
-    for servers in floor as u32..=MAX_SERVERS21 {
-        if mmc_service_level21(arrival, service, servers, t)? >= target {
-            return Some(servers);
+    // Service level is monotonic in server count, and each
+    // evaluation is O(servers) via the Erlang recursion:
+    // a linear scan is quadratic amplification. Binary
+    // search for the smallest count reaching the target.
+    if mmc_service_level21(arrival, service, MAX_SERVERS21, t)? < target {
+        return None;
+    }
+    let (mut lo, mut hi) = (floor as u32, MAX_SERVERS21);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if mmc_service_level21(arrival, service, mid, t)? >= target {
+            hi = mid;
+        } else {
+            lo = mid + 1;
         }
     }
-    None
+    Some(lo)
 }
 
 /// Smallest trunk count whose Erlang B blocking at
@@ -1632,29 +1657,53 @@ pub fn k_out_of_n_reliability21(k: u32, n: u32, unit: f64) -> Option<f64> {
     if k == 0 || k > n || n > 10_000 || !probability21(unit) {
         return None;
     }
-    // Iterative binomial probabilities, renormalised by the
-    // running term to avoid overflow at large n.
-    let mut term = (1.0 - unit).powi(n as i32);
     if unit >= 1.0 {
         return Some(1.0);
     }
     if unit <= 0.0 {
         return Some(0.0);
     }
+    // Seed the recurrence at the mode via log-PMF: seeding
+    // at P(X=0) = (1-unit)^n underflows to 0 for large n
+    // and the recurrence never recovers (k=5000, n=10000,
+    // unit=0.5 returned 0 for a ~0.508 probability).
+    let mode = (((n as f64 + 1.0) * unit).floor() as u32).min(n);
+    let log_pmf = ln_gamma21(n as f64 + 1.0)?
+        - ln_gamma21(mode as f64 + 1.0)?
+        - ln_gamma21((n - mode) as f64 + 1.0)?
+        + mode as f64 * unit.ln()
+        + (n - mode) as f64 * (1.0 - unit).ln();
+    let seed = log_pmf.exp();
+    if !seed.is_finite() || seed <= 0.0 {
+        return None;
+    }
     let ratio = unit / (1.0 - unit);
-    let mut total = 0.0;
-    for survivors in 0..=n {
+    let mut total = if mode >= k { seed } else { 0.0 };
+    // Upward from the mode.
+    let mut term = seed;
+    for survivors in mode..n {
+        term *= (n - survivors) as f64 / (survivors + 1) as f64 * ratio;
+        if survivors + 1 >= k {
+            total += term;
+        }
+        if term < 1e-300 {
+            break;
+        }
+    }
+    // Downward from the mode.
+    let mut term = seed;
+    let mut survivors = mode;
+    while survivors > 0 {
+        term *= survivors as f64 / (n - survivors + 1) as f64 / ratio;
+        survivors -= 1;
         if survivors >= k {
             total += term;
         }
-        // P(X = s+1) from P(X = s).
-        let s = survivors as f64;
-        term *= (n as f64 - s) / (s + 1.0) * ratio;
-        if !term.is_finite() {
-            return None;
+        if term < 1e-300 {
+            break;
         }
     }
-    finite_in21(total, 0.0, 1.0 + 1.0e-9).then_some(total.min(1.0))
+    finite_in21(total, 0.0, 1.0 + 1e-9).then_some(total.min(1.0))
 }
 
 /// Smallest number of parallel identical units (each
