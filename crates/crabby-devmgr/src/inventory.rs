@@ -591,12 +591,23 @@ pub fn problem_code_devices(devices: &[Device]) -> Vec<(String, u32, Option<Prob
 // ---------- export ----------
 
 fn csv_cell(s: &str) -> String {
-    let guarded = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    // Same guard as bundle::csv_field (proof143): importers trim
+    // leading whitespace (incl. NBSP) and strip format chars before
+    // deciding a cell is a formula, so look past both; `|` starts a
+    // formula in some importers too.
+    let probe: String = s
+        .chars()
+        .filter(|c| crate::sanitize_untrusted(&c.to_string(), 1) == c.to_string())
+        .collect();
+    let guarded = if probe.trim_start().starts_with(['=', '+', '-', '@', '|']) {
         format!("'{s}")
     } else {
         s.to_string()
     };
-    if guarded.contains([',', '"', '\n']) {
+    if guarded.contains([',', '"', '\n', '\r'])
+        || s.starts_with(char::is_whitespace)
+        || s.ends_with(char::is_whitespace)
+    {
         format!("\"{}\"", guarded.replace('"', "\"\""))
     } else {
         guarded
@@ -612,7 +623,15 @@ fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            // DEL, line/paragraph separators and format/bidi chars
+            // are escaped too (proof143): raw, they spoof the
+            // identity a JSON reader displays.
+            c if (c as u32) < 0x20
+                || c == '\u{7f}'
+                || crate::sanitize_untrusted(&c.to_string(), 1).is_empty() =>
+            {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -898,5 +917,56 @@ mod proof72_tests {
         };
         d.properties[0].1 = date.into();
         d
+    }
+}
+
+#[cfg(test)]
+mod proof143_tests {
+    use super::*;
+    fn dev(name: &str) -> Device {
+        Device {
+            id: "pci:1".into(),
+            name: name.into(),
+            category: Category::Network,
+            status: Status::Working,
+            manufacturer: Some("Acme".into()),
+            driver: Some("e1000e".into()),
+            bus: "pci".into(),
+            location: "PCI 0".into(),
+            sysfs_path: None,
+            properties: vec![],
+        }
+    }
+    #[test]
+    fn proof143_inventory_export_formula_and_json_spoof_guards() {
+        for name in [
+            " =cmd",
+            "\t=cmd",
+            "\u{a0}=cmd",
+            "\u{200b}=cmd",
+            "|cmd",
+            "a\rb",
+            " pad ",
+        ] {
+            let csv = export_inventory_csv(&[dev(name)]);
+            let row = csv.lines().nth(1).unwrap();
+            assert!(
+                row.contains(&format!("'{name}"))
+                    || row.contains(&format!("\"'{name}\""))
+                    || row.contains("\"a\rb\"")
+                    || row.contains("\" pad \""),
+                "{name:?} -> {row:?}"
+            );
+            assert!(
+                !row.contains(", =cmd") && !row.contains(",\t=cmd"),
+                "{row:?}"
+            );
+        }
+        let json = export_inventory_json(&[dev("a\u{202e}b\u{2028}c\u{7f}d")]);
+        assert!(
+            json.contains("\\u202e") && json.contains("\\u2028") && json.contains("\\u007f"),
+            "{json}"
+        );
+        assert!(!json.contains('\u{202e}'));
     }
 }

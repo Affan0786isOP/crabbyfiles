@@ -81,8 +81,17 @@ impl DiskIo {
 }
 pub fn parse_diskstats(text: &str) -> Vec<DiskIo> {
     let mut out: Vec<DiskIo> = Vec::new();
-    for line in text.lines().take(8192) {
-        let f: Vec<&str> = line.split_whitespace().collect();
+    for line in text.split('\n').take(8192) {
+        // Kernel shape only (proof143): ASCII-space separators with
+        // optional leading padding; tab/NBSP/CR/trailing padding
+        // mint no record.
+        if line.is_empty()
+            || line.ends_with(' ')
+            || line.chars().any(|c| c != ' ' && c.is_whitespace())
+        {
+            continue;
+        }
+        let f: Vec<&str> = line.split(' ').filter(|x| !x.is_empty()).collect();
         if !(14..=20).contains(&f.len())
             || crate::canonical_u64(f[0]).is_none()
             || crate::canonical_u64(f[1]).is_none()
@@ -252,12 +261,21 @@ impl MountInfo {
 /// the ` - ` separator; paths use octal escapes (`\040` = space).
 pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
     let mut out: Vec<MountInfo> = Vec::new();
-    for line in text.lines().take(8192) {
+    for line in text.split('\n').take(8192) {
+        // Kernel shape only (proof143): single ASCII spaces, no
+        // leading/trailing padding, tab/NBSP/CR mint no record.
+        if line.starts_with(' ')
+            || line.ends_with(' ')
+            || line.contains("  ")
+            || line.chars().any(|c| c != ' ' && c.is_whitespace())
+        {
+            continue;
+        }
         let Some((head, tail)) = line.split_once(" - ") else {
             continue;
         };
-        let h: Vec<&str> = head.split_whitespace().collect();
-        let t: Vec<&str> = tail.split_whitespace().collect();
+        let h: Vec<&str> = head.split(' ').collect();
+        let t: Vec<&str> = tail.split(' ').collect();
         let ids = (
             h.first()
                 .and_then(|v| crate::canonical_u64(v))
@@ -724,5 +742,37 @@ mod proof72_tests {
         t.update(&now, 1.0);
         assert_eq!(t.rates.iter().filter(|r| r.name == "sda").count(), 1);
         assert_eq!(t.total_read_bps(), 1024.0 * 1024.0);
+    }
+}
+
+#[cfg(test)]
+mod proof143_tests {
+    use super::*;
+    #[test]
+    fn proof143_kernel_records_ascii_space_separators_only() {
+        let good = "8 0 sda 1 0 2 0 3 0 4 0 0 5 6\n";
+        assert_eq!(parse_diskstats(good).len(), 1);
+        assert_eq!(parse_diskstats(&format!("   {good}")).len(), 1);
+        for bad in [
+            good.replace(' ', "\t"),
+            good.replace(' ', "\u{a0}"),
+            good.replace("sda", "sda\u{200b}"),
+            good.replace('\n', "\r\n"),
+            good.replace('\n', " \n"),
+        ] {
+            assert!(parse_diskstats(&bad).is_empty(), "{bad:?}");
+        }
+        let mi = "36 25 8:1 / / rw shared:1 - ext4 /dev/sda1 rw\n";
+        assert_eq!(parse_mountinfo(mi).len(), 1);
+        for bad in [
+            mi.replace(' ', "\t"),
+            mi.replace("36 25", "36\u{a0}25"),
+            mi.replace("36 25", "36  25"),
+            mi.replace('\n', "\r\n"),
+            format!(" {mi}"),
+            mi.replace(" - ", "  -  "),
+        ] {
+            assert!(parse_mountinfo(&bad).is_empty(), "{bad:?}");
+        }
     }
 }

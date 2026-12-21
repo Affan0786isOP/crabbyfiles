@@ -72,6 +72,8 @@ pub struct NvmeHealth {
     pub unsafe_shutdowns: u128,
     pub media_errors: u128,
     pub error_log_entries: u128,
+    /// Nonzero reserved bytes (6..32, 216..512): corrupt/newer log.
+    pub reserved_nonzero: bool,
     pub warning_temp_minutes: u32,
     pub critical_temp_minutes: u32,
     pub sensors_c: Vec<Option<i32>>,
@@ -116,6 +118,7 @@ pub fn parse_nvme_health_log(data: &[u8]) -> Result<NvmeHealth, String> {
         unsafe_shutdowns: u128_le(&d[144..160]),
         media_errors: u128_le(&d[160..176]),
         error_log_entries: u128_le(&d[176..192]),
+        reserved_nonzero: d[6..32].iter().chain(&d[216..512]).any(|b| *b != 0),
         warning_temp_minutes: u32le(192),
         critical_temp_minutes: u32le(196),
         sensors_c: (0..8).map(|i| kelvin_to_c(u16le(200 + i * 2))).collect(),
@@ -145,6 +148,12 @@ impl NvmeHealth {
     }
     pub fn assessment(&self) -> HealthAssessment {
         let mut reasons: Vec<(HealthVerdict, String)> = Vec::new();
+        if self.reserved_nonzero {
+            reasons.push((
+                HealthVerdict::Warning,
+                "reserved NVMe health-log bytes are nonzero; log may be corrupt or from a newer spec".into(),
+            ));
+        }
         if self.critical_warning & 0xc0 != 0 {
             reasons.push((
                 HealthVerdict::Warning,
@@ -400,7 +409,24 @@ pub fn parse_ata_smart(data: &[u8], thresholds: Option<&[u8]>) -> Result<AtaSmar
         let e = &d[off..off + 12];
         let id = e[0];
         if id == 0 {
+            // Ghost entry (proof143): an empty slot carrying data
+            // is not a clean table.
+            if e[1..].iter().any(|b| *b != 0) {
+                warnings.push(format!(
+                    "SMART attribute slot {} has id 0 but carries data",
+                    i + 1
+                ));
+            }
             continue;
+        }
+        if e[11] != 0 {
+            warnings.push(format!("SMART attribute {id} reserved byte is nonzero"));
+        }
+        if e[3] == 0 || e[4] == 0 {
+            warnings.push(format!(
+                "SMART attribute {id} normalized value/worst is 0 ({} / {}); not a healthy reading",
+                e[3], e[4]
+            ));
         }
         let flags = u16::from_le_bytes([e[1], e[2]]);
         let mut raw = 0u64;
@@ -1156,5 +1182,77 @@ mod proof55_tests {
         assert!(w.iter().any(|x| x.contains("outside")), "{w:?}");
         let (_g, w) = partition_gaps(&parts, 30000, 34, 512);
         assert!(w.iter().any(|x| x.contains("usable")), "{w:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof143_tests {
+    use super::*;
+    #[test]
+    fn proof143_nvme_reserved_and_ata_ghost_entries_not_ok() {
+        let mut d = vec![0u8; 512];
+        d[1..3].copy_from_slice(&313u16.to_le_bytes());
+        d[3] = 100;
+        d[4] = 10;
+        d[5] = 12;
+        assert_eq!(
+            parse_nvme_health_log(&d).unwrap().assessment().verdict,
+            HealthVerdict::Ok
+        );
+        for off in [6usize, 31, 216, 511] {
+            let mut bad = d.clone();
+            bad[off] = 1;
+            let h = parse_nvme_health_log(&bad).unwrap();
+            assert_ne!(
+                h.assessment().verdict,
+                HealthVerdict::Ok,
+                "reserved byte {off}"
+            );
+            assert!(
+                h.assessment()
+                    .reasons
+                    .iter()
+                    .any(|r| r.contains("reserved")),
+                "{off}: {:?}",
+                h.assessment().reasons
+            );
+        }
+        // ATA: one good attribute plus ghost/reserved junk must warn.
+        let mk = |mutate: &dyn Fn(&mut Vec<u8>)| {
+            let mut a = vec![0u8; 512];
+            a[2] = 9;
+            a[3] = 0x03;
+            a[5] = 100;
+            a[6] = 100;
+            a[7] = 0xe8;
+            a[8] = 3;
+            mutate(&mut a);
+            a[511] = 0;
+            let s: u8 = a.iter().fold(0u8, |x, b| x.wrapping_add(*b));
+            a[511] = 0u8.wrapping_sub(s);
+            a
+        };
+        assert_eq!(
+            parse_ata_smart(&mk(&|_| {}), None)
+                .unwrap()
+                .assessment()
+                .verdict,
+            HealthVerdict::Ok
+        );
+        for bad in [
+            mk(&|a| a[14 + 5] = 7), // id-0 entry with data
+            mk(&|a| a[2 + 11] = 1), // reserved entry byte
+            mk(&|a| a[5] = 0),      // normalized value 0
+            mk(&|a| a[6] = 0),
+        ] {
+            // worst 0
+            let s = parse_ata_smart(&bad, None).unwrap();
+            assert_ne!(
+                s.assessment().verdict,
+                HealthVerdict::Ok,
+                "{:?}",
+                s.assessment()
+            );
+        }
     }
 }
