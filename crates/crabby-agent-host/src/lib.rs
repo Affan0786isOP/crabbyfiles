@@ -298,7 +298,256 @@ fn is_lower_hex(text: &str) -> bool {
 pub fn plan_hash_well_formed(hash: &str) -> bool {
     // Canonical form only: `sha256::to_hex` emits lowercase, so
     // an uppercase digest is not the binding the host issued.
-    hash.len() == PLAN_HASH_HEX_LEN && is_lower_hex(hash)
+    // All-zero is the unhashed/default digest: it binds the
+    // approval to no plan and must not read as a real binding.
+    hash.len() == PLAN_HASH_HEX_LEN && is_lower_hex(hash) && hash.bytes().any(|b| b != b'0')
+}
+
+/// Structural JSON validation for the arguments rendering: a
+/// manually built view must not be approvable carrying text
+/// that merely starts/ends like JSON (`{"a":"unterminated}`,
+/// trailing commas, duplicate keys an executor would resolve
+/// last-wins, non-canonical numerics compact rendering never
+/// emits). One deliberate extension: the sanitized display
+/// escapes format characters as `\\u{202e}` inside strings,
+/// which is not re-parseable JSON, so that escape form is
+/// accepted inside string literals. Duplicate object keys are
+/// compared after `\\uXXXX` decoding, so an escaped spelling
+/// of an earlier key still collides.
+fn arguments_json_well_formed(text: &str) -> bool {
+    // Compact rendering has no outer padding; trim-repaired
+    // arguments are not the rendering the host produced.
+    if text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace) {
+        return false;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut pos = 0;
+    let ok = parse_json_container(&chars, &mut pos, 0);
+    ok && pos == chars.len()
+}
+
+fn skip_json_ws(chars: &[char], pos: &mut usize) {
+    while *pos < chars.len() && matches!(chars[*pos], ' ' | '\t' | '\n' | '\r') {
+        *pos += 1;
+    }
+}
+
+fn parse_json_container(chars: &[char], pos: &mut usize, depth: usize) -> bool {
+    if depth > 64 || *pos >= chars.len() {
+        return false;
+    }
+    match chars[*pos] {
+        '{' => {
+            *pos += 1;
+            skip_json_ws(chars, pos);
+            if *pos < chars.len() && chars[*pos] == '}' {
+                *pos += 1;
+                return true;
+            }
+            let mut keys: Vec<Vec<u32>> = Vec::new();
+            loop {
+                skip_json_ws(chars, pos);
+                let Some(key) = parse_json_string(chars, pos) else {
+                    return false;
+                };
+                if keys.contains(&key) {
+                    return false;
+                }
+                keys.push(key);
+                skip_json_ws(chars, pos);
+                if *pos >= chars.len() || chars[*pos] != ':' {
+                    return false;
+                }
+                *pos += 1;
+                if !parse_json_value(chars, pos, depth + 1) {
+                    return false;
+                }
+                skip_json_ws(chars, pos);
+                match chars.get(*pos) {
+                    Some(',') => *pos += 1,
+                    Some('}') => {
+                        *pos += 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        '[' => {
+            *pos += 1;
+            skip_json_ws(chars, pos);
+            if *pos < chars.len() && chars[*pos] == ']' {
+                *pos += 1;
+                return true;
+            }
+            loop {
+                if !parse_json_value(chars, pos, depth + 1) {
+                    return false;
+                }
+                skip_json_ws(chars, pos);
+                match chars.get(*pos) {
+                    Some(',') => *pos += 1,
+                    Some(']') => {
+                        *pos += 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+fn parse_json_value(chars: &[char], pos: &mut usize, depth: usize) -> bool {
+    skip_json_ws(chars, pos);
+    match chars.get(*pos) {
+        Some('{') | Some('[') => parse_json_container(chars, pos, depth),
+        Some('"') => parse_json_string(chars, pos).is_some(),
+        Some('t') => parse_json_literal(chars, pos, "true"),
+        Some('f') => parse_json_literal(chars, pos, "false"),
+        Some('n') => parse_json_literal(chars, pos, "null"),
+        Some('-') | Some('0'..='9') => parse_json_number(chars, pos),
+        _ => false,
+    }
+}
+
+fn parse_json_literal(chars: &[char], pos: &mut usize, literal: &str) -> bool {
+    if chars[*pos..].starts_with(&literal.chars().collect::<Vec<_>>()) {
+        *pos += literal.len();
+        true
+    } else {
+        false
+    }
+}
+
+fn parse_json_number(chars: &[char], pos: &mut usize) -> bool {
+    if chars.get(*pos) == Some(&'-') {
+        *pos += 1;
+    }
+    // Canonical integer part: `0` alone or non-zero-led digits;
+    // `01`, `+1`, `.5` are not compact-JSON numerics.
+    match chars.get(*pos) {
+        Some('0') => *pos += 1,
+        Some('1'..='9') => {
+            while chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+                *pos += 1;
+            }
+        }
+        _ => return false,
+    }
+    if chars.get(*pos) == Some(&'.') {
+        *pos += 1;
+        if !chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        while chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+            *pos += 1;
+        }
+    }
+    if matches!(chars.get(*pos), Some('e') | Some('E')) {
+        *pos += 1;
+        if matches!(chars.get(*pos), Some('+') | Some('-')) {
+            *pos += 1;
+        }
+        if !chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        while chars.get(*pos).is_some_and(|c| c.is_ascii_digit()) {
+            *pos += 1;
+        }
+    }
+    true
+}
+
+/// Parse one string literal, returning its decoded code points
+/// (for duplicate-key comparison) or `None` if malformed.
+fn parse_json_string(chars: &[char], pos: &mut usize) -> Option<Vec<u32>> {
+    if chars.get(*pos) != Some(&'"') {
+        return None;
+    }
+    *pos += 1;
+    let mut decoded = Vec::new();
+    loop {
+        let c = *chars.get(*pos)?;
+        *pos += 1;
+        match c {
+            '"' => return Some(decoded),
+            '\\' => {
+                let esc = *chars.get(*pos)?;
+                *pos += 1;
+                match esc {
+                    '"' => decoded.push('"' as u32),
+                    '\\' => decoded.push('\\' as u32),
+                    '/' => decoded.push('/' as u32),
+                    'b' => decoded.push(0x08),
+                    'f' => decoded.push(0x0c),
+                    'n' => decoded.push('\n' as u32),
+                    'r' => decoded.push('\r' as u32),
+                    't' => decoded.push('\t' as u32),
+                    'u' => {
+                        if chars.get(*pos) == Some(&'{') {
+                            // Sanitized-display escape `\u{202e}`.
+                            *pos += 1;
+                            let start = *pos;
+                            let mut value: u32 = 0;
+                            while chars.get(*pos).is_some_and(|c| c.is_ascii_hexdigit()) {
+                                value = value
+                                    .checked_mul(16)?
+                                    .checked_add(chars[*pos].to_digit(16)?)?;
+                                *pos += 1;
+                            }
+                            if *pos == start
+                                || *pos - start > 6
+                                || value > 0x10_ffff
+                                || chars.get(*pos) != Some(&'}')
+                            {
+                                return None;
+                            }
+                            *pos += 1;
+                            decoded.push(value);
+                        } else {
+                            let unit = parse_json_hex4(chars, pos)?;
+                            // Combine a surrogate pair so it
+                            // collides with the literal character.
+                            if (0xd800..0xdc00).contains(&unit)
+                                && chars.get(*pos) == Some(&'\\')
+                                && chars.get(*pos + 1) == Some(&'u')
+                            {
+                                let save = *pos;
+                                *pos += 2;
+                                match parse_json_hex4(chars, pos) {
+                                    Some(low) if (0xdc00..0xe000).contains(&low) => {
+                                        decoded.push(
+                                            0x1_0000 + ((unit - 0xd800) << 10) + (low - 0xdc00),
+                                        );
+                                    }
+                                    _ => {
+                                        *pos = save;
+                                        decoded.push(unit);
+                                    }
+                                }
+                            } else {
+                                decoded.push(unit);
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            c if (c as u32) < 0x20 => return None,
+            c => decoded.push(c as u32),
+        }
+    }
+}
+
+fn parse_json_hex4(chars: &[char], pos: &mut usize) -> Option<u32> {
+    let mut value: u32 = 0;
+    for _ in 0..4 {
+        value = value * 16 + chars.get(*pos)?.to_digit(16)?;
+        *pos += 1;
+    }
+    Some(value)
 }
 
 /// One pending request flattened for rendering. `Debug` is
@@ -389,7 +638,9 @@ impl RequestView {
         // vouch for a forged display string, and an invalid hash
         // must carry exactly the placeholder `from_request` sets.
         let short_ok = if self.plan_hash_valid {
-            self.plan_hash_short.len() == 16 && is_lower_hex(&self.plan_hash_short)
+            self.plan_hash_short.len() == 16
+                && is_lower_hex(&self.plan_hash_short)
+                && self.plan_hash_short.bytes().any(|b| b != b'0')
         } else {
             self.plan_hash_short == "<invalid plan hash>"
         };
@@ -446,16 +697,10 @@ impl RequestView {
             blockers.push("action id malformed");
         }
         // Arguments are the exact JSON the host will execute;
-        // a manually built view carrying non-JSON (or trailing
-        // junk) must not be approvable as if it were that JSON.
-        // Structural only: the sanitized display escapes format
-        // characters as `\\u{...}`, which is deliberately not
-        // re-parseable JSON, so a full parse would block every
-        // legitimate request whose arguments contain one.
-        let args = self.arguments.trim();
-        let args_shape_ok = (args.starts_with('{') && args.ends_with('}'))
-            || (args.starts_with('[') && args.ends_with(']'));
-        if !args_shape_ok {
+        // a manually built view carrying non-JSON, duplicate
+        // keys, or trailing junk must not be approvable as if
+        // it were that JSON.
+        if !arguments_json_well_formed(&self.arguments) {
             blockers.push("request arguments not valid JSON");
         }
         if self.arguments_truncated {
@@ -1721,6 +1966,78 @@ mod proof86_tests {
         entry.undo_id = Some(format!("undo_{}", "A".repeat(32)));
         assert_eq!(
             AuditRow::from_entry(&entry).undo_id.as_deref(),
+            Some("<invalid>")
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof122_tests {
+    use super::*;
+
+    #[test]
+    fn proof122_arguments_must_be_structurally_valid_json() {
+        let mut view = demo_requests(1_000).remove(0);
+        assert!(view.approvable_at(1_000));
+        for bad in [
+            // Unbalanced / mismatched / unterminated shapes the
+            // old starts-with/ends-with check vouched for.
+            "{\"a\":1]",
+            "{\"a\":\"unterminated}",
+            "{\"a\":[1,2}]",
+            "{\"a\":1,}",
+            "{\"a\" 1}",
+            "{\"a\":}",
+            "{,}",
+            "[1,,2]",
+            // Duplicate keys: executor last-wins would run a
+            // different value than the first one the human reads,
+            // including a \u-escaped spelling of the same key.
+            "{\"path\":\"safe.txt\",\"path\":\"evil.txt\"}",
+            "{\"path\":\"safe.txt\",\"\\u0070ath\":\"evil.txt\"}",
+            // Non-canonical numerics / literals compact JSON
+            // from the host never emits.
+            "{\"n\":01}",
+            "{\"n\":+1}",
+            "{\"n\":.5}",
+            "{\"n\":1.}",
+            "{\"n\":NaN}",
+            "{\"n\":Infinity}",
+            "{\"n\":tru}",
+            // Trim-repaired padding: compact rendering has none.
+            " {\"a\":1}",
+            "{\"a\":1} ",
+            "{\"a\":1}\n",
+        ] {
+            view.arguments = bad.into();
+            assert!(!view.approvable_at(1_000), "arguments {bad:?} approvable");
+        }
+        for ok in [
+            "{\"a\":1}",
+            "{\"a\":[1,2.5e3,true,null,\"x\"]}",
+            "{\"a\":{\"k\":1},\"b\":{\"k\":2}}",
+            "{\"a\":\"brace } and bracket ] in string\"}",
+            // Sanitized format-char escape inside a string.
+            "{\"a\":\"x\\u{202e}y\"}",
+            "[]",
+            "{}",
+        ] {
+            view.arguments = ok.into();
+            assert!(view.approvable_at(1_000), "arguments {ok:?} blocked");
+        }
+    }
+
+    #[test]
+    fn proof122_zero_plan_hash_is_not_a_binding() {
+        assert!(!plan_hash_well_formed(&"0".repeat(64)));
+        assert!(plan_hash_well_formed(&format!("{}1", "0".repeat(63))));
+        let mut view = demo_requests(1_000).remove(0);
+        view.plan_hash_short = "0".repeat(16);
+        assert!(!view.approvable_at(1_000), "all-zero short hash approvable");
+        let mut entry = demo_audit_entries(1_000_000).remove(0);
+        entry.hash = Some("0".repeat(64));
+        assert_eq!(
+            AuditRow::from_entry(&entry).hash_short.as_deref(),
             Some("<invalid>")
         );
     }

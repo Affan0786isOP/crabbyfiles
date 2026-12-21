@@ -135,10 +135,14 @@ pub fn validate_bounded_text<'a>(
             reason: format!("{field} exceeds {max_bytes} bytes"),
         });
     }
-    if text
-        .chars()
-        .any(|c| c.is_control() || is_invisible_format_char(c))
-    {
+    if text.chars().any(|c| {
+        c.is_control()
+            || is_invisible_format_char(c)
+            // Unicode spaces impersonate the ASCII space in a
+            // prompt/audit row (the host display list escapes
+            // them); bounded text must not vouch for them raw.
+            || (c.is_whitespace() && c != ' ')
+    }) {
         return Err(AgentError::InvalidInput {
             reason: format!("{field} contains control characters"),
         });
@@ -385,15 +389,35 @@ fn is_secret_key(key: &str) -> bool {
 /// Stops at whitespace and structural delimiters so surrounding
 /// prose/JSON survives.
 fn is_secret_value_char(c: char) -> bool {
-    !c.is_whitespace()
+    // Unicode spaces are value characters, not separators:
+    // `password=hunter\u{a0}2xyz` is one secret, and stopping
+    // at the no-break space would leak its tail.
+    (!c.is_whitespace() || is_unicode_space(c))
         && !c.is_control()
         && !matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>')
+}
+
+/// Unicode space characters that impersonate the ASCII space
+/// as a key/value separator (`password\u{a0}=...`).
+fn is_unicode_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
+}
+
+/// Characters that may separate a secret key, its separator,
+/// and its value in logged text.
+fn is_sep_space(c: char) -> bool {
+    matches!(c, ' ' | '\t') || is_unicode_space(c)
 }
 
 /// Consume one secret value at `chars[*i..]`, appending
 /// `[REDACTED]` (preserving surrounding quotes) to `out`.
 fn redact_value(chars: &[char], i: &mut usize, out: &mut String) {
-    while *i < chars.len() && matches!(chars[*i], ' ' | '\t' | '\n' | '\r') {
+    while *i < chars.len()
+        && (matches!(chars[*i], ' ' | '\t' | '\n' | '\r') || is_unicode_space(chars[*i]))
+    {
         out.push(chars[*i]);
         *i += 1;
     }
@@ -547,7 +571,7 @@ pub fn redact_secrets(text: &str) -> String {
                 && chars[start - 1] == '-'
                 && chars[start - 2] == '-'
                 && i < chars.len()
-                && matches!(chars[i], ' ' | '\t' | '\n' | '\r')
+                && (matches!(chars[i], ' ' | '\t' | '\n' | '\r') || is_unicode_space(chars[i]))
             {
                 out.push_str(&token);
                 redact_value(&chars, &mut i, &mut out);
@@ -561,7 +585,7 @@ pub fn redact_secrets(text: &str) -> String {
                 && matches!(chars[i], ' ' | '\t')
             {
                 let mut probe = i;
-                while probe < chars.len() && matches!(chars[probe], ' ' | '\t') {
+                while probe < chars.len() && is_sep_space(chars[probe]) {
                     probe += 1;
                 }
                 let wstart = probe;
@@ -593,7 +617,7 @@ pub fn redact_secrets(text: &str) -> String {
             // `api_key\t:\tvalue` are the same assignment with
             // spacing; requiring the separator immediately after
             // the key leaked exactly those spellings.
-            while sep_at < chars.len() && matches!(chars[sep_at], ' ' | '\t') {
+            while sep_at < chars.len() && is_sep_space(chars[sep_at]) {
                 sep_at += 1;
             }
             // Percent-encoded separator (`password%3Dvalue` in a
@@ -635,7 +659,7 @@ pub fn redact_secrets(text: &str) -> String {
                 // word is not the secret; keep it visible and
                 // redact the credential after it.
                 let mut probe = i;
-                while probe < chars.len() && matches!(chars[probe], ' ' | '\t') {
+                while probe < chars.len() && is_sep_space(chars[probe]) {
                     probe += 1;
                 }
                 let scheme: String = chars[probe..]
@@ -649,7 +673,11 @@ pub fn redact_secrets(text: &str) -> String {
                 // and leaked the credential after it.
                 let header_segment =
                     |want: &str| key.split(['-', '_', '.']).any(|segment| segment == want);
-                if key == "authorization" && (scheme == "bearer" || scheme == "basic") {
+                // Any secret key carrying a scheme word
+                // (`auth: Bearer ...`, `token: Basic ...`):
+                // redacting only the scheme would leak the
+                // credential after it.
+                if scheme == "bearer" || scheme == "basic" {
                     out.extend(&chars[i..probe + scheme.len()]);
                     i = probe + scheme.len();
                     redact_value(&chars, &mut i, &mut out);
@@ -679,7 +707,8 @@ pub fn redact_secrets(text: &str) -> String {
             }
             if (key == "bearer" || key == "basic")
                 && i < chars.len()
-                && matches!(chars[i], ' ' | '\t' | '\n' | '\r' | ':')
+                && (matches!(chars[i], ' ' | '\t' | '\n' | '\r' | ':')
+                    || is_unicode_space(chars[i]))
                 && chars[i..]
                     .iter()
                     .skip_while(|c| c.is_whitespace())
@@ -951,10 +980,17 @@ impl AuditEntry {
                 MAX_AUDIT_DETAIL_BYTES,
             )
             .0,
-            // A chain hash is short hex; anything else is hostile
-            // or corrupt and must not ride unbounded into a sink.
+            // A chain hash is short lowercase hex (facades
+            // pin short digests); uppercase is not the
+            // canonical spelling any producer emits, and an
+            // all-zero value is the unhashed default, not a
+            // commitment. Neither rides into a sink.
             hash: self.hash.clone().filter(|h| {
-                h.len() <= 128 && !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit())
+                h.len() <= 128
+                    && !h.is_empty()
+                    && h.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    && h.bytes().any(|b| b != b'0')
             }),
         }
     }
@@ -1628,7 +1664,11 @@ pub struct RateWindow {
 impl RateWindow {
     pub fn new(window_secs: i64, max_per_window: u64, now_unix: i64) -> Self {
         Self {
-            window_secs: window_secs.max(1),
+            // Stored as given: a non-positive window is a
+            // zeroed/misconfigured limiter and `admit` denies
+            // outright rather than silently repairing it into
+            // a live 1-second window.
+            window_secs,
             max_per_window,
             window_start_unix: now_unix,
             count: 0,
@@ -1636,6 +1676,14 @@ impl RateWindow {
     }
 
     pub fn admit(&mut self, now_unix: i64) -> Result<(), AgentError> {
+        if self.window_secs <= 0 {
+            return Err(AgentError::QuotaExceeded {
+                reason: format!(
+                    "rate cap {} per {}s reached",
+                    self.max_per_window, self.window_secs
+                ),
+            });
+        }
         // Elapsed-time form, not `now >= start + window` with
         // saturating addition: near i64::MAX the saturated
         // expiry equals `now` on every call, which reset the
@@ -2354,5 +2402,77 @@ mod proof86_tests {
         e.outcome = AuditOutcome::Completed;
         e.ok = false;
         assert!(e.redacted().ok, "completed entry must read ok");
+    }
+}
+
+#[cfg(test)]
+mod proof122_tests {
+    use super::*;
+    use crate::Plan;
+    use std::path::PathBuf;
+
+    #[test]
+    fn proof122_bounded_text_rejects_unicode_space_impersonators() {
+        for c in [
+            '\u{00a0}', '\u{1680}', '\u{2003}', '\u{202f}', '\u{205f}', '\u{3000}',
+        ] {
+            assert!(
+                validate_bounded_text("field", &format!("a{c}b"), 64).is_err(),
+                "U+{:04X} accepted",
+                c as u32
+            );
+        }
+        assert!(validate_bounded_text("field", "a b", 64).is_ok());
+        // A mutating plan description padded with a no-break
+        // space must not reach the approver as plain text.
+        let plan = Plan {
+            action: "files.copy".into(),
+            description: "Copy\u{00a0}file".into(),
+            mutates: true,
+            requires_confirmation: true,
+            paths: vec![PathBuf::from("/tmp/x")],
+        };
+        assert!(plan.validate().is_err());
+    }
+
+    #[test]
+    fn proof122_rate_window_nonpositive_window_denies() {
+        for window_secs in [0, -60] {
+            let mut window = RateWindow::new(window_secs, 5, 1_000);
+            assert!(
+                window.admit(1_000).is_err(),
+                "window {window_secs}s silently repaired into a live limiter"
+            );
+            assert!(window.admit(2_000).is_err());
+        }
+        let mut window = RateWindow::new(60, 1, 1_000);
+        assert!(window.admit(1_000).is_ok());
+    }
+
+    #[test]
+    fn proof122_redacted_audit_hash_must_be_canonical_digest() {
+        let mut e = AuditEntry::new(7, "files.copy", "ok".into(), true, "");
+        for bad in [&"A".repeat(64), &"0".repeat(64), "0000", "AB12CD"] {
+            e.hash = Some(bad.to_string());
+            assert_eq!(e.redacted().hash, None, "hash {bad:?} persisted");
+        }
+        e.hash = Some("a".repeat(64));
+        assert_eq!(e.redacted().hash.as_deref(), Some("a".repeat(64).as_str()));
+    }
+
+    #[test]
+    fn proof122_redaction_scheme_and_unicode_space_separators() {
+        for text in [
+            "auth: Bearer hunter2xyz",
+            "token: Basic hunter2xyz",
+            "password\u{00a0}=hunter2xyz",
+            "password=\u{00a0}hunter2xyz",
+            "--password\u{2003}hunter2xyz",
+        ] {
+            let shown = redact_secrets(text);
+            assert!(!shown.contains("hunter2xyz"), "{text:?} -> {shown}");
+        }
+        // Ordinary prose survives.
+        assert_eq!(redact_secrets("the news today"), "the news today");
     }
 }
