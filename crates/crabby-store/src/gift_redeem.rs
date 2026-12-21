@@ -65,7 +65,18 @@ pub fn code_from_payload(payload: &str) -> Result<String, String> {
 /// (last group only) — the full code is never returned,
 /// stored or logged by callers of this module.
 pub fn validate_code(code: &str) -> Result<String, String> {
-    let trimmed = code.trim().to_ascii_uppercase();
+    // ASCII case is the only typed-code leniency: padded or
+    // format-spoofed codes are refused, not trim-repaired
+    // into a valid-looking code.
+    if code
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || crate::is_format_char(c))
+    {
+        return Err(
+            "gift code must look like CRAB-XXXX-XXXX-XXXX; refusing (format check only)".into(),
+        );
+    }
+    let trimmed = code.to_ascii_uppercase();
     let parts: Vec<&str> = trimmed.split('-').collect();
     if parts.len() != 4 || parts[0] != "CRAB" || parts[1..].iter().any(|g| g.len() != 4) {
         return Err(
@@ -270,6 +281,12 @@ impl GiftPlans {
     }
 
     pub fn decode(text: &str) -> Result<GiftPlans, String> {
+        // Writer grammar only: LF line endings and a final LF.
+        // CRLF / missing-final-LF files were not written by
+        // encode() and are refused, not repaired.
+        if !text.ends_with('\n') || text.contains('\r') {
+            return Err("gift plans file is not in writer grammar".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some("crabby-store-gift-plans v1") {
             return Err("gift plans file has an unknown header".into());

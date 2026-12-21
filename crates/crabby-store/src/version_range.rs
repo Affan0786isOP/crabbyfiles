@@ -554,6 +554,13 @@ impl VersionRange {
             return None;
         }
         let raw = text.trim().to_string();
+        // Space/tab are the only separators inside the range:
+        // control characters (CR/LF/VT/FF/NUL/DEL) must not
+        // act as comparator whitespace or ride along in
+        // `raw`. Outer padding is trimmed above (corpus pin).
+        if raw.chars().any(|c| c.is_control() && c != '\t') {
+            return None;
+        }
         if raw.is_empty() || raw.len() > MAX_RANGE_TEXT_LEN {
             return None;
         }
