@@ -8604,6 +8604,189 @@ mod tests {
         assert_eq!(execute_restore(&plan).unwrap().copied, 2);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn issue771_restore_fidelity_tree_diff_on_clean_tree() {
+        // #771: backup -> restore onto a clean tree, then diff
+        // the restored tree against the source tree (minus the
+        // excluded paths) entry by entry: kind, bytes / link
+        // target, mode, mtime, empty dirs, and hard-link
+        // sharing. Symlink mtimes are the documented limit
+        // (not recorded), so links compare target only.
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = TempDir::new("issue771");
+        let src = tmp.path().join("documents");
+        write(&src.join("run.sh"), "#!/bin/sh\necho hi\n");
+        write(&src.join("private.txt"), "secret-ish");
+        write(&src.join("readonly.txt"), "locked");
+        write(&src.join("sub/anchored.txt"), "kept: anchor is root-only");
+        write(&src.join("anchored.txt"), "excluded: anchored at root");
+        write(&src.join("sub/notes.tmp"), "excluded: suffix at depth");
+        write(&src.join("build/keep.txt"), "kept: negation re-includes");
+        write(&src.join("build/drop.txt"), "excluded: dir-only prune");
+        write(
+            &src.join("build/sub/deep.txt"),
+            "excluded: under pruned dir",
+        );
+        write(&src.join("secret"), "kept: secret/ is directories-only");
+        write(
+            &src.join("vault/secret/inner.txt"),
+            "excluded: dir at depth",
+        );
+        write(&src.join("vault/keep.txt"), "kept sibling");
+        write(&src.join("orig.txt"), "shared inode");
+        fs::hard_link(src.join("orig.txt"), src.join("alias.txt")).unwrap();
+        fs::create_dir_all(src.join("empty/nested")).unwrap();
+        std::os::unix::fs::symlink("run.sh", src.join("link-file")).unwrap();
+        std::os::unix::fs::symlink("sub", src.join("link-dir")).unwrap();
+        std::os::unix::fs::symlink("no-such-target", src.join("link-dangling")).unwrap();
+
+        let set_meta = |path: &Path, mode: u32, mtime: u64| {
+            if !fs::symlink_metadata(path).unwrap().is_dir() {
+                let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+                f.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(mtime))
+                    .unwrap();
+                drop(f);
+            } else {
+                // Directory mtime via a child-free handle is not
+                // portable in std; use the same open trick.
+                let f = fs::File::open(path).unwrap();
+                f.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(mtime))
+                    .unwrap();
+                drop(f);
+            }
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_meta(&src.join("run.sh"), 0o751, 1_600_000_101);
+        set_meta(&src.join("private.txt"), 0o600, 1_600_000_102);
+        set_meta(&src.join("readonly.txt"), 0o444, 1_600_000_103);
+        set_meta(&src.join("orig.txt"), 0o640, 1_600_000_104);
+        // Directories last, deepest first, so child creation /
+        // metadata writes do not move a parent mtime afterwards.
+        set_meta(&src.join("empty/nested"), 0o711, 1_600_000_201);
+        set_meta(&src.join("empty"), 0o750, 1_600_000_202);
+        set_meta(&src.join("sub"), 0o755, 1_600_000_203);
+        set_meta(&src, 0o750, 1_600_000_200);
+
+        let mut job = BackupJob::new("Documents", vec![src.clone()], tmp.path().join("backups"));
+        job.excludes = vec![
+            "*.tmp".into(),
+            "build/".into(),
+            "!build/keep.txt".into(),
+            "/anchored.txt".into(),
+            "secret/".into(),
+        ];
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        let target = tmp.path().join("restore");
+        let plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        execute_restore(&plan).unwrap();
+        let restored = target.join("0-documents");
+
+        // Tree snapshot: rel -> (kind, payload, mode, mtime).
+        // Hard-link sharing is folded into the payload as the
+        // first rel path sharing the inode, so two copies with
+        // identical bytes do not pass as a preserved link.
+        fn snapshot(root: &Path) -> BTreeMap<String, (String, String, u32, u64)> {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            fn walk(
+                root: &Path,
+                dir: &Path,
+                out: &mut BTreeMap<String, (String, String, u32, u64)>,
+                inodes: &mut BTreeMap<(u64, u64), String>,
+            ) {
+                let mut entries: Vec<_> = fs::read_dir(dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .collect();
+                entries.sort();
+                for path in entries {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let md = fs::symlink_metadata(&path).unwrap();
+                    let mode = md.permissions().mode() & 0o7777;
+                    if md.file_type().is_symlink() {
+                        let target = fs::read_link(&path).unwrap();
+                        out.insert(
+                            rel,
+                            (
+                                "symlink".into(),
+                                target.to_string_lossy().into_owned(),
+                                mode,
+                                0, // link mtime is not recorded
+                            ),
+                        );
+                    } else if md.is_dir() {
+                        out.insert(
+                            rel.clone(),
+                            ("dir".into(), String::new(), mode, modified_unix(&md)),
+                        );
+                        walk(root, &path, out, inodes);
+                    } else {
+                        let bytes = fs::read(&path).unwrap();
+                        let group = inodes
+                            .entry((md.dev(), md.ino()))
+                            .or_insert_with(|| rel.clone())
+                            .clone();
+                        out.insert(
+                            rel,
+                            (
+                                "file".into(),
+                                format!("{}|{group}", String::from_utf8_lossy(&bytes)),
+                                mode,
+                                modified_unix(&md),
+                            ),
+                        );
+                    }
+                }
+            }
+            let mut out = BTreeMap::new();
+            let md = fs::symlink_metadata(root).unwrap();
+            out.insert(
+                ".".to_string(),
+                (
+                    "dir".into(),
+                    String::new(),
+                    md.permissions().mode() & 0o7777,
+                    modified_unix(&md),
+                ),
+            );
+            walk(root, root, &mut out, &mut BTreeMap::new());
+            out
+        }
+
+        let mut expected = snapshot(&src);
+        for excluded in [
+            "anchored.txt",
+            "sub/notes.tmp",
+            "build/drop.txt",
+            "build/sub/deep.txt",
+            "build/sub",
+            "vault/secret/inner.txt",
+            "vault/secret",
+        ] {
+            assert!(
+                expected.remove(excluded).is_some(),
+                "fixture must contain {excluded}"
+            );
+        }
+        let got = snapshot(&restored);
+        assert_eq!(got, expected);
+        // Explicit hard-link proof on top of the diff: one inode.
+        let a = fs::symlink_metadata(restored.join("orig.txt")).unwrap();
+        let b = fs::symlink_metadata(restored.join("alias.txt")).unwrap();
+        assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
+        assert_eq!(a.nlink(), 2);
+    }
+
     #[test]
     fn retention_prunes_old_but_never_newest() {
         let (_tmp, mut job) = fixture();
