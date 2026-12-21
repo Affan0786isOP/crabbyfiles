@@ -65,7 +65,10 @@ impl Snippet {
         if name.is_empty() || name.chars().count() > 80 {
             return Err("snippet name must be 1..=80 chars".to_string());
         }
-        if name.chars().any(|c| c.is_control()) {
+        if name
+            .chars()
+            .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+        {
             return Err("snippet name contains control characters".to_string());
         }
         if body.is_empty() || body.len() > MAX_BODY_BYTES {
@@ -98,14 +101,20 @@ impl Snippet {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
             {
-                return Err(format!("tag '{tag}' has unsupported characters"));
+                // Do not echo the tag: it is exactly the
+                // unsupported (possibly spoof-format) text.
+                return Err("tag has unsupported characters".to_string());
             }
             if !clean.contains(&tag) {
+                // Cap charged as tags arrive (proof round
+                // 4): checking after the loop made a file
+                // with ~500k distinct tags quadratic in
+                // `contains` before rejection.
+                if clean.len() >= 16 {
+                    return Err("at most 16 tags per snippet".to_string());
+                }
                 clean.push(tag);
             }
-        }
-        if clean.len() > 16 {
-            return Err("at most 16 tags per snippet".to_string());
         }
         self.tags = clean;
         Ok(self)

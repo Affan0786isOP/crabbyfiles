@@ -163,12 +163,12 @@ pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32
         }
     }
     if let Some(actual) = probe.brightness_pct {
-        let actual = actual.max(Slider::Brightness.floor());
-        if state.brightness.abs_diff(actual) > BRIGHTNESS_TOLERANCE_PCT {
-            entries.push(DriftKind::Brightness {
-                model: state.brightness,
-                actual,
-            });
+        // Clamp both sides: an out-of-range probe value adopted
+        // as-is would drift forever against the clamped model.
+        let actual = actual.clamp(Slider::Brightness.floor(), 100);
+        let model = state.slider(Slider::Brightness);
+        if model.abs_diff(actual) > BRIGHTNESS_TOLERANCE_PCT {
+            entries.push(DriftKind::Brightness { model, actual });
         }
     }
     // An out-of-range minute is a broken clock reading, not
@@ -195,7 +195,7 @@ pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32
     }
     // Battery guard: advice, never a change.
     if let Some(b) = &probe.battery {
-        if b.percent <= LOW_BATTERY_PCT
+        if b.percent.min(100) <= LOW_BATTERY_PCT
             && !b.plugged
             && state.power_profile == PowerProfile::Performance
         {
@@ -453,5 +453,25 @@ mod proof3_tests {
             .entries
             .iter()
             .any(|e| matches!(e, DriftKind::Schedule { .. })));
+    }
+}
+
+#[cfg(test)]
+mod proof82_tests {
+    use super::*;
+    #[test]
+    fn proof82_out_of_range_probe_brightness_converges() {
+        let mut state = QuickState::default();
+        let probe = Probe {
+            brightness_pct: Some(200),
+            ..Default::default()
+        };
+        let out = reconcile(&mut state, &probe, None, ReconcilePolicy::AdoptActual);
+        assert!(out.model_updated);
+        assert_eq!(state.brightness, 100);
+        assert!(
+            detect_drift(&state, &probe, None).in_sync(),
+            "adopted state must converge, not drift forever"
+        );
     }
 }

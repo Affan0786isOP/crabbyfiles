@@ -40,7 +40,7 @@ fn fill_rect(fb: &mut Framebuffer, rect: Rect, color: foundation::Color) {
 
 fn clean_label(s: String, max_chars: usize) -> String {
     s.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::accessibility::is_format_char(*c))
         .take(max_chars)
         .collect()
 }
@@ -294,7 +294,10 @@ impl TextField {
         // Single-line: strip all control chars. Bounded collect:
         // a hostile multi-MB paste is never copied whole.
         let mut clean = String::new();
-        for c in s.chars().filter(|c| !c.is_control()) {
+        for c in s
+            .chars()
+            .filter(|c| !c.is_control() && !crate::accessibility::is_format_char(*c))
+        {
             if clean.len() + c.len_utf8() > room {
                 break;
             }
@@ -427,8 +430,6 @@ impl TextField {
         if before == 0 && after == 0 {
             return;
         }
-        self.snapshot();
-        self.anchor = None;
         let start = self.snap(self.cursor.saturating_sub(before));
         let end = {
             let target = self.cursor.saturating_add(after).min(self.text.len());
@@ -439,9 +440,15 @@ impl TextField {
                 .find(|&b| b >= target)
                 .unwrap_or(self.text.len())
         };
-        if end > start {
-            self.text.replace_range(start..end, "");
+        if end <= start {
+            // Nothing to delete (e.g. IME asks to delete before
+            // the caret at offset 0): no undo snapshot, so
+            // can_undo() never claims a phantom edit.
+            return;
         }
+        self.snapshot();
+        self.anchor = None;
+        self.text.replace_range(start..end, "");
         self.cursor = start;
     }
 
@@ -520,7 +527,10 @@ impl TextField {
         // Bounded collect, as in insert().
         let raw = s.into();
         let mut text = String::new();
-        for c in raw.chars().filter(|c| !c.is_control()) {
+        for c in raw
+            .chars()
+            .filter(|c| !c.is_control() && !crate::accessibility::is_format_char(*c))
+        {
             if text.len() + c.len_utf8() > Self::MAX_TEXT_BYTES {
                 break;
             }
@@ -767,5 +777,21 @@ mod tests {
         b.set_enabled(false);
         assert!(!b.key_activate());
         assert!(!b.focusable());
+    }
+    #[test]
+    fn proof62_textfield_noop_delete_and_format_chars() {
+        let mut f = TextField::new(WidgetId(1), "hint\u{202e}");
+        assert_eq!(f.placeholder, "hint");
+        f.insert("a\u{202e}b\u{200b}");
+        assert_eq!(f.text(), "ab");
+        // delete_surrounding that deletes nothing must not create undo history.
+        let mut g = TextField::new(WidgetId(2), "");
+        g.delete_surrounding(5, 5);
+        assert!(!g.can_undo());
+        g.set_text("hi");
+        g.home(false);
+        g.delete_surrounding(3, 0);
+        assert!(!g.can_undo());
+        assert_eq!(g.text(), "hi");
     }
 }

@@ -879,11 +879,18 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
                 p.cwd = None;
             }
         }
-        let has_control = p.name.chars().any(|c| c.is_control())
-            || p.command.iter().any(|t| t.chars().any(|c| c.is_control()))
-            || p.cwd
-                .as_deref()
-                .is_some_and(|c| c.chars().any(|ch| ch.is_control()));
+        let has_control = p
+            .name
+            .chars()
+            .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+            || p.command.iter().any(|t| {
+                t.chars()
+                    .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+            })
+            || p.cwd.as_deref().is_some_and(|c| {
+                c.chars()
+                    .any(|ch| ch.is_control() || crate::proof3::is_spoof_format(ch))
+            });
         let over_cap = p.name.chars().count() > MAX_NAME_CHARS
             || p.command.len() > MAX_COMMAND_TOKENS
             || p.command.iter().any(|t| t.len() > MAX_FIELD_BYTES)
@@ -891,10 +898,15 @@ pub fn validate_report(mut report: ImportReport) -> ImportReport {
         if p.name.is_empty() || p.command.is_empty() || has_control || over_cap {
             report.skipped.push(format!(
                 "{}: invalid profile (empty name/command, control characters, or over size caps)",
+                // The skipped note is printed to a terminal;
+                // never echo the hostile name verbatim.
                 if p.name.is_empty() {
-                    "(unnamed)"
+                    "(unnamed)".to_string()
                 } else {
-                    &p.name
+                    p.name
+                        .chars()
+                        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
+                        .collect()
                 }
             ));
             continue;

@@ -167,7 +167,7 @@ pub fn iv_bolus_auc_to_time22(dose_mg: f64, vd_l: f64, ke_per_h: f64, t_h: f64) 
     {
         return None;
     }
-    ok22(dose_mg / (vd_l * ke_per_h) * (1.0 - (-ke_per_h * t_h).exp()))
+    ok22(dose_mg / (vd_l * ke_per_h) * (-(-ke_per_h * t_h).exp_m1()))
 }
 
 /// Time for an exponentially decaying concentration to fall
@@ -200,7 +200,7 @@ pub fn accumulation_ratio22(ke_per_h: f64, tau_h: f64) -> Option<f64> {
     if !positive22(ke_per_h, 1.0e7) || !positive22(tau_h, 1.0e7) {
         return None;
     }
-    ok22(1.0 / (1.0 - (-ke_per_h * tau_h).exp()))
+    ok22(1.0 / (-(-ke_per_h * tau_h).exp_m1()))
 }
 
 /// Concentration `t_h` after the most recent of `doses`
@@ -308,7 +308,7 @@ pub fn dose_for_target_peak22(
     {
         return None;
     }
-    ok22(target_peak * vd_l * (1.0 - (-ke_per_h * tau_h).exp()) / bioavailability)
+    ok22(target_peak * vd_l * (-(-ke_per_h * tau_h).exp_m1()) / bioavailability)
 }
 
 /// Average steady-state concentration: `F * dose / (CL * tau)`.
@@ -386,7 +386,7 @@ pub fn infusion_conc22(rate_mg_h: f64, clearance_l_h: f64, ke_per_h: f64, t_h: f
     {
         return None;
     }
-    ok22(rate_mg_h / clearance_l_h * (1.0 - (-ke_per_h * t_h).exp()))
+    ok22(rate_mg_h / clearance_l_h * (-(-ke_per_h * t_h).exp_m1()))
 }
 
 /// Concentration after an infusion that ran for `infusion_h`
@@ -412,7 +412,7 @@ pub fn fraction_steady_state_at22(ke_per_h: f64, t_h: f64) -> Option<f64> {
     if !positive22(ke_per_h, 1.0e7) || !nonnegative22(t_h, 1.0e7) {
         return None;
     }
-    ok22(1.0 - (-ke_per_h * t_h).exp())
+    ok22(-(-ke_per_h * t_h).exp_m1())
 }
 
 /// Time to reach `fraction` of steady state. 90% takes about
@@ -449,10 +449,12 @@ pub fn oral_conc22(
     if (ka_per_h - ke_per_h).abs() <= 1.0e-12 * ka_per_h.max(ke_per_h) {
         return ok22(scale * ka_per_h * t_h * (-ka_per_h * t_h).exp());
     }
-    ok22(
-        scale * ka_per_h / (ka_per_h - ke_per_h)
-            * ((-ke_per_h * t_h).exp() - (-ka_per_h * t_h).exp()),
-    )
+    // Stable Bateman form: e^{-ke t} - e^{-ka t} written
+    // with expm1 so near-equal rates do not catastrophically
+    // cancel (the direct difference loses ~all precision
+    // when ka - ke is ~1e-11 relative).
+    let d = ka_per_h - ke_per_h;
+    ok22(scale * ka_per_h / d * (-ke_per_h * t_h).exp() * (-(-d * t_h).exp_m1()))
 }
 
 /// Time of peak concentration after an oral dose:
@@ -1337,7 +1339,7 @@ pub fn cv_charge_added_ah22(i0_a: f64, tau_h: f64, t_h: f64) -> Option<f64> {
     if !positive22(i0_a, 1.0e9) || !positive22(tau_h, 1.0e7) || !nonnegative22(t_h, 1.0e9) {
         return None;
     }
-    ok22(i0_a * tau_h * (1.0 - (-t_h / tau_h).exp()))
+    ok22(i0_a * tau_h * (-(-t_h / tau_h).exp_m1()))
 }
 
 /// Time for a CV taper current to fall to `i_target_a`

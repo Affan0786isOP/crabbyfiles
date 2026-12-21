@@ -147,7 +147,10 @@ impl TriggerRule {
         if name.is_empty() || name.chars().count() > 64 {
             return Err("trigger name must be 1..=64 chars".to_string());
         }
-        if name.chars().any(|c| c.is_control()) {
+        if name
+            .chars()
+            .any(|c| c.is_control() || crate::proof3::is_spoof_format(c))
+        {
             return Err("trigger name contains control characters".to_string());
         }
         if pattern.is_empty() || pattern.chars().count() > MAX_PATTERN_CHARS {
@@ -336,7 +339,7 @@ impl TriggerSet {
                 }
                 let matched: String = chars[span.0..span.1]
                     .iter()
-                    .filter(|c| !c.is_control())
+                    .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(**c))
                     .take(120)
                     .collect();
                 report.firings.push(Firing {

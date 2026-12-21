@@ -395,8 +395,22 @@ impl EnvSet {
                 }
                 ShellDialect::Cmd => {
                     // `set "K=V"` is the only cmd form that
-                    // survives spaces/& in the value.
-                    let safe = shown.replace('"', "");
+                    // survives spaces/& in the value. It does
+                    // not survive a raw newline (second line
+                    // executes on paste) or %VAR% (cmd
+                    // expands it), and cmd has no inert
+                    // quoting for either: neutralise both
+                    // explicitly rather than emit a live
+                    // command (proof round 4).
+                    let safe: String = shown
+                        .chars()
+                        .map(|c| match c {
+                            '"' => '\'',
+                            '\n' | '\r' => ' ',
+                            '%' => '_',
+                            _ => c,
+                        })
+                        .collect();
                     out.push_str(&format!("set \"{k}={safe}\"\n"));
                 }
             }

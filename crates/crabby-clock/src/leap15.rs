@@ -1046,8 +1046,9 @@ pub fn tle_checksum15(line: &str) -> Option<u32> {
 
 fn tle_line_ok(line: &str, number: u8) -> bool {
     let bytes = line.as_bytes();
-    line.len() >= 69
-        && line.len() <= MAX_TLE_CHARS
+    // Exactly 69 columns: trailing garbage after the
+    // checksum is corrupt, not decoration (proof round 3).
+    line.len() == 69
         && bytes[0] == number
         && bytes[1] == b' '
         && bytes[68].is_ascii_digit()
@@ -1074,26 +1075,38 @@ pub fn tle_parse15(line1: &str, line2: &str) -> Option<Tle15> {
     let classification = tle_field(l1, 8, 8)?.chars().next()?;
     let epoch_year2 = tle_u32(l1, 19, 20)? as i64;
     let epoch_day = tle_f64(l1, 21, 32)?;
-    if !finite_in15(epoch_day, 1.0, 367.0) {
-        return None;
-    }
     let epoch_year = if epoch_year2 >= 57 {
         1900 + epoch_year2
     } else {
         2000 + epoch_year2
     };
+    // Day-of-year must exist in the epoch year: 367 never
+    // does, 366.x only in a leap year.
+    let max_epoch_day = if crate::time::is_leap_year(epoch_year) {
+        367.0
+    } else {
+        366.0
+    };
+    if !epoch_day.is_finite() || epoch_day < 1.0 || epoch_day >= max_epoch_day {
+        return None;
+    }
     let jan1_days = days_from_civil(epoch_year, 1, 1);
     let epoch_unix_secs = jan1_days as f64 * 86_400.0 + (epoch_day - 1.0) * 86_400.0;
-    let mean_motion_dot = tle_f64(l1, 34, 43).unwrap_or(0.0);
-    let bstar = tle_implied(l1, 54, 61).unwrap_or(0.0);
+    // Corrupt derivative/B* fields are refused, not
+    // fabricated as 0.0 (proof round 3).
+    let mean_motion_dot = tle_f64(l1, 34, 43)?;
+    let bstar = tle_implied(l1, 54, 61)?;
     let inclination_deg = tle_f64(l2, 9, 16)?;
     let raan_deg = tle_f64(l2, 18, 25)?;
     let ecc_text = tle_field(l2, 27, 33)?.trim();
+    if ecc_text.is_empty() || !ecc_text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let eccentricity: f64 = format!("0.{ecc_text}").parse().ok()?;
     let arg_perigee_deg = tle_f64(l2, 35, 42)?;
     let mean_anomaly_deg = tle_f64(l2, 44, 51)?;
     let mean_motion_rev_day = tle_f64(l2, 53, 63)?;
-    let rev_number = tle_u32(l2, 64, 68).unwrap_or(0);
+    let rev_number = tle_u32(l2, 64, 68)?;
     if !finite_in15(inclination_deg, 0.0, 180.0)
         || !finite_in15(raan_deg, 0.0, 360.0)
         || !finite_in15(eccentricity, 0.0, 0.95)
@@ -1785,10 +1798,15 @@ impl OnCalendar15 {
             if years.iter().all(|y| *y < current_year) {
                 return None;
             }
-            if let Some(first) = years.iter().find(|y| **y > current_year) {
-                let jump = days_from_civil(*first, 1, 1);
-                if jump > day_count {
-                    day_count = jump;
+            // Jump only when the current year itself is not
+            // listed; otherwise it may still hold matches
+            // (proof round 3: "2026,2028-12-25" skipped 2026).
+            if !years.contains(&current_year) {
+                if let Some(first) = years.iter().find(|y| **y > current_year) {
+                    let jump = days_from_civil(*first, 1, 1);
+                    if jump > day_count {
+                        day_count = jump;
+                    }
                 }
             }
         }
@@ -2401,7 +2419,7 @@ pub fn parse_go_duration15(text: &str) -> Option<i64> {
             }
             let frac_value: i128 = frac_part.parse().ok()?;
             let scale = 10i128.checked_pow(frac_part.len() as u32)?;
-            contribution += frac_value.checked_mul(unit_ns)? / scale;
+            contribution = contribution.checked_add(frac_value.checked_mul(unit_ns)? / scale)?;
         }
         total = total.checked_add(contribution)?;
         if total > MAX_DURATION_NS15 as i128 {

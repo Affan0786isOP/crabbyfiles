@@ -111,13 +111,21 @@ impl InstallTxn {
             return Err("install journal has invalid app id".into());
         }
         let from_raw = from.ok_or("install journal missing from")?;
+        // Canonical version spellings only: Version::parse
+        // trims and strips 'v', spellings encode() never emits.
         let from_version = if from_raw == "-" {
             None
         } else {
-            Some(Version::parse(&from_raw).ok_or("bad from version")?)
+            Some(
+                Version::parse(&from_raw)
+                    .filter(|v| v.raw == from_raw)
+                    .ok_or("bad from version")?,
+            )
         };
-        let to_version =
-            Version::parse(&to.ok_or("install journal missing to")?).ok_or("bad to version")?;
+        let to_raw = to.ok_or("install journal missing to")?;
+        let to_version = Version::parse(&to_raw)
+            .filter(|v| v.raw == to_raw)
+            .ok_or("bad to version")?;
         if from_version.as_ref() == Some(&to_version) {
             return Err("install journal from == to".into());
         }
@@ -129,17 +137,16 @@ impl InstallTxn {
         {
             return Err("install journal sha256 not canonical lowercase hex".into());
         }
-        let size_bytes: u64 = size
-            .ok_or("install journal missing size")?
-            .parse()
-            .map_err(|_| "bad install journal size")?;
+        let size_bytes: u64 =
+            crate::parse_canonical_u64(&size.ok_or("install journal missing size")?)
+                .ok_or("bad install journal size")?;
         if size_bytes > MAX_ARTIFACT_BYTES {
             return Err("install journal size over cap".into());
         }
-        let started_unix: i64 = started
-            .ok_or("install journal missing started")?
-            .parse()
-            .map_err(|_| "bad install journal started")?;
+        let started_unix: i64 =
+            crate::parse_canonical_i64(&started.ok_or("install journal missing started")?)
+                .filter(|t| *t >= 0)
+                .ok_or("bad install journal started")?;
         Ok(InstallTxn {
             app_id,
             from_version,

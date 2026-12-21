@@ -45,6 +45,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::dup_detect::escape_display_text;
 use crate::namecheck::windows_equivalence_key;
 use crate::sha256::Sha256;
 
@@ -1367,8 +1368,8 @@ pub fn sync_folders(
 pub fn format_folder_compare_report(report: &FolderCompareReport, max_lines: usize) -> String {
     let mut out = format!(
         "Left:  {}\nRight: {}\n{}\n",
-        report.left_root.display(),
-        report.right_root.display(),
+        escape_display_text(&report.left_root.to_string_lossy()),
+        escape_display_text(&report.right_root.to_string_lossy()),
         report.summary_line()
     );
     let mut lines = 0usize;
@@ -1383,13 +1384,17 @@ pub fn format_folder_compare_report(report: &FolderCompareReport, max_lines: usi
         out.push_str(&format!(
             "{:<14} {} ({})\n",
             e.status.label(),
-            e.rel,
-            e.reason
+            escape_display_text(&e.rel),
+            escape_display_text(&e.reason)
         ));
         lines += 1;
     }
     for (side, group) in &report.case_collisions {
-        out.push_str(&format!("case collision on {side}: {}\n", group.join(", ")));
+        out.push_str(&format!(
+            "case collision on {}: {}\n",
+            escape_display_text(side),
+            escape_display_text(&group.join(", "))
+        ));
     }
     out
 }
@@ -1872,7 +1877,10 @@ mod tests {
             .is_symlink());
     }
 
-    #[cfg(unix)]
+    // Case-variant siblings cannot coexist on
+    // case-insensitive APFS (the macOS default), so this
+    // fixture is not constructible there.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn case_collisions_reported() {
         let l = TempDir::new("kl");
@@ -1989,3 +1997,23 @@ mod tests {
         .is_err());
     }
 }
+
+#[cfg(test)]
+mod chief1725_tests {
+    use super::*;
+    #[test]
+    fn chief1725_report_sanitizes_format_spoof_paths() {
+        let report = FolderCompareReport {
+            left_root: PathBuf::from("/tmp/evil\u{13430}left"),
+            right_root: PathBuf::from("/tmp/right\u{fdd0}"),
+            entries: vec![], summary: FolderCompareSummary::default(),
+            failures: vec![], total_failures: 0, truncated: false,
+            cancelled: false, case_collisions: vec![("left", vec!["a\u{202e}txt".into(), "b\u{10ffff}".into()])],
+        };
+        let text = format_folder_compare_report(&report, 10);
+        for c in ['\u{13430}', '\u{fdd0}', '\u{202e}', '\u{10ffff}'] {
+            assert!(!text.contains(c), "{c:?} in {text}");
+        }
+    }
+}
+
