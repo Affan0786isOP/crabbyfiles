@@ -31,7 +31,8 @@ pub fn evaluate(expr: &str) -> Option<f64> {
     if expr.chars().count() > MAX_EXPR_CHARS {
         return None;
     }
-    let s = expr.trim().strip_prefix('=').unwrap_or(expr.trim()).trim();
+    let s = expr.trim_matches([' ', '\t']);
+    let s = s.strip_prefix('=').unwrap_or(s).trim_matches([' ', '\t']);
     if s.starts_with('=') {
         return None; // one leading '=' only; '==' is not math
     }
@@ -61,11 +62,13 @@ pub fn looks_like_math(query: &str) -> bool {
     if query.chars().count() > MAX_EXPR_CHARS {
         return false;
     }
-    let q = query.trim();
+    let q = query.trim_matches([' ', '\t']);
     if q.starts_with('=') {
         return evaluate(q).is_some();
     }
-    let has_op = q.chars().any(|c| "+-*/^%()!".contains(c));
+    let has_op = q
+        .chars()
+        .any(|c| "+-*/^%()!\u{00d7}\u{00f7}\u{2212}".contains(c));
     let has_fn = FUNCTIONS.iter().any(|f| contains_ascii_ci(q, f));
     (has_op || has_fn) && evaluate(q).is_some()
 }
@@ -157,7 +160,7 @@ impl Parser {
         loop {
             if self.eat('+') {
                 v += self.term()?;
-            } else if self.eat('-') {
+            } else if self.eat('-') || self.eat('\u{2212}') {
                 v -= self.term()?;
             } else {
                 return Some(v);
@@ -167,9 +170,9 @@ impl Parser {
     fn term(&mut self) -> Option<f64> {
         let mut v = self.unary()?;
         loop {
-            if self.eat('*') || self.eat_multiply_x() {
+            if self.eat('*') || self.eat('\u{00d7}') || self.eat_multiply_x() {
                 v *= self.unary()?;
-            } else if self.eat('/') {
+            } else if self.eat('/') || self.eat('\u{00f7}') {
                 let d = self.unary()?;
                 if d == 0.0 {
                     return None;
@@ -210,13 +213,21 @@ impl Parser {
         if !matches!(self.peek(), Some('x' | 'X')) {
             return false;
         }
-        let after = self.chars.get(self.pos + 1).copied();
-        let value_start = match after {
-            Some(c) if c.is_ascii_digit() || c == '.' || c == '(' => true,
-            Some(c) if matches!(c, ' ' | '\t') => self.chars[self.pos + 1..]
-                .iter()
-                .find(|c| !matches!(c, ' ' | '\t'))
-                .is_some_and(|c| c.is_ascii_digit() || *c == '.' || *c == '('),
+        let rest = &self.chars[self.pos + 1..];
+        let start = rest
+            .iter()
+            .position(|c| !matches!(c, ' ' | '\t'))
+            .unwrap_or(rest.len());
+        let value_start = match rest.get(start) {
+            Some(c) if c.is_ascii_digit() || *c == '.' || *c == '(' => true,
+            Some(c) if c.is_ascii_alphabetic() => {
+                let word: String = rest[start..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                matches!(word.as_str(), "pi" | "e" | "tau") || FUNCTIONS.contains(&word.as_str())
+            }
             _ => false,
         };
         if value_start {
@@ -244,7 +255,7 @@ impl Parser {
     }
     /// Unary sign binds looser than power: `-2^2 = -(2^2)`.
     fn unary(&mut self) -> Option<f64> {
-        if self.eat('-') {
+        if self.eat('-') || self.eat('\u{2212}') {
             let v = self.nested(|p| p.unary())?;
             Some(-v)
         } else if self.eat('+') {
@@ -328,13 +339,37 @@ impl Parser {
                 Some('%') => {
                     let save = self.pos;
                     self.pos += 1;
-                    let next_is_value =
-                        matches!(self.peek(), Some(c) if c.is_ascii_digit() || c == '(');
+                    // Spaced modulo needs space on both sides
+                    // (`5 % -3`, `5 % pi`); `50% + 3` (no space
+                    // before %) stays percent-then-add.
+                    let spaced_before = save > 0 && matches!(self.chars[save - 1], ' ' | '\t');
                     let spaced_mod = self
                         .chars
                         .get(save + 1)
                         .is_some_and(|c| matches!(c, ' ' | '\t'));
-                    if next_is_value && spaced_mod {
+                    let next_is_value = match self.peek() {
+                        Some(c)
+                            if c.is_ascii_digit()
+                                || matches!(c, '.' | '(' | '-' | '+' | '\u{2212}') =>
+                        {
+                            true
+                        }
+                        Some(c) if c.is_ascii_alphabetic() => {
+                            let word: String = self.chars[self.pos..]
+                                .iter()
+                                .take_while(|c| c.is_ascii_alphanumeric())
+                                .collect::<String>()
+                                .to_ascii_lowercase();
+                            matches!(word.as_str(), "pi" | "e" | "tau")
+                                || FUNCTIONS.contains(&word.as_str())
+                        }
+                        _ => false,
+                    };
+                    let next_is_plain = matches!(
+                        self.peek(),
+                        Some(c) if c.is_ascii_digit() || matches!(c, '.' | '(')
+                    );
+                    if next_is_value && spaced_mod && (spaced_before || next_is_plain) {
                         self.pos = save; // leave for term() modulo
                         break;
                     }
@@ -423,7 +458,11 @@ fn valid_grouping(raw: &str) -> bool {
     }
     let mut groups = int_part.split(sep);
     let first = groups.next().unwrap_or("");
-    if first.is_empty() || first.len() > 3 || !first.chars().all(|c| c.is_ascii_digit()) {
+    if first.is_empty()
+        || first.len() > 3
+        || first.starts_with('0')
+        || !first.chars().all(|c| c.is_ascii_digit())
+    {
         return false;
     }
     groups.all(|g| g.len() == 3 && g.chars().all(|c| c.is_ascii_digit()))
@@ -460,6 +499,7 @@ mod tests {
         assert_eq!(evaluate("sqrt(144)"), Some(12.0));
         assert_eq!(evaluate("50%"), Some(0.5));
         assert_eq!(evaluate("10 % 3"), Some(1.0));
+        assert_eq!(evaluate("10% 3"), Some(1.0));
         assert_eq!(evaluate("1,000+1"), Some(1001.0));
         assert_eq!(evaluate("= 6*7"), Some(42.0));
     }
@@ -562,5 +602,46 @@ mod proof65_tests {
         );
         assert_eq!(evaluate("=2+2"), Some(4.0));
         assert_eq!(evaluate("1,000+0.5"), Some(1000.5));
+    }
+}
+
+#[cfg(test)]
+mod proof128_tests {
+    use super::*;
+    #[test]
+    fn proof128_calc_unicode_space_modulo_unary_x_name_and_operators() {
+        // Only ASCII space/tab is spacing; Unicode space at the
+        // edges is the same spoofed spacing refused inside.
+        for q in [
+            "\u{00a0}2+2",
+            "2+2\u{00a0}",
+            "\u{2003}2+2",
+            "\n2+2",
+            "2+2\n",
+        ] {
+            assert_eq!(evaluate(q), None, "{q:?}");
+        }
+        // Spaced modulo owns a signed / constant / function RHS;
+        // percent before a spaced '+' stays percent.
+        assert_eq!(evaluate("5 % -3"), Some(2.0));
+        assert_eq!(evaluate("5 % +3"), Some(2.0));
+        assert!((evaluate("5 % pi").unwrap() - (5.0 % std::f64::consts::PI)).abs() < 1e-12);
+        assert_eq!(evaluate("10 % sqrt(9)"), Some(1.0));
+        assert_eq!(evaluate("50% + 3"), Some(3.5));
+        assert_eq!(evaluate("10 % 3"), Some(1.0));
+        // 'x' multiplies before constants/functions too.
+        assert!((evaluate("2xpi").unwrap() - std::f64::consts::TAU).abs() < 1e-12);
+        assert_eq!(evaluate("2 x sqrt(4)"), Some(4.0));
+        assert_eq!(evaluate("2 xylophone"), None);
+        // Pasted-math operators are math, not search text.
+        assert_eq!(evaluate("2\u{00d7}3"), Some(6.0));
+        assert_eq!(evaluate("6\u{00f7}2"), Some(3.0));
+        assert_eq!(evaluate("2\u{2212}3"), Some(-1.0));
+        assert_eq!(evaluate("\u{2212}2^2"), Some(-4.0));
+        assert!(looks_like_math("2\u{00d7}3"));
+        // A leading-zero first group is not thousands grouping.
+        assert_eq!(evaluate("0,001+1"), None);
+        assert_eq!(evaluate("0_001+1"), None);
+        assert_eq!(evaluate("1,000+1"), Some(1001.0));
     }
 }

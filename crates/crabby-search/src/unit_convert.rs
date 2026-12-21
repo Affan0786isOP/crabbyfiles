@@ -302,22 +302,98 @@ const ALIASES: &[(&str, &str)] = &[
     ("kilopascals", "kpa"),
     ("atmosphere", "atm"),
     ("atmospheres", "atm"),
+    // Full display names / common spellings (spaces removed
+    // before lookup, so these are the spaceless forms).
+    ("nauticalmile", "nmi"),
+    ("nauticalmiles", "nmi"),
+    ("stones", "st"),
+    ("fluidounce", "floz"),
+    ("fluidounces", "floz"),
+    ("imperialgallon", "galuk"),
+    ("imperialgallons", "galuk"),
+    ("usgallon", "gal"),
+    ("usgallons", "gal"),
+    ("squaremetre", "m2"),
+    ("squaremetres", "m2"),
+    ("squaremeter", "m2"),
+    ("squaremeters", "m2"),
+    ("squarekilometre", "km2"),
+    ("squarekilometres", "km2"),
+    ("squarekilometer", "km2"),
+    ("squarekilometers", "km2"),
+    ("squarefoot", "ft2"),
+    ("squarefeet", "ft2"),
+    ("squaremile", "mi2"),
+    ("squaremiles", "mi2"),
+    ("metrepersecond", "mps"),
+    ("metrespersecond", "mps"),
+    ("meterpersecond", "mps"),
+    ("meterspersecond", "mps"),
+    ("kilometreperhour", "kmh"),
+    ("kilometresperhour", "kmh"),
+    ("kilometerperhour", "kmh"),
+    ("kilometersperhour", "kmh"),
+    ("mileperhour", "mph"),
+    ("milesperhour", "mph"),
+    ("footpersecond", "fps"),
+    ("feetpersecond", "fps"),
+    ("watthour", "wh"),
+    ("watthours", "wh"),
+    ("watt-hour", "wh"),
+    ("watt-hours", "wh"),
+    ("kilowatthour", "kwh"),
+    ("kilowatthours", "kwh"),
+    ("kilowatt-hour", "kwh"),
+    ("kilowatt-hours", "kwh"),
+    ("poundpersquareinch", "psi"),
+    ("poundspersquareinch", "psi"),
+    ("millimetreofmercury", "mmhg"),
+    ("millimetresofmercury", "mmhg"),
+    ("millimeterofmercury", "mmhg"),
+    ("millimetersofmercury", "mmhg"),
+    ("degreescelsius", "c"),
+    ("degreecelsius", "c"),
+    ("degreescentigrade", "c"),
+    ("degreesfahrenheit", "f"),
+    ("degreefahrenheit", "f"),
+    ("degc", "c"),
+    ("degf", "f"),
+    ("km/hr", "kmh"),
+    ("mi/h", "mph"),
+    ("m/sec", "mps"),
+    ("ft/sec", "fps"),
 ];
 
 fn normalize_unit(raw: &str) -> String {
-    raw.trim()
-        .strip_prefix('°')
-        .unwrap_or(raw.trim())
+    // Only ASCII space/tab is spacing (calc parity): any other
+    // Unicode whitespace is spoofed spacing and never resolves.
+    if raw
         .chars()
-        .filter(|c| !c.is_whitespace())
+        .any(|c| c.is_whitespace() && !matches!(c, ' ' | '\t'))
+    {
+        return "\u{0}".to_string();
+    }
+    let trimmed = raw.trim_matches([' ', '\t']);
+    trimmed
+        .strip_prefix('°')
+        .unwrap_or(trimmed)
+        .replace("\u{00b2}", "2")
+        .replace("^2", "2")
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '\t'))
         .collect::<String>()
-        .to_lowercase()
+        .to_ascii_lowercase()
 }
 
 /// Resolve a unit spelling (symbol or alias, any case, optional
 /// degree sign / spaces) to its table entry.
 pub fn lookup_unit(raw: &str) -> Option<&'static Unit> {
     let key = normalize_unit(raw);
+    // The degree sign belongs to Celsius/Fahrenheit only:
+    // "°K" and "°km" are not spellings of kelvin/kilometres.
+    if raw.trim_matches([' ', '\t']).starts_with('°') && !matches!(key.as_str(), "c" | "f") {
+        return None;
+    }
     if key.is_empty() {
         return None;
     }
@@ -357,7 +433,9 @@ pub fn convert(value: f64, from: &Unit, to: &Unit) -> Option<f64> {
         if celsius < -273.15 - 1e-9 {
             return None;
         }
-        from_celsius(celsius, to)
+        // Within rounding tolerance of absolute zero is exactly
+        // absolute zero, never a negative-kelvin answer.
+        from_celsius(celsius.max(-273.15), to)
     } else {
         value * from.to_base / to.to_base
     };
@@ -417,27 +495,32 @@ fn valid_grouped(text: &str) -> bool {
         Some((i, f)) => (i, Some(f)),
         None => (unsigned, None),
     };
-    if frac.is_some_and(|f| f.contains(',')) {
+    if frac.is_some_and(|f| f.contains([',', '_'])) {
         return false;
     }
-    if !int_part.contains(',') {
-        return !text.ends_with(',');
+    if !int_part.contains([',', '_']) {
+        return !text.ends_with([',', '_']);
     }
-    let mut groups = int_part.split(',');
+    let sep = if int_part.contains(',') { ',' } else { '_' };
+    if int_part.contains(if sep == ',' { '_' } else { ',' }) {
+        return false; // mixed separators
+    }
+    let mut groups = int_part.split(sep);
     let first = groups.next().unwrap_or("");
     !first.is_empty()
         && first.len() <= 3
+        && !first.starts_with('0')
         && first.bytes().all(|b| b.is_ascii_digit())
         && groups.all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
 }
 
 pub fn parse_number(raw: &str) -> Option<f64> {
-    let raw = raw.trim();
+    let raw = raw.trim_matches([' ', '\t']);
     // Each side of a fraction is grouped independently.
     if raw.split('/').any(|side| !valid_grouped(side.trim())) {
         return None;
     }
-    let text = raw.replace(',', "");
+    let text = raw.replace([',', '_'], "");
     if text.is_empty() || text.chars().count() > 40 {
         return None;
     }
@@ -609,35 +692,53 @@ pub fn parse_conversion(raw: &str) -> Option<Conversion> {
     if raw.chars().any(|c| c.is_control() && c != '\t') {
         return None;
     }
-    let mut text = raw.trim().strip_prefix('=').unwrap_or(raw.trim()).trim();
+    let mut text = raw.trim_matches([' ', '\t']);
+    text = text
+        .strip_prefix('=')
+        .unwrap_or(text)
+        .trim_matches([' ', '\t']);
     if text.starts_with('=') {
         return None;
     }
     if let Some(rest) = strip_word_prefix(text, "convert") {
-        text = rest.trim();
+        text = rest.trim_matches([' ', '\t']);
     }
     // Split on the connector word. The left side must end with
     // a unit, the right side must be exactly a unit.
     // ASCII-only lowering keeps byte indices aligned with
     // `text` (Unicode lowering can change byte length).
     let lower = text.to_ascii_lowercase();
-    let (left, right) = [" in ", " to ", " as ", "->", "=>"]
+    // Try every connector occurrence in position order: "in"
+    // is both the inch symbol and a connector, so the first
+    // textual match is not always the split ("5 in to cm").
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+    for conn in [" in ", " to ", " as ", "->", "=>", "\u{2192}", "="] {
+        let mut from = 0;
+        while let Some(off) = lower[from..].find(conn) {
+            candidates.push((from + off, conn.len()));
+            // Advance by one byte so overlapping connectors
+            // are both candidates ("5 in in cm").
+            from += off + conn.chars().next().map_or(1, |c| c.len_utf8());
+        }
+    }
+    candidates.sort_by_key(|&(idx, len)| (idx, std::cmp::Reverse(len)));
+    candidates
         .iter()
-        .find_map(|conn| {
-            lower
-                .find(conn)
-                .map(|idx| (&text[..idx], &text[idx + conn.len()..]))
-        })?;
-    let to = lookup_unit(right.trim())?;
+        .find_map(|&(idx, len)| parse_split(&text[..idx], &text[idx + len..]))
+}
+
+fn parse_split(left: &str, right: &str) -> Option<Conversion> {
+    let to = lookup_unit(right.trim_matches([' ', '\t']))?;
     // Left: leading number, then the from-unit (which may be
     // attached: "5km", or spaced: "5 km", or degree: "100 °F").
-    let left = left.trim();
+    let left = left.trim_matches([' ', '\t']);
     let num_end = left
         .char_indices()
         .take_while(|(i, c)| {
             c.is_ascii_digit()
                 || *c == '.'
                 || *c == ','
+                || *c == '_'
                 || *c == '/'
                 || *c == 'e'
                 || *c == 'E'
@@ -663,7 +764,7 @@ pub fn parse_conversion(raw: &str) -> Option<Conversion> {
             })
         }
     };
-    let from = lookup_unit(unit_text.trim())?;
+    let from = lookup_unit(unit_text.trim_matches([' ', '\t']))?;
     let result = convert(value, from, to)?;
     Some(Conversion {
         value,
@@ -676,7 +777,7 @@ pub fn parse_conversion(raw: &str) -> Option<Conversion> {
 fn strip_word_prefix<'a>(text: &'a str, word: &str) -> Option<&'a str> {
     let head = text.get(..word.len())?;
     if head.eq_ignore_ascii_case(word)
-        && text[word.len()..].starts_with(|c: char| c.is_whitespace())
+        && text[word.len()..].starts_with(|c: char| matches!(c, ' ' | '\t'))
     {
         Some(&text[word.len()..])
     } else {
@@ -892,5 +993,85 @@ mod proof65_tests {
         // must stay aligned with the original text (no panic).
         assert!(parse_conversion("İ 5 km in mi").is_none());
         assert!(lookup_unit("°°F").is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof128_tests {
+    use super::*;
+    fn conv(q: &str) -> Conversion {
+        parse_conversion(q).unwrap_or_else(|| panic!("no conversion for {q:?}"))
+    }
+    #[test]
+    fn proof128_inch_connector_ambiguity_and_name_aliases() {
+        // "in" is both the inch symbol and a connector word:
+        // every connector spelling must still parse.
+        for q in [
+            "5 in to cm",
+            "5 in in cm",
+            "5 in as cm",
+            "5 in -> cm",
+            "5 in \u{2192} cm",
+        ] {
+            assert!((conv(q).result - 12.7).abs() < 1e-9, "{q}");
+        }
+        assert!((conv("5 ft in in").result - 60.0).abs() < 1e-9);
+        assert!((conv("5 km = mi").result - 3.106_855_961_186_669_7).abs() < 1e-9);
+        // Full unit names (the table's own display names) resolve.
+        for (q, want) in [
+            ("5 fluid ounces in ml", 147.867_647_812_5),
+            ("1 imperial gallon in litres", 4.546_09),
+            ("1 US gallons in l", 3.785_411_784),
+            ("5 square metres in ft2", 53.819_552_312_5),
+            ("5 square feet in m2", 0.464_515_2),
+            ("10 metres per second in kmh", 36.0),
+            ("10 kilometres per hour in mps", 2.777_777_777_8),
+            ("5 miles per hour in kmh", 8.046_72),
+            ("5 feet per second in mps", 1.524),
+            ("5 square kilometres in ha", 500.0),
+            ("5 square miles in km2", 12.949_940_551_68),
+            ("1 kilowatt-hours in j", 3_600_000.0),
+            ("1 kilowatt hours in j", 3_600_000.0),
+            ("5 pounds per square inch in kpa", 34.473_786_465_84),
+            ("760 millimetres of mercury in atm", 1.0),
+            (
+                "100 degrees fahrenheit in degrees celsius",
+                37.777_777_777_8,
+            ),
+            ("5 m\u{00b2} in ft\u{00b2}", 53.819_552_312_5),
+            ("5 m^2 in ft2", 53.819_552_312_5),
+            ("60 km/hr in mph", 37.282_271_534_2),
+            ("60 mi/h in kmh", 96.560_64),
+        ] {
+            assert!(
+                (conv(q).result - want).abs() < 1e-6 * want.abs().max(1.0),
+                "{q}"
+            );
+        }
+    }
+    #[test]
+    fn proof128_unicode_space_grouping_and_absolute_zero_clamp() {
+        for q in [
+            "\u{00a0}5 km in mi",
+            "5 km in mi\u{00a0}",
+            "5\u{00a0}km in mi",
+            "5 k\u{00a0}m in mi",
+            "\n5 km in mi",
+        ] {
+            assert!(parse_conversion(q).is_none(), "{q:?}");
+        }
+        assert!(lookup_unit("k\u{00a0}m").is_none());
+        assert!(lookup_unit("\u{00b0}K").is_none());
+        assert!(lookup_unit("k\u{200b}m").is_none());
+        // Underscore grouping parity with calc.
+        assert!((conv("1_000 m in km").result - 1.0).abs() < 1e-9);
+        assert_eq!(parse_number("1_000.5"), Some(1000.5));
+        assert_eq!(parse_number("1_00"), None);
+        assert_eq!(parse_number("1,000_000"), None);
+        assert_eq!(parse_number("0,001"), None);
+        // Within tolerance of absolute zero clamps to exactly
+        // 0 K, never a negative kelvin answer.
+        assert_eq!(conv("-273.1500000001 c in k").result, 0.0);
+        assert!(parse_conversion("-273.16 c in k").is_none());
     }
 }
