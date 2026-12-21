@@ -128,13 +128,19 @@ pub struct ProbedVersion {
 /// and refuses anything else — a wrapper script printing a banner
 /// must not become a version.
 pub fn parse_version_output(stdout: &str) -> Option<ProbedVersion> {
-    let raw = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    // Exactly one line, optionally LF-terminated: blank or
+    // padded lines, CR, and extra lines after the version are
+    // wrapper output, not the single line wine prints.
+    let raw = stdout.strip_suffix('\n').unwrap_or(stdout);
+    if raw.contains(['\n', '\r']) {
+        return None;
+    }
     let rest = raw.strip_prefix("wine-")?;
-    // ASCII space/tab only: a NBSP or line-separator before
-    // `(Staging)` is not output wine prints.
-    let (version, tail) = match rest.split_once([' ', '\t']) {
-        Some((v, t)) => (v, t.trim_matches([' ', '\t'])),
-        None => (rest, ""),
+    // One ASCII space before `(Staging)` only: tab, doubled
+    // spaces, NBSP or a line-separator are not wine output.
+    let (version, tail) = match rest.split_once(' ') {
+        Some((v, t)) => (v, Some(t)),
+        None => (rest, None),
     };
     // Dotted numeric only: 9, 9.0, 8.0.2. No suffix guessing.
     // Components are canonical (no leading zeros) and bounded
@@ -153,8 +159,8 @@ pub fn parse_version_output(stdout: &str) -> Option<ProbedVersion> {
         return None;
     }
     let staging = match tail {
-        "" => false,
-        "(Staging)" => true,
+        None => false,
+        Some("(Staging)") => true,
         _ => return None,
     };
     Some(ProbedVersion {
@@ -307,7 +313,7 @@ mod tests {
         let p = parse_version_output("wine-9.0\n").unwrap();
         assert_eq!(p.version, "9.0");
         assert!(!p.staging);
-        let p = parse_version_output("\nwine-9.0 (Staging)\nextra\n").unwrap();
+        let p = parse_version_output("wine-9.0 (Staging)\n").unwrap();
         assert!(p.staging);
         assert_eq!(parse_version_output("wine-8.0.2").unwrap().version, "8.0.2");
         assert_eq!(parse_version_output("wine-9.22").unwrap().version, "9.22");
@@ -480,5 +486,35 @@ mod proof89_tests {
             reconcile_version(&install, &probed),
             VersionReconcile::Mismatch { .. }
         ));
+    }
+}
+
+#[cfg(test)]
+mod proof145_tests {
+    use super::*;
+    #[test]
+    fn proof145_version_output_exact_single_line() {
+        for bad in [
+            "\nwine-9.0\n",
+            " wine-9.0\n",
+            "wine-9.0 \n",
+            "wine-9.0\r\n",
+            "wine-9.0\nextra\n",
+            "wine-9.0\nwine-10.0\n",
+            "wine-9.0\t(Staging)\n",
+            "wine-9.0  (Staging)\n",
+            "wine-9.0 (Staging) \n",
+            "wine-9.0\n\n",
+            "\u{a0}wine-9.0\n",
+        ] {
+            assert!(parse_version_output(bad).is_none(), "{bad:?} accepted");
+        }
+        assert_eq!(parse_version_output("wine-9.0\n").unwrap().version, "9.0");
+        assert!(
+            parse_version_output("wine-9.0 (Staging)\n")
+                .unwrap()
+                .staging
+        );
+        assert_eq!(parse_version_output("wine-8.0.2").unwrap().version, "8.0.2");
     }
 }
