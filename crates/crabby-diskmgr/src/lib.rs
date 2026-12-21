@@ -198,12 +198,23 @@ pub(crate) fn clean_device_name(s: &str) -> bool {
         && s != "."
         && s != ".."
         && !s.contains(['/', '\\'])
+        && !s.chars().any(|c| c.is_whitespace())
         && sanitize_untrusted(s, 129) == s
 }
 
 pub fn parse_block_stat(text: &str) -> Option<(u64, u64, u64)> {
+    // Kernel shape only (proof168, cf. diskstats proof143):
+    // one line, ASCII-space column padding, optional one
+    // trailing LF; tab/NBSP/CR/trailing space/second line
+    // mint nothing.
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    if text.is_empty() || text.ends_with(' ') || text.chars().any(|c| c != ' ' && c.is_whitespace())
+    {
+        return None;
+    }
     let f: Vec<u64> = text
-        .split_whitespace()
+        .split(' ')
+        .filter(|x| !x.is_empty())
         .map(canonical_u64)
         .collect::<Option<Vec<u64>>>()?;
     if !(9..=17).contains(&f.len()) {
@@ -672,8 +683,14 @@ pub struct ProcPartition {
 /// Parse `/proc/partitions`. `#blocks` is in 1 KiB units.
 pub fn parse_proc_partitions(text: &str) -> Vec<ProcPartition> {
     let mut out: Vec<ProcPartition> = Vec::new();
-    for line in text.lines().take(8192) {
-        let f: Vec<&str> = line.split_whitespace().collect();
+    for line in text.split('\n').take(8192) {
+        // Kernel shape only (proof168): ASCII spaces (leading
+        // padding is the kernel's column alignment), no tab/
+        // NBSP/CR/trailing padding.
+        if line.ends_with(' ') || line.chars().any(|c| c != ' ' && c.is_whitespace()) {
+            continue;
+        }
+        let f: Vec<&str> = line.split(' ').filter(|x| !x.is_empty()).collect();
         if f.len() != 4 {
             continue;
         }
@@ -740,8 +757,17 @@ pub fn unescape_mount_field(s: &str) -> String {
 /// Parse `/proc/mounts` (source target fstype options dump pass).
 pub fn parse_proc_mounts(text: &str) -> Vec<Volume> {
     let mut out = Vec::new();
-    for line in text.lines().take(8192) {
-        let f: Vec<&str> = line.split_whitespace().collect();
+    for line in text.split('\n').take(8192) {
+        // Kernel shape only (proof168): single ASCII spaces, no
+        // leading/trailing padding, tab/NBSP/CR mint no record.
+        if line.starts_with(' ')
+            || line.ends_with(' ')
+            || line.contains("  ")
+            || line.chars().any(|c| c != ' ' && c.is_whitespace())
+        {
+            continue;
+        }
+        let f: Vec<&str> = line.split(' ').collect();
         if f.len() != 6
             || canonical_u64(f[4]).is_none_or(|v| v > 1)
             || canonical_u64(f[5]).is_none_or(|v| v > 2)
@@ -3879,6 +3905,50 @@ mod proof109_tests {
         ] {
             assert!(is_format_spoof(c), "{c:?}");
             assert_eq!(sanitize_untrusted(&format!("a{c}b"), 80), "ab");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof168_tests {
+    use super::*;
+    #[test]
+    fn proof168_kernel_shape_exact() {
+        // block stat: single ASCII spaces, optional one trailing LF only.
+        assert_eq!(parse_block_stat("1 0 0 0 2 0 0 0 3\n"), Some((1, 2, 3)));
+        assert_eq!(parse_block_stat("  1 0 0 0 2 0 0 0 3"), Some((1, 2, 3)));
+        for bad in [
+            "1\t0 0 0 2 0 0 0 3",
+            "1\u{00a0}0 0 0 2 0 0 0 3",
+            "1 0 0 0 2 0 0 0 3 ",
+            "1 0 0 0 2 0 0 0 3\r\n",
+            "1 0 0 0 2 0 0 0 3\n4 0 0 0 5 0 0 0 6\n",
+            "1 0 0 0 2 0 0 0 3\n\n",
+        ] {
+            assert_eq!(parse_block_stat(bad), None, "{bad:?}");
+        }
+        // proc partitions/mounts: tab/NBSP/CR separators mint no record.
+        assert_eq!(
+            parse_proc_partitions("   8        0     100 sda\n").len(),
+            1
+        );
+        for bad in [
+            "8\t0 100 sda\n",
+            "8\u{00a0}0 100 sda\n",
+            "8 0 100 sda\r\n",
+            "8 0 100 sda \n",
+        ] {
+            assert!(parse_proc_partitions(bad).is_empty(), "{bad:?}");
+        }
+        assert_eq!(parse_proc_mounts("/dev/sda1 / ext4 rw 0 1\n").len(), 1);
+        for bad in [
+            "/dev/sda1\t/ ext4 rw 0 1\n",
+            "/dev/sda1\u{00a0}/ ext4 rw 0 1\n",
+            "/dev/sda1 / ext4 rw 0 1\r\n",
+            "/dev/sda1  / ext4 rw 0 1\n",
+            " /dev/sda1 / ext4 rw 0 1\n",
+        ] {
+            assert!(parse_proc_mounts(bad).is_empty(), "{bad:?}");
         }
     }
 }

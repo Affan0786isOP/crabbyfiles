@@ -686,27 +686,22 @@ impl DiskPrefs {
     pub fn parse(text: &str) -> Self {
         let mut p = Self::default();
         let mut seen: Vec<&str> = Vec::new();
-        for line in text.lines().take(64) {
+        // Exact writer shape only (proof168): LF lines, no
+        // trim-repair of padded/CRLF/BOM keys or values.
+        for line in text.split('\n').take(64) {
             if let Some((k, v)) = line.split_once('=') {
-                let k = k.trim();
                 // First wins: appended rows cannot flip a pref.
                 if seen.contains(&k) {
                     continue;
                 }
                 seen.push(k);
                 match k {
-                    "theme" if ["light", "dark", "glass"].contains(&v.trim()) => {
-                        p.theme = v.trim().into()
+                    "theme" if ["light", "dark", "glass"].contains(&v) => p.theme = v.into(),
+                    "locale" if ["en", "fr", "de", "es"].contains(&v) => p.locale = v.into(),
+                    "selected_disk" if crate::clean_device_name(v) => {
+                        p.selected_disk = Some(v.into())
                     }
-                    "locale" if ["en", "fr", "de", "es"].contains(&v.trim()) => {
-                        p.locale = v.trim().into()
-                    }
-                    "selected_disk" if crate::clean_device_name(v.trim()) => {
-                        p.selected_disk = Some(v.trim().into())
-                    }
-                    "show_pseudo" if matches!(v.trim(), "true" | "false") => {
-                        p.show_pseudo = v.trim() == "true"
-                    }
+                    "show_pseudo" if matches!(v, "true" | "false") => p.show_pseudo = v == "true",
                     _ => {}
                 }
             }
@@ -1089,5 +1084,33 @@ mod proof143_tests {
             t.warnings
         );
         assert_eq!(t.partitions.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod proof168_tests {
+    use super::*;
+    #[test]
+    fn proof168_disk_prefs_no_trim_repair() {
+        assert_eq!(
+            DiskPrefs::parse("theme=dark\nlocale=fr\nselected_disk=sda\nshow_pseudo=true\n").theme,
+            "dark"
+        );
+        for bad in [
+            " theme=dark\n",
+            "theme =dark\n",
+            "theme= dark\n",
+            "theme=dark \n",
+            "theme=dark\r\n",
+            "\u{feff}theme=dark\n",
+            "theme=dark\u{200b}\n",
+            "\u{00a0}theme=dark\n",
+        ] {
+            assert_eq!(DiskPrefs::parse(bad), DiskPrefs::default(), "{bad:?}");
+        }
+        assert_eq!(DiskPrefs::parse("show_pseudo= true\n").show_pseudo, false);
+        assert!(DiskPrefs::parse("selected_disk= sda\n")
+            .selected_disk
+            .is_none());
     }
 }
