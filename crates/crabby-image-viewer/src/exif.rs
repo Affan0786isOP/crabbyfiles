@@ -392,7 +392,12 @@ impl<'a> Tiff<'a> {
         )
     }
     fn long(&self, entry: usize, ty: u16, count: u64) -> Option<u32> {
-        if count < 1 {
+        // Every caller reads a singleton (orientation, ISO,
+        // sub-IFD pointer, ...). Some writers pad a singleton
+        // to count 3 with zeros (proof2's ISO shape), which is
+        // unambiguous; count 2 with two different nonzero
+        // values is an ambiguous pair, not "first one wins".
+        if count == 0 || count > 64 {
             return None;
         }
         // Read through value_bytes, not the raw field: when
@@ -405,38 +410,56 @@ impl<'a> Tiff<'a> {
             le: self.le,
             big: false,
         };
+        let unit = match ty {
+            1 | 6 => 1,
+            3 | 8 => 2,
+            4 | 9 => 4,
+            16 | 17 => 8,
+            _ => return None,
+        };
         // Signed types: a negative value is not a huge
         // unsigned one (ISO -1 must not report as 4294967295,
         // orientation -6 must not truncate into a valid tag).
-        match ty {
-            1 => bytes.first().map(|b| *b as u32),
-            6 => bytes
-                .first()
-                .map(|b| *b as i8)
-                .filter(|v| *v >= 0)
-                .map(|v| v as u32),
-            3 => sub.u16(0).map(|v| v as u32),
-            8 => sub
-                .u16(0)
-                .map(|v| v as i16)
-                .filter(|v| *v >= 0)
-                .map(|v| v as u32),
-            4 => sub.u32(0),
-            9 => sub
-                .u32(0)
-                .map(|v| v as i32)
-                .filter(|v| *v >= 0)
-                .map(|v| v as u32),
-            // BigTIFF LONG8/SLONG8 (sub-IFD pointers): only
-            // values that fit u32 are usable offsets/counts.
-            16 => sub.u64(0).and_then(|v| u32::try_from(v).ok()),
-            17 => sub
-                .u64(0)
-                .map(|v| v as i64)
-                .filter(|v| *v >= 0)
-                .and_then(|v| u32::try_from(v).ok()),
-            _ => None,
+        let value_at = |i: usize| -> Option<u32> {
+            let at = i * unit;
+            match ty {
+                1 => bytes.get(at).map(|b| *b as u32),
+                6 => bytes
+                    .get(at)
+                    .map(|b| *b as i8)
+                    .filter(|v| *v >= 0)
+                    .map(|v| v as u32),
+                3 => sub.u16(at).map(|v| v as u32),
+                8 => sub
+                    .u16(at)
+                    .map(|v| v as i16)
+                    .filter(|v| *v >= 0)
+                    .map(|v| v as u32),
+                4 => sub.u32(at),
+                9 => sub
+                    .u32(at)
+                    .map(|v| v as i32)
+                    .filter(|v| *v >= 0)
+                    .map(|v| v as u32),
+                // BigTIFF LONG8/SLONG8 (sub-IFD pointers): only
+                // values that fit u32 are usable offsets/counts.
+                16 => sub.u64(at).and_then(|v| u32::try_from(v).ok()),
+                17 => sub
+                    .u64(at)
+                    .map(|v| v as i64)
+                    .filter(|v| *v >= 0)
+                    .and_then(|v| u32::try_from(v).ok()),
+                _ => None,
+            }
+        };
+        let first = value_at(0)?;
+        for i in 1..count as usize {
+            let v = value_at(i)?;
+            if v != 0 && v != first {
+                return None;
+            }
         }
+        Some(first)
     }
     fn rationals(&self, entry: usize, ty: u16, count: u64) -> Option<Vec<f64>> {
         if count > 16 {
@@ -475,11 +498,14 @@ impl<'a> Tiff<'a> {
         Some(out)
     }
     fn rational(&self, entry: usize, ty: u16, count: u64) -> Option<f64> {
-        if let Some(v) = self
-            .rationals(entry, ty, count)
-            .and_then(|r| r.into_iter().next())
-        {
-            return Some(v);
+        // Singleton rational: count 2 of type 5/10 with two
+        // different values is an ambiguous pair (the PIL pair
+        // shape below is the SHORT/LONG form, a different
+        // encoding); identical repeats are unambiguous.
+        if matches!(ty, 5 | 10) {
+            let values = self.rationals(entry, ty, count)?;
+            let first = *values.first()?;
+            return values.iter().all(|v| *v == first).then_some(first);
         }
         // Some writers (PIL) store rationals as a SHORT/LONG pair
         // instead of type 5; accept that shape too.
@@ -730,6 +756,12 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
         return fields;
     };
     let (mut exif_ifd, mut gps_ifd) = (None, None);
+    // Shooting data duplicated in IFD0 is a fallback, not
+    // the authority: the ExifIFD copy is where cameras write
+    // it, and first-label-wins let a stale/forged IFD0 ISO
+    // shadow the ExifIFD value. Collect IFD0's and push
+    // after the ExifIFD loop (push dedupes by label).
+    let mut ifd0_shooting: Vec<(&'static str, String)> = Vec::new();
     let ifd0_entries = t.entries(ifd0);
     let ifd0_dup = duplicate_tags(&ifd0_entries);
     for (tag, ty, count, e) in ifd0_entries {
@@ -785,27 +817,27 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
             ),
             0x829A => {
                 if let Some(v) = t.rational(e, ty, count) {
-                    push(&mut fields, "Shutter", shutter(v));
+                    ifd0_shooting.push(("Shutter", shutter(v)));
                 }
             }
             0x829D => {
                 if let Some(v) = t.rational(e, ty, count) {
                     if (0.5..=256.0).contains(&v) {
-                        push(&mut fields, "Aperture", format!("f/{}", trim_num(v)));
+                        ifd0_shooting.push(("Aperture", format!("f/{}", trim_num(v))));
                     }
                 }
             }
             0x8827 => {
                 if let Some(v) = t.long(e, ty, count) {
                     if (1..=10_000_000).contains(&v) {
-                        push(&mut fields, "ISO", v.to_string());
+                        ifd0_shooting.push(("ISO", v.to_string()));
                     }
                 }
             }
             0x920A => {
                 if let Some(v) = t.rational(e, ty, count) {
                     if (1.0..=10_000.0).contains(&v) {
-                        push(&mut fields, "Focal length", format!("{} mm", trim_num(v)));
+                        ifd0_shooting.push(("Focal length", format!("{} mm", trim_num(v))));
                     }
                 }
             }
@@ -937,6 +969,9 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
                 _ => {}
             }
         }
+    }
+    for (label, value) in ifd0_shooting {
+        push(&mut fields, label, value);
     }
     if let Some(ifd) = gps_ifd {
         let (mut lat_ref, mut lon_ref) = (String::new(), String::new());

@@ -311,6 +311,44 @@ impl Default for EditStack {
     }
 }
 
+/// Filter labels the sidecar may name (the GUI filter set;
+/// `tools::filter_from_label` maps them to filters). An
+/// unknown label is structural corruption: it was accepted by
+/// every edit verb and rejected only at export, leaving the
+/// photo unexportable while edits reported success.
+pub(crate) fn is_known_filter_label(label: &str) -> bool {
+    matches!(
+        label,
+        "None"
+            | "Blur"
+            | "Gaussian Blur"
+            | "Sharpen"
+            | "Edge"
+            | "Edge Detect"
+            | "Emboss"
+            | "Median"
+            | "Median (denoise)"
+            | "Pixelate"
+            | "Posterize"
+            | "Invert"
+    )
+}
+
+/// The `filter <label>` line's label in a sidecar, however it
+/// is whitespace-separated. The export/agent/GUI scans each
+/// looked for the literal `"filter "` prefix, so a tab-form
+/// line parsed as a filter here and silently vanished there.
+pub fn sidecar_filter_label(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("filter")?;
+        if !rest.starts_with(|c: char| c.is_whitespace()) {
+            return None;
+        }
+        let label = rest.trim();
+        (!label.is_empty()).then_some(label)
+    })
+}
+
 impl EditStack {
     pub fn clamped(self) -> EditStack {
         EditStack {
@@ -470,9 +508,12 @@ impl EditStack {
                     stack.flip_v = rest[1] == "1";
                 }
                 "filter" => {
-                    // Label may contain spaces ("Gaussian Blur");
-                    // presence is all this layer checks.
-                    if rest.is_empty() {
+                    // Label may contain spaces ("Gaussian Blur").
+                    // It must be a known filter: an unknown label
+                    // made the sidecar corrupt-and-preserved like
+                    // an unknown key, instead of a stack every
+                    // edit verb accepted and export rejected.
+                    if !is_known_filter_label(&rest.join(" ")) {
                         return None;
                     }
                 }

@@ -569,11 +569,7 @@ pub fn load_for_export(path: &Path) -> Result<Image, String> {
             let stack = EditStack::from_sidecar(&text).ok_or_else(|| {
                 format!("{}: edit sidecar is corrupt/unsupported", path.display())
             })?;
-            let filter = match text
-                .lines()
-                .find_map(|l| l.trim().strip_prefix("filter "))
-                .map(|label| label.trim())
-            {
+            let filter = match crate::edit::sidecar_filter_label(&text) {
                 None => Filter::None,
                 Some(label) => {
                     let filter = filter_from_label(label);
@@ -689,11 +685,18 @@ pub fn scan_paths(paths: &[PathBuf], max_distance: u32) -> DuplicateScan {
         }
         match facts_for_path(index, path) {
             Ok(f) => {
-                bytes_seen = bytes_seen.saturating_add(f.bytes);
+                bytes_seen = bytes_seen.saturating_add(size.max(f.bytes));
                 pixels_seen = pixels_seen.saturating_add(f.pixels());
                 scan.facts.push(f);
             }
-            Err(e) => scan.failures.push(e),
+            Err(e) => {
+                // Charge the attempted bytes: the budget only
+                // counted successes, so a gallery of 512 MiB
+                // undecodable files was read whole, file after
+                // file, and the aggregate cap never tripped.
+                bytes_seen = bytes_seen.saturating_add(size);
+                scan.failures.push(e);
+            }
         }
     }
     scan.groups = find_duplicate_groups(&scan.facts, max_distance);

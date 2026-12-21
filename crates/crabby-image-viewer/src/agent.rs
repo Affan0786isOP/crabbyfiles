@@ -226,6 +226,31 @@ pub struct AgentApi {
     audit: Vec<AuditEntry>,
 }
 
+/// File name for an agent-written copy (`<stem>-clean.<ext>` /
+/// `-tagged.`): byte-capped so the component fits the 255-byte
+/// filename limit. The old char cap let 62 four-byte chars
+/// through, and the extension was not capped at all, so the
+/// copy failed ENAMETOOLONG after a successful strip/embed.
+fn copy_file_name(stem: &str, suffix: &str, ext: &str) -> String {
+    let truncate_bytes = |text: &str, cap: usize| -> String {
+        let mut out = String::new();
+        for c in text.chars() {
+            if out.len() + c.len_utf8() > cap {
+                break;
+            }
+            out.push(c);
+        }
+        out
+    };
+    let ext = truncate_bytes(ext, 32);
+    let stem_cap = 255usize
+        .saturating_sub(suffix.len() + 1 + ext.len())
+        .min(180);
+    let stem = truncate_bytes(stem, stem_cap);
+    let stem = if stem.is_empty() { "image" } else { &stem };
+    format!("{stem}{suffix}.{ext}")
+}
+
 impl AgentApi {
     pub fn new(gallery: Gallery, permissions: AgentPermissions) -> Self {
         Self {
@@ -424,7 +449,14 @@ impl AgentApi {
             }
         };
         let metadata = xmp_metadata(&prefix);
-        let iptc = iptc_metadata(&prefix);
+        let mut iptc = iptc_metadata(&prefix);
+        // City/country are location data: EXIF GPS sits behind
+        // can_read_location, and IPTC location in the same
+        // report must not walk around that grant.
+        if !self.permissions.can_read_location {
+            iptc.city = None;
+            iptc.country = None;
+        }
         self.log(
             now,
             "read_metadata",
@@ -1079,10 +1111,7 @@ impl AgentApi {
             .extension()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "img".into());
-        // Byte-cap the stem so -clean/-tagged cannot push
-        // the component past the 255-byte filename limit.
-        let stem: String = stem.chars().take(180).collect();
-        let desired = dir.join(format!("{stem}-clean.{ext}"));
+        let desired = dir.join(copy_file_name(&stem, "-clean", &ext));
         let written = match crate::edit::write_export_new(&desired, &clean) {
             Ok(written) => written,
             Err(e) => {
@@ -1195,8 +1224,7 @@ impl AgentApi {
             .extension()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "img".into());
-        let stem: String = stem.chars().take(180).collect();
-        let desired = dir.join(format!("{stem}-tagged.{ext}"));
+        let desired = dir.join(copy_file_name(&stem, "-tagged", &ext));
         let written = match crate::edit::write_export_new(&desired, &embedded) {
             Ok(written) => written,
             Err(e) => {
@@ -1899,11 +1927,13 @@ impl AgentApi {
         }
         // The edit sidecar travels with the photo; a target
         // sidecar already present refuses the rename rather
-        // than orphaning or overwriting either edit.
+        // than orphaning or overwriting either edit — and
+        // rather than adopting a pre-planted target sidecar
+        // when the photo itself has none.
         let old_sidecar = Self::sidecar_path(&old);
         let new_sidecar = Self::sidecar_path(&new);
         let has_sidecar = std::fs::symlink_metadata(&old_sidecar).is_ok();
-        if has_sidecar && std::fs::symlink_metadata(&new_sidecar).is_ok() {
+        if std::fs::symlink_metadata(&new_sidecar).is_ok() {
             return Err(refuse(
                 self,
                 format!("refused rename of image {index}: target edit sidecar exists"),
@@ -2086,9 +2116,7 @@ impl AgentApi {
         // The GUI's filter rides in the same sidecar; an agent
         // stack edit must not silently drop it.
         let filter_line = previous_sidecar.as_ref().and_then(|text| {
-            text.lines()
-                .find(|l| l.trim().starts_with("filter "))
-                .map(|l| l.trim().to_string())
+            crate::edit::sidecar_filter_label(text).map(|label| format!("filter {label}"))
         });
         let applied_sidecar = if stack.is_identity() && filter_line.is_none() {
             match std::fs::remove_file(&sidecar) {
@@ -2216,6 +2244,21 @@ impl AgentApi {
             );
             return Err(format!("no image with index {index}"));
         };
+        // Same no-orphan guard as edit_image: undo for a
+        // missing (or non-image) gallery entry wrote a ghost
+        // sidecar, or deleted one, and reported success.
+        if !is_image_path(&path) || !path.is_file() {
+            self.log(
+                now,
+                "restore_edit",
+                format!("refused edit undo of image {index}: photo file missing"),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "photo file does not exist; refusing to write an orphan edit sidecar".into(),
+            );
+        }
         let sidecar = Self::sidecar_path(&path);
         // Unreadable current sidecar is not "absent": refusing
         // here keeps an oversized/symlinked file from being

@@ -472,8 +472,78 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
                 .into_iter()
                 .chain(element_texts(xml, "xmp:CreateDate"))
                 .collect(),
-        ),
+        )
+        .filter(|d| valid_xmp_date(d)),
     }
+}
+
+/// An XMP date is an ISO-8601 calendar date, optionally with
+/// a time and zone: `9999-99-99T99:99:99` reported as
+/// "Created" is a false claim, and embedding it writes the
+/// lie into the copy. Validate the calendar, not just the
+/// shape.
+fn valid_xmp_date(text: &str) -> bool {
+    let b = text.as_bytes();
+    let digits = |range: std::ops::Range<usize>| -> Option<u32> {
+        let part = text.get(range)?;
+        part.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| part.parse().ok())?
+    };
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let (Some(year), Some(month), Some(day)) = (digits(0..4), digits(5..7), digits(8..10)) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    if year == 0 || day == 0 || day > days {
+        return false;
+    }
+    if b.len() == 10 {
+        return true;
+    }
+    // Time: THH:MM:SS, optional fraction, optional zone.
+    if b[10] != b'T' || b.len() < 19 || b[13] != b':' || b[16] != b':' {
+        return false;
+    }
+    let (Some(h), Some(m), Some(s)) = (digits(11..13), digits(14..16), digits(17..19)) else {
+        return false;
+    };
+    if h > 23 || m > 59 || s > 59 {
+        return false;
+    }
+    let mut rest = &text[19..];
+    if let Some(frac) = rest.strip_prefix('.') {
+        let n = frac.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if n == 0 {
+            return false;
+        }
+        rest = &frac[n..];
+    }
+    if rest.is_empty() || rest == "Z" {
+        return true;
+    }
+    // Zone: +HH:MM or +HHMM, within a day of UTC.
+    let zone = rest.strip_prefix(['+', '-']).unwrap_or("");
+    let (zh, zm) = if zone.len() == 5 && zone.as_bytes()[2] == b':' {
+        (&zone[..2], &zone[3..])
+    } else if zone.len() == 4 {
+        (&zone[..2], &zone[2..])
+    } else {
+        return false;
+    };
+    matches!(
+        (zh.parse::<u32>(), zm.parse::<u32>()),
+        (Ok(h), Ok(m)) if h <= 14 && m <= 59 && (h < 14 || m == 0)
+    )
 }
 
 /// The one value a field claims, or `None` when duplicate
@@ -547,10 +617,14 @@ fn normalize_xml(xml: &str) -> String {
         } else if tail.starts_with("<!") {
             // Declaration/doctype: an internal subset
             // `[...]` may itself contain '>'.
-            let end = match (tail.find('['), tail.find('>')) {
-                (Some(open), Some(gt)) if open < gt => tail.find("]>").map(|e| e + 2),
-                (_, Some(gt)) => Some(gt + 1),
-                _ => None,
+            // Find '>' first and only look for '[' inside
+            // the declaration itself: searching the whole
+            // tail for '[' per declaration was quadratic on
+            // a packet of `<!>` repeats with one late '['.
+            let end = match tail.find('>') {
+                Some(gt) if tail[..gt].contains('[') => tail.find("]>").map(|e| e + 2),
+                Some(gt) => Some(gt + 1),
+                None => None,
             };
             out.push_str(&rest[..at]);
             match end {
@@ -1278,6 +1352,13 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
         if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
             seen_sof = true;
         }
+        // DNL/DRI payloads are exactly 2 bytes; kept verbatim
+        // at any length they smuggled arbitrary payload past
+        // the strip. Dropping one would change how the scan
+        // decodes, so a malformed form refuses the strip.
+        if matches!(marker, 0xDC | 0xDD) && seg.len() != 2 {
+            return Err("strip metadata: malformed JPEG DNL/DRI segment length".into());
+        }
         let label = match marker {
             // JFIF APP0 is kept only without a thumbnail:
             // thumbnail width/height at bytes 12/13, and the
@@ -1352,6 +1433,10 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
     let mut pos = 8usize;
     let mut first = true;
     let mut seen_idat = false;
+    // IHDR facts the fixed-size ancillary chunks are checked
+    // against, and the palette size hIST/tRNS must agree with.
+    let (mut bit_depth, mut color_type) = (8u8, 2u8);
+    let mut palette_entries: Option<usize> = None;
     loop {
         if pos + 8 > data.len() {
             return Err("strip metadata: truncated PNG".into());
@@ -1374,28 +1459,100 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
         if png_crc32(kind, &data[pos + 8..end - 4]) != stored_crc {
             return Err("strip metadata: PNG chunk CRC mismatch".into());
         }
-        let label = match kind {
-            b"eXIf" => Some("EXIF"),
-            b"tEXt" | b"iTXt" | b"zTXt" => Some("text/XMP"),
-            b"tIME" => Some("timestamp"),
-            b"iCCP" if strip_icc => Some("ICC profile"),
-            // Rendering/animation chunks are kept; every
-            // other ancillary chunk (private/unknown ones
-            // included) is descriptive data a privacy strip
-            // must not carry through verbatim.
-            b"sPLT" => Some("suggested palette"),
-            b"IHDR" | b"PLTE" | b"IDAT" | b"IEND" | b"tRNS" | b"gAMA" | b"cHRM" | b"sRGB"
-            | b"sBIT" | b"bKGD" | b"hIST" | b"pHYs" | b"acTL" | b"fcTL" | b"fdAT" | b"iCCP" => None,
-            _ if kind[0].is_ascii_lowercase() => Some("ancillary chunk"),
-            // Unknown critical chunk: audit errors on it and
-            // decoders reject it; keeping it would smuggle
-            // arbitrary payload through a privacy strip.
-            _ => Some("unknown critical chunk"),
+        let body = &data[pos + 8..end - 4];
+        // Kept chunks have defined shapes: a gAMA longer than
+        // 4 bytes (etc.) is payload smuggled inside a chunk
+        // the strip carries through verbatim. Malformed
+        // ancillary chunks are dropped and reported; malformed
+        // critical chunks refuse the strip outright.
+        let channels = match color_type {
+            0 => 1,
+            2 => 3,
+            3 => 3,
+            4 => 2,
+            6 => 4,
+            _ => 0,
+        };
+        let malformed_kept = match kind {
+            b"IHDR" => {
+                if len != 13 {
+                    return Err("strip metadata: PNG IHDR is not 13 bytes".into());
+                }
+                bit_depth = body[8];
+                color_type = body[9];
+                false
+            }
+            b"IEND" => {
+                if len != 0 {
+                    return Err("strip metadata: PNG IEND is not empty".into());
+                }
+                false
+            }
+            b"PLTE" => {
+                if len == 0 || len % 3 != 0 || len > 768 {
+                    return Err("strip metadata: PNG PLTE has an invalid length".into());
+                }
+                palette_entries = Some(len / 3);
+                false
+            }
+            b"gAMA" => len != 4,
+            b"cHRM" => len != 32,
+            b"sRGB" => len != 1 || body[0] > 3,
+            b"pHYs" => len != 9,
+            b"acTL" => len != 8,
+            b"fcTL" => len != 26,
+            b"fdAT" => len < 4,
+            b"sBIT" => {
+                len != channels
+                    || body
+                        .iter()
+                        .any(|&v| v == 0 || v > if color_type == 3 { 8 } else { bit_depth })
+            }
+            b"bKGD" => {
+                len != match color_type {
+                    3 => 1,
+                    0 | 4 => 2,
+                    2 | 6 => 6,
+                    _ => usize::MAX,
+                }
+            }
+            b"tRNS" => match color_type {
+                3 => palette_entries.is_none_or(|n| len > n),
+                0 => len != 2,
+                2 => len != 6,
+                _ => true,
+            },
+            b"hIST" => palette_entries.is_none_or(|n| len != n * 2),
+            _ => false,
+        };
+        let label: Option<std::borrow::Cow<'static, str>> = if malformed_kept {
+            Some(format!("malformed {} chunk", String::from_utf8_lossy(kind)).into())
+        } else {
+            match kind {
+                b"eXIf" => Some("EXIF".into()),
+                b"tEXt" | b"iTXt" | b"zTXt" => Some("text/XMP".into()),
+                b"tIME" => Some("timestamp".into()),
+                b"iCCP" if strip_icc => Some("ICC profile".into()),
+                // Rendering/animation chunks are kept; every
+                // other ancillary chunk (private/unknown ones
+                // included) is descriptive data a privacy strip
+                // must not carry through verbatim.
+                b"sPLT" => Some("suggested palette".into()),
+                b"IHDR" | b"PLTE" | b"IDAT" | b"IEND" | b"tRNS" | b"gAMA" | b"cHRM" | b"sRGB"
+                | b"sBIT" | b"bKGD" | b"hIST" | b"pHYs" | b"acTL" | b"fcTL" | b"fdAT" | b"iCCP" => {
+                    None
+                }
+                _ if kind[0].is_ascii_lowercase() => Some("ancillary chunk".into()),
+                // Unknown critical chunk: audit errors on it and
+                // decoders reject it; keeping it would smuggle
+                // arbitrary payload through a privacy strip.
+                _ => Some("unknown critical chunk".into()),
+            }
         };
         match label {
             Some(name) => {
-                if !removed.iter().any(|r| r == name) {
-                    removed.push(name.to_string());
+                if !removed.iter().any(|r| r == &*name) {
+                    removed.push(name.into_owned());
                 }
             }
             None => out.extend_from_slice(&data[pos..end]),
@@ -1426,6 +1583,56 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
     ))
 }
 
+/// VP8X feature flags describing a chunk stream exactly:
+/// ICC/alpha/EXIF/XMP/animation bits from the chunks present
+/// (alpha also from an ALPH subchunk inside ANMF, and from a
+/// VP8L bitstream whose flag the caller already set).
+fn webp_vp8x_flags(chunks: &[u8]) -> u8 {
+    let mut flags = 0u8;
+    let mut has_vp8l = false;
+    let mut scan = 0usize;
+    while scan + 8 <= chunks.len() {
+        let kind = &chunks[scan..scan + 4];
+        let len = u32::from_le_bytes(chunks[scan + 4..scan + 8].try_into().unwrap()) as usize;
+        match kind {
+            b"ICCP" => flags |= 0b0010_0000,
+            b"ALPH" => flags |= 0b0001_0000,
+            b"EXIF" => flags |= 0b0000_1000,
+            b"XMP " => flags |= 0b0000_0100,
+            b"ANIM" | b"ANMF" => flags |= 0b0000_0010,
+            b"VP8L" => has_vp8l = true,
+            _ => {}
+        }
+        if kind == b"ANMF" && len >= 16 {
+            // Frame alpha lives in a nested ALPH subchunk.
+            let mut sub = scan + 8 + 16;
+            let stop = (scan + 8 + len).min(chunks.len());
+            while sub + 8 <= stop {
+                let sub_kind = &chunks[sub..sub + 4];
+                let sub_len =
+                    u32::from_le_bytes(chunks[sub + 4..sub + 8].try_into().unwrap()) as usize;
+                if sub_kind == b"ALPH" {
+                    flags |= 0b0001_0000;
+                }
+                match sub.checked_add(8 + sub_len + (sub_len & 1)) {
+                    Some(next) if next > sub => sub = next,
+                    _ => break,
+                }
+            }
+        }
+        match scan.checked_add(8 + len + (len & 1)) {
+            Some(next) if next > scan => scan = next,
+            _ => break,
+        }
+    }
+    // VP8L alpha is in the bitstream, not a chunk: keep an
+    // already-set alpha flag only when a VP8L chunk exists.
+    if has_vp8l && chunks.len() > 8 && chunks[8] & 0b0001_0000 != 0 {
+        flags |= 0b0001_0000;
+    }
+    flags
+}
+
 fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), String> {
     let mut chunks: Vec<u8> = Vec::new();
     let mut removed = Vec::new();
@@ -1442,6 +1649,7 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
     }
     let mut pos = 12usize;
     let mut seen_image = false;
+    let mut seen_vp8x = false;
     while pos + 8 <= end_limit {
         let kind = &data[pos..pos + 4];
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
@@ -1451,7 +1659,25 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             .and_then(|v| v.checked_add(padded))
             .filter(|&e| e <= end_limit)
             .ok_or("strip metadata: truncated WebP chunk")?;
-        if (matches!(kind, b"VP8 " | b"VP8L") && len > 0) || (kind == b"ANMF" && len >= 16) {
+        // Fixed-size kept chunks at any other length smuggle
+        // their tails; a VP8X that is not first (or duplicated)
+        // makes the output a container our own readers reject.
+        match kind {
+            b"VP8X" => {
+                if len != 10 || seen_vp8x || pos != 12 {
+                    return Err("strip metadata: WebP VP8X chunk is malformed".into());
+                }
+                seen_vp8x = true;
+            }
+            b"ANIM" if len != 6 => {
+                return Err("strip metadata: WebP ANIM chunk is not 6 bytes".into());
+            }
+            b"ANMF" if len < 16 => {
+                return Err("strip metadata: WebP ANMF chunk is truncated".into());
+            }
+            _ => {}
+        }
+        if (matches!(kind, b"VP8 " | b"VP8L") && len > 0) || kind == b"ANMF" {
             seen_image = true;
         }
         let label = match kind {
@@ -1471,14 +1697,47 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
                 }
             }
             None => {
-                if kind == b"VP8X" && len >= 1 {
-                    let mut chunk = data[pos..end].to_vec();
-                    if !strip_icc {
-                        chunk[8] &= !0b0000_1100;
-                    } else {
-                        chunk[8] &= !0b0010_1100;
+                if kind == b"ANMF" {
+                    // Nested subchunks after the 16-byte frame
+                    // header: only ALPH/VP8 /VP8L belong there.
+                    // An EXIF/XMP/unknown subchunk was carried
+                    // through uninspected; drop and report it,
+                    // and require the subchunks to tile the
+                    // frame exactly.
+                    let mut frame = data[pos + 8..pos + 8 + 16].to_vec();
+                    let mut sub = pos + 8 + 16;
+                    let stop = pos + 8 + len;
+                    while sub < stop {
+                        if sub + 8 > stop {
+                            return Err("strip metadata: WebP ANMF subchunk is truncated".into());
+                        }
+                        let sub_kind = &data[sub..sub + 4];
+                        let sub_len =
+                            u32::from_le_bytes(data[sub + 4..sub + 8].try_into().unwrap()) as usize;
+                        let sub_end = sub
+                            .checked_add(8)
+                            .and_then(|v| v.checked_add(sub_len + (sub_len & 1)))
+                            .filter(|&e| e <= stop)
+                            .ok_or("strip metadata: WebP ANMF subchunk is truncated")?;
+                        if matches!(sub_kind, b"ALPH" | b"VP8 " | b"VP8L") {
+                            frame.extend_from_slice(&data[sub..sub_end]);
+                        } else {
+                            let name = format!(
+                                "ANMF {} subchunk",
+                                String::from_utf8_lossy(sub_kind).trim()
+                            );
+                            if !removed.iter().any(|r| r == &name) {
+                                removed.push(name);
+                            }
+                        }
+                        sub = sub_end;
                     }
-                    chunks.extend_from_slice(&chunk);
+                    chunks.extend_from_slice(b"ANMF");
+                    chunks.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+                    chunks.extend_from_slice(&frame);
+                    if frame.len() % 2 == 1 {
+                        chunks.push(0);
+                    }
                 } else {
                     chunks.extend_from_slice(&data[pos..end]);
                 }
@@ -1497,29 +1756,7 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
     // chunk made the "clean" output audit as flag-without-
     // chunk. Recompute from the kept chunk stream.
     if chunks.len() >= 18 && &chunks[0..4] == b"VP8X" {
-        let mut flags = 0u8;
-        let mut scan = 0usize;
-        while scan + 8 <= chunks.len() {
-            let kind = &chunks[scan..scan + 4];
-            let len = u32::from_le_bytes(chunks[scan + 4..scan + 8].try_into().unwrap()) as usize;
-            match kind {
-                b"ICCP" => flags |= 0b0010_0000,
-                b"ALPH" => flags |= 0b0001_0000,
-                b"EXIF" => flags |= 0b0000_1000,
-                b"XMP " => flags |= 0b0000_0100,
-                b"ANIM" | b"ANMF" => flags |= 0b0000_0010,
-                _ => {}
-            }
-            scan += 8 + len + (len & 1);
-        }
-        // Preserve the reserved/alpha bit only as computed;
-        // VP8L alpha is in the bitstream, not a chunk, so
-        // keep an original alpha flag when no ALPH exists
-        // only if a VP8L chunk is present.
-        if chunks.windows(4).any(|w| w == b"VP8L") && chunks[8] & 0b0001_0000 != 0 {
-            flags |= 0b0001_0000;
-        }
-        chunks[8] = flags;
+        chunks[8] = webp_vp8x_flags(&chunks);
     }
     let mut out = Vec::with_capacity(12 + chunks.len());
     out.extend_from_slice(b"RIFF");
@@ -1653,6 +1890,11 @@ pub fn build_xmp_packet(meta: &XmpMetadata) -> Result<String, String> {
         body.push_str("</rdf:Bag></dc:subject>\n");
     }
     if let Some(date) = bounded_field(meta.create_date.as_deref(), "create_date")? {
+        if !valid_xmp_date(&date) {
+            return Err(format!(
+                "XMP embed: create_date {date:?} is not a valid date"
+            ));
+        }
         body.push_str(&format!(
             "   <xmp:CreateDate>{}</xmp:CreateDate>\n",
             xml_escape(&date)
@@ -2022,6 +2264,13 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
     chunks.extend_from_slice(packet.as_bytes());
     if packet.len() % 2 == 1 {
         chunks.push(0);
+    }
+    // Flags must describe the final chunk stream, not the
+    // input header: an EXIF chunk whose flag was clear stayed
+    // hidden from flag-checking readers, and flags claiming
+    // absent ICC/animation chunks survived the embed.
+    if chunks.len() >= 18 && &chunks[0..4] == b"VP8X" {
+        chunks[8] = webp_vp8x_flags(&chunks);
     }
     let mut out = Vec::with_capacity(12 + chunks.len());
     out.extend_from_slice(b"RIFF");
