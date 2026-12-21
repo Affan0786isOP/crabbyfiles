@@ -432,8 +432,10 @@ impl Alarm {
             return false;
         }
         if let Some(snooze) = self.snooze_until_unix {
-            if snooze > from_unix && snooze <= to_unix {
-                return true;
+            if snooze > from_unix {
+                // A pending snooze overrides the schedule:
+                // only the snooze instant itself can trigger.
+                return snooze <= to_unix;
             }
         }
         // Walk candidate days covering the window.
@@ -1867,6 +1869,13 @@ impl FocusSession {
         self.short_break_minutes = short.clamp(1, 120);
         self.long_break_minutes = long.clamp(1, 180);
         self.cycles_before_long = cycles.clamp(1, 12);
+        // Shrinking the set below the completed count must
+        // not leave completed_in_set >= cycles_before_long:
+        // persistence refuses that state, so every save
+        // would fail (proof round 3).
+        if self.completed_in_set >= self.cycles_before_long {
+            self.completed_in_set = self.cycles_before_long - 1;
+        }
         match self.state {
             TimerState::Running => {}
             TimerState::Paused => {

@@ -57,6 +57,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::dup_detect::escape_display_text;
 use crate::entry::{format_size, now_unix};
 use crate::trash::Trash;
 
@@ -523,8 +524,25 @@ impl CleanupExecution {
 pub fn is_protected_path(path: &Path) -> bool {
     let comps: Vec<String> = path
         .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .map(|c| {
+            let text = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+            // RootDir spells itself "\\" on Windows; the
+            // system-tree table anchors at "/".
+            if text == "\\" {
+                "/".to_string()
+            } else {
+                text
+            }
+        })
         .collect();
+    // A Windows drive path carries Prefix + RootDir
+    // (`c:`, `/`, `windows`, ...); drop the RootDir so the
+    // drive-anchored system-tree match below sees the tree
+    // name directly after the drive.
+    let mut comps = comps;
+    if comps.len() >= 2 && comps[0].ends_with(':') && comps[1] == "/" {
+        comps.remove(1);
+    }
     // Root ("/", "C:\") or a bare drive.
     if comps.len() <= 1 {
         return true;
@@ -558,7 +576,7 @@ pub fn is_protected_path(path: &Path) -> bool {
         // drive component ("c:") followed by the tree name.
         let anchored: Vec<&str> = if sys[0] == "/" {
             sys.to_vec()
-        } else if comps[0].ends_with(':') {
+        } else if comps[0].ends_with(':') || (cfg!(windows) && comps[0] == "/") {
             let mut v = vec![comps[0].as_str()];
             v.extend_from_slice(sys);
             // leak-free comparison below handles this by length
@@ -1138,7 +1156,7 @@ fn execute_one(plan: &CleanupPlan, item: &CleanupCandidate, trash: &Trash) -> Cl
 pub fn format_cleanup_report(report: &CleanupReport) -> String {
     let mut out = format!(
         "Cleanup scan of {}: {} visited, {} reclaimable{}\n",
-        report.root.display(),
+        escape_display_text(&report.root.to_string_lossy()),
         report.visited,
         format_size(report.reclaimable_bytes()),
         if report.is_complete() {
@@ -1497,3 +1515,21 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+mod chief1725_tests {
+    use super::*;
+    #[test]
+    fn chief1725_report_sanitizes_format_spoof_root() {
+        let report = CleanupReport {
+            root: PathBuf::from("/tmp/evil\u{13430}\u{202e}root"),
+            scanned_at_unix: 0, visited: 0, files: 0, dirs: 0, symlinks: 0,
+            candidates: vec![], totals: vec![], skipped_hidden: 0,
+            excluded_entries: 0, depth_limited_dirs: 0, errors: vec![],
+            error_count: 0, truncated: false, cancelled: false,
+        };
+        let text = format_cleanup_report(&report);
+        assert!(!text.contains('\u{13430}') && !text.contains('\u{202e}'), "{text}");
+    }
+}
+

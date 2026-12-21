@@ -22,8 +22,19 @@ impl CellAddr {
     }
     /// Parse `B12` / `$B$12` (case-insensitive).
     pub fn parse(s: &str) -> Option<Self> {
-        let s = s.trim().replace('$', "");
-        let split = s.find(|c: char| c.is_ascii_digit())?;
+        // `$` only as the column/row absolute markers
+        // (`$B$12`, `B$12`, `$B12`): `$$B12`/`B$1$2`/`B12$`
+        // are not addresses, and rows have no leading zero.
+        let s = s.trim();
+        let s = s.strip_prefix('$').unwrap_or(s);
+        let split = s.find(|c: char| c.is_ascii_digit() || c == '$')?;
+        let (letters, rest) = s.split_at(split);
+        let digits = rest.strip_prefix('$').unwrap_or(rest);
+        if digits.len() > 1 && digits.starts_with('0') {
+            return None;
+        }
+        let s = format!("{letters}{digits}");
+        let split = letters.len();
         let (letters, digits) = s.split_at(split);
         if letters.is_empty()
             || digits.is_empty()
@@ -86,7 +97,12 @@ impl CellValue {
             Self::Empty => Ok(0.0),
             Self::Number(n) => Ok(*n),
             Self::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-            Self::Text(s) => s.trim().parse::<f64>().map_err(|_| "#VALUE!".to_string()),
+            Self::Text(s) => s
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| "#VALUE!".to_string()),
             Self::Error(e) => Err(e.clone()),
         }
     }
@@ -7666,8 +7682,14 @@ impl Sheet {
                 for (i, v) in tested.iter().enumerate() {
                     if criteria_matches(v, &criteria) {
                         count += 1;
-                        if let Some(CellValue::Number(n)) = summed.get(i) {
-                            total += n;
+                        match summed.get(i) {
+                            Some(CellValue::Number(n)) => total += n,
+                            // An error in a matched cell that is
+                            // summed is the result, as in Excel.
+                            Some(CellValue::Error(e)) if name != "COUNTIF" => {
+                                return Err(e.clone());
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -7691,7 +7713,8 @@ impl Sheet {
                 // shape (rows x columns) as the first, else
                 // #VALUE! as in Excel; at most 127 criteria pairs.
                 // Only numeric value cells aggregate (text/logical
-                // values are ignored): AVERAGEIFS divides by the
+                // values are ignored; an error in a matched value
+                // cell is the result): AVERAGEIFS divides by the
                 // numeric matches and is #DIV/0! when there are
                 // none, MAXIFS/MINIFS return 0 then, SUMIFS 0.
                 let count_only = name == "COUNTIFS";
@@ -7751,6 +7774,12 @@ impl Sheet {
                         continue;
                     }
                     count += 1;
+                    // An error in a matched value cell is the
+                    // result, as in Excel; unmatched rows and the
+                    // criteria ranges never propagate errors.
+                    if let Some(CellValue::Error(e)) = values.get(i) {
+                        return Err(e.clone());
+                    }
                     if let Some(CellValue::Number(n)) = values.get(i) {
                         numeric += 1;
                         total += n;
@@ -13579,6 +13608,318 @@ mod tests {
         assert_eq!(num(&s, "C12"), 5.0);
     }
 
+    // ---- Formula corpus (#759): *IFS, MATCH, INDEX 2-D, errors ----
+    //
+    // Reference basis for every expected value below: hand-computed
+    // per Excel/LibreOffice documented semantics (Microsoft support
+    // pages for SUMIFS, COUNTIFS, AVERAGEIFS, MATCH and INDEX; the
+    // LibreOffice Calc help for the same functions). None of these
+    // values were produced by running Excel or LibreOffice. The
+    // arithmetic is shown next to each case against this table:
+    //
+    //   row  A region  B item     C qty  D price
+    //    2   North     apple      10     2.5
+    //    3   South     apricot     4     3
+    //    4   North     pear        7     1.5
+    //    5   East      a*b         2     10
+    //    6   South     apple       5     2
+    //    7   West      a?c         1     4
+    //    8   North     x~y         3     1
+    //
+    // E1:E3 = 1, =NA(), 3 with labels F1:F3 = x, x, y; G1:G5 =
+    // 10..50 ascending, H1:H5 = 50..10 descending; J1:J3 is empty.
+    fn formula_corpus() -> Sheet {
+        let mut s = Sheet::from_csv(
+            "t",
+            "region,item,qty,price\n\
+             North,apple,10,2.5\n\
+             South,apricot,4,3\n\
+             North,pear,7,1.5\n\
+             East,a*b,2,10\n\
+             South,apple,5,2\n\
+             West,a?c,1,4\n\
+             North,x~y,3,1\n",
+        );
+        for (a, v) in [
+            ("E1", "1"),
+            ("E2", "=NA()"),
+            ("E3", "3"),
+            ("F1", "x"),
+            ("F2", "x"),
+            ("F3", "y"),
+        ] {
+            s.set(CellAddr::parse(a).unwrap(), v);
+        }
+        for i in 1..=5u32 {
+            s.set(CellAddr::new(6, i - 1), &(i * 10).to_string());
+            s.set(CellAddr::new(7, i - 1), &((6 - i) * 10).to_string());
+        }
+        s
+    }
+
+    /// Evaluate `formula` in a scratch cell outside every range.
+    fn ev(s: &mut Sheet, formula: &str) -> CellValue {
+        let at = CellAddr::parse("Z1").unwrap();
+        s.set(at, formula);
+        s.value(at)
+    }
+
+    /// Evaluate every case and report all mismatches at once.
+    fn check(s: &mut Sheet, cases: &[(&str, CellValue)]) {
+        let bad: Vec<String> = cases
+            .iter()
+            .filter_map(|(f, want)| {
+                let got = ev(s, f);
+                (got != *want).then(|| format!("{f}: got {got:?}, want {want:?}"))
+            })
+            .collect();
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    fn n(v: f64) -> CellValue {
+        CellValue::Number(v)
+    }
+    fn t(v: &str) -> CellValue {
+        CellValue::Text(v.into())
+    }
+    fn e(v: &str) -> CellValue {
+        CellValue::Error(v.into())
+    }
+
+    #[test]
+    fn sheet_corpus_ifs_criteria_operators() {
+        let mut s = formula_corpus();
+        let cases: &[(&str, CellValue)] = &[
+            // North rows: 10 + 7 + 3.
+            ("=SUMIFS(C2:C8,A2:A8,\"North\")", n(20.0)),
+            // Text criteria are case-insensitive; North AND apple: row 2.
+            ("=SUMIFS(C2:C8,A2:A8,\"north\",B2:B8,\"APPLE\")", n(10.0)),
+            // >= on numbers: 10, 7, 5.
+            ("=COUNTIFS(C2:C8,\">=5\")", n(3.0)),
+            // qty >= 5 AND price < 2.5: rows 4 (7, 1.5) and 6 (5, 2).
+            ("=COUNTIFS(C2:C8,\">=5\",D2:D8,\"<2.5\")", n(2.0)),
+            // <> on text: every non-South row (no blanks in A2:A8).
+            ("=COUNTIFS(A2:A8,\"<>South\")", n(5.0)),
+            // Criteria built by concatenation: 4 + 2 + 5 + 1.
+            ("=SUMIFS(C2:C8,A2:A8,\"<>\"&\"North\")", n(12.0)),
+            // A number criterion is an equality test: price 2 is row 6.
+            ("=SUMIFS(C2:C8,D2:D8,2)", n(5.0)),
+            // Numeric text criteria match numbers, with or without "=".
+            ("=COUNTIFS(C2:C8,\"10\")", n(1.0)),
+            ("=COUNTIFS(C2:C8,\"=10\")", n(1.0)),
+            // Operator joined to a cell value: C4 = 7, so 10 and 7.
+            ("=COUNTIFS(C2:C8,\">=\"&C4)", n(2.0)),
+            // Text comparison (case-insensitive): pear and x~y sort >= "p".
+            ("=COUNTIFS(B2:B8,\">=P\")", n(2.0)),
+            // South prices: (3 + 2) / 2.
+            ("=AVERAGEIFS(D2:D8,A2:A8,\"South\")", n(2.5)),
+            // North AND qty > 5: rows 2, 4 -> (2.5 + 1.5) / 2.
+            ("=AVERAGEIFS(D2:D8,A2:A8,\"North\",C2:C8,\">5\")", n(2.0)),
+            // No qty above 100: SUMIFS of no match is 0.
+            ("=SUMIFS(C2:C8,C2:C8,\">100\")", n(0.0)),
+        ];
+        check(&mut s, cases);
+    }
+
+    #[test]
+    fn sheet_corpus_ifs_wildcards_and_escapes() {
+        let mut s = formula_corpus();
+        let cases: &[(&str, CellValue)] = &[
+            // * is any run: apple 10 + apricot 4 + apple 5.
+            ("=SUMIFS(C2:C8,B2:B8,\"ap*\")", n(19.0)),
+            // ? is one character: apple twice.
+            ("=COUNTIFS(B2:B8,\"a?ple\")", n(2.0)),
+            // a* also matches the literal cells a*b and a?c: 5 rows.
+            ("=COUNTIFS(B2:B8,\"a*\")", n(5.0)),
+            // ~* is a literal asterisk: only a*b.
+            ("=COUNTIFS(B2:B8,\"a~*b\")", n(1.0)),
+            // ~? is a literal question mark anywhere: only a?c.
+            ("=COUNTIFS(B2:B8,\"*~?*\")", n(1.0)),
+            // ~~ is a literal tilde: only x~y.
+            ("=COUNTIFS(B2:B8,\"x~~y\")", n(1.0)),
+            // <> with a wildcard negates the match: pear, x~y.
+            ("=COUNTIFS(B2:B8,\"<>a*\")", n(2.0)),
+            // Wildcard text criterion with a second pair: South
+            // AND a* -> apricot 4 + apple 5, averaged = 4.5.
+            ("=AVERAGEIFS(C2:C8,A2:A8,\"South\",B2:B8,\"a*\")", n(4.5)),
+        ];
+        check(&mut s, cases);
+    }
+
+    #[test]
+    fn sheet_corpus_ifs_empty_range_shape_and_type_errors() {
+        let mut s = formula_corpus();
+        let cases: &[(&str, CellValue)] = &[
+            // "" matches blank cells: J1:J3 is three blanks.
+            ("=COUNTIFS(J1:J3,\"\")", n(3.0)),
+            // "<>" matches non-blank cells: none.
+            ("=COUNTIFS(J1:J3,\"<>\")", n(0.0)),
+            // Blank cells are not numbers, so the sum is 0 ...
+            ("=SUMIFS(J1:J3,J1:J3,\"\")", n(0.0)),
+            // ... and the average has no numeric cell: #DIV/0!.
+            ("=AVERAGEIFS(J1:J3,J1:J3,\"\")", e("#DIV/0!")),
+            // No row matches: AVERAGEIFS is #DIV/0!.
+            ("=AVERAGEIFS(D2:D8,A2:A8,\"Nowhere\")", e("#DIV/0!")),
+            // criteria_range shape differs from sum_range: #VALUE!.
+            ("=SUMIFS(C2:C8,A2:A7,\"North\")", e("#VALUE!")),
+            // Second criteria_range shape differs from the first: #VALUE!.
+            ("=COUNTIFS(A2:A8,\"North\",B2:B7,\"apple\")", e("#VALUE!")),
+            // Odd criteria arguments (a range without criteria): the
+            // formula is malformed; reported as #VALUE! here.
+            ("=COUNTIFS(A2:A8,\"North\",B2:B8)", e("#VALUE!")),
+            // Type mismatch: text cells never satisfy a numeric
+            // comparison, numbers never satisfy a text comparison.
+            ("=COUNTIFS(A2:A8,\">=5\")", n(0.0)),
+            ("=COUNTIFS(C2:C8,\">=pear\")", n(0.0)),
+        ];
+        check(&mut s, cases);
+    }
+
+    #[test]
+    fn sheet_corpus_ifs_error_cells() {
+        // Basis: Excel's observed behaviour (the `"<>#N/A"` guard
+        // idiom on a sum range exists because a matched error is
+        // the result). Microsoft's SUMIFS page does not state it
+        // outright; hand-computed, not run in Excel or LibreOffice.
+        let mut s = formula_corpus();
+        let cases: &[(&str, CellValue)] = &[
+            // The #N/A in E2 sits on an unmatched row: ignored, 3.
+            ("=SUMIFS(E1:E3,F1:F3,\"y\")", n(3.0)),
+            // An error in a matched sum_range cell is the result.
+            ("=SUMIFS(E1:E3,F1:F3,\"x\")", e("#N/A")),
+            ("=AVERAGEIFS(E1:E3,F1:F3,\"x\")", e("#N/A")),
+            ("=SUMIF(F1:F3,\"x\",E1:E3)", e("#N/A")),
+            ("=MAXIFS(E1:E3,F1:F3,\"x\")", e("#N/A")),
+            // COUNTIFS reads no value range: rows 1 and 2 match x.
+            ("=COUNTIFS(F1:F3,\"x\")", n(2.0)),
+            // An error inside a criteria_range never matches a
+            // numeric criterion and does not propagate: 1 and 3.
+            ("=COUNTIFS(E1:E3,\">0\")", n(2.0)),
+            // The usual guard idiom excludes the error row: 1 + 3.
+            ("=SUMIFS(E1:E3,E1:E3,\"<>#N/A\")", n(4.0)),
+        ];
+        check(&mut s, cases);
+    }
+
+    #[test]
+    fn sheet_corpus_match_exact_approx_wildcard() {
+        let mut s = formula_corpus();
+        let cases: &[(&str, CellValue)] = &[
+            // Exact: 30 is the third of 10..50.
+            ("=MATCH(30,G1:G5,0)", n(3.0)),
+            // Exact miss: #N/A.
+            ("=MATCH(35,G1:G5,0)", e("#N/A")),
+            // Type 1 (ascending): largest value <= 35 is 30, pos 3.
+            ("=MATCH(35,G1:G5,1)", n(3.0)),
+            // match_type omitted means 1.
+            ("=MATCH(35,G1:G5)", n(3.0)),
+            // Above every value: the last position.
+            ("=MATCH(99,G1:G5)", n(5.0)),
+            // Below every value with type 1: #N/A.
+            ("=MATCH(5,G1:G5,1)", e("#N/A")),
+            // Type -1 (descending 50..10): smallest value >= 35 is
+            // 40, position 2.
+            ("=MATCH(35,H1:H5,-1)", n(2.0)),
+            // Above every value with type -1: #N/A.
+            ("=MATCH(60,H1:H5,-1)", e("#N/A")),
+            // Exact text is case-insensitive: pear is item 3.
+            ("=MATCH(\"PEAR\",B2:B8,0)", n(3.0)),
+            // Wildcards (type 0 only): first ap* is apple, item 1.
+            ("=MATCH(\"AP*\",B2:B8,0)", n(1.0)),
+            // a?r* is apricot, item 2.
+            ("=MATCH(\"a?r*\",B2:B8,0)", n(2.0)),
+            // ~* and ~? are literal: a*b is item 4, a?c is item 6.
+            ("=MATCH(\"a~*b\",B2:B8,0)", n(4.0)),
+            ("=MATCH(\"a~?c\",B2:B8,0)", n(6.0)),
+            // Header lookup along a row: price is column 4.
+            ("=MATCH(\"price\",A1:D1,0)", n(4.0)),
+            // Type mismatch: the text "30" is not the number 30.
+            ("=MATCH(\"30\",G1:G5,0)", e("#N/A")),
+            // Empty lookup range: nothing to find.
+            ("=MATCH(1,J1:J3,0)", e("#N/A")),
+        ];
+        check(&mut s, cases);
+    }
+
+    #[test]
+    fn sheet_corpus_index_two_dimensional() {
+        let mut s = formula_corpus();
+        let cases: &[(&str, CellValue)] = &[
+            // Row 3, column 2 of A2:D8 is B4.
+            ("=INDEX(A2:D8,3,2)", t("pear")),
+            // Row 6, column 4 is D7.
+            ("=INDEX(A2:D8,6,4)", n(4.0)),
+            // Row past the 7-row range: #REF!.
+            ("=INDEX(A2:D8,8,1)", e("#REF!")),
+            // Column past the 4-column range: #REF!.
+            ("=INDEX(A2:D8,1,5)", e("#REF!")),
+            // Non-integer indexes truncate: (2.9, 1.2) -> (2, 1) = A3.
+            ("=INDEX(A2:D8,2.9,1.2)", t("South")),
+            // Non-numeric index: #VALUE!.
+            ("=INDEX(A2:D8,\"x\",1)", e("#VALUE!")),
+            // Two-way lookup: apricot is row 2, price column 4 -> D3.
+            (
+                "=INDEX(A2:D8,MATCH(\"apricot\",B2:B8,0),MATCH(\"price\",A1:D1,0))",
+                n(3.0),
+            ),
+            // Array constant {1,2;3,4}: row 2, column 1.
+            ("=INDEX({1,2;3,4},2,1)", n(3.0)),
+            // Only the selected cell counts: E2's #N/A is not hit.
+            ("=INDEX(E1:F3,3,1)", n(3.0)),
+            // The selected cell's error is the result.
+            ("=INDEX(E1:F3,2,1)", e("#N/A")),
+        ];
+        check(&mut s, cases);
+    }
+
+    #[test]
+    fn sheet_corpus_error_propagation() {
+        let mut s = formula_corpus();
+        let cases: &[(&str, CellValue)] = &[
+            // An error lookup value is the result.
+            ("=MATCH(1/0,G1:G5,0)", e("#DIV/0!")),
+            // A failed MATCH feeds #N/A into INDEX.
+            ("=INDEX(C2:C8,MATCH(\"kiwi\",B2:B8,0))", e("#N/A")),
+            // IFERROR / ISNA catch it.
+            ("=IFERROR(MATCH(\"kiwi\",B2:B8,0),\"none\")", t("none")),
+            ("=ISNA(MATCH(\"kiwi\",B2:B8,0))", CellValue::Bool(true)),
+            // Arithmetic on the #N/A in E2 stays #N/A.
+            ("=E2+1", e("#N/A")),
+            // An error criterion is the result.
+            ("=SUMIFS(C2:C8,A2:A8,1/0)", e("#DIV/0!")),
+        ];
+        check(&mut s, cases);
+    }
+
+    /// Known gaps (#759 follow-up): these pin the CURRENT result
+    /// where it is believed to differ from Excel/LibreOffice. The
+    /// reference values in the comments are from general Excel
+    /// knowledge, not from documentation that states them and not
+    /// from running Excel or LibreOffice, so they are left unfixed
+    /// here. Changing any of them should update this test.
+    #[test]
+    fn sheet_corpus_known_gaps() {
+        let mut s = formula_corpus();
+        let cases: &[(&str, CellValue)] = &[
+            // Blank cells compare as 0 under a numeric operator, so
+            // all three blanks are "<1". Excel is believed to skip
+            // blanks for numeric comparisons (result 0).
+            ("=COUNTIFS(J1:J3,\"<1\")", n(3.0)),
+            // "<>5" skips blank cells here (also pinned by
+            // criteria_wildcards_and_empty). Excel is believed to
+            // count blanks as "not 5" (result 3).
+            ("=COUNTIFS(J1:J3,\"<>5\")", n(0.0)),
+            // An error-literal text criterion does not match error
+            // cells. Excel is believed to count the #N/A in E2
+            // (result 1).
+            ("=COUNTIF(E1:E3,\"#N/A\")", n(0.0)),
+            // A two-dimensional MATCH lookup_array is #VALUE! here.
+            // Excel is believed to return #N/A.
+            ("=MATCH(1,A2:D8,0)", e("#VALUE!")),
+        ];
+        check(&mut s, cases);
+    }
+
     #[test]
     fn xlookup_and_hlookup() {
         let mut s = Sheet::from_csv(
@@ -15954,6 +16295,14 @@ mod tests {
         assert_eq!(num(&s, "E1"), 21.0);
         assert_eq!(num(&s, "D2"), 12.0);
         assert_eq!(num(&s, "E2"), 22.0);
+        // Mismatched broadcast pads #N/A, as in Excel and as
+        // range broadcast already does (Leap-26): the anchor
+        // shows the first sum, the padded cell is #N/A, not a
+        // whole-formula #VALUE!.
+        s.set(CellAddr::parse("A12").unwrap(), "={1,2}+{1,2,3}");
+        assert_eq!(num(&s, "A12"), 2.0);
+        assert_eq!(num(&s, "B12"), 4.0);
+        assert_eq!(val(&s, "C12"), CellValue::Error("#N/A".into()));
         // Elementwise function and comparison spill.
         s.set(CellAddr::parse("A4").unwrap(), "=ABS({-1,2})");
         assert_eq!(num(&s, "A4"), 1.0);
@@ -16036,8 +16385,7 @@ mod tests {
             ("A7", "=SUM({1,2)"),        // unclosed
             ("A8", "=SUM({1,2,})"),      // trailing separator
             ("A9", "=ROW({1,2})"),       // no host row for a constant
-            ("A10", "={1,2}+{1,2,3}"),   // broadcast mismatch
-            ("A11", "=SUM({Totals,2})"), // name element
+            ("A10", "=SUM({Totals,2})"), // name element
         ] {
             s.set(CellAddr::parse(addr).unwrap(), formula);
             assert_eq!(
@@ -16112,5 +16460,18 @@ mod tests {
         // One undo step back.
         assert!(sheet.undo());
         assert_eq!(sheet.input(CellAddr::parse("A1").unwrap()), "");
+    }
+
+    #[test]
+    fn proof54_cell_addr_and_text_number_strict() {
+        for bad in ["B01", "$$B12", "B$1$2", "$B12$", "B12$", " B12x"] {
+            assert_eq!(CellAddr::parse(bad), None, "{bad:?}");
+        }
+        assert!(CellAddr::parse("$B$12").is_some());
+        assert!(CellAddr::parse("b12").is_some());
+        for bad in ["NaN", "inf", "-inf", "1e999"] {
+            assert!(CellValue::Text(bad.into()).as_number().is_err(), "{bad}");
+        }
+        assert_eq!(CellValue::Text("1.5".into()).as_number().unwrap(), 1.5);
     }
 }

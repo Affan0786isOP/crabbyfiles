@@ -279,12 +279,12 @@ impl AffineForm {
     }
 
     pub fn add_const(&self, value: f64) -> Option<AffineForm> {
-        fin(value)
-            .then(|| AffineForm {
-                center: self.center + value,
-                terms: self.terms.clone(),
-            })
-            .filter(|f| fin(f.center))
+        // Route through build: bypassing it returned forms
+        // whose interval enclosure was infinite.
+        if !fin(value) {
+            return None;
+        }
+        AffineForm::build(self.center + value, self.terms.clone())
     }
 
     pub fn scale(&self, factor: f64) -> Option<AffineForm> {
@@ -1590,7 +1590,12 @@ pub fn ntt(input: &[u64], invert: bool) -> Option<Vec<u64>> {
     // Bit-reversal permutation.
     let bits = n.trailing_zeros();
     for i in 0..n {
-        let j = (i as u32).reverse_bits() >> (32 - bits);
+        // bits = 0 for n = 1: shifting a u32 by 32 panicked.
+        let j = if bits == 0 {
+            0
+        } else {
+            (i as u32).reverse_bits() >> (32 - bits)
+        };
         let j = j as usize;
         if i < j {
             a.swap(i, j);
@@ -2285,7 +2290,18 @@ pub fn project_simplex(v: &[f64], radius: f64) -> Option<Vec<f64>> {
     if radius == 0.0 {
         return Some(vec![0.0; v.len()]);
     }
-    let mut sorted = v.to_vec();
+    // Shift by the max and scale to O(1) first (projection
+    // is invariant under a common shift, and homogeneous in
+    // (v, radius)): the raw cumsum overflowed for
+    // v = [1e308, 1e308] and the input came back unchanged.
+    let scale = v
+        .iter()
+        .fold(radius, |m, x| m.max(x.abs()))
+        .max(f64::MIN_POSITIVE);
+    let shift = v.iter().fold(f64::NEG_INFINITY, |m, x| m.max(*x)) / scale;
+    let w: Vec<f64> = v.iter().map(|x| x / scale - shift).collect();
+    let radius = radius / scale;
+    let mut sorted = w.clone();
     sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
     let mut cumsum = 0.0;
     let mut theta = 0.0;
@@ -2296,7 +2312,7 @@ pub fn project_simplex(v: &[f64], radius: f64) -> Option<Vec<f64>> {
             theta = t;
         }
     }
-    let out: Vec<f64> = v.iter().map(|x| (x - theta).max(0.0)).collect();
+    let out: Vec<f64> = w.iter().map(|x| (x - theta).max(0.0) * scale).collect();
     all_finite(&out).then_some(out)
 }
 

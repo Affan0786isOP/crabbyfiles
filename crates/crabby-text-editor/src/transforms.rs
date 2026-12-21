@@ -153,9 +153,10 @@ impl Document {
                 if matches!(span.kind, TokenKind::String | TokenKind::Comment) {
                     let a = (line_start + span.start).min(self.text.len());
                     let b = (line_start + span.end).min(self.text.len());
-                    for slot in masked.iter_mut().take(b).skip(a) {
-                        *slot = true;
-                    }
+                    // Slice fill, not take/skip: skip(a)
+                    // re-walked from 0 per string/comment
+                    // span, quadratic on span-heavy text.
+                    masked[a..b].fill(true);
                 }
                 if span.kind == TokenKind::String {
                     let s = (line_start + span.start).min(self.text.len());
@@ -270,19 +271,51 @@ impl Document {
     /// lines `first..=last`, or None when any of those lines is
     /// blank (the block is then not well-defined).
     fn paragraph_range(&self, first: usize, last: usize) -> Option<(usize, usize)> {
-        let blank = |l: usize| self.line_text(l).trim().is_empty();
-        if (first..=last).any(blank) {
-            return None;
+        // One pass over the document's lines with offsets:
+        // line_text(l) per probe rescanned from byte 0, so
+        // expanding in a long paragraph was quadratic.
+        let mut top: Option<(usize, usize)> = None; // (line, start)
+        let mut bottom: Option<(usize, usize)> = None; // (line, end)
+        let mut offset = 0usize;
+        for (i, line) in self.text.split('\n').enumerate() {
+            let start = offset;
+            let end = offset + line.len();
+            offset = end + 1;
+            if line.trim().is_empty() {
+                if i >= first && i <= last {
+                    return None;
+                }
+                if i < first {
+                    top = None;
+                }
+                if i > last {
+                    break;
+                }
+                continue;
+            }
+            if i <= last && top.is_none() {
+                // Candidate paragraph start: first non-blank
+                // line after the last blank before `first`,
+                // tracked by resetting on blanks above. But
+                // lines before the paragraph that follow a
+                // blank are its start only if no blank
+                // intervenes before `first`; resetting on
+                // every blank before first ensures that.
+                if i <= first {
+                    top = Some((i, start));
+                }
+            }
+            if i >= first {
+                bottom = Some((i, end));
+                if i == last {
+                    // Keep scanning to the paragraph's end.
+                    continue;
+                }
+            }
         }
-        let mut top = first;
-        while top > 0 && !blank(top - 1) {
-            top -= 1;
-        }
-        let mut bottom = last;
-        while bottom + 1 < self.line_count() && !blank(bottom + 1) {
-            bottom += 1;
-        }
-        Some((self.line_range(top).0, self.line_range(bottom).1))
+        let (_, start) = top?;
+        let (_, end) = bottom?;
+        Some((start, end))
     }
 
     /// Reverse the order of the selected lines (whole document
@@ -293,9 +326,7 @@ impl Document {
         if last <= first {
             return false;
         }
-        let mut lines: Vec<String> = (first..=last)
-            .map(|l| self.line_text(l).to_string())
-            .collect();
+        let mut lines: Vec<String> = self.line_span_texts(first, last);
         lines.reverse();
         self.replace_lines(first, last, lines)
     }
@@ -315,8 +346,7 @@ impl Document {
         let mut seen: HashSet<String> = HashSet::new();
         let mut kept: Vec<String> = Vec::new();
         let mut removed = 0usize;
-        for l in first..=last {
-            let line = self.line_text(l).to_string();
+        for line in self.line_span_texts(first, last) {
             if seen.insert(line.clone()) {
                 kept.push(line);
             } else {
@@ -347,9 +377,11 @@ impl Document {
         let width = width.clamp(1, 16);
         let (first, last) = self.transform_line_span();
         let mut changed = 0usize;
-        let lines: Vec<String> = (first..=last)
-            .map(|l| {
-                let line = self.line_text(l);
+        let lines: Vec<String> = self
+            .line_span_texts(first, last)
+            .iter()
+            .map(|line| {
+                let line = line.as_str();
                 let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
                 let (indent, rest) = line.split_at(indent_len);
                 if rest.is_empty() || indent.is_empty() {
@@ -438,14 +470,24 @@ impl Document {
             return 0;
         }
         self.snapshot(EditKind::Other);
-        // Apply right-to-left so earlier offsets stay valid.
+        // Rebuild in one pass: replace_range per token
+        // memmoved the document tail each time, quadratic
+        // when a selection held many numbers.
         let mut shift: isize = 0;
         let mut first_new: Option<(usize, usize)> = None;
-        for (s, e, new) in tokens.iter().rev() {
-            self.text.replace_range(*s..*e, new);
+        let mut rebuilt = String::with_capacity(self.text.len());
+        let mut cursor = 0usize;
+        for (s, e, new) in &tokens {
+            rebuilt.push_str(&self.text[cursor..*s]);
+            if first_new.is_none() {
+                first_new = Some((rebuilt.len(), rebuilt.len() + new.len()));
+            }
+            rebuilt.push_str(new);
             shift += new.len() as isize - (*e - *s) as isize;
-            first_new = Some((*s, *s + new.len()));
+            cursor = *e;
         }
+        rebuilt.push_str(&self.text[cursor..]);
+        self.text = rebuilt;
         if self.has_selection() || tokens.len() > 1 {
             self.anchor = a;
             self.cursor = (b as isize + shift).max(a as isize) as usize;

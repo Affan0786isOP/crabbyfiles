@@ -525,6 +525,11 @@ pub fn friction_factor_colebrook23(reynolds: f64, relative_roughness: f64) -> Op
     if !positive23(reynolds, 1.0e15) || !nonnegative23(relative_roughness, 1.0) {
         return None;
     }
+    // Colebrook is a turbulent-flow correlation; below the
+    // transition band the exact laminar factor is 64/Re.
+    if reynolds < 2300.0 {
+        return ok23(64.0 / reynolds);
+    }
     let mut inv_sqrt = 1.0 / friction_factor_haaland23(reynolds, relative_roughness)?.sqrt();
     for _ in 0..100 {
         let arg = relative_roughness / 3.7 + 2.51 * inv_sqrt / reynolds;
@@ -1658,7 +1663,7 @@ pub fn reversible_b_conc23(
     }
     let frac = reversible_equilibrium_fraction_b23(k_forward, k_reverse)?;
     let rate = reversible_relaxation_rate23(k_forward, k_reverse)?;
-    ok23(initial_a * frac * (1.0 - (-rate * elapsed_secs).exp()))
+    ok23(initial_a * frac * (-(-rate * elapsed_secs).exp_m1()))
 }
 
 /// Branching fraction of one channel among parallel
@@ -2336,6 +2341,12 @@ pub fn simulate_sir23(
     }
     let n = count_in23(steps, 1, MAX_SIM_STEPS23)? as usize;
     let dt = duration / n as f64;
+    // Refuse step sizes RK4 cannot integrate honestly;
+    // clamping an exploded step into [0,1] fabricates a
+    // plausible summary (R0=10 in 1 step read as no spread).
+    if dt * (beta + gamma) > 1.0 {
+        return None;
+    }
     let (mut s, mut i) = (1.0 - initial_infected, initial_infected);
     let deriv = |s: f64, i: f64| (-beta * s * i, beta * s * i - gamma * i);
     let (mut peak_i, mut peak_t) = (i, 0.0);
@@ -2385,6 +2396,9 @@ pub fn simulate_seir23(
     }
     let n = count_in23(steps, 1, MAX_SIM_STEPS23)? as usize;
     let dt = duration / n as f64;
+    if dt * (beta + sigma + gamma) > 1.0 {
+        return None;
+    }
     let (mut s, mut e, mut i) = (1.0 - initial_infected, 0.0, initial_infected);
     let deriv = |s: f64, e: f64, i: f64| {
         (
@@ -3273,7 +3287,7 @@ pub fn poisson_event_probability23(annual_rate: f64, years: f64) -> Option<f64> 
     if !nonnegative23(annual_rate, 1.0e12) || !nonnegative23(years, 1.0e12) {
         return None;
     }
-    ok23(1.0 - (-annual_rate * years).exp())
+    ok23(-(-annual_rate * years).exp_m1())
 }
 
 /// Omori aftershock rate `K / (t + c)^p` at time `t` after
