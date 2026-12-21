@@ -259,28 +259,67 @@ fn pem_blocks_counted(pem: &[u8], label: &str) -> (Vec<Vec<u8>>, usize) {
         if line.trim() != begin {
             continue;
         }
+        // Exact lines only: padded BEGIN/END/base64/header lines
+        // are a second spelling, counted skipped, never repaired.
+        let mut malformed = line != begin;
         let mut b64 = String::new();
+        let mut headers: Vec<&str> = Vec::new();
         let mut in_headers = true;
+        let mut saw_blank = false;
         let mut closed = false;
         for line in lines.by_ref() {
-            let line = line.trim();
-            if line == end {
+            if line.trim() == end {
+                malformed |= line != end;
                 closed = true;
                 break;
             }
             if line.is_empty() {
+                // One blank line separates headers from base64;
+                // a blank elsewhere (or with no headers) poisons.
+                if !in_headers || saw_blank || headers.is_empty() {
+                    malformed = true;
+                }
+                saw_blank = true;
                 in_headers = false;
                 continue;
             }
             if in_headers && line.contains(':') {
-                continue; // PEM header (e.g. Proc-Type:)
+                // PEM header (e.g. Proc-Type:): canonical
+                // `Name: value`, no duplicates.
+                let valid = match line.split_once(": ") {
+                    Some((name, value)) => {
+                        !name.is_empty()
+                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            && !value.is_empty()
+                            && value.trim() == value
+                            && !value.chars().any(|c| c.is_control())
+                            && !headers.contains(&name)
+                    }
+                    None => false,
+                };
+                if valid {
+                    headers.push(line.split_once(':').unwrap().0);
+                } else {
+                    malformed = true;
+                }
+                continue;
+            }
+            if in_headers && !headers.is_empty() {
+                malformed = true; // headers must end with a blank line
             }
             in_headers = false;
+            if line.trim() != line {
+                malformed = true;
+            }
             b64.push_str(line);
         }
         if !closed {
             skipped += 1;
             break;
+        }
+        if malformed {
+            skipped += 1;
+            continue;
         }
         match base64_decode(&b64) {
             Some(der) if !der.is_empty() => out.push(der),
@@ -2193,5 +2232,27 @@ mod tests {
         let mut truncated = ticket(3600, &[]);
         truncated.pop();
         assert!(validate_new_session_ticket(&truncated).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof165_tests {
+    use super::*;
+    #[test]
+    fn proof165_pem_padded_or_malformed_headers_not_repaired() {
+        let exact = "-----BEGIN CERTIFICATE-----\naGVsbG8=\n-----END CERTIFICATE-----\n";
+        assert_eq!(pem_blocks(exact.as_bytes(), "CERTIFICATE").len(), 1);
+        for bad in [
+            " -----BEGIN CERTIFICATE-----\naGVsbG8=\n-----END CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\n aGVsbG8=\n-----END CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\naGVsbG8=\n-----END CERTIFICATE----- \n",
+            "-----BEGIN CERTIFICATE-----\naGVs\n\nbG8=\n-----END CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\n: junk\n\naGVsbG8=\n-----END CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\nBad Header: x\n\naGVsbG8=\n-----END CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\nProc-Type: 4,ENCRYPTED\nProc-Type: 4,ENCRYPTED\n\naGVsbG8=\n-----END CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\nProc-Type: 4,ENCRYPTED\naGVsbG8=\n-----END CERTIFICATE-----\n",
+        ] {
+            assert_eq!(pem_blocks_counted(bad.as_bytes(), "CERTIFICATE"), (Vec::new(), 1), "{bad:?}");
+        }
     }
 }

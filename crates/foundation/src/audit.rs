@@ -709,7 +709,7 @@ fn parse_entry_line(line: &str) -> Option<StoredEntry> {
 }
 
 fn parse_anchor(text: &str) -> Option<Anchor> {
-    let fields = parse_flat_object(text.trim())?;
+    let fields = parse_flat_object(text.strip_suffix('\n').unwrap_or(text))?;
     if fields.len() != 3 {
         return None;
     }
@@ -720,7 +720,9 @@ fn parse_anchor(text: &str) -> Option<Anchor> {
         seq: u64::try_from(field_int(&fields, "seq")?).ok()?,
         head: hash_from_hex(field_str(&fields, "head")?)?,
     };
-    if anchor_to_json(&anchor).trim_end_matches('\n') != text.trim() {
+    // Exact writer form (one trailing newline): padded or
+    // newline-stripped anchors are second spellings.
+    if anchor_to_json(&anchor) != text {
         return None;
     }
     Some(anchor)
@@ -2960,6 +2962,29 @@ mod proof108_tests {
                 !json_escape(&format!("a{c}b")).contains(c),
                 "{c:?} raw in json"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof165_tests {
+    use super::*;
+    #[test]
+    fn proof165_anchor_padded_spellings_refused() {
+        let anchor = Anchor {
+            seq: 1,
+            head: [0; 32],
+        };
+        let exact = anchor_to_json(&anchor);
+        assert!(parse_anchor(&exact).is_some());
+        for bad in [
+            format!(" {exact}"),
+            format!("\u{a0}{exact}"),
+            format!("{exact}\n"),
+            exact.trim_end_matches('\n').to_string(),
+            format!("{exact} "),
+        ] {
+            assert!(parse_anchor(&bad).is_none(), "{bad:?}");
         }
     }
 }

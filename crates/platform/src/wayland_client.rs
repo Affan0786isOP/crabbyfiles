@@ -583,10 +583,26 @@ impl Keymap {
             if tail.trim_start_matches([' ', '\t']) != ";" {
                 continue;
             }
-            if body[..open]
-                .chars()
-                .any(|c| c.is_control() || crate::dnd::is_format_char(c))
-            {
+            // The only prefix before the symbol list is empty or
+            // `symbols[GroupN]=`; arbitrary junk (or an earlier
+            // bracket pair the rfind would skip) is not repaired
+            // into a mapping.
+            let prefix = body[..open].trim_matches([' ', '\t']);
+            let prefix_ok = prefix.is_empty()
+                || prefix
+                    .strip_prefix("symbols[Group")
+                    .and_then(|rest| {
+                        let (digit, rest) = rest.split_at_checked(1)?;
+                        (matches!(digit, "1" | "2" | "3" | "4")
+                            && rest.strip_prefix(']').is_some_and(|rest| {
+                                rest.trim_matches([' ', '\t'])
+                                    .strip_prefix('=')
+                                    .is_some_and(|rest| rest.trim_matches([' ', '\t']).is_empty())
+                            }))
+                        .then_some(())
+                    })
+                    .is_some();
+            if !prefix_ok {
                 continue;
             }
             let mut syms: Vec<String> = Vec::new();
@@ -5981,6 +5997,23 @@ mod proof149_tests {
                 Key::Char('q'),
                 "{text:?} must mint no q mapping"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof165_tests {
+    use super::*;
+    #[test]
+    fn proof165_keymap_symbol_prefix_junk_not_repaired() {
+        let good = "<AC01> = 38;\nkey <AC01> { symbols[Group1]= [ q, Q ] };";
+        assert_eq!(Keymap::parse(good).symbol(30, 0), Some("q"));
+        for bad in [
+            "<AC01> = 38;\nkey <AC01> { evil [ q, Q ] };",
+            "<AC01> = 38;\nkey <AC01> { [ x ] [ q, Q ] };",
+            "<AC01> = 38;\nkey <AC01> { symbols[Group1]= [ q ], [ x ] };",
+        ] {
+            assert_eq!(Keymap::parse(bad).symbol(30, 0), None, "{bad}");
         }
     }
 }
