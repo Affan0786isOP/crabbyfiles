@@ -7,6 +7,21 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Office formula corpus: *IFS, MATCH/INDEX, wildcards (#759)
+- `sheet` tests pin 72 formula cases against Excel/LibreOffice
+  documented semantics (hand-computed, not run in either):
+  SUMIFS/COUNTIFS/AVERAGEIFS criteria operators (`>=`, `<>`, text,
+  concatenated), `*`/`?`/`~` wildcard escapes, empty ranges, shape
+  and type mismatches, error cells; MATCH exact/approximate
+  (ascending and descending)/wildcard; INDEX 2-D; error propagation.
+  Four known gaps are pinned at their current result for follow-up
+  (blank cells vs numeric and `<>` criteria, `"#N/A"` text
+  criteria, 2-D MATCH).
+- Fix: an error in a matched value cell of SUMIF/AVERAGEIF/SUMIFS/
+  AVERAGEIFS/MAXIFS/MINIFS is now the result (as in Excel); before,
+  it was silently skipped, so `SUMIFS` over a `#N/A` returned a
+  partial sum.
+
 ### Community contributor: ezherulutas, second round (2026-12-20)
 - **Six more PRs merged from [ezherulutas](https://github.com/ezherulutas)**
   (with Claude / Claude Code, human-reviewed), each claimed from the
