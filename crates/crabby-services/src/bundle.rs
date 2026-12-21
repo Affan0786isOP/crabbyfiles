@@ -22,12 +22,46 @@ pub fn parse_locale(s: &str) -> Option<Locale> {
         None => (s, None),
     };
     if let Some(rest) = rest {
-        if rest.is_empty()
-            || rest.starts_with(['-', '_'])
-            || !rest
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
-        {
+        // Segment shape: non-empty alphanumeric segments joined by
+        // single separators, at most one codeset '.' before at
+        // most one modifier '@'. `en_US..UTF-8`, `fr-FR@` and
+        // `en_US@euro.UTF-8` are not locales a system reports.
+        let mut dots = 0;
+        let mut ats = 0;
+        let mut prev_sep = true; // rest must start alphanumeric
+        let mut ok = !rest.is_empty();
+        for c in rest.chars() {
+            if c.is_ascii_alphanumeric() {
+                prev_sep = false;
+            } else if matches!(c, '-' | '_' | '.' | '@') {
+                if prev_sep {
+                    ok = false;
+                    break;
+                }
+                prev_sep = true;
+                match c {
+                    '.' => {
+                        dots += 1;
+                        if dots > 1 || ats > 0 {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    '@' => {
+                        ats += 1;
+                        if ats > 1 {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || prev_sep {
             return None;
         }
     }
@@ -214,36 +248,52 @@ pub fn serialize_prefs(p: &Prefs) -> String {
 
 pub fn parse_prefs(text: &str) -> Prefs {
     let mut p = Prefs::default();
-    // Bounded scan; first occurrence of each key wins, so an
-    // appended duplicate cannot silently override the real value.
+    // Exact writer grammar (proof147): `key=value` LF lines, no
+    // trim repair. A padded/NBSP/CRLF line does not claim its key,
+    // so it cannot mask the real line; an exact key with a padded
+    // or non-writer value claims the key (first-wins anti-spoof)
+    // but mints no verdict. Query is data, so its edge spaces are
+    // preserved exactly as the writer emitted them.
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for line in text.lines().take(1024) {
-        let Some((k, v)) = line.trim().split_once('=') else {
-            continue;
-        };
-        if !seen.insert(k.trim()) {
+    for line in text.split('\n').take(1024) {
+        if line.contains('\r') {
             continue;
         }
-        match k.trim() {
-            "theme" => p.theme = crate::parse_theme(v.trim()),
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if !matches!(k, "theme" | "filter" | "locale" | "query" | "selected") || !seen.insert(k) {
+            continue;
+        }
+        match k {
+            "theme" => {
+                p.theme = match v {
+                    "light" => Some(ThemeChoice::Light),
+                    "dark" => Some(ThemeChoice::Dark),
+                    "glass" => Some(ThemeChoice::Glass),
+                    _ => None,
+                }
+            }
             "filter" => {
-                if let Some(f) = parse_filter(v.trim()) {
+                if let Some(f) = parse_filter(v) {
                     p.filter = f;
                 }
             }
             "locale" => {
-                if let Some(l) = parse_locale(v.trim()) {
-                    p.locale = l;
+                p.locale = match v {
+                    "fr" => Locale::Fr,
+                    "de" => Locale::De,
+                    "es" => Locale::Es,
+                    _ => Locale::En,
                 }
             }
-            "query" => p.query = sanitize_text(v.trim(), 200),
-            "selected" if !v.trim().is_empty() => {
+            "query" => p.query = sanitize_text(v, 200),
+            "selected" if !v.is_empty() => {
                 // Exact valid id only: a path/flag-shaped or
                 // over-long value must not truncate into a
                 // different service selection.
-                let s = v.trim();
-                if crate::validate_service_id(s).is_ok() {
-                    p.selected = Some(s.to_string());
+                if crate::validate_service_id(v).is_ok() {
+                    p.selected = Some(v.to_string());
                 }
             }
             _ => {}
@@ -668,5 +718,64 @@ mod proof106_tests {
             assert!(is_format_char(c), "{c:?} must be format-spoof");
         }
         assert!(!(is_format_char('a')));
+    }
+}
+
+#[cfg(test)]
+mod proof147_tests {
+    use super::*;
+
+    #[test]
+    fn proof147_prefs_exact_writer_grammar_no_trim_repair() {
+        // Non-canonical key lines do not claim the key; the real
+        // writer-shaped line that follows still counts.
+        let p = parse_prefs(
+            " theme=dark\ntheme=light\n\ttheme=glass\nfilter=running\nlocale=de\nselected=dbus.service\n",
+        );
+        assert_eq!(p.theme, Some(ThemeChoice::Light));
+        // Exact key with a padded / non-writer value claims the key
+        // (first-wins anti-spoof) but mints no verdict.
+        let p = parse_prefs("theme= dark\ntheme=light\nfilter= failed\nfilter=running\nlocale=fr-FR\nlocale=de\nselected= sshd.service\nselected=dbus.service\n");
+        assert_eq!(p.theme, None);
+        assert_eq!(p.filter, StateFilter::All);
+        assert_eq!(p.locale, Locale::En);
+        assert_eq!(p.selected, None);
+        // Uppercase theme is not the writer spelling.
+        assert_eq!(parse_prefs("theme=DARK\ntheme=light\n").theme, None);
+        // CRLF is not the writer line ending; it does not claim.
+        let p = parse_prefs("theme=dark\r\ntheme=light\nquery=ssh\r\nquery=dbus\n");
+        assert_eq!(p.theme, Some(ThemeChoice::Light));
+        assert_eq!(p.query, "dbus");
+        // NBSP padding is not repaired into a key or value.
+        let p = parse_prefs("\u{a0}theme=dark\ntheme=glass\n");
+        assert_eq!(p.theme, Some(ThemeChoice::Glass));
+        // Query is data: writer-preserved edge spaces round-trip.
+        assert_eq!(parse_prefs("query= ssh \n").query, " ssh ");
+        let p = Prefs {
+            query: " ssh ".into(),
+            ..Prefs::default()
+        };
+        assert_eq!(parse_prefs(&serialize_prefs(&p)).query, " ssh ");
+    }
+
+    #[test]
+    fn proof147_locale_rest_segment_shape() {
+        for bad in [
+            "fr-FR@",
+            "en_US.",
+            "en_US..UTF-8",
+            "en-@US",
+            "en_US@euro@x",
+            "en_US@euro.UTF-8",
+            "en_US.UTF-8.",
+            "en_US-",
+            "en_US_",
+        ] {
+            assert_eq!(parse_locale(bad), None, "{bad}");
+        }
+        assert_eq!(parse_locale("en_US.UTF-8@euro"), Some(Locale::En));
+        assert_eq!(parse_locale("fr-FR"), Some(Locale::Fr));
+        assert_eq!(parse_locale("de_DE"), Some(Locale::De));
+        assert_eq!(parse_locale("es-419"), Some(Locale::Es));
     }
 }

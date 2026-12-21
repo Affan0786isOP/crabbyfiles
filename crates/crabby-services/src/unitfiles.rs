@@ -166,7 +166,9 @@ fn split_list(v: &str) -> Vec<String> {
     // `:` alone passed the old character filter and entered the
     // graph as phantom dependencies. De-duplicated as well.
     let mut seen: HashSet<&str> = HashSet::new();
-    v.split_whitespace()
+    // ASCII space/tab are systemd's separators; an NBSP-joined
+    // token is one invalid name and mints no dependencies.
+    v.split([' ', '\t'])
         .filter(|s| s.contains('.') && crate::validate_service_id(s).is_ok() && seen.insert(s))
         .take(MAX_DEPS)
         .map(str::to_string)
@@ -201,7 +203,7 @@ pub(crate) fn redact_exec(exec: &str) -> String {
     // A quoted credential containing spaces splits into several
     // whitespace args: keep redacting until the closing quote.
     let mut redact_quote: Option<char> = None;
-    for arg in exec.split_whitespace() {
+    for arg in exec.split([' ', '\t']).filter(|a| !a.is_empty()) {
         if redact_next {
             if let Some(q) = redact_quote {
                 out.push("[redacted]".into());
@@ -248,7 +250,30 @@ pub(crate) fn redact_exec(exec: &str) -> String {
                 }
             }
         }
-        let lower = arg.to_ascii_lowercase();
+        // Fold the key side for credential detection: fullwidth
+        // letters, combining marks and format chars between
+        // letters (`tok\u{200b}en=`, `pass\u{301}word=`) must
+        // not slip a credential past redaction.
+        let lower: String = arg
+            .chars()
+            .filter_map(|c| {
+                if crate::bundle::is_format_char(c)
+                    || matches!(c, '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}'
+                        | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}'
+                        | '\u{fe20}'..='\u{fe2f}')
+                {
+                    None
+                } else if ('\u{ff21}'..='\u{ff3a}').contains(&c) {
+                    Some(char::from_u32(c as u32 - 0xff21 + 0x61).unwrap_or(c))
+                } else if ('\u{ff41}'..='\u{ff5a}').contains(&c) {
+                    Some(char::from_u32(c as u32 - 0xff41 + 0x61).unwrap_or(c))
+                } else if ('\u{ff10}'..='\u{ff19}').contains(&c) {
+                    Some(char::from_u32(c as u32 - 0xff10 + 0x30).unwrap_or(c))
+                } else {
+                    Some(c.to_ascii_lowercase())
+                }
+            })
+            .collect();
         // Normalise the key side: strip option dashes and JSON /
         // quoting punctuation so `{"password":`, `--client_secret`
         // and `X-Api-Key:` are recognised, not just `--password=`.
@@ -350,6 +375,21 @@ fn systemd_bool(value: &str) -> Option<bool> {
     }
 }
 
+/// Identity/config value judged whole: a format/control char
+/// (or, for single-token fields, whitespace) refuses the value
+/// instead of sanitizing it into a clean identity — `Type=
+/// oneshot\u{200b}` must not mint `oneshot`.
+fn clean_identity(value: &str, cap: usize, allow_space: bool) -> Option<String> {
+    if value.chars().any(|c| {
+        (c.is_control() && c != '\t')
+            || crate::bundle::is_format_char(c)
+            || (!allow_space && c.is_whitespace())
+    }) {
+        return None;
+    }
+    Some(sanitize_text(value, cap))
+}
+
 /// Parse one `.service` unit file. Repeated list keys accumulate
 /// (systemd semantics); an empty assignment resets the list;
 /// `ExecStart=` empty resets, otherwise the last wins for display.
@@ -429,7 +469,13 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                     // Stripping every prefix char minted a runnable
                     // binary for units systemd refuses (--, @@, !+).
                     match strip_exec_prefixes(value) {
-                        Some(rest) if !exec_start_invalid => {
+                        Some(rest)
+                            if !exec_start_invalid
+                                && !value.chars().any(|c| {
+                                    (c.is_control() && c != '\t')
+                                        || crate::bundle::is_format_char(c)
+                                }) =>
+                        {
                             u.exec_start = redact_exec(rest);
                         }
                         _ => {
@@ -439,9 +485,13 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                     }
                 }
             }
-            ("Service", "User") => u.user = sanitize_text(value, 64),
-            ("Service", "Type") => u.service_type = sanitize_text(value, 64),
-            ("Service", "Restart") => u.restart = sanitize_text(value, 64),
+            ("Service", "User") => u.user = clean_identity(value, 64, false).unwrap_or_default(),
+            ("Service", "Type") => {
+                u.service_type = clean_identity(value, 64, false).unwrap_or_default()
+            }
+            ("Service", "Restart") => {
+                u.restart = clean_identity(value, 64, false).unwrap_or_default()
+            }
             ("Socket", "ListenStream")
             | ("Socket", "ListenDatagram")
             | ("Socket", "ListenSequentialPacket") => {
@@ -452,9 +502,10 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                     u.socket_listen
                         .retain(|l| !l.starts_with(&format!("{kind}:")));
                 } else if u.socket_listen.len() < 64 {
-                    let kind = key.trim_start_matches("Listen").to_ascii_lowercase();
-                    u.socket_listen
-                        .push(format!("{kind}:{}", sanitize_text(value, 256)));
+                    if let Some(v) = clean_identity(value, 256, false) {
+                        let kind = key.trim_start_matches("Listen").to_ascii_lowercase();
+                        u.socket_listen.push(format!("{kind}:{v}"));
+                    }
                 }
             }
             ("Socket", "Accept") => {
@@ -476,7 +527,9 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                 if value.is_empty() {
                     u.timer_on_calendar.clear();
                 } else if u.timer_on_calendar.len() < 64 {
-                    u.timer_on_calendar.push(sanitize_text(value, 256));
+                    if let Some(v) = clean_identity(value, 256, true) {
+                        u.timer_on_calendar.push(v);
+                    }
                 }
             }
             ("Timer", "OnActiveSec")
@@ -487,8 +540,9 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                 if value.is_empty() {
                     u.timer_monotonic.retain(|(k, _)| k != key);
                 } else if u.timer_monotonic.len() < 64 {
-                    u.timer_monotonic
-                        .push((key.to_string(), sanitize_text(value, 128)));
+                    if let Some(v) = clean_identity(value, 128, true) {
+                        u.timer_monotonic.push((key.to_string(), v));
+                    }
                 }
             }
             ("Timer", "Persistent") => {
@@ -505,8 +559,9 @@ pub fn parse_unit_file(id: &str, path: &str, text: &str) -> UnitFile {
                 if value.is_empty() {
                     u.path_triggers.retain(|(k, _)| k != key);
                 } else if u.path_triggers.len() < 64 {
-                    u.path_triggers
-                        .push((key.to_string(), sanitize_text(value, 512)));
+                    if let Some(v) = clean_identity(value, 512, true) {
+                        u.path_triggers.push((key.to_string(), v));
+                    }
                 }
             }
             _ => {}
@@ -1339,5 +1394,89 @@ mod proof126_tests {
         assert_eq!(sock.socket_accept, Some(true));
         let timer = parse_unit_file("a.timer", "/x", "[Timer]\nPersistent=yes\nPersistent=n\n");
         assert!(!timer.timer_persistent);
+    }
+}
+
+#[cfg(test)]
+mod proof147_tests {
+    use super::*;
+
+    #[test]
+    fn proof147_format_spoof_identity_not_sanitized_into_truth() {
+        // Sanitizing a format char out of Type= minted `oneshot`
+        // and let a second ExecStart stand; User/Restart likewise
+        // became clean identities. Refuse, do not repair.
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Service]\nType=oneshot\u{200b}\nUser=ro\u{200b}ot\nRestart=on-\u{200b}failure\nExecStart=/bin/a\nExecStart=/bin/b\n",
+        );
+        assert_eq!(u.service_type, "");
+        assert_eq!(u.user, "");
+        assert_eq!(u.restart, "");
+        assert_eq!(u.exec_start, "", "multiple ExecStart without real oneshot");
+        // Format-spoofed ExecStart binary must not sanitize into a
+        // runnable path (proc-match evidence).
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Service]\nExecStart=/bin/tr\u{200b}ue\n",
+        );
+        assert_eq!(u.exec_start, "");
+        // Socket/timer/path config values: refused whole, not repaired.
+        let u = parse_unit_file(
+            "x.socket",
+            "/x",
+            "[Socket]\nListenStream=/run/x\u{200b}.sock\n",
+        );
+        assert!(u.socket_listen.is_empty(), "{:?}", u.socket_listen);
+        let u = parse_unit_file(
+            "x.timer",
+            "/x",
+            "[Timer]\nOnCalendar=Mon\u{200b} *-*-*\nOnBootSec=5\u{200b}min\n",
+        );
+        assert!(u.timer_on_calendar.is_empty());
+        assert!(u.timer_monotonic.is_empty());
+        let u = parse_unit_file("x.path", "/x", "[Path]\nPathExists=/tmp/\u{200b}x\n");
+        assert!(u.path_triggers.is_empty());
+        // Clean pins still parse.
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Service]\nType=oneshot\nUser=root\nRestart=on-failure\nExecStart=/bin/true\n",
+        );
+        assert_eq!(u.service_type, "oneshot");
+        assert_eq!(u.user, "root");
+        assert_eq!(u.exec_start, "/bin/true");
+    }
+
+    #[test]
+    fn proof147_list_unicode_separator_and_redact_key_folding() {
+        // NBSP is not a systemd list separator: the joined token is
+        // invalid and mints no dependencies. ASCII tab/space are.
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Unit]\nAfter=db.service\u{a0}cache.service\n",
+        );
+        assert!(u.after.is_empty(), "{:?}", u.after);
+        let u = parse_unit_file(
+            "x.service",
+            "/x",
+            "[Unit]\nAfter=db.service\tcache.service\n",
+        );
+        assert_eq!(u.after, vec!["db.service", "cache.service"]);
+        // Credential keys spelled fullwidth / with combining or
+        // format chars between letters still redact the value.
+        for exec in [
+            "/bin/x --\u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44}=hunter2",
+            "/bin/x --tok\u{200b}en=hunter2",
+            "/bin/x --pass\u{301}word=hunter2",
+            "/bin/x --\u{ff54}\u{ff4f}\u{ff4b}\u{ff45}\u{ff4e} hunter2",
+        ] {
+            let out = redact_exec(exec);
+            assert!(!out.contains("hunter2"), "{exec:?} -> {out:?}");
+        }
+        assert_eq!(redact_exec("/bin/x --verbose"), "/bin/x --verbose");
     }
 }

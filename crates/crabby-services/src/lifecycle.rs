@@ -78,24 +78,39 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
     // Bounded, validated, de-duplicated: hostile `show` text must not
     // allocate an unbounded list or smuggle path/flag-shaped ids into
     // the graph (where they would read as missing-but-plausible deps).
+    // Exact show grammar (proof147): unpadded `Key=` lines and
+    // single-ASCII-space separated values. A padded key does not
+    // claim ahead of the real line; a tab/NBSP/double-space join
+    // mints no list at all.
     let mut seen_keys: HashSet<&str> = HashSet::new();
-    for line in show_text.lines().take(4096) {
+    for line in show_text.split('\n').take(4096) {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        // First occurrence wins: a duplicated key must not replace
-        // the real dependency list with a spoofed one.
-        if !seen_keys.insert(key.trim()) {
+        if !matches!(key, "Requires" | "Wants" | "After" | "Before" | "Conflicts")
+            || !seen_keys.insert(key)
+        {
             continue;
         }
+        let malformed = !value.is_empty()
+            && (value.starts_with(' ')
+                || value.ends_with(' ')
+                || value.contains("  ")
+                || value.chars().any(|c| c.is_whitespace() && c != ' '));
         let mut seen: HashSet<&str> = HashSet::new();
-        let list: Vec<String> = value
-            .split_whitespace()
-            .filter(|v| validate_service_id(v).is_ok() && v.contains('.') && seen.insert(v))
-            .take(256)
-            .map(str::to_string)
-            .collect();
-        match key.trim() {
+        let list: Vec<String> = if malformed {
+            Vec::new()
+        } else if value.is_empty() {
+            Vec::new()
+        } else {
+            value
+                .split(' ')
+                .filter(|v| validate_service_id(v).is_ok() && v.contains('.') && seen.insert(v))
+                .take(256)
+                .map(str::to_string)
+                .collect()
+        };
+        match key {
             "Requires" => deps.requires = list,
             "Wants" => deps.wants = list,
             "After" => deps.after = list,
@@ -381,7 +396,8 @@ impl RestartMode {
     /// count as failure restarts here; the distinction needs exit
     /// signal detail this model does not carry).
     pub fn parse_systemd(s: &str) -> Option<RestartMode> {
-        match s.trim() {
+        // Exact value only: padded spellings are not systemd's.
+        match s {
             "no" => Some(RestartMode::Never),
             "on-failure" | "on-abnormal" | "on-abort" | "on-watchdog" => {
                 Some(RestartMode::OnFailure)
@@ -509,14 +525,16 @@ pub fn parse_restart_policy(show_text: &str) -> RestartPolicy {
     // key later in hostile `show` text must not replace the real
     // restart mode/delay with a spoofed one.
     let mut seen: HashSet<&str> = HashSet::new();
-    for line in show_text.lines().take(4096) {
+    for line in show_text.split('\n').take(4096) {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        if !seen.insert(key.trim()) {
+        // Exact key claims even with a malformed/padded value;
+        // a padded key does not claim ahead of the real line.
+        if !matches!(key, "Restart" | "RestartSec") || !seen.insert(key) {
             continue;
         }
-        match key.trim() {
+        match key {
             "Restart" => {
                 if let Some(mode) = RestartMode::parse_systemd(value) {
                     policy.mode = mode;
@@ -525,7 +543,7 @@ pub fn parse_restart_policy(show_text: &str) -> RestartPolicy {
             "RestartSec" => {
                 // Clamped variant: a syntactically valid huge span
                 // must not collapse to the 1s default (rapid loop).
-                if let Some(secs) = parse_systemd_span_secs_clamped(value.trim()) {
+                if let Some(secs) = parse_systemd_span_secs_clamped(value) {
                     policy.base_delay_secs = secs;
                     policy.max_delay_secs = policy.max_delay_secs.max(secs);
                 }
@@ -582,8 +600,8 @@ fn parse_systemd_span_secs_inner(s: &str) -> Option<(u64, bool)> {
     let mut total = 0u64;
     let mut any = false;
     let mut seen_units: HashSet<&str> = HashSet::new();
-    for (i, part) in s.split_whitespace().enumerate() {
-        if i >= 64 {
+    for (i, part) in s.split(' ').enumerate() {
+        if i >= 64 || part.is_empty() {
             return None;
         }
         let (num, unit, mult) = if let Some(n) = part.strip_suffix("min") {
@@ -784,9 +802,12 @@ mod tests {
             p.decide(false, u32::MAX, 0),
             RestartDecision::GiveUp { .. }
         ));
+        // Exact single-space show grammar (proof147): the bound /
+        // dedup / invalid-drop intent is pinned with canonical
+        // separators; a double-space join mints no list at all.
         let many = format!(
-            "Requires={} ../../etc x.service x.service\nRequires=evil.service\n",
-            "a.service ".repeat(1000)
+            "Requires={}a.service ../../etc x.service x.service\nRequires=evil.service\n",
+            "a.service ".repeat(999)
         );
         let d = parse_systemd_dependencies(&many);
         assert!(d.requires.len() <= 256);
@@ -881,5 +902,63 @@ mod proof29_tests {
             let app = plan.iter().find(|p| p.id == "app.service").unwrap();
             assert!(app.skip_reason.is_none(), "{dep:?}: {plan:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof147_tests {
+    use super::*;
+
+    #[test]
+    fn proof147_show_exact_key_and_separator_grammar() {
+        // Padded keys are not systemctl-show spelling and do not
+        // claim the key ahead of the real line.
+        let d = parse_systemd_dependencies(
+            " Requires=evil.service\nRequires=db.service\nWants =evil.service\nWants=cache.service\n",
+        );
+        assert_eq!(d.requires, vec!["db.service"]);
+        assert_eq!(d.wants, vec!["cache.service"]);
+        // Only single ASCII spaces separate show list entries:
+        // NBSP/tab/double-space/edge-space joins mint nothing.
+        for bad in [
+            "Requires=db.service\u{a0}cache.service\n",
+            "Requires=db.service\tcache.service\n",
+            "Requires=db.service  cache.service\n",
+            "Requires= db.service\n",
+            "Requires=db.service \n",
+        ] {
+            assert!(
+                parse_systemd_dependencies(bad).requires.is_empty(),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            parse_systemd_dependencies("Requires=db.service cache.service\n").requires,
+            vec!["db.service", "cache.service"]
+        );
+        // Exact key, padded value: claims the key, mints no verdict,
+        // and the later spoof is ignored (first-wins).
+        let p =
+            parse_restart_policy("Restart= always\nRestart=no\nRestartSec= 30s\nRestartSec=5s\n");
+        assert_eq!(p.mode, RestartMode::OnFailure);
+        assert_eq!(p.base_delay_secs, 1);
+        let p = parse_restart_policy(" Restart=no\nRestart=always\n");
+        assert_eq!(p.mode, RestartMode::Always);
+        assert_eq!(RestartMode::parse_systemd(" always"), None);
+        assert_eq!(RestartMode::parse_systemd("always "), None);
+        assert_eq!(
+            RestartMode::parse_systemd("always"),
+            Some(RestartMode::Always)
+        );
+    }
+
+    #[test]
+    fn proof147_span_ascii_space_only() {
+        assert_eq!(parse_systemd_span_secs("1min\u{a0}30s"), None);
+        assert_eq!(parse_systemd_span_secs("1min\t30s"), None);
+        assert_eq!(parse_systemd_span_secs("1min  30s"), None);
+        assert_eq!(parse_systemd_span_secs(" 1min 30s"), None);
+        assert_eq!(parse_systemd_span_secs("1min 30s "), None);
+        assert_eq!(parse_systemd_span_secs("1min 30s"), Some(90));
     }
 }
