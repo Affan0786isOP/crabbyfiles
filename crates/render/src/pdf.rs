@@ -6751,7 +6751,11 @@ fn canonical_cmap_name(name: &str) -> String {
 /// names, three interleaved custom split segments,
 /// split Uni substitutions with a long in-segment
 /// tail or in the `uni` prefix, and a
-/// many-distinct-segment perf bound proof198).
+/// many-distinct-segment perf bound proof198,
+/// edited three-character interleavings, four
+/// interleaved custom split segments, and a
+/// confusable-variant many-distinct-segment perf
+/// bound proof199).
 /// No predefined tables are carried: a named
 /// Encoding other than Identity-H/V poisons whole
 /// regardless of this list, and a stream claiming
@@ -6794,6 +6798,29 @@ fn canonical_cmap_name(name: &str) -> String {
 /// -- an unlisted custom name's stream content is
 /// decoded as written, which is the exact map
 /// either way.
+/// Whether `segment` is spelled exactly as a
+/// segment of a known predefined or family name
+/// (proof199: such a segment is never rewritten by
+/// a confusable reading).
+fn known_cmap_segment(segment: &str) -> bool {
+    static SEGMENTS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    SEGMENTS
+        .get_or_init(|| {
+            let mut segments: Vec<&'static str> = KNOWN_PREDEFINED_CMAP_NAMES
+                .iter()
+                .copied()
+                .chain(["identity-h", "identity-v"])
+                .chain(FAMILY_CMAP_BASES.iter().copied())
+                .flat_map(|known| known.split('-'))
+                .collect();
+            segments.sort_unstable();
+            segments.dedup();
+            segments
+        })
+        .binary_search(&segment)
+        .is_ok()
+}
+
 fn predefined_cmap_name(name: &str) -> bool {
     let canonical = canonical_cmap_name(name);
     let claimed = |candidate: &str| {
@@ -6816,7 +6843,19 @@ fn predefined_cmap_name(name: &str) -> bool {
     // reading (`wp-symbol`): every combination of
     // the digit confusables (0/O, 1/I, 5/S, 8/B),
     // the l/I confusable, and the rn/m, vv/w and
-    // cl/d letter pairs is a variant.
+    // cl/d letter pairs is a variant. A segment
+    // already spelled exactly as a known segment is
+    // never rewritten: its digits are the known
+    // name's own (`78-custom-h` is the exact pin,
+    // not an edited `7b-custom-h` claim, proof199),
+    // and rewriting it could only manufacture an
+    // edited reading of a segment that was exact.
+    // A flag that
+    // changes nothing in this name yields the same
+    // variant as another combination, so variants
+    // are deduplicated: a hostile name is not
+    // rechecked once per flag combination that
+    // happens to coincide (proof199 perf bound).
     let mut variants = Vec::new();
     for digits in [false, true] {
         for ell in [false, true] {
@@ -6824,30 +6863,50 @@ fn predefined_cmap_name(name: &str) -> bool {
                 if !digits && !ell && !pairs {
                     continue;
                 }
-                let mut variant = canonical.clone();
-                if pairs {
-                    variant = variant
-                        .replace("rn", "m")
-                        .replace("vv", "w")
-                        .replace("cl", "d");
+                let mut variant = String::with_capacity(canonical.len());
+                for (index, segment) in canonical.split('-').enumerate() {
+                    if index > 0 {
+                        variant.push('-');
+                    }
+                    if known_cmap_segment(segment) {
+                        variant.push_str(segment);
+                        continue;
+                    }
+                    let bytes = segment.as_bytes();
+                    let mut i = 0;
+                    while i < bytes.len() {
+                        if pairs && i + 1 < bytes.len() {
+                            let pair = match (bytes[i], bytes[i + 1]) {
+                                (b'r', b'n') => Some('m'),
+                                (b'v', b'v') => Some('w'),
+                                (b'c', b'l') => Some('d'),
+                                _ => None,
+                            };
+                            if let Some(mapped) = pair {
+                                variant.push(mapped);
+                                i += 2;
+                                continue;
+                            }
+                        }
+                        variant.push(match bytes[i] {
+                            b'0' if digits => 'o',
+                            b'1' if digits => 'i',
+                            b'5' if digits => 's',
+                            b'8' if digits => 'b',
+                            b'l' if ell => 'i',
+                            other => other as char,
+                        });
+                        i += 1;
+                    }
                 }
-                variant = variant
-                    .chars()
-                    .map(|c| match c {
-                        '0' if digits => 'o',
-                        '1' if digits => 'i',
-                        '5' if digits => 's',
-                        '8' if digits => 'b',
-                        'l' if ell => 'i',
-                        other => other,
-                    })
-                    .collect();
-                variants.push(variant);
+                if variant != canonical && !variants.contains(&variant) {
+                    variants.push(variant);
+                }
             }
         }
     }
     for variant in variants {
-        if variant != canonical && claimed(&variant) {
+        if claimed(&variant) {
             return true;
         }
     }
@@ -6864,6 +6923,60 @@ fn predefined_cmap_name(name: &str) -> bool {
 /// supplement/encoding (`adobe-japam1-999`,
 /// proof193), or a known/family shape squashed
 /// (`unigbutf99h`).
+/// Whether a segment run could spell a reordered
+/// claim at all (proof199 confusable-variant perf
+/// bound): every such claim -- a known name or its
+/// suffix variant, a one-edit near miss, a family
+/// near miss with an arbitrary tail, a known/family
+/// shape squashed -- spells a known or family name
+/// exactly or one edit away inside the run, so it
+/// misses at most one distinct letter of that name,
+/// and a known-name claim (unlike a family tail)
+/// carries at most one letter past that name. An
+/// Identity continuation carries arbitrary letters
+/// past `identity`, so a run spelling its letters
+/// is never pruned. A run failing this spells no
+/// claim in any order, so its permutations are not
+/// generated: a hostile many-distinct-segment name
+/// whose segments carry confusables is not
+/// rechecked permutation by permutation in every
+/// confusable variant.
+fn reordered_run_possible(letter_mask: u64, letters: u32) -> bool {
+    static TABLES: std::sync::OnceLock<(u64, Vec<u64>, Vec<(u64, u32)>)> =
+        std::sync::OnceLock::new();
+    let (identity_mask, family_masks, known_masks) = TABLES.get_or_init(|| {
+        let letter_mask = |name: &str| alnum_mask(name) & !0x3ff;
+        (
+            letter_mask("identity"),
+            FAMILY_CMAP_BASES_SQUASHED
+                .iter()
+                .map(|base| letter_mask(base))
+                .collect(),
+            {
+                let mut known_masks: Vec<(u64, u32)> = near_miss_known_names()
+                    .map(|known| {
+                        (
+                            letter_mask(known),
+                            known.bytes().filter(|b| b.is_ascii_alphabetic()).count() as u32,
+                        )
+                    })
+                    .collect();
+                known_masks.sort_by_key(|(_, letters)| std::cmp::Reverse(*letters));
+                known_masks.dedup();
+                known_masks
+            },
+        )
+    });
+    identity_mask & !letter_mask == 0
+        || family_masks
+            .iter()
+            .any(|family| (family & !letter_mask).count_ones() <= 1)
+        || known_masks
+            .iter()
+            .take_while(|(_, known_letters)| letters <= known_letters + 1)
+            .any(|(known, _)| (known & !letter_mask).count_ones() <= 1)
+}
+
 fn reordered_predefined_candidate(candidate: &str) -> bool {
     let trimmed = candidate.trim_end_matches(|c: char| c.is_ascii_digit());
     known_predefined_cmap_name(candidate)
@@ -6905,6 +7018,7 @@ fn segment_permutations(len: usize) -> Vec<Vec<usize>> {
 struct SplitTarget {
     squashed: String,
     counts: [u32; 36],
+    mask: u64,
     letters: u32,
     digits: u32,
     pattern: Option<(Vec<Vec<u64>>, u64, u64, usize)>,
@@ -6925,6 +7039,29 @@ fn evaluate_split_run(
     dead_runs: &mut std::collections::HashSet<(usize, std::rc::Rc<str>)>,
     budget: &mut u32,
 ) -> bool {
+    // A run spelling a target/family base exactly or
+    // one edit away, plus its tail, misses at most
+    // one distinct character of that base; a run
+    // missing two or more of every base spells none
+    // of them, however its letter counts happen to
+    // fit their bounds (proof199 perf bound: the
+    // repeated `l`/`r`/`n` of a confusable-variant
+    // segment fits the count bounds of many targets
+    // it cannot spell).
+    let present_mask = (0..36).fold(0u64, |mask, i| {
+        if run_counts[i] > 0 {
+            mask | (1u64 << i)
+        } else {
+            mask
+        }
+    });
+    if targets
+        .iter()
+        .chain(families.iter())
+        .all(|candidate| (candidate.mask & !present_mask).count_ones() > 1)
+    {
+        return false;
+    }
     // Letter/digit count differences from a target:
     // one edit plus a suffix letter adds at most two
     // letters and removes at most one; digits only
@@ -7078,7 +7215,8 @@ fn evaluate_split_run(
 /// (`k-a-t-a-custom-k-a-n-a`, proof195), two such
 /// segments, or a four-piece (and adjacent shorter
 /// distinctive) split so interleaved (proof196),
-/// or two short interleaved segments (proof197).
+/// two short interleaved segments (proof197), or
+/// four interleaved custom segments (proof199).
 /// The squashed shape is covered too: the whole squashed name, or
 /// a distinctive known name's segments concatenated
 /// in a permuted order behind a prefix
@@ -7096,7 +7234,14 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
     let mut candidate_cache: std::collections::HashMap<String, bool> =
         std::collections::HashMap::new();
     for start in 0..segments.len() {
-        for end in start + 2..=segments.len().min(start + 4) {
+        let (mut run_mask, mut run_letters) = (0u64, 0u32);
+        for end in start + 1..=segments.len().min(start + 4) {
+            let segment = segments[end - 1];
+            run_mask |= alnum_mask(segment) & !0x3ff;
+            run_letters += segment.bytes().filter(|b| b.is_ascii_alphabetic()).count() as u32;
+            if end - start < 2 || !reordered_run_possible(run_mask, run_letters) {
+                continue;
+            }
             let run = &segments[start..end];
             for order in &permutations[run.len()] {
                 let candidate: Vec<&str> = order.iter().map(|&i| run[i]).collect();
@@ -7117,9 +7262,10 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
     // interleaved custom segment proof195, two
     // interleaved custom segments and shorter
     // distinctive split runs proof196, two short
-    // interleaved segments proof197): can the run's
-    // segments be
-    // ordered to spell a known/bare name or a family
+    // interleaved segments proof197, three
+    // interleaved segments proof198, four proof199):
+    // can the run's segments be ordered to spell a
+    // known/bare name or a family
     // base, exactly or one edit away, plus its
     // suffix/supplement/encoding tail? A memoised
     // search over segment types against a pattern
@@ -7149,6 +7295,7 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
             SplitTarget {
                 letters: counts[10..].iter().sum(),
                 digits: counts[..10].iter().sum(),
+                mask: alnum_mask(&squashed),
                 squashed,
                 counts,
                 pattern: None,
@@ -7225,10 +7372,12 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 family_bounds[i] = family_bounds[i].max(candidate.counts[i] + tail + 1);
             }
         }
-        let max_bound = (10..36)
-            .map(|i| target_bounds[i].max(family_bounds[i]))
-            .max()
-            .unwrap_or(0);
+        // The per-letter bound a remaining run must
+        // meet under either count branch.
+        let mut bound_max = [0u32; 36];
+        for i in 10..36 {
+            bound_max[i] = target_bounds[i].max(family_bounds[i]);
+        }
         let counts_possible = |counts: &[u32; 36]| {
             (10..36).all(|i| counts[i] <= target_bounds[i])
                 || (10..36).all(|i| counts[i] <= family_bounds[i])
@@ -7253,6 +7402,20 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
             .iter()
             .map(|segment| segment.bytes().filter(|b| b.is_ascii_digit()).count() as u32)
             .collect();
+        // Per-segment letter counts, for the tightened
+        // skip gate below (proof199 perf bound).
+        let segment_letter_counts: Vec<[u32; 26]> = segments
+            .iter()
+            .map(|segment| {
+                let mut counts = [0u32; 26];
+                for b in segment.bytes() {
+                    if b.is_ascii_alphabetic() {
+                        counts[(b - b'a') as usize] += 1;
+                    }
+                }
+                counts
+            })
+            .collect();
         let mut budget: u32 = 2_000_000;
         for li in 0..letter_positions.len() {
             // The window absorbs the digit-only run
@@ -7276,6 +7439,7 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
             let mut max_segment_letters = segment_letters[letter_positions[li]];
             let mut second_max_segment_letters = 0u32;
             let mut third_max_segment_letters = 0u32;
+            let mut fourth_max_segment_letters = 0u32;
             for lj in li..letter_positions.len() {
                 if lj > li {
                     for segment in &segments[letter_positions[lj - 1] + 1..=letter_positions[lj]] {
@@ -7290,14 +7454,19 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                     }
                     let added_letters = segment_letters[letter_positions[lj]];
                     if added_letters > max_segment_letters {
+                        fourth_max_segment_letters = third_max_segment_letters;
                         third_max_segment_letters = second_max_segment_letters;
                         second_max_segment_letters = max_segment_letters;
                         max_segment_letters = added_letters;
                     } else if added_letters > second_max_segment_letters {
+                        fourth_max_segment_letters = third_max_segment_letters;
                         third_max_segment_letters = second_max_segment_letters;
                         second_max_segment_letters = added_letters;
                     } else if added_letters > third_max_segment_letters {
+                        fourth_max_segment_letters = third_max_segment_letters;
                         third_max_segment_letters = added_letters;
+                    } else if added_letters > fourth_max_segment_letters {
+                        fourth_max_segment_letters = added_letters;
                     }
                 }
                 // The window absorbs the digit-only run
@@ -7319,15 +7488,43 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                 }
                 let window_segments = end_seg - start_seg + 1;
                 // Skipping k segments can remove at most
-                // k times the largest segment's letters
-                // from the window's most frequent letter;
-                // past the per-letter bound no skip of
-                // that size can spell a claim, so the
-                // enumeration itself is skipped
-                // (proof198 perf bound).
-                let max_letter_count = eval_counts[10..].iter().copied().max().unwrap_or(0);
-                let skip_possible =
-                    |skips: u32| max_letter_count <= max_bound + skips * max_segment_letters;
+                // k times the largest per-segment count
+                // of a letter from the window's count of
+                // it; past that letter's own bound no
+                // skip of that size can spell a claim, so
+                // the enumeration itself is skipped
+                // (proof198 perf bound, tightened from
+                // the largest segment's total letters and
+                // the largest bound over all letters to
+                // each letter's own bound and per-segment
+                // count in proof199: a window repeating
+                // `l`/`r`/`n` once per segment cannot
+                // shed them three at a time). The largest
+                // per-segment count is taken over the
+                // whole window, an upper bound on what
+                // the interior skips can remove, so the
+                // gate never prunes a claim.
+                // Only letters past their bound can
+                // gate a skip, so they are listed once
+                // per window with the largest per-segment
+                // count a skip could remove.
+                let skip_excess: Vec<(u32, u32)> = (10..36)
+                    .filter(|&i| eval_counts[i] > bound_max[i])
+                    .map(|i| {
+                        (
+                            eval_counts[i] - bound_max[i],
+                            (start_seg..=end_seg)
+                                .map(|position| segment_letter_counts[position][i - 10])
+                                .max()
+                                .unwrap_or(0),
+                        )
+                    })
+                    .collect();
+                let skip_possible = |skips: u32| {
+                    skip_excess
+                        .iter()
+                        .all(|(excess, per_segment)| *excess <= skips * per_segment)
+                };
                 if window_segments >= 3
                     && (3..=letter_cap).contains(&run_letters)
                     && (window_segments >= 5 || run_letters + eval_digits >= 6)
@@ -7539,13 +7736,82 @@ fn permuted_segment_predefined_name(canonical: &str) -> bool {
                         }
                     }
                 }
-                // Even skipping the three largest
+                // Four interleaved custom segments
+                // skipped (proof199), adjacent or
+                // separated, under the same distinctive
+                // guard, count-bound gate and budget
+                // charging as the triple run.
+                if window_segments >= 6 && skip_possible(4) {
+                    for lk1 in li + 1..lj {
+                        for lk2 in lk1 + 1..lj {
+                            for lk3 in lk2 + 1..lj {
+                                for lk4 in lk3 + 1..lj {
+                                    let remaining_letters = run_letters
+                                        - segment_letters[letter_positions[lk1]]
+                                        - segment_letters[letter_positions[lk2]]
+                                        - segment_letters[letter_positions[lk3]]
+                                        - segment_letters[letter_positions[lk4]];
+                                    let remaining_digits = eval_digits
+                                        - segment_digits[letter_positions[lk1]]
+                                        - segment_digits[letter_positions[lk2]]
+                                        - segment_digits[letter_positions[lk3]]
+                                        - segment_digits[letter_positions[lk4]];
+                                    if !(3..=letter_cap).contains(&remaining_letters)
+                                        || (window_segments - 4 < 5
+                                            && remaining_letters + remaining_digits < 6)
+                                    {
+                                        continue;
+                                    }
+                                    let mut remaining_counts = eval_counts;
+                                    for lk in [lk1, lk2, lk3, lk4] {
+                                        for b in segments[letter_positions[lk]].bytes() {
+                                            remaining_counts[alnum_index(b)] -= 1;
+                                        }
+                                    }
+                                    if !counts_possible(&remaining_counts) {
+                                        continue;
+                                    }
+                                    if budget == 0 {
+                                        return true;
+                                    }
+                                    budget -= 1;
+                                    let run: Vec<&str> = segments[start_seg..=end_seg]
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(offset, _)| {
+                                            let position = start_seg + offset;
+                                            position != letter_positions[lk1]
+                                                && position != letter_positions[lk2]
+                                                && position != letter_positions[lk3]
+                                                && position != letter_positions[lk4]
+                                        })
+                                        .map(|(_, segment)| *segment)
+                                        .collect();
+                                    if evaluate_split_run(
+                                        &run,
+                                        &remaining_counts,
+                                        remaining_letters,
+                                        remaining_digits,
+                                        &mut targets,
+                                        &mut families,
+                                        &mut dead_runs,
+                                        &mut budget,
+                                    ) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Even skipping the four largest
                 // segments, a wider window's remaining
                 // letters only grow past the cap.
                 if run_letters
                     - max_segment_letters
                     - second_max_segment_letters
                     - third_max_segment_letters
+                    - fourth_max_segment_letters
                     > letter_cap
                 {
                     break;
@@ -7975,6 +8241,28 @@ fn near_miss_known_names() -> impl Iterator<Item = &'static str> {
     ])
 }
 
+/// The near-miss known names squashed, with their
+/// distinct-character masks, built once (proof199
+/// perf bound): the concatenated scans run per
+/// segment, so rebuilding each squashed name there
+/// allocated once per known name per segment of a
+/// hostile many-distinct-segment name, and the mask
+/// settles most known names before any substring
+/// scan -- a one-edit reading misses at most one
+/// distinct character of the known name.
+fn near_miss_known_squashed() -> &'static [(String, u64)] {
+    static TABLE: std::sync::OnceLock<Vec<(String, u64)>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        near_miss_known_names()
+            .map(|known| {
+                let squashed: String = known.chars().filter(|c| *c != '-').collect();
+                let mask = alnum_mask(&squashed);
+                (squashed, mask)
+            })
+            .collect()
+    })
+}
+
 /// A candidate exactly one edit from a known name.
 /// Known names are grouped by length once
 /// (proof198 many-distinct-segment perf bound):
@@ -8063,11 +8351,16 @@ fn near_miss_predefined_name(canonical: &str) -> bool {
         }
     }
     let squashed: String = canonical.chars().filter(|c| *c != '-').collect();
+    let present_mask = alnum_mask(&squashed);
     if squashed.len() >= 3
-        && near_miss_known_names().any(|known| {
-            let known_squashed: String = known.chars().filter(|c| *c != '-').collect();
-            known_squashed.len() >= 4 && edit_distance_one(&squashed, &known_squashed)
-        })
+        && near_miss_known_squashed()
+            .iter()
+            .any(|(known_squashed, known_mask)| {
+                known_squashed.len() >= 4
+                    && squashed.len().abs_diff(known_squashed.len()) <= 1
+                    && (known_mask & !present_mask).count_ones() <= 1
+                    && edit_distance_one(&squashed, known_squashed)
+            })
     {
         return true;
     }
@@ -8075,26 +8368,31 @@ fn near_miss_predefined_name(canonical: &str) -> bool {
     // internal edit from a distinctive known name
     // squashed. An internal edit keeps the first and
     // last characters, which bounds the scan.
-    near_miss_known_names().any(|known| {
-        let known_len = known.len() - known.bytes().filter(|b| *b == b'-').count();
-        if known_len < 7 || squashed.len() <= known_len {
-            return false;
-        }
-        let known_squashed: String = known.chars().filter(|c| *c != '-').collect();
-        let (first, last) = (
-            known_squashed.as_bytes()[0],
-            known_squashed.as_bytes()[known_len - 1],
-        );
-        (known_len - 1..=known_len + 1).any(|sub_len| {
-            squashed.len() >= sub_len
-                && (0..=squashed.len() - sub_len).any(|start| {
-                    let sub = &squashed[start..start + sub_len];
-                    sub.as_bytes()[0] == first
-                        && sub.as_bytes()[sub_len - 1] == last
-                        && internal_edit_distance_one(sub, &known_squashed)
-                })
+    near_miss_known_squashed()
+        .iter()
+        .any(|(known_squashed, known_mask)| {
+            let known_len = known_squashed.len();
+            if known_len < 7
+                || squashed.len() <= known_len
+                || (known_mask & !present_mask).count_ones() > 1
+            {
+                return false;
+            }
+            let (first, last) = (
+                known_squashed.as_bytes()[0],
+                known_squashed.as_bytes()[known_len - 1],
+            );
+            (known_len - 1..=known_len + 1).any(|sub_len| {
+                squashed.len() >= sub_len
+                    && (0..=squashed.len() - sub_len).any(|start| {
+                        let sub = &squashed[start..start + sub_len];
+                        sub.as_bytes()[0] == first
+                            && sub.as_bytes()[sub_len - 1] == last
+                            && internal_edit_distance_one(sub, known_squashed)
+                    })
+            })
         })
-    }) || concatenated_near_miss(&squashed)
+        || concatenated_near_miss(&squashed)
         || segments
             .iter()
             .any(|segment| concatenated_near_miss(segment) || exact_bare_tail_segment(segment))
@@ -8141,48 +8439,53 @@ fn concatenated_near_miss(candidate: &str) -> bool {
         }
     }
     let bytes = candidate.as_bytes();
-    near_miss_known_names().any(|known| {
-        let known_len = known.len() - known.bytes().filter(|b| *b == b'-').count();
-        if known_len < 7 || candidate.len() < known_len - 1 {
-            return false;
-        }
-        let known_squashed: String = known.chars().filter(|c| *c != '-').collect();
-        let known_bytes = known_squashed.as_bytes();
-        (known_len - 1..=known_len + 1).any(|sub_len| {
-            candidate.len() >= sub_len
-                && (0..=candidate.len() - sub_len).any(|offset| {
-                    let sub = &candidate[offset..offset + sub_len];
-                    let tail = &candidate[offset + sub_len..];
-                    // A near miss at the very start with
-                    // no tail is the whole-name near
-                    // miss, already covered; here it
-                    // needs a prefix or a tail.
-                    if offset == 0 && tail.is_empty() {
-                        return false;
-                    }
-                    // Anchor: an edit-one substring
-                    // shares its first or second
-                    // character with the known name's
-                    // first or second, which bounds the
-                    // scan on long custom names.
-                    let anchored = bytes[offset] == known_bytes[0]
-                        || bytes[offset] == known_bytes[1]
-                        || (sub_len > 1
-                            && (bytes[offset + 1] == known_bytes[0]
-                                || bytes[offset + 1] == known_bytes[1]));
-                    // A shifted reading of an exact
-                    // occurrence (`dentity` inside
-                    // `identityish`, `xidentity` before
-                    // a custom tail) is the exact name
-                    // plus its tail, governed by the
-                    // exact rules, not a near miss.
-                    let shifted_exact = (offset > 0
-                        && candidate[offset - 1..].starts_with(&known_squashed))
-                        || (sub_len == known_len + 1 && sub[1..] == known_squashed);
-                    anchored
-                        && !shifted_exact
-                        && edit_distance_one(sub, &known_squashed)
-                        && (tail.is_empty()
+    let present_mask = alnum_mask(candidate);
+    near_miss_known_squashed()
+        .iter()
+        .any(|(known_squashed, known_mask)| {
+            let known_len = known_squashed.len();
+            if known_len < 7
+                || candidate.len() < known_len - 1
+                || (known_mask & !present_mask).count_ones() > 1
+            {
+                return false;
+            }
+            let known_bytes = known_squashed.as_bytes();
+            (known_len - 1..=known_len + 1).any(|sub_len| {
+                candidate.len() >= sub_len
+                    && (0..=candidate.len() - sub_len).any(|offset| {
+                        let sub = &candidate[offset..offset + sub_len];
+                        let tail = &candidate[offset + sub_len..];
+                        // A near miss at the very start with
+                        // no tail is the whole-name near
+                        // miss, already covered; here it
+                        // needs a prefix or a tail.
+                        if offset == 0 && tail.is_empty() {
+                            return false;
+                        }
+                        // Anchor: an edit-one substring
+                        // shares its first or second
+                        // character with the known name's
+                        // first or second, which bounds the
+                        // scan on long custom names.
+                        let anchored = bytes[offset] == known_bytes[0]
+                            || bytes[offset] == known_bytes[1]
+                            || (sub_len > 1
+                                && (bytes[offset + 1] == known_bytes[0]
+                                    || bytes[offset + 1] == known_bytes[1]));
+                        // A shifted reading of an exact
+                        // occurrence (`dentity` inside
+                        // `identityish`, `xidentity` before
+                        // a custom tail) is the exact name
+                        // plus its tail, governed by the
+                        // exact rules, not a near miss.
+                        let shifted_exact = (offset > 0
+                            && candidate[offset - 1..].starts_with(known_squashed.as_str()))
+                            || (sub_len == known_len + 1 && sub[1..] == *known_squashed);
+                        anchored
+                            && !shifted_exact
+                            && edit_distance_one(sub, known_squashed)
+                            && (tail.is_empty()
                             || suffix_tail_shape(tail)
                             || sub.as_bytes()[sub_len - 1] == known_bytes[known_len - 1]
                             // A further tail after a near
@@ -8207,9 +8510,9 @@ fn concatenated_near_miss(candidate: &str) -> bool {
                                 && !(known_squashed.starts_with("identity")
                                     && sub.as_bytes()[sub_len - 1] == b'i'
                                     && matches!(tail, "sh" | "shh"))))
-                })
+                    })
+            })
         })
-    })
 }
 
 /// The exact bare Identity / Uni identity
@@ -8308,6 +8611,21 @@ fn prefixed_bare_uni_name(canonical: &str) -> bool {
 /// non-supplement/encoding tail claims too, as the
 /// segment form already did with any tail segment.
 fn family_near_miss_name(canonical: &str) -> bool {
+    // Every family claim spells a family base
+    // exactly or one edit away inside the name (a
+    // substituted short Uni base included), so it
+    // misses at most one distinct letter of that
+    // base; a name missing two or more letters of
+    // every base spells none of them, however many
+    // distinct confusable-variant segments it
+    // carries (proof199 perf bound).
+    let present_mask = alnum_mask(canonical);
+    if family_base_masks()
+        .iter()
+        .all(|family_mask| ((family_mask & !present_mask) & !0x3ff).count_ones() > 1)
+    {
+        return false;
+    }
     let segments: Vec<&str> = canonical.split('-').collect();
     for start in 0..segments.len() {
         // The base run squashed, bounded by the
@@ -8397,6 +8715,17 @@ fn split_short_uni_substitution(segments: &[&str]) -> bool {
         })
         .count();
     if uni_letters < 2 {
+        return false;
+    }
+    // A substituted base misses at most one distinct
+    // character of the base (proof199 perf bound).
+    let present_mask = segments
+        .iter()
+        .fold(0u64, |mask, segment| mask | alnum_mask(segment));
+    if ["unicns", "unigb", "unijis", "uniks"]
+        .iter()
+        .all(|base| (alnum_mask(base) & !present_mask).count_ones() > 1)
+    {
         return false;
     }
     let mut starts: Vec<usize> = Vec::with_capacity(segments.len());
@@ -8618,10 +8947,12 @@ fn internal_edit_distance_one(candidate: &str, known: &str) -> bool {
 /// characters, proof197) count exactly, and a
 /// four-character name counts with a segment one
 /// edit away (proof198: `eux-custom-h`,
-/// `euc-custom-x`), so the `euc-custom-h` pin
-/// keeps: `euc-h` alone is the ordinary custom
-/// writing-mode shape, and no distinctive or
-/// edited name is interleaved there. A
+/// `euc-custom-x`), and so does a three-character
+/// name (proof199: `79-custom-h`, `78-custom-x`),
+/// so the exact `euc-custom-h` and `78-custom-h`
+/// pins keep: those names alone are the ordinary
+/// custom writing-mode shape, and no distinctive
+/// or edited name is interleaved there. A
 /// contiguous run is the permuted-segment check's
 /// claim, not this one's. The search is a subset DP
 /// over the known name's segments (at most three):
@@ -8650,7 +8981,7 @@ fn interleaved_segment_predefined_name(canonical: &str) -> bool {
             let squashed_len = known_segments.iter().map(|segment| segment.len()).sum();
             (known_segments, squashed_len)
         })
-        .filter(|(known_segments, squashed_len)| known_segments.len() >= 2 && *squashed_len >= 4)
+        .filter(|(known_segments, squashed_len)| known_segments.len() >= 2 && *squashed_len >= 3)
         .collect();
     // The known-segment vocabulary, and each distinct
     // candidate segment's exact/near matches in it.
@@ -8662,6 +8993,11 @@ fn interleaved_segment_predefined_name(canonical: &str) -> bool {
             }
         }
     }
+    // Sorted by length, so a candidate segment is
+    // only compared against the vocabulary segments
+    // an exact or one-edit match could spell
+    // (proof199 perf bound).
+    vocabulary.sort_by_key(|segment| segment.len());
     let mut match_cache: std::collections::HashMap<&str, Vec<(&str, bool)>> =
         std::collections::HashMap::new();
     let segment_matches: Vec<Vec<(&str, bool)>> = segments
@@ -8670,7 +9006,9 @@ fn interleaved_segment_predefined_name(canonical: &str) -> bool {
             match_cache
                 .entry(segment)
                 .or_insert_with(|| {
-                    vocabulary
+                    let start = vocabulary.partition_point(|known| known.len() + 1 < segment.len());
+                    let end = vocabulary.partition_point(|known| known.len() <= segment.len() + 1);
+                    vocabulary[start..end]
                         .iter()
                         .filter_map(|known_segment| {
                             if segment == known_segment {
@@ -8696,7 +9034,25 @@ fn interleaved_segment_predefined_name(canonical: &str) -> bool {
                 .clone()
         })
         .collect();
+    // The known segments some candidate segment
+    // matches at all (proof199 perf bound): a known
+    // name with an unmatched segment cannot be
+    // interleaved here, so its positions are not
+    // scanned -- a hostile many-distinct-segment
+    // name matching no vocabulary segment costs one
+    // match computation per distinct segment, not
+    // one position scan per known name.
+    let matched_vocabulary: std::collections::HashSet<&str> = match_cache
+        .values()
+        .flat_map(|matches| matches.iter().map(|(known_segment, _)| *known_segment))
+        .collect();
     eligible.iter().any(|(known_segments, squashed_len)| {
+        if known_segments
+            .iter()
+            .any(|segment| !matched_vocabulary.contains(segment))
+        {
+            return false;
+        }
         // Relevant positions: candidate segments that
         // match a known segment exactly or one edit
         // away, with the known indices they match.
@@ -8784,7 +9140,14 @@ fn reversed_segment_predefined_name(canonical: &str) -> bool {
     let mut candidate_cache: std::collections::HashMap<String, bool> =
         std::collections::HashMap::new();
     for start in 0..segments.len() {
-        for end in start + 2..=segments.len().min(start + 6) {
+        let (mut run_mask, mut run_letters) = (0u64, 0u32);
+        for end in start + 1..=segments.len().min(start + 6) {
+            let segment = segments[end - 1];
+            run_mask |= alnum_mask(segment) & !0x3ff;
+            run_letters += segment.bytes().filter(|b| b.is_ascii_alphabetic()).count() as u32;
+            if end - start < 2 || !reordered_run_possible(run_mask, run_letters) {
+                continue;
+            }
             let run = &segments[start..end];
             let mut candidates: Vec<Vec<&str>> = vec![run.iter().rev().copied().collect()];
             for shift in 1..run.len() {
@@ -8864,7 +9227,14 @@ fn predefined_canonical_name(canonical: &str) -> bool {
     {
         return true;
     }
+    let present_mask = alnum_mask(&squashed);
     KNOWN_PREDEFINED_CMAP_NAMES.iter().any(|known| {
+        // An exact squashed substring spells every
+        // distinct character of the known name
+        // (proof199 perf bound).
+        if alnum_mask(known) & !present_mask != 0 {
+            return false;
+        }
         let known_squashed: String = known.chars().filter(|c| *c != '-').collect();
         // A distinctive known name squashed, or its
         // segments reversed then squashed
@@ -20555,6 +20925,138 @@ mod tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(20),
             "many-distinct-segment check unbounded: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn proof199_interleaved_edited_three_char_cmap_names() {
+        // A three-character predefined name (`78-h` /
+        // `78-v`) with a segment one edit away and a
+        // custom segment interleaved between its
+        // segments (proof198 owed: its interleaved
+        // rule took four or more squashed characters),
+        // in any segment order, claims the same
+        // unverifiable table. The exact
+        // `78-Custom-H` pin keeps, as do genuinely
+        // custom short names whose segments are no
+        // one-edit reading of `78`/`h`/`v`: the edit
+        // is the distinction, exactly as for the
+        // four-character `EUC-Custom-H` pin.
+        proof196_assert_refused(
+            &[
+                "79-Custom-H",
+                "78-Custom-X",
+                "79-Custom-X",
+                "X8-Custom-H",
+                "87-Custom-H",
+                "7-Custom-H",
+                "788-Custom-H",
+                "X-Custom-78",
+                "78-Custom-Y",
+                "77-Custom-H",
+                "78-Custom-Z",
+                "7A-Custom-H",
+                "78-Extra-X",
+                "79-Extra-H",
+                "79-Custom-Custom-H",
+                "X-Extra-78",
+                "78-Extra-Y",
+            ],
+            &[
+                "78-Custom-H",
+                "78-Extra-H",
+                "Ab-Custom-H",
+                "12-Custom-H",
+                "X-Custom-H",
+                "EUC-Custom-H",
+                "KSC-Custom-H",
+                "Acme-Custom-H",
+                "Identityish-H",
+            ],
+        );
+    }
+
+    #[test]
+    fn proof199_four_interleaved_custom_split_cmap_names() {
+        // A split predefined name with four custom
+        // segments interleaved between its pieces
+        // (proof198 owed: its split run skipped three
+        // interleaved segments), adjacent or separated,
+        // permuted
+        // or with a piece one edit away, claims the
+        // same unverifiable table. Genuinely custom
+        // short-segment names keep.
+        proof196_assert_refused(
+            &[
+                "KA-Xx-TA-Yy-KA-Zz-Ww-NA",
+                "NA-Xx-KA-Yy-TA-Zz-Ww-KA",
+                "KA-Xx-Yy-TA-Zz-KA-Ww-NA",
+                "KA-Xx-TA-Yy-KA-Zz-Ww-NX",
+                "KA-Xx-TA-Yy-Zz-KA-Ww-NA",
+                "NA-Ww-KA-Zz-TA-Yy-Xx-KA",
+                "KA-Qq-TA-Rr-KA-Ss-Tt-NA",
+                "KA-Xx-TA-Yy-KA-Zz-Ww-NB",
+                "KB-Xx-TA-Yy-KA-Zz-Ww-NA",
+            ],
+            &[
+                "Ab-Cd-Ef-Gh-H",
+                "Custom-Ab-Cd-Ef-Gh-Name-H",
+                "Acme-Custom-Extra-Name-H",
+                "Identityish-H",
+                "Uni-Custom-H",
+                "EUC-Custom-H",
+                "78-Custom-H",
+            ],
+        );
+    }
+
+    #[test]
+    fn proof199_confusable_many_distinct_segment_perf_bound_cmap_names() {
+        // A hostile many-distinct-segment custom name
+        // whose segments carry every confusable
+        // spelling at once -- `l`, `0` and `rn`, so
+        // all seven confusable variants differ from
+        // the name as written and from each other --
+        // is checked in bounded time and keeps: the
+        // variant checks must not multiply the
+        // segment scans past the bound, and no
+        // variant may fail a genuinely custom name
+        // closed on its budget alone. The encoding
+        // digits avoid the confusable spellings, so
+        // no segment repeats in any variant either
+        // and the memoisation caches cannot collapse
+        // the work (proof198 owed: its perf seed
+        // avoided the confusables entirely).
+        let started = std::time::Instant::now();
+        let many_distinct = (0..4000)
+            .map(|i| {
+                let mut segment = String::from("l0rn");
+                let mut rest = i;
+                loop {
+                    segment.push(['2', '3', '4', '6', '7', '9'][rest % 6]);
+                    rest /= 6;
+                    if rest == 0 {
+                        break;
+                    }
+                }
+                segment
+            })
+            .collect::<Vec<_>>()
+            .join("-");
+        let info = proof180_font(proof186_parent(proof196_named(&many_distinct)));
+        assert!(
+            info.embedded.is_some(),
+            "custom confusable many-distinct-segment name refused"
+        );
+        assert_eq!(
+            info.width_of(0x42, None),
+            600.0,
+            "custom confusable many-distinct-segment W"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "confusable many-distinct-segment check unbounded: {:?}",
             started.elapsed()
         );
     }
