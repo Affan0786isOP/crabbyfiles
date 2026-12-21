@@ -58,6 +58,30 @@ version (currently 0.2.0, pre-release; packaging prep on
 - Known gaps: no IDNA/punycode; pathname-only string
   pattern without a base and IPv6 literals in constructor
   strings are accepted where the spec throws.
+### Calendar VTIMEZONE/JSCalendar corpus + Mail Sieve sweep (#827, #820)
+- Calendar: 18-zone VTIMEZONE round-trip corpus (southern
+  hemisphere, half/quarter-hour, seconds-precision LMT,
+  negative-DST, dateline-skip) and 19-zone JSCalendar corpus pin
+  offsets, 2026 transitions and UTC instants across
+  import/export/re-import with empty warnings/losses. Embedded
+  tz table gains Kathmandu, Tehran, Kabul, Yangon, Pyongyang,
+  Eucla, Lord Howe (half-hour DST), Norfolk, Apia, Kiritimati,
+  Marquesas, Niue, Asuncion and Punta Arenas, which previously
+  imported as offset-unresolved.
+- Calendar fixes: JSCalendar unknown/empty `timeZone` is now a
+  named loss (non-string is malformed) instead of silently
+  floating/unresolved, and a custom zone's VTIMEZONE definition
+  rides in a `crabbyfiles.com:vtimezone` vendor property so it
+  round-trips. Hostile VTIMEZONEs warn explicitly: absurd
+  offsets outside -12:00..=+14:00 (kept as written), repeated
+  singleton properties, observance without DTSTART, floating
+  LAST-MODIFIED (dropped, not re-exported as UTC), RDATE/EXDATE
+  with TZID or non-DATE-TIME VALUE, nested VTIMEZONE, and
+  RDATE/definition floods (capped).
+- Mail: Sieve corpus of 14 RFC 5228-shaped scripts pinned to
+  AST/action shapes, every-prefix truncation + seeded mutation
+  sweep, and nesting/string/script bombs plus unsupported
+  extension commands/tests/tags failing explicitly.
 
 ### Community contributors: ezherulutas third round + ItsYoshiSaikono (2026-12-21)
 - **Seven more PRs merged from [ezherulutas](https://github.com/ezherulutas)**

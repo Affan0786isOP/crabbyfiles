@@ -79,6 +79,11 @@ pub const MAX_ICS_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_PROPS_PER_EVENT: usize = 10_000;
 pub const MAX_ALARMS_PER_EVENT: usize = 256;
 pub const MAX_ICS_WARNINGS: usize = 1_000;
+/// RDATE/EXDATE onsets kept per VTIMEZONE observance. Real
+/// definitions carry a handful (historical ones a few hundred);
+/// beyond this the extra onsets are skipped with a warning so a
+/// hostile definition cannot force unbounded onset expansion.
+pub const MAX_OBSERVANCE_ONSETS: usize = 4_096;
 /// Largest DURATION/TRIGGER magnitude accepted (100 leap years of
 /// seconds); beyond it the value is treated as malformed instead
 /// of overflowing date arithmetic downstream.
@@ -986,7 +991,25 @@ fn build_observance(
 ) -> Option<Observance> {
     let get = |name: &str| props.iter().find(|p| p.name == name);
     let label = kind.ics_name();
-    let dtstart_prop = get("DTSTART")?;
+    // Singleton properties repeated in one observance are a
+    // contradictory definition: keep the first, name the rest,
+    // never silently pick (or silently drop a whole observance
+    // that lacks its DTSTART).
+    for name in ["DTSTART", "TZOFFSETFROM", "TZOFFSETTO"] {
+        let mut seen = props.iter().filter(|p| p.name == name);
+        if let (Some(_), Some(extra)) = (seen.next(), seen.next()) {
+            warnings.push(format!(
+                "line {}: {label} observance with repeated {name}; keeping the first",
+                extra.line
+            ));
+        }
+    }
+    let Some(dtstart_prop) = get("DTSTART") else {
+        warnings.push(format!(
+            "{label} observance without DTSTART; observance skipped"
+        ));
+        return None;
+    };
     let (dtstart, date_only, is_utc) = match parse_ics_datetime(&dtstart_prop.value) {
         Some(parsed) => parsed,
         None => {
@@ -997,7 +1020,13 @@ fn build_observance(
             return None;
         }
     };
-    if is_utc || date_only || dtstart_prop.param("TZID").is_some() {
+    if is_utc
+        || date_only
+        || dtstart_prop.param("TZID").is_some()
+        || dtstart_prop
+            .param("VALUE")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("DATE-TIME"))
+    {
         warnings.push(format!(
             "line {}: {label} DTSTART {:?} must be local date-time (no Z, no TZID, no date-only); observance skipped",
             dtstart_prop.line, dtstart_prop.value
@@ -1020,7 +1049,7 @@ fn build_observance(
     let mut observance = Observance::new(kind, dtstart, offsets[0], offsets[1]);
     for p in props.iter().filter(|p| p.name == "TZNAME") {
         let name = unescape_text(p.value.trim());
-        if !name.is_empty() && !observance.names.contains(&name) {
+        if !name.is_empty() && !observance.names.contains(&name) && observance.names.len() < 16 {
             observance.names.push(name);
         }
     }
@@ -1054,7 +1083,23 @@ fn build_observance(
         }
     }
     for (name, target) in [("RDATE", 0), ("EXDATE", 1)] {
+        let mut capped = false;
         for p in props.iter().filter(|p| p.name == name) {
+            // Onsets are local wall times under TZOFFSETFROM
+            // (RFC 5545 section 3.6.5). A TZID= or non-DATE-TIME
+            // VALUE= would silently re-interpret them in another
+            // zone/shape, so the whole property is refused by
+            // name instead.
+            if p.param("TZID").is_some()
+                || p.param("VALUE")
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("DATE-TIME"))
+            {
+                warnings.push(format!(
+                    "line {}: {label} {name} with TZID or non-DATE-TIME VALUE is not a local onset list; skipped",
+                    p.line
+                ));
+                continue;
+            }
             for item in split_unescaped_commas(&p.value) {
                 let item = item.trim();
                 if item.is_empty() {
@@ -1062,10 +1107,21 @@ fn build_observance(
                 }
                 match parse_ics_datetime(item) {
                     Some((wall, false, false)) => {
-                        if target == 0 {
-                            observance.rdates.push(wall);
+                        let list = if target == 0 {
+                            &mut observance.rdates
                         } else {
-                            observance.exdates.push(wall);
+                            &mut observance.exdates
+                        };
+                        if list.len() >= MAX_OBSERVANCE_ONSETS {
+                            if !capped {
+                                capped = true;
+                                warnings.push(format!(
+                                    "line {}: {label} {name} over {MAX_OBSERVANCE_ONSETS} onsets; extra onsets skipped",
+                                    p.line
+                                ));
+                            }
+                        } else {
+                            list.push(wall);
                         }
                     }
                     _ => warnings.push(format!(
@@ -1088,6 +1144,15 @@ fn build_vtimezone(
     observances: Vec<Observance>,
     warnings: &mut Vec<String>,
 ) -> Option<VTimeZone> {
+    for name in ["TZID", "LAST-MODIFIED"] {
+        let mut seen = props.iter().filter(|p| p.name == name);
+        if let (Some(_), Some(extra)) = (seen.next(), seen.next()) {
+            warnings.push(format!(
+                "line {}: VTIMEZONE with repeated {name}; keeping the first",
+                extra.line
+            ));
+        }
+    }
     let tzid = props
         .iter()
         .find(|p| p.name == "TZID")
@@ -1105,7 +1170,17 @@ fn build_vtimezone(
     }
     let mut definition = VTimeZone::new(tzid, observances);
     if let Some(p) = props.iter().find(|p| p.name == "LAST-MODIFIED") {
-        definition.last_modified = parse_ics_datetime(&p.value).map(|(dt, _, _)| dt);
+        // RFC 5545 section 3.8.7.3: LAST-MODIFIED is a UTC
+        // date-time. A floating/date-only value read as UTC on
+        // re-export would silently shift it, so it is dropped
+        // with a warning instead.
+        match parse_ics_datetime(&p.value) {
+            Some((dt, false, true)) => definition.last_modified = Some(dt),
+            _ => warnings.push(format!(
+                "line {}: VTIMEZONE LAST-MODIFIED {:?} is not a UTC date-time; dropped",
+                p.line, p.value
+            )),
+        }
     }
     for problem in definition.validate() {
         warnings.push(problem);
@@ -1128,10 +1203,35 @@ fn scan_vtimezones(
     let mut tz_props: Vec<Prop> = Vec::new();
     let mut observances: Vec<Observance> = Vec::new();
     let mut current: Option<(ObservanceKind, Vec<Prop>)> = None;
+    // A VTIMEZONE nested inside a VTIMEZONE/observance is not a
+    // definition (RFC 5545 section 3.6.5 allows only STANDARD /
+    // DAYLIGHT subcomponents); its whole subtree is ignored with
+    // a warning instead of resetting the outer definition's
+    // collected state.
+    let mut ignored_depth = 0usize;
+    let mut definitions_capped = false;
     for (line_no, text) in lines {
         let prop = parse_prop(*line_no, text)?;
         let value = prop.value.trim().to_ascii_uppercase();
+        if ignored_depth > 0 {
+            match prop.name.as_str() {
+                "BEGIN" => ignored_depth += 1,
+                "END" => ignored_depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
         match (prop.name.as_str(), value.as_str()) {
+            ("BEGIN", "VTIMEZONE")
+                if stack
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "VTIMEZONE" | "STANDARD" | "DAYLIGHT")) =>
+            {
+                warnings.push(format!(
+                    "line {line_no}: nested VTIMEZONE inside a VTIMEZONE/observance; nested definition ignored"
+                ));
+                ignored_depth = 1;
+            }
             ("BEGIN", "VTIMEZONE") => {
                 stack.push("VTIMEZONE".into());
                 tz_props = Vec::new();
@@ -1180,6 +1280,14 @@ fn scan_vtimezones(
                             definition.tzid
                         ));
                         *existing = definition;
+                    } else if definitions.len() >= 512 {
+                        if !definitions_capped {
+                            definitions_capped = true;
+                            warnings.push(
+                                "document with more than 512 VTIMEZONE definitions; extra definitions ignored"
+                                    .into(),
+                            );
+                        }
                     } else {
                         definitions.push(definition);
                     }
