@@ -56,7 +56,7 @@ fn clean_error(e: &dyn std::fmt::Display) -> String {
 /// double quotes group, backslash escapes the next character
 /// (inside quotes only `"`, `` ` ``, `$`, `\` are escapable; other
 /// backslashes stay literal). Field codes `%f %F %u %U %i %c %k`
-/// (and any other `%x`) are stripped — Crabby has no file/URL/
+/// are stripped (unknown codes refused) — Crabby has no file/URL/
 /// icon to substitute, and inventing one would be worse; `%%`
 /// becomes a literal `%`. An argument that becomes empty after
 /// stripping is dropped.
@@ -76,16 +76,18 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
     {
         return Err("session Exec is empty, oversize or contains controls".into());
     }
-    let mut args: Vec<String> = Vec::new();
+    let mut args: Vec<(String, bool)> = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
     let mut has_cur = false;
+    let mut cur_quoted = false;
     let mut chars = exec.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '"' => {
                 in_quotes = !in_quotes;
                 has_cur = true;
+                cur_quoted = true;
             }
             '\\' => {
                 let Some(next) = chars.next() else {
@@ -99,8 +101,9 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
             }
             c if c.is_whitespace() && !in_quotes => {
                 if has_cur {
-                    args.push(std::mem::take(&mut cur));
+                    args.push((std::mem::take(&mut cur), cur_quoted));
                     has_cur = false;
+                    cur_quoted = false;
                 }
             }
             c => {
@@ -116,33 +119,44 @@ pub fn parse_exec_argv(exec: &str) -> Result<Vec<String>, String> {
         return Err("session Exec has an unterminated quote".into());
     }
     if has_cur {
-        args.push(cur);
+        args.push((cur, cur_quoted));
     }
     // Field-code stripping.
     let mut out: Vec<String> = Vec::new();
-    for (index, arg) in args.into_iter().enumerate() {
+    for (index, (arg, quoted)) in args.into_iter().enumerate() {
         let mut cleaned = String::with_capacity(arg.len());
         let mut chars = arg.chars().peekable();
         while let Some(c) = chars.next() {
             if c == '%' {
                 match chars.next() {
                     Some('%') => cleaned.push('%'),
-                    Some(code) if code.is_ascii_alphabetic() => {
-                        // %f %F %u %U %i %c %k and unknown codes:
-                        // stripped, never substituted with a guess.
+                    Some(code) if matches!(code, 'f' | 'F' | 'u' | 'U' | 'i' | 'c' | 'k') => {
+                        // Known field codes are stripped, never
+                        // substituted with a guess — but inside
+                        // the program token a code would mint a
+                        // different program name, so refuse.
+                        if index == 0 {
+                            return Err("session Exec program contains a % field code".into());
+                        }
                     }
+                    // Unknown codes (%x, %1) are not silently
+                    // stripped into a different argv.
                     _ => return Err("session Exec has a malformed % field code".into()),
                 }
             } else {
                 cleaned.push(c);
             }
         }
-        if cleaned.is_empty() {
+        if cleaned.is_empty() && !quoted {
             // An empty/field-code first token must not promote
-            // the next argument into the program position.
+            // the next argument into the program position. An
+            // explicitly quoted "" is a real empty argument and
+            // is preserved below, not dropped.
             if index == 0 {
                 return Err("session Exec program is empty after field-code stripping".into());
             }
+        } else if index == 0 && cleaned.is_empty() {
+            return Err("session Exec program is empty after field-code stripping".into());
         } else {
             out.push(cleaned);
         }
@@ -735,22 +749,51 @@ pub fn xkb_args(code: &str) -> Option<Vec<String>> {
     Some(args.iter().map(|s| s.to_string()).collect())
 }
 
-/// Layout from `setxkbmap -query` output (`layout:     us`).
-pub fn parse_xkb_query(output: &str) -> Option<String> {
+/// One canonical `setxkbmap -query` line: `layout:`/`variant:`
+/// at column 0, spaces, one token value, nothing else. Padded
+/// keys, comma lists, trailing junk and CRLF are not query
+/// output and mint no readback proof.
+fn xkb_field<'a>(output: &'a str, key: &str) -> Option<Option<&'a str>> {
+    // Outer None: malformed/duplicate. Inner None: absent.
+    // Checked on the whole output: lines() strips a trailing
+    // CR, which would launder CRLF into query shape.
+    if output.contains('\r') {
+        return None;
+    }
+    let mut found: Option<&str> = None;
+    let mut seen = false;
     for line in output.lines().take(64) {
-        if let Some(rest) = line.trim().strip_prefix("layout:") {
-            let layout = rest.trim().split(',').next().unwrap_or("").trim();
-            if !layout.is_empty()
-                && layout.len() <= 32
-                && layout
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        if line.contains('\r') {
+            return None;
+        }
+        let Some(rest) = line.strip_prefix(key).and_then(|r| r.strip_prefix(':')) else {
+            continue;
+        };
+        if seen {
+            return None;
+        }
+        seen = true;
+        let value = rest.strip_prefix(' ').map(|r| r.trim_start_matches(' '));
+        match value {
+            Some(v)
+                if !v.is_empty()
+                    && v.len() <= 32
+                    && v.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) =>
             {
-                return Some(layout.to_string());
+                found = Some(v);
             }
+            _ => return None,
         }
     }
-    None
+    Some(found)
+}
+
+/// Layout from `setxkbmap -query` output (`layout:     us`).
+/// Exactly one canonical layout line: duplicates/conflicts
+/// are ambiguous evidence, not first-wins proof.
+pub fn parse_xkb_query(output: &str) -> Option<String> {
+    xkb_field(output, "layout")?.map(str::to_string)
 }
 
 /// Verify `setxkbmap -query` output actually shows the
@@ -767,16 +810,12 @@ pub fn verify_xkb_readback(code: &str, output: &str) -> Result<String, String> {
         _ => return Err(format!("no setxkbmap mapping for keyboard {code}")),
     };
     let layout = parse_xkb_query(output)
-        .ok_or_else(|| "setxkbmap -query output had no layout".to_string())?;
-    let mut variant: Option<String> = None;
-    for line in output.lines().take(64) {
-        if let Some(rest) = line.trim().strip_prefix("variant:") {
-            let v = rest.trim().split(',').next().unwrap_or("").trim();
-            if !v.is_empty() {
-                variant = Some(v.to_string());
-            }
-        }
-    }
+        .ok_or_else(|| "setxkbmap -query output had no single canonical layout".to_string())?;
+    // Variant judged whole too: duplicate, empty or comma-list
+    // variant lines are not proof the requested variant applied.
+    let variant = xkb_field(output, "variant")
+        .ok_or_else(|| "setxkbmap -query output had a malformed variant".to_string())?
+        .map(str::to_string);
     if layout != want_layout || variant.as_deref() != want_variant {
         return Err(format!(
             "setxkbmap read back layout {layout} variant {}, not requested {code}",
@@ -1214,5 +1253,93 @@ mod proof70_tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof134_tests {
+    use super::*;
+
+    #[test]
+    fn proof134_xkb_readback_judged_whole() {
+        // Pins.
+        assert!(verify_xkb_readback("de", "layout:     de\n").is_ok());
+        assert!(verify_xkb_readback("us-intl", "layout:     us\nvariant:    intl\n").is_ok());
+        // Duplicate/conflicting layout or variant lines: the
+        // first must not mint proof the requested layout applied.
+        for out in [
+            "layout:     de\nlayout:     us\n",
+            "layout:     us\nlayout:     de\n",
+            "layout:     de\nlayout:     de\n",
+        ] {
+            assert!(verify_xkb_readback("de", out).is_err(), "{out:?}");
+            assert_eq!(parse_xkb_query(out), None, "{out:?}");
+        }
+        for out in [
+            "layout:     us\nvariant:    intl\nvariant:    nodeadkeys\n",
+            "layout:     us\nvariant:    nodeadkeys\nvariant:    intl\n",
+            "layout:     us\nvariant:\nvariant:    intl\n",
+        ] {
+            assert!(verify_xkb_readback("us-intl", out).is_err(), "{out:?}");
+        }
+        // Multi-layout/variant comma lists are not the single
+        // requested layout/variant.
+        assert!(verify_xkb_readback("de", "layout:     de,us\n").is_err());
+        assert!(verify_xkb_readback("de", "layout:     de, us\n").is_err());
+        assert!(
+            verify_xkb_readback("us-intl", "layout:     us\nvariant:    intl,nodeadkeys\n")
+                .is_err()
+        );
+        // Padded keys / CRLF / junk-suffixed values are not
+        // setxkbmap -query shape.
+        for out in [
+            " layout:     de\n",
+            "layout:de\n",
+            "layout:     de \n",
+            "layout:     de\r\n",
+            "layout:     de junk\n",
+        ] {
+            assert!(verify_xkb_readback("de", out).is_err(), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn proof134_exec_argv_canonical_tokens() {
+        // Pins.
+        assert_eq!(
+            parse_exec_argv("crabby-shell --flag=value %f").unwrap(),
+            ["crabby-shell", "--flag=value"]
+        );
+        assert_eq!(
+            parse_exec_argv("crabby-shell \"a b\" %%").unwrap(),
+            ["crabby-shell", "a b", "%"]
+        );
+        // Unicode whitespace is not an Exec separator: it must
+        // not split a token into a different argv.
+        for bad in [
+            "crabby-shell\u{a0}--evil",
+            "crabby-shell\u{2003}--evil",
+            "crabby\u{a0}shell",
+        ] {
+            assert!(parse_exec_argv(bad).is_err(), "{bad:?}");
+        }
+        // A field code inside the program token must not mint a
+        // different program name; unknown codes are not silently
+        // stripped either.
+        for bad in [
+            "gnome%f-session",
+            "gnome%x-session",
+            "crabby-shell --opt=%x",
+            "crabby-shell %x",
+            "crabby-shell %1",
+        ] {
+            assert!(parse_exec_argv(bad).is_err(), "{bad:?}");
+        }
+        // An explicitly quoted empty argument is an argument,
+        // not dropped into a different argv.
+        assert_eq!(
+            parse_exec_argv("crabby-shell \"\" --flag").unwrap(),
+            ["crabby-shell", "", "--flag"]
+        );
     }
 }

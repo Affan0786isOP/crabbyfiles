@@ -358,12 +358,24 @@ pub fn discover_users() -> (Vec<UserAccount>, String, Option<String>) {
 
 // ---------- battery from /sys/class/power_supply ----------
 
+/// Exact sysfs attribute spelling: the value, optionally with
+/// the single trailing newline sysfs emits. Padded, CRLF or
+/// doubled-newline text is not kernel output and must not be
+/// trim-laundered into a state/percent/scope claim.
+fn sysfs_exact(raw: &str) -> Option<&str> {
+    let v = raw.strip_suffix('\n').unwrap_or(raw);
+    if v.contains(['\n', '\r']) || v.trim() != v {
+        return None;
+    }
+    Some(v)
+}
+
 pub fn parse_battery_state(status: &str) -> BatteryState {
-    match status.trim() {
-        "Charging" => BatteryState::Charging,
-        "Discharging" => BatteryState::Discharging,
-        "Full" => BatteryState::Full,
-        "Not charging" => BatteryState::NotCharging,
+    match sysfs_exact(status) {
+        Some("Charging") => BatteryState::Charging,
+        Some("Discharging") => BatteryState::Discharging,
+        Some("Full") => BatteryState::Full,
+        Some("Not charging") => BatteryState::NotCharging,
         _ => BatteryState::Unknown,
     }
 }
@@ -412,12 +424,16 @@ pub fn battery_minutes(
 }
 
 fn read_sys_i64(dir: &Path, name: &str) -> Option<i64> {
-    read_bounded(&dir.join(name), 4096)
-        .ok()?
-        .trim()
-        .parse::<i64>()
-        .ok()
-        .filter(|v| *v >= 0)
+    // Canonical sysfs decimal only: `+64`/`064`/` 64` are not
+    // spellings the kernel emits, so they mint no percent or
+    // counter instead of being trim/parse-laundered.
+    let raw = read_bounded(&dir.join(name), 4096).ok()?;
+    let v = sysfs_exact(&raw)?;
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) || (v.len() > 1 && v.starts_with('0'))
+    {
+        return None;
+    }
+    v.parse::<i64>().ok().filter(|v| *v >= 0)
 }
 
 /// Battery from a power-supply root (injectable for tests).
@@ -441,16 +457,21 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
     // shadow a real, readable system battery.
     let mut best: Option<(u8, BatteryStatus, String)> = None;
     for dir in dirs {
-        let kind = read_bounded(&dir.join("type"), 4096)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if kind != "Battery" {
+        let kind = read_bounded(&dir.join("type"), 4096).unwrap_or_default();
+        if sysfs_exact(&kind) != Some("Battery") {
             continue;
         }
-        let scope = read_bounded(&dir.join("scope"), 4096)
-            .map(|v| v.trim().to_string())
-            .unwrap_or_default();
+        // A present-but-non-canonical scope/present/status file
+        // is spliced evidence: the candidate is not credible,
+        // rather than padded values being trimmed into System
+        // scope, present=1, or a discharging state.
+        let scope = match read_bounded(&dir.join("scope"), 4096) {
+            Ok(raw) => match sysfs_exact(&raw) {
+                Some(v @ ("System" | "Device")) => v.to_string(),
+                _ => continue,
+            },
+            Err(_) => String::new(),
+        };
         if scope == "Device" {
             continue;
         }
@@ -459,8 +480,21 @@ pub fn read_battery_from(root: &Path) -> (BatteryStatus, String) {
         // first full peripheral-looking battery shadow the real
         // discharging system battery.
         let explicit_system = scope == "System";
-        if read_sys_i64(&dir, "present") == Some(0) {
-            continue;
+        match read_bounded(&dir.join("present"), 4096) {
+            Ok(raw) => match sysfs_exact(&raw) {
+                Some("1") => {}
+                Some("0") => continue,
+                _ => continue,
+            },
+            Err(_) => {}
+        }
+        if let Ok(raw) = read_bounded(&dir.join("status"), 4096) {
+            if !matches!(
+                sysfs_exact(&raw),
+                Some("Charging" | "Discharging" | "Full" | "Not charging" | "Unknown")
+            ) {
+                continue;
+            }
         }
         let name = dir
             .file_name()
@@ -521,9 +555,13 @@ pub fn read_battery() -> (BatteryStatus, String) {
 
 /// Default-route interface from `/proc/net/route` text.
 pub fn parse_default_route(content: &str) -> Option<String> {
-    // Canonical kernel spellings only: hex flags without sign,
-    // decimal metric without sign/leading zeros.
-    let canonical_metric = |v: &str| -> Option<u32> {
+    // Canonical kernel spellings only, judged whole: the exact
+    // header, one row shape matching it, fixed-width uppercase
+    // hex destination/gateway/flags/mask, canonical decimal
+    // counters. A spliced row (short flags, lowercase gateway,
+    // signed/leading-zero counters, extra trailing fields,
+    // CRLF) is not a route the kernel printed.
+    let canonical_u32 = |v: &str| -> Option<u32> {
         if v.is_empty()
             || v.len() > 10
             || !v.bytes().all(|b| b.is_ascii_digit())
@@ -533,26 +571,77 @@ pub fn parse_default_route(content: &str) -> Option<String> {
         }
         v.parse().ok()
     };
+    let hex8 = |v: &str| {
+        v.len() == 8
+            && v.bytes()
+                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+    };
+    if content.contains('\r') {
+        return None;
+    }
+    let mut lines = content.lines();
+    let header: Vec<&str> = lines
+        .next()?
+        .split(|c| c == ' ' || c == '\t')
+        .filter(|f| !f.is_empty())
+        .collect();
+    let base = [
+        "Iface",
+        "Destination",
+        "Gateway",
+        "Flags",
+        "RefCnt",
+        "Use",
+        "Metric",
+        "Mask",
+    ];
+    let full = [
+        "Iface",
+        "Destination",
+        "Gateway",
+        "Flags",
+        "RefCnt",
+        "Use",
+        "Metric",
+        "Mask",
+        "MTU",
+        "Window",
+        "IRTT",
+    ];
+    if header != base && header != full {
+        return None;
+    }
     let mut best: Option<(u32, String)> = None;
     let mut ambiguous = false;
-    for line in content.lines().skip(1).take(4096) {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 8 {
+    for line in lines.take(4096) {
+        if line.is_empty() {
             continue;
         }
-        // Iface Destination Gateway Flags RefCnt Use Metric ...;
-        // destination 00000000 is the default route, flag 0x1 =
-        // up. The kernel picks the lowest metric, not the
-        // first line.
-        if f[3].is_empty() || !f[3].bytes().all(|b| b.is_ascii_hexdigit()) {
+        let f: Vec<&str> = line
+            .split(|c| c == ' ' || c == '\t')
+            .filter(|x| !x.is_empty())
+            .collect();
+        if f.len() != header.len()
+            || !is_valid_iface(f[0])
+            || !hex8(f[1])
+            || !hex8(f[2])
+            || f[3].len() != 4
+            || !f[3]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+            || !hex8(f[7])
+            || canonical_u32(f[4]).is_none()
+            || canonical_u32(f[5]).is_none()
+            || f[8..].iter().any(|v| canonical_u32(v).is_none())
+        {
             continue;
         }
         let flags = u32::from_str_radix(f[3], 16).unwrap_or(0);
         // Destination 0 with a non-zero mask is not a default
         // route, and a present-but-non-canonical metric is not
         // metric 0 and must not win lowest-metric selection.
-        if f[1] == "00000000" && f[7] == "00000000" && flags & 0x1 != 0 && is_valid_iface(f[0]) {
-            let Some(metric) = canonical_metric(f[6]) else {
+        if f[1] == "00000000" && f[7] == "00000000" && flags & 0x1 != 0 {
+            let Some(metric) = canonical_u32(f[6]) else {
                 continue;
             };
             match &best {
@@ -586,32 +675,61 @@ fn is_valid_iface(name: &str) -> bool {
 /// Wireless link quality per interface from `/proc/net/wireless`.
 /// The file carries no SSID, so none is ever produced here.
 pub fn parse_wireless(content: &str) -> Vec<(String, f64)> {
+    // Canonical /proc row judged whole: optional leading-space
+    // alignment before the iface, then status (4 hex), link,
+    // level, noise and discarded counters in kernel spellings.
+    // `49..`, `.5`, `049.`, junk status/level/noise or signed
+    // counters mint no signal claim.
+    let canonical_int = |v: &str, signed: bool| -> bool {
+        let digits = if signed {
+            v.strip_prefix('-').unwrap_or(v)
+        } else {
+            v
+        };
+        !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && !(digits.len() > 1 && digits.starts_with('0'))
+            && digits != "0"
+            || v == "0"
+    };
+    let dotted = |v: &str, signed: bool| -> Option<f64> {
+        let core = v.strip_suffix('.').unwrap_or(v);
+        if core.contains('.') || !canonical_int(core, signed) {
+            return None;
+        }
+        core.parse::<f64>().ok().filter(|x| x.is_finite())
+    };
+    if content.contains('\r') {
+        return Vec::new();
+    }
     let mut out: Vec<(String, f64)> = Vec::new();
     let mut conflicted: Vec<String> = Vec::new();
     for line in content.lines().take(4096) {
         let Some((iface, rest)) = line.split_once(':') else {
             continue;
         };
-        let iface = iface.trim();
+        // Kernel right-aligns the iface with leading spaces;
+        // tabs/Unicode padding or a space before the colon are
+        // not that shape.
+        let iface = iface.trim_start_matches(' ');
         if !is_valid_iface(iface) {
             continue;
         }
-        // status link level noise ...
-        let fields: Vec<&str> = rest.split_whitespace().collect();
-        if fields.len() < 2 {
+        let fields: Vec<&str> = rest
+            .split(|c| c == ' ' || c == '\t')
+            .filter(|x| !x.is_empty())
+            .collect();
+        if fields.len() < 7
+            || fields[0].len() != 4
+            || !fields[0].bytes().all(|b| b.is_ascii_hexdigit())
+            || dotted(fields[2], true).is_none()
+            || dotted(fields[3], true).is_none()
+            || fields[4..7].iter().any(|v| !canonical_int(v, false))
+        {
             continue;
         }
-        // /proc spelling: plain decimal with optional trailing
-        // dot (`49.`), never signed/scientific (`+70`, `7e1`).
-        let raw = fields[1].trim_end_matches('.');
-        let plain = !raw.is_empty()
-            && raw.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-            && raw.matches('.').count() <= 1;
-        if !plain {
-            continue;
-        }
-        if let Ok(link) = raw.parse::<f64>() {
-            if link.is_finite() && (0.0..=1000.0).contains(&link) {
+        if let Some(link) = dotted(fields[1], false) {
+            if (0.0..=1000.0).contains(&link) {
                 match out.iter().find(|(n, _)| n == iface) {
                     // Conflicting duplicate rows drop the iface:
                     // the first row must not spoof full signal.
@@ -696,7 +814,7 @@ pub fn network_status(
     // Missing operstate (truncated listing, read failure) is
     // unknown, not online; present-and-down is offline.
     match operstates.iter().find(|(name, _)| name == &iface) {
-        Some((_, state)) if matches!(state.trim(), "up" | "unknown") => {}
+        Some((_, state)) if matches!(state.as_str(), "up" | "unknown") => {}
         _ => return offline,
     }
     if let Some((_, link)) = wifi.iter().find(|(n, _)| *n == iface) {
@@ -743,10 +861,10 @@ pub fn read_network() -> (NetworkStatus, String) {
             if !is_valid_iface(&name) {
                 continue;
             }
-            let state = read_bounded(&entry.path().join("operstate"), 4096)
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+            let raw = read_bounded(&entry.path().join("operstate"), 4096).unwrap_or_default();
+            // Exact sysfs spelling (one trailing newline); a
+            // padded operstate stays padded and reads offline.
+            let state = sysfs_exact(&raw).unwrap_or(&raw).to_string();
             operstates.push((name, state));
         }
     }
@@ -2679,5 +2797,134 @@ mod proof29_tests {
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(status.percent, Some(5), "{status:?}");
         assert!(status.is_low(), "{status:?}");
+    }
+}
+
+#[cfg(test)]
+mod proof134_tests {
+    use super::*;
+
+    #[test]
+    fn proof134_sysfs_battery_exact_shapes() {
+        // Pins: bare and single-trailing-newline sysfs spellings.
+        assert_eq!(parse_battery_state("Charging"), BatteryState::Charging);
+        assert_eq!(parse_battery_state("Charging\n"), BatteryState::Charging);
+        assert_eq!(
+            parse_battery_state("Not charging\n"),
+            BatteryState::NotCharging
+        );
+        // Padded / doubled-newline / Unicode-space spellings are
+        // not sysfs output and must not mint a state.
+        for bad in [
+            " Charging",
+            "Charging ",
+            "Charging\n\n",
+            "Charging\r\n",
+            "\tCharging\n",
+            "Charging\u{a0}",
+            "\u{a0}Charging",
+            "charging",
+        ] {
+            assert_eq!(parse_battery_state(bad), BatteryState::Unknown, "{bad:?}");
+        }
+        // Non-canonical sysfs values mint no percent/state/type.
+        let root = std::env::temp_dir().join(format!("crabby-lock-p134-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (name, ty, scope, capacity, status, present) in [
+            ("BAT0", " Battery ", "System", "64", "Discharging", "1"),
+            ("BAT1", "Battery", " System ", "64", "Discharging", "1"),
+            ("BAT2", "Battery", "System", "+64", "Discharging", "1"),
+            ("BAT3", "Battery", "System", "064", "Discharging", "1"),
+            ("BAT4", "Battery", "System", " 64\n", "Discharging", "1"),
+            ("BAT5", "Battery", "System", "64", " Discharging ", "1"),
+            ("BAT6", "Battery", "System", "64", "Discharging", "01"),
+        ] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("type"), ty).unwrap();
+            std::fs::write(dir.join("scope"), scope).unwrap();
+            std::fs::write(dir.join("capacity"), capacity).unwrap();
+            std::fs::write(dir.join("status"), status).unwrap();
+            std::fs::write(dir.join("present"), present).unwrap();
+        }
+        let (status, _) = read_battery_from(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        // BAT1 (padded scope) is not explicit-System, BAT2-4 mint
+        // no capacity, BAT5 no state, BAT6 present is not
+        // canonical 1/0 evidence; none may present 64% discharging.
+        assert_ne!(status.percent, Some(64), "{status:?}");
+    }
+
+    #[test]
+    fn proof134_route_wireless_operstate_canonical() {
+        let header = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n";
+        let good = format!("{header}eth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n");
+        assert_eq!(parse_default_route(&good).as_deref(), Some("eth0"));
+        for row in [
+            // Flags/gateway are fixed-width uppercase hex in /proc.
+            "eth0 00000000 0101A8C0 3 0 0 100 00000000 0 0 0",
+            "eth0 00000000 0101A8C0 00003 0 0 100 00000000 0 0 0",
+            "eth0 00000000 101a8c0 0003 0 0 100 00000000 0 0 0",
+            "eth0 00000000 0101A8C 0003 0 0 100 00000000 0 0 0",
+            // RefCnt/Use/MTU/Window/IRTT canonical decimal.
+            "eth0 00000000 0101A8C0 0003 +0 0 100 00000000 0 0 0",
+            "eth0 00000000 0101A8C0 0003 0 00 100 00000000 0 0 0",
+            "eth0 00000000 0101A8C0 0003 0 0 100 00000000 00 0 0",
+            // Field count must match the header; trailing junk is
+            // a spliced row, not this route.
+            "eth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0",
+            "eth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0 junk",
+        ] {
+            assert_eq!(
+                parse_default_route(&format!("{header}{row}\n")),
+                None,
+                "{row:?}"
+            );
+        }
+        // Missing/wrong header: first line is not silently skipped
+        // into a route, and a route row is not a header.
+        assert_eq!(
+            parse_default_route("eth0 00000000 0101A8C0 0003 0 0 100 00000000\n"),
+            None
+        );
+        assert_eq!(
+            parse_default_route(&format!(
+                "Iface Destination Gateway Flags\neth0 00000000 0101A8C0 0003 0 0 100 00000000\n"
+            )),
+            None
+        );
+        // CRLF is not /proc shape.
+        assert_eq!(parse_default_route(&good.replace('\n', "\r\n")), None);
+        // Wireless: canonical status/link/level/noise/counters.
+        assert_eq!(
+            parse_wireless(" wlan0: 0000   49.  -61.  -256        0      0      0\n"),
+            vec![("wlan0".to_string(), 49.0)]
+        );
+        for bad in [
+            "wlan0: 0000 49.. -61. -256 0 0 0\n",
+            "wlan0: 0000 .5 -61. -256 0 0 0\n",
+            "wlan0: 0000 049. -61. -256 0 0 0\n",
+            "wlan0: junk 49. -61. -256 0 0 0\n",
+            "wlan0: 0000 49. junk -256 0 0 0\n",
+            "wlan0: 0000 49. -61. junk 0 0 0\n",
+            "wlan0: 0000 49. -61. -256 +0 0 0\n",
+            "wlan0 : 0000 49. -61. -256 0 0 0\n",
+            "\twlan0: 0000 49. -61. -256 0 0 0\n",
+            "wlan0: 0000 49.\n",
+        ] {
+            assert!(parse_wireless(bad).is_empty(), "{bad:?}");
+        }
+        // Operstate exact: padded is unknown, not online.
+        for state in [" up", "up ", "up\n\n", "UP", "\u{a0}up"] {
+            assert_eq!(
+                network_status(&good, "", &[("eth0".into(), state.into())]).kind,
+                NetworkKind::Offline,
+                "{state:?}"
+            );
+        }
+        assert_eq!(
+            network_status(&good, "", &[("eth0".into(), "up".into())]).kind,
+            NetworkKind::Ethernet
+        );
     }
 }
