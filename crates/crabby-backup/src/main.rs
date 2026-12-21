@@ -12303,6 +12303,26 @@ fn main() {
                 std::process::exit(2);
             }
         };
+        if args.catalog_refresh {
+            match book.refresh_from_job_dir(dir) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_catalog_search(dir, &book) {
+                Ok(path) => println!("refreshed catalog search at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         if let Some(spec) = &args.catalog_add {
             match book.apply_record(spec) {
                 Ok(lines) => {

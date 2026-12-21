@@ -1,6 +1,12 @@
 //! Backup catalog search (Leap-47): recorded model shared by GUI, CLI and agent verbs.
 //! Partial-base audit: base existed, this manager layer was absent.
-//! Honest scope: recorded model only; no catalog was searched and nothing was restored. Strict atomic 0600 sidecar; bounds/duplicates refuse, never clamp; secret-shaped refused.
+//! Honest scope: queries are recorded in a strict atomic 0600 sidecar
+//! (bounds/duplicates refuse, never clamp; secret-shaped refused) and
+//! `refresh_from_timeline` / `refresh_from_job_dir` now derive each
+//! query's match count, snapshot and state from the job's real snapshot
+//! manifests. Refresh reads manifests only: no file bytes are read,
+//! nothing is restored, and a malformed manifest refuses the whole
+//! refresh rather than silently undercounting.
 
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -349,9 +355,126 @@ impl CatalogSearchBook {
         );
         l.extend(self.findings().into_iter().take(max));
         l.extend(self.plan().into_iter().take(max));
-        l.push("Recorded model only: no catalog was searched and nothing was restored.".into());
+        l.push("Recorded queries; refresh derives counts from snapshot manifests. Nothing is restored.".into());
         l
     }
+
+    /// Recompute every query from real snapshot manifests.
+    ///
+    /// Semantics (chief-call, lane chief/1541-lane4): a pattern
+    /// without `*`/`?` is a case-insensitive substring (matching
+    /// `Timeline::search` and the recorded demo patterns); a
+    /// pattern containing `*` or `?` is an anchored
+    /// case-insensitive glob over the whole path (`*` any run,
+    /// including `/`; `?` exactly one character), so `*` matches
+    /// everything and `*.pdf` does not match `a.pdf.bak`.
+    /// `files` counts matching entries (files, symlinks and
+    /// empty directories) in the latest snapshot; `snapshots`
+    /// counts snapshots holding at least one matching entry;
+    /// `jobs` counts 1 when the pattern matches this job's id or
+    /// name, else 0 (one job's catalog, never a cross-job scan).
+    /// Each query's snapshot becomes the latest snapshot id and
+    /// its state `saved` (matches > 0) or `empty` (0), clearing
+    /// `stale`. Atomic: any refusal (e.g. a count over the
+    /// recorded bound) leaves the book unchanged.
+    pub fn refresh_from_timeline(
+        &mut self,
+        timeline: &crate::Timeline,
+    ) -> Result<Vec<String>, String> {
+        self.validate()?;
+        let latest = timeline.latest();
+        let mut next = self.clone();
+        let mut lines = vec![format!(
+            "Refreshed {} catalog quer(ies) from {} snapshot manifest(s) of job {:?}; latest {}.",
+            next.entries.len(),
+            timeline.snapshots().len(),
+            timeline.job_id(),
+            latest.snapshot_id
+        )];
+        for e in &mut next.entries {
+            let count: u64 = match e.scope.as_str() {
+                "files" => manifest_entry_paths(latest)
+                    .filter(|path| pattern_matches(&e.pattern, path))
+                    .count() as u64,
+                "snapshots" => timeline
+                    .snapshots()
+                    .iter()
+                    .filter(|m| {
+                        manifest_entry_paths(m).any(|path| pattern_matches(&e.pattern, path))
+                    })
+                    .count() as u64,
+                "jobs" => u64::from(
+                    pattern_matches(&e.pattern, timeline.job_id())
+                        || pattern_matches(&e.pattern, &latest.job_name),
+                ),
+                other => return Err(format!("catalog scope {other:?} cannot refresh; refusing")),
+            };
+            lines.push(format!(
+                "  {} ({} {:?}): {} -> {} match(es) in {}",
+                e.name, e.scope, e.pattern, e.matches, count, latest.snapshot_id
+            ));
+            e.matches = count;
+            e.snapshot = latest.snapshot_id.clone();
+            e.state = if count == 0 { "empty" } else { "saved" }.into();
+        }
+        next.validate()?;
+        *self = next;
+        lines.push(
+            "Counts derived from snapshot manifests only; no file bytes read and nothing restored."
+                .into(),
+        );
+        Ok(lines)
+    }
+
+    /// Refresh from the manifests under `<job_dir>/snapshots/`.
+    /// A job directory with no snapshots, or any real snapshot
+    /// directory whose manifest is missing/malformed, refuses:
+    /// partial catalogs must never present as exact counts.
+    /// Symlinked snapshot entries are skipped, matching
+    /// `list_snapshots` (a symlinked snapshot is never trusted).
+    pub fn refresh_from_job_dir(&mut self, job_dir: &Path) -> Result<Vec<String>, String> {
+        let snapshots = job_dir.join("snapshots");
+        let entries = fs::read_dir(&snapshots).map_err(|e| {
+            format!(
+                "cannot refresh catalog search: no readable snapshots directory {}: {e}",
+                snapshots.display()
+            )
+        })?;
+        let mut manifests = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("cannot list snapshots: {e}"))?;
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let dir = entry.path();
+            match fs::symlink_metadata(&dir) {
+                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+                _ => continue,
+            }
+            let text = crate::read_manifest_text(&dir).map_err(|e| {
+                format!(
+                    "cannot refresh catalog search: snapshot {}: {e}",
+                    dir.display()
+                )
+            })?;
+            manifests.push(crate::SnapshotManifest::from_text(&text).map_err(|e| {
+                format!(
+                    "cannot refresh catalog search: snapshot {}: {e}",
+                    dir.display()
+                )
+            })?);
+        }
+        if manifests.is_empty() {
+            return Err(format!(
+                "cannot refresh catalog search: {} holds no snapshots yet",
+                job_dir.display()
+            ));
+        }
+        let timeline = crate::Timeline::new(manifests)
+            .map_err(|e| format!("cannot refresh catalog search: {e}"))?;
+        self.refresh_from_timeline(&timeline)
+    }
+
     pub fn demo() -> Self {
         Self::parse_spec("nightly","100","Invoices|files|invoice-2026|42|snap-21000|saved;Everything|files|*|5000|snap-21000|stale;Missing|files|zzz|0|snap-21000|empty").expect("demo catalog_search valid")
     }
@@ -396,6 +519,52 @@ impl CatalogSearchBook {
         Ok(b)
     }
 }
+
+fn manifest_entry_paths(m: &crate::SnapshotManifest) -> impl Iterator<Item = &str> {
+    m.files
+        .iter()
+        .map(|f| f.rel_path.as_str())
+        .chain(m.symlinks.iter().map(|l| l.rel_path.as_str()))
+        .chain(m.empty_dirs.iter().map(|d| d.as_str()))
+}
+
+/// Catalog pattern match: substring when the pattern holds no
+/// wildcard, anchored glob (`*`/`?`) otherwise; both
+/// case-insensitive. See `refresh_from_timeline`.
+pub fn pattern_matches(pattern: &str, path: &str) -> bool {
+    let pattern = pattern.to_lowercase();
+    let path = path.to_lowercase();
+    if !pattern.contains(['*', '?']) {
+        return path.contains(&pattern);
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = path.chars().collect();
+    // Classic two-pointer glob match with star backtracking;
+    // pattern is bounded (200 chars) by query validation.
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut star_ti) = (usize::MAX, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = pi;
+            star_ti = ti;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 pub const FILE: &str = "catalog-search.txt";
 pub fn path(dir: &Path) -> PathBuf {
     dir.join(FILE)
@@ -481,6 +650,134 @@ mod tests {
         b.apply_record(&format!("state:{k}:{st}")).unwrap();
         assert!(b.apply_record(&b.entries[0].spec()).is_err());
     }
+    fn refresh_timeline() -> crate::Timeline {
+        let file = |rel: &str| crate::FileEntry {
+            rel_path: rel.into(),
+            size: 1,
+            modified_unix: 1,
+            sha256_hex: "aa".into(),
+            chunks: vec![],
+            mode: None,
+            hardlink_of: None,
+        };
+        let manifest =
+            |id: &str, created: u64, files: Vec<crate::FileEntry>| crate::SnapshotManifest {
+                version: 1,
+                snapshot_id: id.into(),
+                job_id: "nightly-docs".into(),
+                job_name: "Nightly Docs".into(),
+                created_unix: created,
+                parent_id: None,
+                parent_manifest_sha256: None,
+                sources: vec![],
+                empty_dirs: vec![],
+                symlinks: vec![],
+                dirs: vec![],
+                files,
+            };
+        crate::Timeline::new(vec![
+            manifest(
+                "snap-old",
+                100,
+                vec![file("0-docs/Invoice-2026-a.pdf"), file("0-docs/notes.txt")],
+            ),
+            manifest(
+                "snap-new",
+                200,
+                vec![
+                    file("0-docs/Invoice-2026-a.pdf"),
+                    file("0-docs/invoice-2026-b.PDF"),
+                    file("0-docs/photo.png"),
+                ],
+            ),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn refresh_derives_counts_from_real_manifests() {
+        let mut b = CatalogSearchBook::parse_spec(
+            "nightly-docs", "100",
+            "Invoices|files|invoice-2026|42|snap-old|stale;Pdfs|files|*.pdf|9|snap-old|saved;History|snapshots|invoice-2026|1|snap-old|stale;Missing|files|zzz|3|snap-old|saved;Job|jobs|nightly|0|snap-old|empty",
+        ).unwrap();
+        let lines = b.refresh_from_timeline(&refresh_timeline()).unwrap();
+        let got: Vec<(&str, u64, &str, &str)> = b
+            .entries
+            .iter()
+            .map(|e| {
+                (
+                    e.name.as_str(),
+                    e.matches,
+                    e.snapshot.as_str(),
+                    e.state.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Invoices", 2, "snap-new", "saved"),
+                ("Pdfs", 2, "snap-new", "saved"),
+                ("History", 2, "snap-new", "saved"),
+                ("Missing", 0, "snap-new", "empty"),
+                ("Job", 1, "snap-new", "saved"),
+            ]
+        );
+        assert!(lines.join("\n").contains("42 -> 2"), "{lines:?}");
+        // Idempotent: refreshing again changes no counts.
+        b.refresh_from_timeline(&refresh_timeline()).unwrap();
+        assert_eq!(b.entries[0].matches, 2);
+    }
+
+    #[test]
+    fn pattern_semantics_substring_vs_glob() {
+        assert!(pattern_matches("invoice-2026", "0-docs/Invoice-2026-a.pdf"));
+        assert!(pattern_matches("*", "anything/at/all"));
+        assert!(pattern_matches("*.pdf", "0-docs/a.PDF"));
+        assert!(!pattern_matches("*.pdf", "0-docs/a.pdf.bak"));
+        assert!(pattern_matches("0-docs/?otes.txt", "0-docs/notes.txt"));
+        assert!(!pattern_matches("0-docs/?otes.txt", "0-docs/notes.txt.bak"));
+        assert!(!pattern_matches("zzz", "0-docs/notes.txt"));
+    }
+
+    #[test]
+    fn refresh_from_job_dir_refuses_partial_catalog() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-catalog-refresh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let snap = dir.join("snapshots").join("snap-new");
+        fs::create_dir_all(&snap).unwrap();
+        let mut manifest = refresh_timeline().latest().clone();
+        for f in &mut manifest.files {
+            f.sha256_hex = "a".repeat(64);
+        }
+        fs::write(snap.join(crate::MANIFEST_NAME), manifest.to_text()).unwrap();
+        let mut b = CatalogSearchBook::parse_spec(
+            "nightly-docs",
+            "100",
+            "Invoices|files|invoice-2026|42|snap-old|stale",
+        )
+        .unwrap();
+        b.refresh_from_job_dir(&dir).unwrap();
+        assert_eq!(b.entries[0].matches, 2);
+        assert_eq!(b.entries[0].snapshot, "snap-new");
+        // A malformed second snapshot must refuse the whole
+        // refresh and leave the book byte-identical, never
+        // present a partial catalog as an exact count.
+        let bad = dir.join("snapshots").join("snap-bad");
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(bad.join(crate::MANIFEST_NAME), "not a manifest\n").unwrap();
+        let before = b.clone();
+        assert!(b.refresh_from_job_dir(&dir).is_err());
+        assert_eq!(b, before);
+        // No snapshots at all is an honest refusal too.
+        let empty = dir.join("empty-job");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(b.refresh_from_job_dir(&empty).is_err());
+        assert_eq!(b, before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn bounds_refuse() {
         assert!(CatalogSearchBook::parse_spec("S", "0", "X|files|a|3|s|empty").is_err());
