@@ -19,8 +19,9 @@
 //!   stroke with caps/joins/dashes), clipping, `q`/`Q`/`cm`, gray/RGB/CMYK
 //!   and Indexed/ICCBased-alternate colors, ExtGState alpha, form XObjects,
 //!   inline images, image XObjects (incl. image masks and SMask alpha).
-//! - Text: simple fonts (Type1/TrueType/MMType1) with WinAnsi/Standard/
-//!   MacRoman encodings and `/Differences`, Type0/CIDFontType2 with
+//! - Text: simple fonts (Type1/TrueType/MMType1) with WinAnsi and
+//!   MacRoman encodings and `/Differences` (other named bases mint
+//!   no fallback text), Type0/CIDFontType2 with
 //!   Identity-H, `/ToUnicode` CMaps, `/Widths` and CID `/W` widths,
 //!   embedded TrueType (`FontFile2`) glyphs, and system-font substitution
 //!   for the Base-14 fonts. `Tj`/`TJ`/`'`/`"`, `Tc`/`Tw`/`Tz`/`TL`/`Ts`/`Tr`.
@@ -78,11 +79,16 @@ enum Obj {
 
 impl Obj {
     fn as_f32(&self) -> Option<f32> {
-        match self {
-            Obj::Int(i) => Some(*i as f32),
-            Obj::Real(r) if r.is_finite() => Some(*r as f32),
-            _ => None,
-        }
+        // Finite is checked after the cast: a finite f64
+        // past f32 range (e.g. 1e39) must not mint an
+        // infinite f32 that callers then clamp or paint
+        // with as if it were a plausible value.
+        let value = match self {
+            Obj::Int(i) => *i as f32,
+            Obj::Real(r) if r.is_finite() => *r as f32,
+            _ => return None,
+        };
+        value.is_finite().then_some(value)
     }
     fn as_i64(&self) -> Option<i64> {
         match self {
@@ -3299,21 +3305,51 @@ impl ColorSpace {
 
 // ------------------------------------------------------------------- fonts
 
+/// Simple-font base encoding whose table this renderer
+/// carries exactly. Any other named, wrong-type or
+/// duplicate-differing `/Encoding` is `Unsupported`: its
+/// codes mint no fallback text (exact `/Differences` and
+/// `/ToUnicode` entries still apply) instead of being
+/// silently read as WinAnsi.
+#[derive(Clone, Copy, PartialEq)]
+enum BaseEncoding {
+    WinAnsi,
+    MacRoman,
+    Unsupported,
+}
+
 struct FontInfo {
     base_font: String,
     /// True for Type0/CID fonts (2-byte codes).
     cid: bool,
+    base_encoding: BaseEncoding,
     /// code -> unicode string (ToUnicode, else encoding-derived for simple).
     to_unicode: HashMap<u32, String>,
+    /// Codes whose ToUnicode entry was malformed or a
+    /// differing duplicate: no encoding fallback resurrects
+    /// them.
+    to_unicode_poisoned: HashSet<u32>,
+    /// A `/ToUnicode` was present but undecodable,
+    /// wrong-type, duplicate-differing or content-free:
+    /// no text is minted for this font at all.
+    to_unicode_unusable: bool,
     /// code -> glyph name from /Differences.
     differences: HashMap<u32, String>,
+    /// Codes with differing duplicate `/Differences`
+    /// names: no base-encoding fallback resurrects them.
+    differences_poisoned: HashSet<u32>,
     /// Simple-font widths (1000-em units) by code.
     widths: HashMap<u32, f32>,
     /// CID widths by CID.
     cid_widths: HashMap<u32, f32>,
     default_width: f32,
     embedded: Option<Rc<Font>>,
+    /// `None` is absent (or the Identity name, flagged
+    /// separately); `Some(empty)` is a present but
+    /// unusable map (odd-length, undecodable, wrong-type
+    /// or duplicate-differing) that mints no glyph.
     cid_to_gid: Option<Vec<u16>>,
+    cid_to_gid_identity: bool,
     /// Lazily loaded system substitute.
     system: std::cell::RefCell<Option<Option<Rc<Font>>>>,
 }
@@ -3357,8 +3393,14 @@ impl FontInfo {
 
     /// Unicode text for a character code, if known.
     fn unicode_of(&self, code: u32) -> Option<String> {
+        if self.to_unicode_unusable {
+            return None;
+        }
         if let Some(s) = self.to_unicode.get(&code) {
             return Some(s.clone());
+        }
+        if self.to_unicode_poisoned.contains(&code) {
+            return None;
         }
         if self.cid {
             return None;
@@ -3366,8 +3408,11 @@ impl FontInfo {
         if let Some(name) = self.differences.get(&code) {
             return glyph_name_unicode(name);
         }
+        if self.differences_poisoned.contains(&code) {
+            return None;
+        }
         if code < 256 {
-            return Some(winansi_char(code as u8).to_string());
+            return base_encoding_char(self.base_encoding, code as u8).map(|c| c.to_string());
         }
         None
     }
@@ -3375,6 +3420,15 @@ impl FontInfo {
     /// Glyph id in the glyph font for a code.
     fn glyph_id(&self, font: &Font, code: u32, unicode: Option<&str>) -> u16 {
         if self.cid && self.embedded.is_some() {
+            if self.cid_to_gid_identity {
+                // An explicit Identity map is exact: the
+                // code itself, never a unicode guess.
+                return if code < font.num_glyphs() as u32 {
+                    code as u16
+                } else {
+                    0
+                };
+            }
             if let Some(map) = &self.cid_to_gid {
                 return map.get(code as usize).copied().unwrap_or(0);
             }
@@ -3429,6 +3483,58 @@ fn winansi_char(b: u8) -> char {
         0x9E => '\u{017E}',
         0x9F => '\u{0178}',
         _ => b as char,
+    }
+}
+
+/// MacRomanEncoding byte -> char (high half; ASCII is identity).
+fn macroman_char(b: u8) -> char {
+    const HIGH: [char; 128] = [
+        '\u{00C4}', '\u{00C5}', '\u{00C7}', '\u{00C9}', '\u{00D1}', '\u{00D6}', '\u{00DC}',
+        '\u{00E1}', '\u{00E0}', '\u{00E2}', '\u{00E4}', '\u{00E3}', '\u{00E5}', '\u{00E7}',
+        '\u{00E9}', '\u{00E8}', '\u{00EA}', '\u{00EB}', '\u{00ED}', '\u{00EC}', '\u{00EE}',
+        '\u{00EF}', '\u{00F1}', '\u{00F3}', '\u{00F2}', '\u{00F4}', '\u{00F6}', '\u{00F5}',
+        '\u{00FA}', '\u{00F9}', '\u{00FB}', '\u{00FC}', '\u{2020}', '\u{00B0}', '\u{00A2}',
+        '\u{00A3}', '\u{00A7}', '\u{2022}', '\u{00B6}', '\u{00DF}', '\u{00AE}', '\u{00A9}',
+        '\u{2122}', '\u{00B4}', '\u{00A8}', '\u{2260}', '\u{00C6}', '\u{00D8}', '\u{221E}',
+        '\u{00B1}', '\u{2264}', '\u{2265}', '\u{00A5}', '\u{00B5}', '\u{2202}', '\u{2211}',
+        '\u{220F}', '\u{03C0}', '\u{222B}', '\u{00AA}', '\u{00BA}', '\u{03A9}', '\u{00E6}',
+        '\u{00F8}', '\u{00BF}', '\u{00A1}', '\u{00AC}', '\u{221A}', '\u{0192}', '\u{2248}',
+        '\u{2206}', '\u{00AB}', '\u{00BB}', '\u{2026}', '\u{00A0}', '\u{00C0}', '\u{00C3}',
+        '\u{00D5}', '\u{0152}', '\u{0153}', '\u{2013}', '\u{2014}', '\u{201C}', '\u{201D}',
+        '\u{2018}', '\u{2019}', '\u{00F7}', '\u{25CA}', '\u{00FF}', '\u{0178}', '\u{2044}',
+        '\u{20AC}', '\u{2039}', '\u{203A}', '\u{FB01}', '\u{FB02}', '\u{2021}', '\u{00B7}',
+        '\u{201A}', '\u{201E}', '\u{2030}', '\u{00C2}', '\u{00CA}', '\u{00C1}', '\u{00CB}',
+        '\u{00C8}', '\u{00CD}', '\u{00CE}', '\u{00CF}', '\u{00CC}', '\u{00D3}', '\u{00D4}',
+        '\u{F8FF}', '\u{00D2}', '\u{00DA}', '\u{00DB}', '\u{00D9}', '\u{0131}', '\u{02C6}',
+        '\u{02DC}', '\u{00AF}', '\u{02D8}', '\u{02D9}', '\u{02DA}', '\u{00B8}', '\u{02DD}',
+        '\u{02DB}', '\u{02C7}',
+    ];
+    if b < 0x80 {
+        b as char
+    } else {
+        HIGH[(b - 0x80) as usize]
+    }
+}
+
+/// Base-encoding byte -> char, if the table is carried
+/// exactly and the slot is defined text. Undefined
+/// WinAnsi slots (0x81 etc.) and control codes other
+/// than tab/newline/CR mint nothing.
+fn base_encoding_char(encoding: BaseEncoding, b: u8) -> Option<char> {
+    let c = match encoding {
+        BaseEncoding::WinAnsi => winansi_char(b),
+        BaseEncoding::MacRoman => macroman_char(b),
+        BaseEncoding::Unsupported => return None,
+    };
+    let clean = !is_spoofing_format(c) && (!c.is_control() || matches!(c, '\t' | '\n' | '\r'));
+    clean.then_some(c)
+}
+
+fn named_base_encoding(name: &str) -> BaseEncoding {
+    match name {
+        "WinAnsiEncoding" => BaseEncoding::WinAnsi,
+        "MacRomanEncoding" => BaseEncoding::MacRoman,
+        _ => BaseEncoding::Unsupported,
     }
 }
 
@@ -3861,8 +3967,14 @@ impl<'a> Interp<'a> {
                             if let Some(alt) = dict_get(&d, "Alternate").cloned() {
                                 return self.colorspace(resources, &alt, depth + 1);
                             }
-                            let n =
-                                dict_get(&d, "N").and_then(|o| o.as_i64()).unwrap_or(3) as usize;
+                            // ICCBased component count is 1, 3
+                            // or 4; anything else (negative
+                            // wrapping through usize, a real
+                            // truncating) keeps the RGB guess.
+                            let n = match dict_get(&d, "N") {
+                                Some(Obj::Int(n @ (1 | 3 | 4))) => *n as usize,
+                                _ => 3,
+                            };
                             return ColorSpace::Approx(n);
                         }
                         ColorSpace::Rgb
@@ -3968,52 +4080,102 @@ impl<'a> Interp<'a> {
         let mut info = FontInfo {
             base_font,
             cid: subtype == "Type0",
+            // Absent Encoding keeps the established WinAnsi
+            // fallback; a present one must name a table we
+            // carry exactly or mint no fallback at all.
+            base_encoding: BaseEncoding::WinAnsi,
             to_unicode: HashMap::new(),
+            to_unicode_poisoned: HashSet::new(),
+            to_unicode_unusable: false,
             differences: HashMap::new(),
+            differences_poisoned: HashSet::new(),
             widths: HashMap::new(),
             cid_widths: HashMap::new(),
             default_width: 1000.0,
             embedded: None,
             cid_to_gid: None,
+            cid_to_gid_identity: false,
             system: std::cell::RefCell::new(None),
         };
-        // Encoding differences. A simple-font code is one
-        // byte: a negative, wrapping or out-of-range start
-        // mints nothing (never an alias onto a real code),
-        // names before the first integer have no code, and
-        // a malformed element breaks the run until the next
-        // integer. Differing duplicate codes poison.
-        if let Some(Obj::Dict(enc)) = unique(dict, "Encoding") {
-            if let Some(Obj::Array(diffs)) = unique(&enc, "Differences") {
-                let mut code: Option<i64> = None;
-                let mut poisoned: HashSet<u32> = HashSet::new();
-                for item in &diffs {
-                    match self.doc.resolve(item) {
-                        Obj::Int(i) => {
-                            code = (0..=255).contains(&i).then_some(i);
-                        }
-                        Obj::Name(n) => {
-                            if let Some(c) = code {
-                                if (0..=255).contains(&c) {
-                                    let c = c as u32;
-                                    if !poisoned.contains(&c) {
-                                        match info.differences.get(&c) {
-                                            Some(existing) if *existing == n => {}
-                                            Some(_) => {
-                                                info.differences.remove(&c);
-                                                poisoned.insert(c);
-                                            }
-                                            None => {
-                                                info.differences.insert(c, n);
+        // Encoding: a named base, or a dict whose
+        // BaseEncoding selects the table and whose
+        // Differences remap codes exactly. A wrong-type,
+        // unknown or duplicate-differing Encoding (or
+        // BaseEncoding/Differences inside it) is not an
+        // absent Encoding: the fallback is poisoned, never
+        // silently read as WinAnsi.
+        let encoding_present = dict.iter().any(|(k, _)| k == "Encoding");
+        let encoding_dict = match unique(dict, "Encoding") {
+            Some(Obj::Name(name)) => {
+                info.base_encoding = named_base_encoding(&name);
+                None
+            }
+            Some(Obj::Dict(enc)) => Some(enc),
+            Some(_) => {
+                info.base_encoding = BaseEncoding::Unsupported;
+                None
+            }
+            None => {
+                if encoding_present {
+                    info.base_encoding = BaseEncoding::Unsupported;
+                }
+                None
+            }
+        };
+        if let Some(enc) = encoding_dict {
+            if enc.iter().any(|(k, _)| k == "BaseEncoding") {
+                info.base_encoding = match unique(&enc, "BaseEncoding") {
+                    Some(Obj::Name(name)) => named_base_encoding(&name),
+                    _ => BaseEncoding::Unsupported,
+                };
+            }
+            // Encoding differences. A simple-font code is
+            // one byte: a negative, wrapping or out-of-range
+            // start mints nothing (never an alias onto a
+            // real code), names before the first integer
+            // have no code, and a malformed element breaks
+            // the run until the next integer. Differing
+            // duplicate codes poison.
+            if enc.iter().any(|(k, _)| k == "Differences") {
+                match unique(&enc, "Differences") {
+                    Some(Obj::Array(diffs)) => {
+                        let mut code: Option<i64> = None;
+                        let mut poisoned: HashSet<u32> = HashSet::new();
+                        for item in &diffs {
+                            match self.doc.resolve(item) {
+                                Obj::Int(i) => {
+                                    code = (0..=255).contains(&i).then_some(i);
+                                }
+                                Obj::Name(n) => {
+                                    if let Some(c) = code {
+                                        if (0..=255).contains(&c) {
+                                            let c = c as u32;
+                                            if !poisoned.contains(&c) {
+                                                match info.differences.get(&c) {
+                                                    Some(existing) if *existing == n => {}
+                                                    Some(_) => {
+                                                        info.differences.remove(&c);
+                                                        poisoned.insert(c);
+                                                    }
+                                                    None => {
+                                                        info.differences.insert(c, n);
+                                                    }
+                                                }
                                             }
                                         }
+                                        code = c.checked_add(1);
                                     }
                                 }
-                                code = c.checked_add(1);
+                                _ => code = None,
                             }
                         }
-                        _ => code = None,
+                        info.differences_poisoned = poisoned;
                     }
+                    // Wrong-type or duplicate-differing
+                    // Differences: the codes they would have
+                    // remapped are unknown, so the base
+                    // fallback is poisoned too.
+                    _ => info.base_encoding = BaseEncoding::Unsupported,
                 }
             }
         }
@@ -4046,10 +4208,31 @@ impl<'a> Interp<'a> {
                 }
             }
         }
-        // ToUnicode CMap.
-        if let Some(Obj::Stream(d, raw)) = unique(dict, "ToUnicode") {
-            if let Ok(bytes) = self.doc.decode_stream(&d, &raw) {
-                info.to_unicode = parse_tounicode(&bytes);
+        // ToUnicode CMap. A present but undecodable,
+        // wrong-type, duplicate-differing or content-free
+        // CMap mints no text at all: the encoding fallback
+        // must not resurrect false-ready text the CMap was
+        // meant to override. Per-entry malformation poisons
+        // only its code.
+        let to_unicode_present = dict.iter().any(|(k, _)| k == "ToUnicode");
+        match unique(dict, "ToUnicode") {
+            Some(Obj::Stream(d, raw)) => match self.doc.decode_stream(&d, &raw) {
+                Ok(bytes) => {
+                    let (map, poisoned, unusable) = parse_tounicode_full(&bytes);
+                    if unusable || map.is_empty() {
+                        info.to_unicode_unusable = true;
+                    } else {
+                        info.to_unicode = map;
+                        info.to_unicode_poisoned = poisoned;
+                    }
+                }
+                Err(_) => info.to_unicode_unusable = true,
+            },
+            Some(_) => info.to_unicode_unusable = true,
+            None => {
+                if to_unicode_present {
+                    info.to_unicode_unusable = true;
+                }
             }
         }
         // Font descriptor (direct or via descendant for Type0).
@@ -4091,20 +4274,35 @@ impl<'a> Interp<'a> {
             // by name/unicode is used instead.
         }
         if let Some(dd) = &descendant_dict {
-            if let Some(Obj::Stream(d, raw)) = unique(dd, "CIDToGIDMap") {
-                if let Ok(bytes) = self.doc.decode_stream(&d, &raw) {
-                    info.cid_to_gid = Some(
-                        bytes
-                            .chunks(2)
-                            .map(|p| {
-                                if p.len() == 2 {
-                                    ((p[0] as u16) << 8) | p[1] as u16
-                                } else {
-                                    0
-                                }
-                            })
+            // A present but unusable map (odd-length /
+            // truncated stream, undecodable, wrong-type or
+            // duplicate-differing) poisons glyph selection
+            // as Some(empty) instead of falling back to
+            // identity/unicode minting. The Identity name
+            // is the one legitimate non-stream form.
+            let map_present = dd.iter().any(|(k, _)| k == "CIDToGIDMap");
+            match unique(dd, "CIDToGIDMap") {
+                Some(Obj::Stream(d, raw)) => {
+                    info.cid_to_gid = Some(match self.doc.decode_stream(&d, &raw) {
+                        Ok(bytes) if bytes.len() % 2 == 0 => bytes
+                            .chunks_exact(2)
+                            // A 2-byte CID space has 65536
+                            // codes; entries past it are
+                            // unreachable and not retained.
+                            .take(65_536)
+                            .map(|p| ((p[0] as u16) << 8) | p[1] as u16)
                             .collect(),
-                    );
+                        _ => Vec::new(),
+                    });
+                }
+                Some(Obj::Name(name)) if name == "Identity" => {
+                    info.cid_to_gid_identity = true;
+                }
+                Some(_) => info.cid_to_gid = Some(Vec::new()),
+                None => {
+                    if map_present {
+                        info.cid_to_gid = Some(Vec::new());
+                    }
                 }
             }
         }
@@ -4210,7 +4408,17 @@ fn parse_cid_widths(array: &[Obj], doc: &PdfDocument, out: &mut HashMap<u32, f32
 /// bounded UTF-16BE with control/bidi/format characters
 /// neutralised, differing duplicates poison the code, and
 /// total expanded entries are capped.
+#[cfg(test)]
 fn parse_tounicode(data: &[u8]) -> HashMap<u32, String> {
+    parse_tounicode_full(data).0
+}
+
+/// Full parse: the map, the codes poisoned by malformed
+/// or differing-duplicate entries (no encoding fallback
+/// may resurrect them), and whether malformation claimed
+/// more codes than can be poisoned selectively (the
+/// whole CMap is then unusable).
+fn parse_tounicode_full(data: &[u8]) -> (HashMap<u32, String>, HashSet<u32>, bool) {
     #[derive(Clone, Debug, PartialEq)]
     enum Tok {
         /// Decoded hex bytes; `None` is a malformed or
@@ -4353,8 +4561,19 @@ fn parse_tounicode(data: &[u8]) -> HashMap<u32, String> {
 
     let mut map: HashMap<u32, String> = HashMap::new();
     let mut poisoned: HashSet<u32> = HashSet::new();
+    // Codes/ranges claimed by malformed entries whose
+    // destination never reached `insert`, merged at the
+    // end so order cannot resurrect them.
+    let mut extra_poison: Vec<u32> = Vec::new();
+    let mut extra_poison_ranges: Vec<(u32, u32)> = Vec::new();
+    let mut unusable = false;
     let mut insert = |map: &mut HashMap<u32, String>, code: u32, units: &[u16]| {
         if units.is_empty() || units.len() > MAX_DST_UNITS {
+            // An empty/odd/oversize destination is a
+            // malformed claim on this code, not an absent
+            // mapping the encoding fallback may fill.
+            map.remove(&code);
+            poisoned.insert(code);
             return;
         }
         if poisoned.contains(&code) {
@@ -4407,6 +4626,26 @@ fn parse_tounicode(data: &[u8]) -> HashMap<u32, String> {
         }
     };
 
+    // Claim a malformed entry's range for poisoning,
+    // bounded in total; a claim past the bound makes the
+    // whole CMap unusable rather than selectively
+    // resurrecting the overflow.
+    let mut claimed_poison = 0usize;
+    let claim_range = |lo_v: u32,
+                       hi_v: u32,
+                       ranges: &mut Vec<(u32, u32)>,
+                       claimed: &mut usize,
+                       unusable: &mut bool| {
+        if hi_v >= lo_v {
+            let size = (hi_v - lo_v) as usize + 1;
+            if size > MAX_FONT_ENTRIES || *claimed + size > MAX_FONT_ENTRIES {
+                *unusable = true;
+            } else {
+                *claimed += size;
+                ranges.push((lo_v, hi_v));
+            }
+        }
+    };
     // Total sequential-range expansion work: the entry cap
     // bounds distinct codes, but overwriting ranges must not
     // each iterate a full codespace.
@@ -4459,14 +4698,27 @@ fn parse_tounicode(data: &[u8]) -> HashMap<u32, String> {
                     if let (Some(Tok::Hex(src)), Some(Tok::Hex(dst))) =
                         (toks.get(i), toks.get(i + 1))
                     {
+                        let src_code = match src {
+                            Some(src) if !src.is_empty() && src.len() <= 4 => Some(code_value(src)),
+                            _ => None,
+                        };
                         if budget > 0 {
                             budget -= 1;
-                            if let (Some(src), Some(dst)) = (src, dst) {
-                                if !src.is_empty() && src.len() <= 4 {
-                                    let (code, units) = (code_value(src), utf16_units(dst));
+                            match (src_code, dst) {
+                                (Some(code), Some(dst)) => {
+                                    let units = utf16_units(dst);
                                     insert(&mut map, code, &units);
                                 }
+                                // Malformed destination: the
+                                // code is claimed, not absent.
+                                (Some(code), None) => extra_poison.push(code),
+                                _ => {}
                             }
+                        } else if let Some(code) = src_code {
+                            // Past the declared count: not a
+                            // mapping, and not a code the
+                            // encoding fallback may fill.
+                            extra_poison.push(code);
                         }
                         i += 2;
                     } else {
@@ -4482,6 +4734,17 @@ fn parse_tounicode(data: &[u8]) -> HashMap<u32, String> {
                     let (lo, hi) = (lo.clone(), hi.clone());
                     i += 2;
                     if budget == 0 {
+                        if let (Some(lo), Some(hi)) = (&lo, &hi) {
+                            if !lo.is_empty() && lo.len() <= 4 && lo.len() == hi.len() {
+                                claim_range(
+                                    code_value(lo),
+                                    code_value(hi),
+                                    &mut extra_poison_ranges,
+                                    &mut claimed_poison,
+                                    &mut unusable,
+                                );
+                            }
+                        }
                         i = skip_destination(&toks, i);
                         continue;
                     }
@@ -4491,6 +4754,16 @@ fn parse_tounicode(data: &[u8]) -> HashMap<u32, String> {
                         continue;
                     };
                     if lo.is_empty() || lo.len() > 4 || lo.len() != hi.len() {
+                        if (1..=4).contains(&lo.len()) && (1..=4).contains(&hi.len()) {
+                            let (a, b) = (code_value(&lo), code_value(&hi));
+                            claim_range(
+                                a.min(b),
+                                a.max(b),
+                                &mut extra_poison_ranges,
+                                &mut claimed_poison,
+                                &mut unusable,
+                            );
+                        }
                         i = skip_destination(&toks, i);
                         continue;
                     }
@@ -4499,8 +4772,27 @@ fn parse_tounicode(data: &[u8]) -> HashMap<u32, String> {
                         Some(Tok::Hex(dst)) => {
                             let base = dst.as_deref().map(utf16_units);
                             i += 1;
-                            let Some(base) = base else { continue };
-                            if hi_v < lo_v || base.is_empty() || base.len() > MAX_DST_UNITS {
+                            let Some(base) = base else {
+                                claim_range(
+                                    lo_v,
+                                    hi_v,
+                                    &mut extra_poison_ranges,
+                                    &mut claimed_poison,
+                                    &mut unusable,
+                                );
+                                continue;
+                            };
+                            if hi_v < lo_v {
+                                continue;
+                            }
+                            if base.is_empty() || base.len() > MAX_DST_UNITS {
+                                claim_range(
+                                    lo_v,
+                                    hi_v,
+                                    &mut extra_poison_ranges,
+                                    &mut claimed_poison,
+                                    &mut unusable,
+                                );
                                 continue;
                             }
                             let count = (hi_v - lo_v) as u64 + 1;
@@ -4522,9 +4814,12 @@ fn parse_tounicode(data: &[u8]) -> HashMap<u32, String> {
                                 match &toks[i] {
                                     Tok::Hex(dst) => {
                                         if code <= hi_v as u64 {
-                                            if let Some(dst) = dst {
-                                                let units = utf16_units(dst);
-                                                insert(&mut map, code as u32, &units);
+                                            match dst {
+                                                Some(dst) => {
+                                                    let units = utf16_units(dst);
+                                                    insert(&mut map, code as u32, &units);
+                                                }
+                                                None => extra_poison.push(code as u32),
                                             }
                                         }
                                         code += 1;
@@ -4538,13 +4833,29 @@ fn parse_tounicode(data: &[u8]) -> HashMap<u32, String> {
                                 }
                             }
                         }
-                        _ => {}
+                        _ => claim_range(
+                            lo_v,
+                            hi_v,
+                            &mut extra_poison_ranges,
+                            &mut claimed_poison,
+                            &mut unusable,
+                        ),
                     }
                 }
             }
         }
     }
-    map
+    for code in extra_poison {
+        map.remove(&code);
+        poisoned.insert(code);
+    }
+    for (lo, hi) in extra_poison_ranges {
+        for code in lo..=hi {
+            map.remove(&code);
+            poisoned.insert(code);
+        }
+    }
+    (map, poisoned, unusable)
 }
 
 // -------------------------------------------------------- content streams
@@ -4692,12 +5003,24 @@ impl<'a> Interp<'a> {
                 stack.push(Obj::Bool(op == "true"));
                 continue;
             }
-            let nums = |stack: &[Obj], n: usize| -> Vec<f32> {
-                let start = stack.len().saturating_sub(n);
-                stack[start..]
+            // All-or-nothing numeric operands: a missing,
+            // wrong-type or overflow operand mints nothing
+            // (the operator keeps prior state) instead of
+            // becoming a plausible finite 0.
+            let nums = |stack: &[Obj], n: usize| -> Option<Vec<f32>> {
+                if stack.len() < n {
+                    return None;
+                }
+                stack[stack.len() - n..]
                     .iter()
-                    .map(|o| o.as_f32().unwrap_or(0.0))
+                    .map(|o| o.as_f32())
                     .collect()
+            };
+            let int_in = |stack: &[Obj], range: std::ops::RangeInclusive<i64>| -> Option<u8> {
+                match stack.last() {
+                    Some(Obj::Int(i)) if range.contains(i) => Some(*i as u8),
+                    _ => None,
+                }
             };
             // Optional-content visibility for this operator:
             // state/path operators still execute when hidden,
@@ -4718,21 +5041,44 @@ impl<'a> Interp<'a> {
                     }
                 }
                 "cm" => {
-                    let v = nums(&stack, 6);
-                    if v.len() == 6 {
+                    if let Some(v) = nums(&stack, 6) {
                         state.ctm = state.ctm.mul(Matrix([v[0], v[1], v[2], v[3], v[4], v[5]]));
                     }
                 }
-                "w" => state.line_width = nums(&stack, 1).first().copied().unwrap_or(1.0),
-                "J" => state.cap = nums(&stack, 1).first().copied().unwrap_or(0.0) as u8,
-                "j" => state.join = nums(&stack, 1).first().copied().unwrap_or(0.0) as u8,
-                "M" => state.miter = nums(&stack, 1).first().copied().unwrap_or(10.0),
+                "w" => {
+                    if let Some(v) = nums(&stack, 1) {
+                        state.line_width = v[0];
+                    }
+                }
+                "J" => {
+                    if let Some(v) = int_in(&stack, 0..=2) {
+                        state.cap = v;
+                    }
+                }
+                "j" => {
+                    if let Some(v) = int_in(&stack, 0..=2) {
+                        state.join = v;
+                    }
+                }
+                "M" => {
+                    if let Some(v) = nums(&stack, 1) {
+                        state.miter = v[0];
+                    }
+                }
                 "d" => {
+                    // All-or-nothing: a bad element must not
+                    // shift dash on/off parity by being
+                    // dropped, and a bad phase mints nothing.
                     if stack.len() >= 2 {
                         if let Obj::Array(a) = &stack[stack.len() - 2] {
-                            state.dash = a.iter().filter_map(|o| o.as_f32()).collect();
+                            let pattern: Option<Vec<f32>> = a.iter().map(|o| o.as_f32()).collect();
+                            if let (Some(pattern), Some(phase)) =
+                                (pattern, stack[stack.len() - 1].as_f32())
+                            {
+                                state.dash = pattern;
+                                state.dash_phase = phase;
+                            }
                         }
-                        state.dash_phase = stack[stack.len() - 1].as_f32().unwrap_or(0.0);
                     }
                 }
                 "gs" => {
@@ -4743,28 +5089,40 @@ impl<'a> Interp<'a> {
                 "ri" | "i" => {}
                 // ---- color
                 "g" => {
-                    state.fill_space = ColorSpace::Gray;
-                    state.fill_comps = nums(&stack, 1);
+                    if let Some(v) = nums(&stack, 1) {
+                        state.fill_space = ColorSpace::Gray;
+                        state.fill_comps = v;
+                    }
                 }
                 "G" => {
-                    state.stroke_space = ColorSpace::Gray;
-                    state.stroke_comps = nums(&stack, 1);
+                    if let Some(v) = nums(&stack, 1) {
+                        state.stroke_space = ColorSpace::Gray;
+                        state.stroke_comps = v;
+                    }
                 }
                 "rg" => {
-                    state.fill_space = ColorSpace::Rgb;
-                    state.fill_comps = nums(&stack, 3);
+                    if let Some(v) = nums(&stack, 3) {
+                        state.fill_space = ColorSpace::Rgb;
+                        state.fill_comps = v;
+                    }
                 }
                 "RG" => {
-                    state.stroke_space = ColorSpace::Rgb;
-                    state.stroke_comps = nums(&stack, 3);
+                    if let Some(v) = nums(&stack, 3) {
+                        state.stroke_space = ColorSpace::Rgb;
+                        state.stroke_comps = v;
+                    }
                 }
                 "k" => {
-                    state.fill_space = ColorSpace::Cmyk;
-                    state.fill_comps = nums(&stack, 4);
+                    if let Some(v) = nums(&stack, 4) {
+                        state.fill_space = ColorSpace::Cmyk;
+                        state.fill_comps = v;
+                    }
                 }
                 "K" => {
-                    state.stroke_space = ColorSpace::Cmyk;
-                    state.stroke_comps = nums(&stack, 4);
+                    if let Some(v) = nums(&stack, 4) {
+                        state.stroke_space = ColorSpace::Cmyk;
+                        state.stroke_comps = v;
+                    }
                 }
                 "cs" => {
                     if let Some(obj) = stack.last().cloned() {
@@ -4778,28 +5136,33 @@ impl<'a> Interp<'a> {
                 }
                 "sc" | "scn" => {
                     let n = state.fill_space.components();
-                    state.fill_comps = nums(&stack, n);
+                    if n > 0 {
+                        if let Some(v) = nums(&stack, n) {
+                            state.fill_comps = v;
+                        }
+                    }
                 }
                 "SC" | "SCN" => {
                     let n = state.stroke_space.components();
-                    state.stroke_comps = nums(&stack, n);
+                    if n > 0 {
+                        if let Some(v) = nums(&stack, n) {
+                            state.stroke_comps = v;
+                        }
+                    }
                 }
                 // ---- path construction (device space immediately)
                 "m" => {
-                    let v = nums(&stack, 2);
-                    if v.len() == 2 {
+                    if let Some(v) = nums(&stack, 2) {
                         path.move_to(state.ctm.point(v[0], v[1]));
                     }
                 }
                 "l" => {
-                    let v = nums(&stack, 2);
-                    if v.len() == 2 {
+                    if let Some(v) = nums(&stack, 2) {
                         path.line_to(state.ctm.point(v[0], v[1]));
                     }
                 }
                 "c" => {
-                    let v = nums(&stack, 6);
-                    if v.len() == 6 {
+                    if let Some(v) = nums(&stack, 6) {
                         path.curve_to(
                             state.ctm.point(v[0], v[1]),
                             state.ctm.point(v[2], v[3]),
@@ -4808,8 +5171,7 @@ impl<'a> Interp<'a> {
                     }
                 }
                 "v" => {
-                    let v = nums(&stack, 4);
-                    if v.len() == 4 {
+                    if let Some(v) = nums(&stack, 4) {
                         if let Some(last_user) = path.last {
                             path.curve_to(
                                 last_user,
@@ -4820,16 +5182,14 @@ impl<'a> Interp<'a> {
                     }
                 }
                 "y" => {
-                    let v = nums(&stack, 4);
-                    if v.len() == 4 {
+                    if let Some(v) = nums(&stack, 4) {
                         let end = state.ctm.point(v[2], v[3]);
                         path.curve_to(state.ctm.point(v[0], v[1]), end, end);
                     }
                 }
                 "h" => path.close(),
                 "re" => {
-                    let v = nums(&stack, 4);
-                    if v.len() == 4 {
+                    if let Some(v) = nums(&stack, 4) {
                         let (x, y, w, h) = (v[0], v[1], v[2], v[3]);
                         path.move_to(state.ctm.point(x, y));
                         path.line_to(state.ctm.point(x + w, y));
@@ -4884,23 +5244,51 @@ impl<'a> Interp<'a> {
                     line_matrix = Matrix::IDENTITY;
                 }
                 "ET" => in_text = false,
-                "Tc" => state.char_space = nums(&stack, 1).first().copied().unwrap_or(0.0),
-                "Tw" => state.word_space = nums(&stack, 1).first().copied().unwrap_or(0.0),
-                "Tz" => state.h_scale = nums(&stack, 1).first().copied().unwrap_or(100.0),
-                "TL" => state.leading = nums(&stack, 1).first().copied().unwrap_or(0.0),
-                "Ts" => state.rise = nums(&stack, 1).first().copied().unwrap_or(0.0),
-                "Tr" => state.render_mode = nums(&stack, 1).first().copied().unwrap_or(0.0) as u8,
+                "Tc" => {
+                    if let Some(v) = nums(&stack, 1) {
+                        state.char_space = v[0];
+                    }
+                }
+                "Tw" => {
+                    if let Some(v) = nums(&stack, 1) {
+                        state.word_space = v[0];
+                    }
+                }
+                "Tz" => {
+                    if let Some(v) = nums(&stack, 1) {
+                        state.h_scale = v[0];
+                    }
+                }
+                "TL" => {
+                    if let Some(v) = nums(&stack, 1) {
+                        state.leading = v[0];
+                    }
+                }
+                "Ts" => {
+                    if let Some(v) = nums(&stack, 1) {
+                        state.rise = v[0];
+                    }
+                }
+                "Tr" => {
+                    if let Some(v) = int_in(&stack, 0..=7) {
+                        state.render_mode = v;
+                    }
+                }
                 "Tf" => {
+                    // Both operands or neither: a malformed
+                    // size must not pair a new font name with
+                    // an invented size.
                     if stack.len() >= 2 {
-                        if let Obj::Name(name) = &stack[stack.len() - 2] {
+                        if let (Obj::Name(name), Some(size)) =
+                            (&stack[stack.len() - 2], stack[stack.len() - 1].as_f32())
+                        {
                             state.font_name = name.clone();
+                            state.font_size = size;
                         }
-                        state.font_size = stack[stack.len() - 1].as_f32().unwrap_or(0.0);
                     }
                 }
                 "Td" | "TD" => {
-                    let v = nums(&stack, 2);
-                    if v.len() == 2 {
+                    if let Some(v) = nums(&stack, 2) {
                         if op == "TD" {
                             state.leading = -v[1];
                         }
@@ -4910,8 +5298,7 @@ impl<'a> Interp<'a> {
                     }
                 }
                 "Tm" => {
-                    let v = nums(&stack, 6);
-                    if v.len() == 6 {
+                    if let Some(v) = nums(&stack, 6) {
                         text_matrix = Matrix([v[0], v[1], v[2], v[3], v[4], v[5]]);
                         line_matrix = text_matrix;
                     }
@@ -4960,8 +5347,13 @@ impl<'a> Interp<'a> {
                         _ => None,
                     };
                     if op == "\"" && stack.len() >= 3 {
-                        state.word_space = stack[stack.len() - 3].as_f32().unwrap_or(0.0);
-                        state.char_space = stack[stack.len() - 2].as_f32().unwrap_or(0.0);
+                        if let (Some(word), Some(char_space)) = (
+                            stack[stack.len() - 3].as_f32(),
+                            stack[stack.len() - 2].as_f32(),
+                        ) {
+                            state.word_space = word;
+                            state.char_space = char_space;
+                        }
                     }
                     let t = Matrix([1.0, 0.0, 0.0, 1.0, 0.0, -state.leading]);
                     line_matrix = t.mul(line_matrix);
@@ -5088,24 +5480,36 @@ impl<'a> Interp<'a> {
         if let Some(v) = self.doc.dict_resolved(dict, "LW").and_then(|o| o.as_f32()) {
             state.line_width = v;
         }
-        if let Some(v) = self.doc.dict_resolved(dict, "LC").and_then(|o| o.as_i64()) {
-            state.cap = v as u8;
+        // Cap/join are small integers: a real truncating
+        // to one or a value wrapping through u8 mints
+        // nothing and keeps prior state.
+        if let Some(Obj::Int(v)) = self.doc.dict_resolved(dict, "LC") {
+            if (0..=2).contains(&v) {
+                state.cap = v as u8;
+            }
         }
-        if let Some(v) = self.doc.dict_resolved(dict, "LJ").and_then(|o| o.as_i64()) {
-            state.join = v as u8;
+        if let Some(Obj::Int(v)) = self.doc.dict_resolved(dict, "LJ") {
+            if (0..=2).contains(&v) {
+                state.join = v as u8;
+            }
         }
         if let Some(v) = self.doc.dict_resolved(dict, "ML").and_then(|o| o.as_f32()) {
             state.miter = v;
         }
         if let Some(Obj::Array(d)) = self.doc.dict_resolved(dict, "D") {
+            // All-or-nothing, as with the `d` operator: a
+            // bad element or phase keeps prior dash state
+            // instead of shifting on/off parity.
             if let Some(Obj::Array(pattern)) = d.first().map(|o| self.doc.resolve(o)) {
-                state.dash = pattern
+                let pattern: Option<Vec<f32>> = pattern
                     .iter()
-                    .filter_map(|o| self.doc.resolve(o).as_f32())
+                    .map(|o| self.doc.resolve(o).as_f32())
                     .collect();
-            }
-            if let Some(phase) = d.get(1).and_then(|o| self.doc.resolve(o).as_f32()) {
-                state.dash_phase = phase;
+                let phase = d.get(1).and_then(|o| self.doc.resolve(o).as_f32());
+                if let (Some(pattern), Some(phase)) = (pattern, phase) {
+                    state.dash = pattern;
+                    state.dash_phase = phase;
+                }
             }
         }
     }
@@ -5241,37 +5645,46 @@ impl<'a> Interp<'a> {
                     return;
                 };
                 let mut form_state = state.clone();
-                if let Some(Obj::Array(m)) = self.doc.dict_resolved(&dict, "Matrix") {
-                    let v: Vec<f32> = m
-                        .iter()
-                        .map(|o| self.doc.resolve(o).as_f32().unwrap_or(0.0))
-                        .collect();
-                    if v.len() == 6 {
-                        form_state.ctm = form_state
-                            .ctm
-                            .mul(Matrix([v[0], v[1], v[2], v[3], v[4], v[5]]));
+                // A present-but-malformed Matrix/BBox (wrong
+                // type, wrong length, non-finite or overflow
+                // element) paints nothing instead of painting
+                // at an invented transform/clip.
+                let finite_array = |key: &str, len: usize| -> Option<Option<Vec<f32>>> {
+                    match self.doc.dict_resolved(&dict, key) {
+                        None => Some(None),
+                        Some(Obj::Array(a)) if a.len() == len => a
+                            .iter()
+                            .map(|o| self.doc.resolve(o).as_f32())
+                            .collect::<Option<Vec<f32>>>()
+                            .map(Some),
+                        Some(_) => None,
                     }
+                };
+                let (Some(matrix), Some(bbox)) =
+                    (finite_array("Matrix", 6), finite_array("BBox", 4))
+                else {
+                    self.failed = true;
+                    return;
+                };
+                if let Some(v) = matrix {
+                    form_state.ctm = form_state
+                        .ctm
+                        .mul(Matrix([v[0], v[1], v[2], v[3], v[4], v[5]]));
                 }
-                if let Some(Obj::Array(bbox)) = self.doc.dict_resolved(&dict, "BBox") {
-                    let v: Vec<f32> = bbox
-                        .iter()
-                        .map(|o| self.doc.resolve(o).as_f32().unwrap_or(0.0))
-                        .collect();
-                    if v.len() == 4 {
-                        let corners = [
-                            form_state.ctm.point(v[0], v[1]),
-                            form_state.ctm.point(v[2], v[1]),
-                            form_state.ctm.point(v[2], v[3]),
-                            form_state.ctm.point(v[0], v[3]),
-                        ];
-                        form_state.clip = Some(clip_with_path(
-                            self.canvas.w,
-                            self.canvas.h,
-                            form_state.clip.as_ref(),
-                            &[(corners.to_vec(), true)],
-                            false,
-                        ));
-                    }
+                if let Some(v) = bbox {
+                    let corners = [
+                        form_state.ctm.point(v[0], v[1]),
+                        form_state.ctm.point(v[2], v[1]),
+                        form_state.ctm.point(v[2], v[3]),
+                        form_state.ctm.point(v[0], v[3]),
+                    ];
+                    form_state.clip = Some(clip_with_path(
+                        self.canvas.w,
+                        self.canvas.h,
+                        form_state.clip.as_ref(),
+                        &[(corners.to_vec(), true)],
+                        false,
+                    ));
                 }
                 let form_resources = self
                     .doc
@@ -7366,5 +7779,555 @@ mod tests {
             Obj::Name("Courier\u{202e}evil".into()),
         )]);
         assert!(info.base_font.is_empty(), "spoofing BaseFont kept");
+    }
+
+    fn proof181_stream(raw: &[u8]) -> Obj {
+        Obj::Stream(Vec::new(), raw.to_vec())
+    }
+
+    fn proof181_bad_stream(raw: &[u8]) -> Obj {
+        Obj::Stream(
+            vec![proof180_kv("Filter", Obj::Name("BogusDecode".into()))],
+            raw.to_vec(),
+        )
+    }
+
+    #[test]
+    fn proof181_named_encoding_fallback() {
+        let named =
+            |name: &str| proof180_font(vec![proof180_kv("Encoding", Obj::Name(name.into()))]);
+        // Known named encodings map by their own table,
+        // never by WinAnsi.
+        let info = named("WinAnsiEncoding");
+        assert_eq!(info.unicode_of(0x80).as_deref(), Some("\u{20ac}"));
+        assert_eq!(info.unicode_of(65).as_deref(), Some("A"));
+        let info = named("MacRomanEncoding");
+        assert_eq!(info.unicode_of(0x80).as_deref(), Some("\u{00c4}"));
+        assert_eq!(info.unicode_of(0x8e).as_deref(), Some("\u{00e9}"));
+        assert_eq!(info.unicode_of(0xf0).as_deref(), Some("\u{f8ff}"));
+        assert_eq!(info.unicode_of(65).as_deref(), Some("A"));
+        // Named bases we do not carry exactly, and unknown
+        // names, mint no fallback text at all.
+        for name in [
+            "StandardEncoding",
+            "PDFDocEncoding",
+            "MacExpertEncoding",
+            "Identity-H",
+            "FooEncoding",
+            "",
+        ] {
+            let info = named(name);
+            assert_eq!(info.unicode_of(65), None, "{name} fabricated ASCII");
+            assert_eq!(info.unicode_of(0x80), None, "{name} fabricated 0x80");
+        }
+        // Wrong-type Encoding is not an absent Encoding.
+        for bad in [
+            Obj::Int(65),
+            Obj::Str(b"WinAnsiEncoding".to_vec()),
+            Obj::Array(vec![Obj::Name("WinAnsiEncoding".into())]),
+            Obj::Bool(true),
+            Obj::Null,
+        ] {
+            let info = proof180_font(vec![proof180_kv("Encoding", bad)]);
+            assert_eq!(info.unicode_of(65), None, "wrong-type Encoding fell back");
+        }
+        // Differing duplicate Encoding poisons the fallback;
+        // identical duplicates keep.
+        let info = proof180_font(vec![
+            proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
+            proof180_kv("Encoding", Obj::Name("MacRomanEncoding".into())),
+        ]);
+        assert_eq!(info.unicode_of(0x80), None, "duplicate Encoding fell back");
+        let info = proof180_font(vec![
+            proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
+            proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
+        ]);
+        assert_eq!(info.unicode_of(0x80).as_deref(), Some("\u{20ac}"));
+        // Dict form: BaseEncoding selects the table and
+        // Differences stay exact on top of it.
+        let dict_enc = |base: Vec<(String, Obj)>| {
+            let mut enc = base;
+            enc.push(proof180_kv(
+                "Differences",
+                Obj::Array(vec![Obj::Int(65), Obj::Name("B".into())]),
+            ));
+            proof180_font(vec![proof180_kv("Encoding", Obj::Dict(enc))])
+        };
+        let info = dict_enc(vec![proof180_kv(
+            "BaseEncoding",
+            Obj::Name("MacRomanEncoding".into()),
+        )]);
+        assert_eq!(info.unicode_of(65).as_deref(), Some("B"));
+        assert_eq!(info.unicode_of(0x80).as_deref(), Some("\u{00c4}"));
+        for base in [
+            vec![proof180_kv("BaseEncoding", Obj::Name("FooEncoding".into()))],
+            vec![proof180_kv("BaseEncoding", Obj::Int(1))],
+            vec![
+                proof180_kv("BaseEncoding", Obj::Name("WinAnsiEncoding".into())),
+                proof180_kv("BaseEncoding", Obj::Name("MacRomanEncoding".into())),
+            ],
+        ] {
+            let info = dict_enc(base);
+            assert_eq!(info.unicode_of(65).as_deref(), Some("B"));
+            assert_eq!(
+                info.unicode_of(0x80),
+                None,
+                "untrusted BaseEncoding fell back to WinAnsi"
+            );
+        }
+        // Malformed Differences (wrong type or differing
+        // duplicates) poison the base fallback: the codes
+        // they would have remapped are unknown.
+        let info = proof180_font(vec![proof180_kv(
+            "Encoding",
+            Obj::Dict(vec![
+                proof180_kv("BaseEncoding", Obj::Name("WinAnsiEncoding".into())),
+                proof180_kv("Differences", Obj::Name("B".into())),
+            ]),
+        )]);
+        assert_eq!(
+            info.unicode_of(65),
+            None,
+            "wrong-type Differences fell back"
+        );
+        let info = proof180_font(vec![proof180_kv(
+            "Encoding",
+            Obj::Dict(vec![
+                proof180_kv(
+                    "Differences",
+                    Obj::Array(vec![Obj::Int(65), Obj::Name("B".into())]),
+                ),
+                proof180_kv(
+                    "Differences",
+                    Obj::Array(vec![Obj::Int(65), Obj::Name("C".into())]),
+                ),
+            ]),
+        )]);
+        assert_eq!(info.unicode_of(65), None, "duplicate Differences fell back");
+        // A differing duplicate Differences code is poisoned
+        // in unicode_of too, not resurrected by the base.
+        let info = proof180_diffs(vec![
+            Obj::Int(65),
+            Obj::Name("B".into()),
+            Obj::Int(65),
+            Obj::Name("C".into()),
+            Obj::Int(67),
+            Obj::Name("D".into()),
+        ]);
+        assert_eq!(info.unicode_of(65), None, "poisoned difference resurrected");
+        assert_eq!(info.unicode_of(67).as_deref(), Some("D"));
+        // Undefined WinAnsi slots and control codes mint no
+        // text; tab is legitimate.
+        let info = named("WinAnsiEncoding");
+        for code in [0x00u32, 0x1b, 0x81, 0x8d, 0x8f, 0x90, 0x9d] {
+            assert_eq!(info.unicode_of(code), None, "code {code:#x} minted");
+        }
+        assert_eq!(info.unicode_of(0x09).as_deref(), Some("\t"));
+        // Absent Encoding and Differences-only dicts keep the
+        // established WinAnsi fallback.
+        let info = proof180_font(Vec::new());
+        assert_eq!(info.unicode_of(0x80).as_deref(), Some("\u{20ac}"));
+        let info = proof180_diffs(vec![Obj::Int(65), Obj::Name("B".into())]);
+        assert_eq!(info.unicode_of(0x80).as_deref(), Some("\u{20ac}"));
+    }
+
+    #[test]
+    fn proof181_tounicode_undecodable_fallback() {
+        let cmap = b"1 beginbfchar\n<41> <03B1>\nendbfchar";
+        let with_tu = |tu: Obj| {
+            proof180_font(vec![
+                proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
+                proof180_kv("ToUnicode", tu),
+            ])
+        };
+        // Valid ToUnicode wins; unmapped codes keep the
+        // encoding fallback.
+        let info = with_tu(proof181_stream(cmap));
+        assert_eq!(info.unicode_of(65).as_deref(), Some("\u{03b1}"));
+        assert_eq!(info.unicode_of(66).as_deref(), Some("B"));
+        // Undecodable, wrong-type, duplicate-differing and
+        // content-free ToUnicode mint no text at all: the
+        // encoding fallback must not resurrect false-ready
+        // text the CMap was meant to override.
+        for bad in [
+            proof181_bad_stream(cmap),
+            Obj::Name("Identity-H".into()),
+            Obj::Int(1),
+            Obj::Dict(Vec::new()),
+            proof181_stream(b"not a cmap at all"),
+            proof181_stream(b""),
+            proof181_stream(b"0 beginbfchar\nendbfchar"),
+        ] {
+            let info = with_tu(bad);
+            assert_eq!(info.unicode_of(65), None, "unusable ToUnicode fell back");
+            assert_eq!(info.unicode_of(66), None, "unusable ToUnicode fell back");
+        }
+        let info = proof180_font(vec![
+            proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
+            proof180_kv("ToUnicode", proof181_stream(cmap)),
+            proof180_kv(
+                "ToUnicode",
+                proof181_stream(b"1 beginbfchar\n<41> <0042>\nendbfchar"),
+            ),
+        ]);
+        assert_eq!(info.unicode_of(65), None, "duplicate ToUnicode fell back");
+        let info = proof180_font(vec![
+            proof180_kv("ToUnicode", proof181_stream(cmap)),
+            proof180_kv("ToUnicode", proof181_stream(cmap)),
+        ]);
+        assert_eq!(info.unicode_of(65).as_deref(), Some("\u{03b1}"));
+        // Even exact Differences do not resurrect text when
+        // the ToUnicode identity is unusable.
+        let info = proof180_font(vec![
+            proof180_kv(
+                "Encoding",
+                Obj::Dict(vec![proof180_kv(
+                    "Differences",
+                    Obj::Array(vec![Obj::Int(65), Obj::Name("B".into())]),
+                )]),
+            ),
+            proof180_kv("ToUnicode", proof181_bad_stream(cmap)),
+        ]);
+        assert_eq!(info.unicode_of(65), None);
+        // Per-entry malformation poisons that code only;
+        // neighbours keep their exact mapping and unmapped
+        // codes keep the encoding fallback.
+        for (data, poisoned) in [
+            (
+                &b"2 beginbfchar\n<41> <ZZZZ>\n<42> <0042>\nendbfchar"[..],
+                65u32,
+            ),
+            (b"2 beginbfchar\n<41> <41>\n<42> <0042>\nendbfchar", 65),
+            (
+                b"3 beginbfchar\n<41> <0043>\n<41> <0044>\n<42> <0042>\nendbfchar",
+                65,
+            ),
+            (b"1 beginbfchar\n<41> <0041>\n<42> <0042>\nendbfchar", 66),
+        ] {
+            let info = with_tu(proof181_stream(data));
+            assert_eq!(
+                info.unicode_of(poisoned),
+                None,
+                "malformed entry resurrected by fallback: {data:?}"
+            );
+        }
+        let info = with_tu(proof181_stream(
+            b"2 beginbfchar\n<41> <ZZZZ>\n<42> <03B2>\nendbfchar",
+        ));
+        assert_eq!(info.unicode_of(66).as_deref(), Some("\u{03b2}"));
+        assert_eq!(info.unicode_of(67).as_deref(), Some("C"));
+        // Oversize destination poisons its code.
+        let mut data = b"2 beginbfchar\n<41> <".to_vec();
+        data.extend(std::iter::repeat(b'0').take(200));
+        data.extend_from_slice(b"41>\n<42> <0042>\nendbfchar");
+        let info = with_tu(proof181_stream(&data));
+        assert_eq!(info.unicode_of(65), None, "oversize dst resurrected");
+        // Malformed bfrange destinations poison their range.
+        let info = with_tu(proof181_stream(
+            b"1 beginbfrange\n<41> <43> <ZZZZ>\nendbfrange \
+              1 beginbfchar\n<44> <0394>\nendbfchar",
+        ));
+        for code in [65u32, 66, 67] {
+            assert_eq!(info.unicode_of(code), None, "bfrange dst resurrected");
+        }
+        assert_eq!(info.unicode_of(68).as_deref(), Some("\u{0394}"));
+        let info = with_tu(proof181_stream(
+            b"1 beginbfrange\n<41> <43> [<0041> <ZZZZ> <0043>]\nendbfrange",
+        ));
+        assert_eq!(info.unicode_of(65).as_deref(), Some("A"));
+        assert_eq!(info.unicode_of(66), None, "array dst resurrected");
+        assert_eq!(info.unicode_of(67).as_deref(), Some("C"));
+    }
+
+    fn proof181_cid_font(map: Option<Obj>) -> FontInfo {
+        let mut descendant = vec![proof180_kv(
+            "FontDescriptor",
+            Obj::Dict(vec![proof180_kv(
+                "FontFile2",
+                proof181_stream(include_bytes!("../../text/assets/crabby-fallback-sans.ttf")),
+            )]),
+        )];
+        if let Some(map) = map {
+            descendant.push(proof180_kv("CIDToGIDMap", map));
+        }
+        proof180_font(vec![
+            proof180_kv("Subtype", Obj::Name("Type0".into())),
+            proof180_kv("DescendantFonts", Obj::Array(vec![Obj::Dict(descendant)])),
+        ])
+    }
+
+    #[test]
+    fn proof181_cidtogidmap_odd_and_unusable() {
+        // Well-formed even map and absent map keep working.
+        let info = proof181_cid_font(Some(proof181_stream(&[0, 5, 0, 7])));
+        assert_eq!(info.cid_to_gid.as_deref(), Some(&[5u16, 7][..]));
+        let info = proof181_cid_font(None);
+        assert_eq!(info.cid_to_gid, None);
+        // An odd-length stream is truncated: the whole map
+        // is untrusted, no glyph is minted from a partial
+        // pair and earlier pairs do not survive either.
+        for raw in [&[0u8, 5, 0][..], &[5][..], &[0, 5, 0, 7, 9][..]] {
+            let info = proof181_cid_font(Some(proof181_stream(raw)));
+            assert_eq!(
+                info.cid_to_gid.as_deref(),
+                Some(&[][..]),
+                "odd CIDToGIDMap kept: {raw:?}"
+            );
+            let font = info.embedded.clone().expect("embedded font");
+            assert_eq!(info.glyph_id(&font, 0, Some("A")), 0);
+            assert_eq!(info.glyph_id(&font, 1, Some("A")), 0);
+        }
+        // Undecodable, wrong-type and duplicate-differing
+        // maps poison glyph selection instead of falling
+        // back to identity/unicode minting.
+        for bad in [
+            proof181_bad_stream(&[0, 5]),
+            Obj::Int(1),
+            Obj::Name("Foo".into()),
+            Obj::Array(vec![Obj::Int(5)]),
+            Obj::Dict(Vec::new()),
+        ] {
+            let info = proof181_cid_font(Some(bad));
+            assert_eq!(info.cid_to_gid.as_deref(), Some(&[][..]));
+            let font = info.embedded.clone().expect("embedded font");
+            assert_eq!(info.glyph_id(&font, 0, Some("A")), 0);
+        }
+        let mut descendant = vec![proof180_kv("CIDToGIDMap", proof181_stream(&[0, 5]))];
+        descendant.push(proof180_kv("CIDToGIDMap", proof181_stream(&[0, 7])));
+        let info = proof180_font(vec![
+            proof180_kv("Subtype", Obj::Name("Type0".into())),
+            proof180_kv("DescendantFonts", Obj::Array(vec![Obj::Dict(descendant)])),
+        ]);
+        assert_eq!(info.cid_to_gid.as_deref(), Some(&[][..]));
+        // The Identity name is the one legitimate non-stream
+        // form: glyph selection is the code itself, never a
+        // unicode-preference guess.
+        let info = proof181_cid_font(Some(Obj::Name("Identity".into())));
+        assert_eq!(info.cid_to_gid, None);
+        let font = info.embedded.clone().expect("embedded font");
+        assert_eq!(info.glyph_id(&font, 1, Some("A")), 1);
+        // A map past the 2-byte CID space is capped, not
+        // retained whole.
+        let info = proof181_cid_font(Some(proof181_stream(&vec![0u8; 200_000])));
+        let map = info.cid_to_gid.expect("map present");
+        assert!(map.len() <= 65_536, "uncapped CIDToGIDMap: {}", map.len());
+    }
+
+    fn proof181_run(content: &[u8], resources: Obj, mut state: GState) -> (GState, Canvas) {
+        let doc = PdfDocument {
+            data: Vec::new(),
+            xref: HashMap::new(),
+            trailer: Vec::new(),
+            pages: Vec::new(),
+            objstm_cache: std::cell::RefCell::new(HashMap::new()),
+            version: String::new(),
+            optional_content: OptionalContentState::default(),
+            oc_warnings: std::cell::RefCell::new(Vec::new()),
+        };
+        let mut canvas = Canvas::new(20, 20);
+        {
+            let mut interp = Interp::new(&doc, &mut canvas);
+            interp.run(content, &resources, &mut state, 0, 0, false);
+        }
+        (state, canvas)
+    }
+
+    #[test]
+    fn proof181_as_f32_overflow_callers() {
+        // A finite f64 past f32 range is not a plausible
+        // finite f32, and wrong types are not numbers.
+        assert_eq!(Obj::Real(1e39).as_f32(), None);
+        assert_eq!(Obj::Real(-1e39).as_f32(), None);
+        assert_eq!(Obj::Real(f64::NAN).as_f32(), None);
+        assert_eq!(Obj::Real(f64::INFINITY).as_f32(), None);
+        assert!(Obj::Real(1e38).as_f32().is_some_and(|v| v.is_finite()));
+        assert!(Obj::Int(i64::MAX).as_f32().is_some_and(|v| v.is_finite()));
+        for bad in [
+            Obj::Null,
+            Obj::Bool(true),
+            Obj::Name("1".into()),
+            Obj::Str(b"1".to_vec()),
+            Obj::Array(vec![Obj::Int(1)]),
+            Obj::Dict(Vec::new()),
+        ] {
+            assert_eq!(bad.as_f32(), None);
+        }
+        // Content operators: overflow (written out, PDF
+        // numbers have no exponent), wrong-type and missing
+        // operands mint nothing and keep prior state.
+        let big = format!("1{}.0", "0".repeat(39));
+        let empty = Obj::Dict(Vec::new());
+        let run = |content: String| {
+            proof181_run(
+                content.as_bytes(),
+                empty.clone(),
+                GState::new(Matrix::IDENTITY),
+            )
+            .0
+        };
+        let state = run(format!("2 w {big} w"));
+        assert_eq!(state.line_width, 2.0, "overflow w accepted");
+        let state = run("2 w /Name w".into());
+        assert_eq!(state.line_width, 2.0, "wrong-type w accepted");
+        let state = run("2 w w".into());
+        assert_eq!(state.line_width, 2.0, "missing w operand reset state");
+        let state = run(format!("{big} 0 0 1 0 0 cm"));
+        assert_eq!(state.ctm.0, Matrix::IDENTITY.0, "overflow cm accepted");
+        let state = run("1 0 0 rg /X 0 0 rg".into());
+        assert_eq!(state.fill_comps, vec![1.0, 0.0, 0.0]);
+        let state = run(format!("1 0 0 rg {big} 0 0 rg"));
+        assert_eq!(state.fill_comps, vec![1.0, 0.0, 0.0]);
+        // Dash patterns are all-or-nothing: a bad element
+        // must not shift on/off parity by being dropped.
+        let state = run("[3 2] 1 d [4 /X 5] 0 d".into());
+        assert_eq!(state.dash, vec![3.0, 2.0]);
+        assert_eq!(state.dash_phase, 1.0);
+        let state = run(format!("[3 2] 1 d [4 {big}] 0 d"));
+        assert_eq!(state.dash, vec![3.0, 2.0]);
+        let state = run(format!("[3 2] 1 d [4 5] {big} d"));
+        assert_eq!(state.dash, vec![3.0, 2.0]);
+        assert_eq!(state.dash_phase, 1.0);
+        // Text state: malformed Tf keeps font and size;
+        // spacing/scale operators keep prior values.
+        let state = run(format!("/F1 12 Tf /F2 {big} Tf"));
+        assert_eq!(state.font_name, "F1");
+        assert_eq!(state.font_size, 12.0);
+        let state = run(format!(
+            "2 Tc 3 Tw 50 Tz 4 TL 5 Ts {big} Tc {big} Tw {big} Tz {big} TL {big} Ts"
+        ));
+        assert_eq!(
+            (
+                state.char_space,
+                state.word_space,
+                state.h_scale,
+                state.leading,
+                state.rise
+            ),
+            (2.0, 3.0, 50.0, 4.0, 5.0)
+        );
+        // Integer-valued operators do not wrap or truncate.
+        let state = run("1 J 2 j 3 Tr 257 J 257 j 257 Tr".into());
+        assert_eq!((state.cap, state.join, state.render_mode), (1, 2, 3));
+        let state = run("1 J 2 j 3 Tr 1.9 J 1.9 j 1.9 Tr".into());
+        assert_eq!((state.cap, state.join, state.render_mode), (1, 2, 3));
+        // A malformed path operand paints nothing instead of
+        // a rectangle from an invented origin.
+        let (_, canvas) = proof181_run(
+            b"1 0 0 rg /X 0 10 10 re f",
+            empty.clone(),
+            GState::new(Matrix::IDENTITY),
+        );
+        assert_eq!(canvas.pixels[5 * 20 + 5], 0xFF_FF_FFFF);
+        let (_, canvas) = proof181_run(
+            b"1 0 0 rg 0 0 10 10 re f",
+            empty.clone(),
+            GState::new(Matrix::IDENTITY),
+        );
+        assert_eq!(canvas.pixels[5 * 20 + 5], 0xFF_FF_0000);
+        // ExtGState: overflow/wrong-type values keep prior
+        // state instead of clamping to plausible values.
+        let gs = Obj::Dict(vec![proof180_kv(
+            "ExtGState",
+            Obj::Dict(vec![proof180_kv(
+                "GS1",
+                Obj::Dict(vec![
+                    proof180_kv("ca", Obj::Real(1e39)),
+                    proof180_kv("CA", Obj::Real(-1e39)),
+                    proof180_kv("LW", Obj::Real(1e39)),
+                    proof180_kv("ML", Obj::Name("x".into())),
+                    proof180_kv("LC", Obj::Int(257)),
+                    proof180_kv("LJ", Obj::Real(1.9)),
+                    proof180_kv(
+                        "D",
+                        Obj::Array(vec![
+                            Obj::Array(vec![Obj::Int(4), Obj::Name("x".into())]),
+                            Obj::Int(0),
+                        ]),
+                    ),
+                ]),
+            )]),
+        )]);
+        let mut preset = GState::new(Matrix::IDENTITY);
+        preset.fill_alpha = 0.5;
+        preset.stroke_alpha = 0.6;
+        preset.line_width = 2.0;
+        preset.miter = 5.0;
+        preset.cap = 1;
+        preset.join = 2;
+        preset.dash = vec![7.0];
+        preset.dash_phase = 1.0;
+        let (state, _) = proof181_run(b"/GS1 gs", gs, preset);
+        assert_eq!(state.fill_alpha, 0.5, "overflow ca clamped");
+        assert_eq!(state.stroke_alpha, 0.6, "overflow CA clamped");
+        assert_eq!(state.line_width, 2.0);
+        assert_eq!(state.miter, 5.0);
+        assert_eq!((state.cap, state.join), (1, 2));
+        assert_eq!(state.dash, vec![7.0]);
+        assert_eq!(state.dash_phase, 1.0);
+        // Form XObjects with present-but-malformed Matrix or
+        // BBox paint nothing instead of painting at an
+        // invented transform/clip.
+        let form = |extra: Vec<(String, Obj)>| {
+            let mut dict = vec![proof180_kv("Subtype", Obj::Name("Form".into()))];
+            dict.extend(extra);
+            Obj::Dict(vec![proof180_kv(
+                "XObject",
+                Obj::Dict(vec![proof180_kv(
+                    "Fm",
+                    Obj::Stream(dict, b"1 0 0 rg 0 0 10 10 re f".to_vec()),
+                )]),
+            )])
+        };
+        for extra in [
+            vec![proof180_kv(
+                "Matrix",
+                Obj::Array(vec![
+                    Obj::Int(1),
+                    Obj::Int(0),
+                    Obj::Int(0),
+                    Obj::Int(1),
+                    Obj::Name("x".into()),
+                    Obj::Int(0),
+                ]),
+            )],
+            vec![proof180_kv(
+                "Matrix",
+                Obj::Array(vec![Obj::Int(1), Obj::Int(0), Obj::Int(0)]),
+            )],
+            vec![proof180_kv(
+                "BBox",
+                Obj::Array(vec![Obj::Int(0), Obj::Int(0), Obj::Int(10)]),
+            )],
+            vec![proof180_kv("Matrix", Obj::Name("x".into()))],
+        ] {
+            let (_, canvas) = proof181_run(b"/Fm Do", form(extra), GState::new(Matrix::IDENTITY));
+            assert_eq!(
+                canvas.pixels[5 * 20 + 5],
+                0xFF_FF_FFFF,
+                "malformed form painted"
+            );
+        }
+        let (_, canvas) = proof181_run(
+            b"/Fm Do",
+            form(vec![
+                proof180_kv(
+                    "Matrix",
+                    Obj::Array(vec![
+                        Obj::Int(1),
+                        Obj::Int(0),
+                        Obj::Int(0),
+                        Obj::Int(1),
+                        Obj::Int(0),
+                        Obj::Int(0),
+                    ]),
+                ),
+                proof180_kv(
+                    "BBox",
+                    Obj::Array(vec![Obj::Int(0), Obj::Int(0), Obj::Int(10), Obj::Int(10)]),
+                ),
+            ]),
+            GState::new(Matrix::IDENTITY),
+        );
+        assert_eq!(canvas.pixels[5 * 20 + 5], 0xFF_FF_0000);
     }
 }
