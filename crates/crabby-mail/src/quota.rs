@@ -280,7 +280,10 @@ fn parse_canonical_i64(s: &str) -> Option<i64> {
 fn strip_untagged_keyword<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
     let prefix_len = 2 + keyword.len() + 1;
     let head = line.get(..prefix_len)?;
-    if !head[..2].eq("* ")
+    // The keyword prefix is pure ASCII; a multibyte char
+    // inside it must refuse, never slice mid-char.
+    if !head.is_ascii()
+        || !head[..2].eq("* ")
         || !head[2..2 + keyword.len()].eq_ignore_ascii_case(keyword)
         || !head.ends_with(' ')
     {

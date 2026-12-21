@@ -444,7 +444,7 @@ impl Address {
     /// Parse `Display Name <user@example.com>`, `"Quoted, Name"
     /// <user@example.com>` or a bare `user@example.com`.
     pub fn parse(raw: &str) -> Option<Address> {
-        let raw = raw.trim();
+        let raw = raw.trim_matches([' ', '\t']);
         if raw.is_empty() {
             return None;
         }
@@ -455,11 +455,11 @@ impl Address {
             if gt <= lt || gt != raw.len() - 1 {
                 return None;
             }
-            let email = raw[lt + 1..gt].trim().to_string();
+            let email = raw[lt + 1..gt].trim_matches([' ', '\t']).to_string();
             if !is_valid_email(&email) {
                 return None;
             }
-            let raw_name = raw[..lt].trim();
+            let raw_name = raw[..lt].trim_matches([' ', '\t']);
             let unquoted =
                 if raw_name.len() >= 2 && raw_name.starts_with('"') && raw_name.ends_with('"') {
                     // Quoted-string: backslash escapes the next char.
@@ -544,7 +544,7 @@ impl Address {
 /// a dotted domain, no whitespace or angle brackets. Full RFC 5322
 /// validation belongs with the future SMTP layer.
 pub fn is_valid_email(email: &str) -> bool {
-    let email = email.trim();
+    // No trim-repair: padded input is not a mailbox.
     if email.is_empty()
         || email.len() > 254
         || email
@@ -2906,26 +2906,42 @@ pub fn parse_rfc2822_date(raw: &str) -> Option<i64> {
                 cleaned.push(' ');
             }
             ')' => return None,
-            ',' => cleaned.push(' '),
-            c if c.is_control() || is_invisible_format(c) => return None,
+            c if c.is_control()
+                || is_invisible_format(c)
+                || (c.is_whitespace() && c != ' ' && c != '\t') =>
+            {
+                return None
+            }
             c => cleaned.push(c),
         }
     }
     if depth != 0 {
         return None;
     }
-    let toks: Vec<&str> = cleaned.split_whitespace().collect();
+    let toks: Vec<&str> = cleaned
+        .split([' ', '\t'])
+        .filter(|t| !t.is_empty())
+        .collect();
     // Optional weekday: a real weekday name, and it must match
     // the date it labels (a mismatched weekday is two different
     // dates in one header).
     const WEEKDAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    // A comma is grammar only directly after the weekday.
     let (weekday, toks): (Option<usize>, &[&str]) = match toks.first() {
-        Some(t) if WEEKDAY_NAMES.iter().any(|w| w.eq_ignore_ascii_case(t)) => (
-            WEEKDAY_NAMES.iter().position(|w| w.eq_ignore_ascii_case(t)),
-            &toks[1..],
-        ),
-        _ => (None, &toks[..]),
+        Some(t) => match t.strip_suffix(',') {
+            Some(w) if WEEKDAY_NAMES.iter().any(|n| n.eq_ignore_ascii_case(w)) => (
+                WEEKDAY_NAMES.iter().position(|n| n.eq_ignore_ascii_case(w)),
+                &toks[1..],
+            ),
+            _ if t.contains(',') => return None,
+            _ if WEEKDAY_NAMES.iter().any(|n| n.eq_ignore_ascii_case(t)) => return None,
+            _ => (None, &toks[..]),
+        },
+        None => (None, &toks[..]),
     };
+    if toks.iter().any(|t| t.contains(',')) {
+        return None;
+    }
     // Exactly: day month year time zone. Extra tokens are a
     // second date/zone another reader might honour.
     if toks.len() != 5 {
@@ -2943,14 +2959,20 @@ pub fn parse_rfc2822_date(raw: &str) -> Option<i64> {
         .position(|m| m.eq_ignore_ascii_case(toks[1]))? as u32
         + 1;
     // Two-digit (obsolete) or four-digit year only.
-    let mut year = match toks[2].len() {
-        2 => digits(toks[2], 2, 2)?,
-        4 => digits(toks[2], 4, 4)?,
+    // Only the obsolete two-digit form is remapped; a
+    // four-digit year is literal (0099 is not 1999) and
+    // year 0000 is refused rather than remapped to 2000.
+    let year = match toks[2].len() {
+        2 => {
+            let y = digits(toks[2], 2, 2)?;
+            y + if y < 50 { 2000 } else { 1900 }
+        }
+        4 => match digits(toks[2], 4, 4)? {
+            0 => return None,
+            y => y,
+        },
         _ => return None,
     };
-    if year < 100 {
-        year += if year < 50 { 2000 } else { 1900 };
-    }
     let time_parts: Vec<&str> = toks[3].split(':').collect();
     if !(2..=3).contains(&time_parts.len()) {
         return None;
@@ -3088,16 +3110,28 @@ pub fn parse_headers(raw: &str) -> (Vec<Header>, &str) {
             // the remainder is body text, never more metadata.
             return (headers, rest);
         }
-        if (line.starts_with(' ') || line.starts_with('\t')) && !headers.is_empty() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            // Folding whitespace with no previous header is
+            // body text, never a header of its own.
+            if headers.is_empty() {
+                return (headers, rest);
+            }
             let last = headers.last_mut().unwrap();
             if last.value.len() < 64 * 1024 {
                 last.value.push(' ');
                 let room = 64 * 1024 - last.value.len();
-                last.value
-                    .push_str(&line.trim().chars().take(room).collect::<String>());
+                last.value.push_str(
+                    &line
+                        .trim_matches([' ', '\t'])
+                        .chars()
+                        .take(room)
+                        .collect::<String>(),
+                );
             }
         } else if let Some(colon) = line.find(':') {
-            let name = line[..colon].trim();
+            // No whitespace before the colon: `Subject : x`
+            // is not a field another reader would agree on.
+            let name = &line[..colon];
             // Header names are RFC 5322 field-name tokens:
             // printable ASCII except ':'. Anything else means
             // this is not a header line at all.
@@ -3112,7 +3146,11 @@ pub fn parse_headers(raw: &str) -> (Vec<Header>, &str) {
             }
             headers.push(Header {
                 name: name.to_ascii_lowercase(),
-                value: line[colon + 1..].trim().chars().take(64 * 1024).collect(),
+                value: line[colon + 1..]
+                    .trim_matches([' ', '\t'])
+                    .chars()
+                    .take(64 * 1024)
+                    .collect(),
             });
         } else {
             // Not a header line: treat the remainder as body.
@@ -3143,7 +3181,7 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
     let mut vals: Vec<u8> = Vec::new();
     let mut padding = 0usize;
     for ch in input.chars() {
-        if ch.is_whitespace() {
+        if matches!(ch, ' ' | '\t' | '\r' | '\n') {
             continue;
         }
         if ch == '=' {
@@ -3209,7 +3247,7 @@ pub fn base64_decoded_len(input: &str) -> Option<u64> {
     let mut padding = 0u64;
     let mut last_val: Option<u8> = None;
     for ch in input.chars() {
-        if ch.is_whitespace() {
+        if matches!(ch, ' ' | '\t' | '\r' | '\n') {
             continue;
         }
         if ch == '=' {
@@ -3265,12 +3303,13 @@ pub fn decode_quoted_printable(input: &str, header_q: bool) -> Vec<u8> {
     while i < bytes.len() {
         match bytes[i] {
             b'=' => {
-                if i + 1 < bytes.len() && (bytes[i + 1] == b'\n' || bytes[i + 1] == b'\r') {
-                    // Soft break: skip = and the CRLF/LF.
-                    i += 1;
-                    while i < bytes.len() && (bytes[i] == b'\r' || bytes[i] == b'\n') {
-                        i += 1;
-                    }
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    // Soft break: exactly `=` + LF.
+                    i += 2;
+                } else if i + 2 < bytes.len() && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
+                    // Soft break: exactly `=` + CRLF. A bare CR
+                    // or a following blank line is data.
+                    i += 3;
                 } else if i + 2 < bytes.len() {
                     let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
                     if let Ok(v) = u8::from_str_radix(hex, 16) {
@@ -3586,7 +3625,12 @@ pub fn decode_header_value(value: &str) -> String {
             break;
         };
         let between = &rest[..start];
-        if !(last_was_encoded && between.trim().is_empty()) {
+        if !(last_was_encoded
+            && !between.is_empty()
+            && between
+                .chars()
+                .all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')))
+        {
             out.push_str(between);
         }
         let after = &rest[start + 2..];
@@ -3605,6 +3649,7 @@ pub fn decode_header_value(value: &str) -> String {
             // malformed words stay literal text, never decoded
             // into unbounded output.
             if charset.is_empty()
+                || payload.is_empty()
                 || charset.len() > 64
                 || !charset
                     .chars()
@@ -3617,7 +3662,37 @@ pub fn decode_header_value(value: &str) -> String {
             }
             let bytes = match encoding.to_ascii_uppercase().as_str() {
                 "B" => base64_decode(payload)?,
-                "Q" => decode_quoted_printable(payload, true),
+                "Q" => {
+                    // Q payload: no raw '?', and every '=' is a
+                    // two-hex-digit escape. Anything else stays
+                    // literal instead of decoding around junk.
+                    let b = payload.as_bytes();
+                    let mut i = 0;
+                    let mut ok = true;
+                    while i < b.len() {
+                        match b[i] {
+                            b'?' => {
+                                ok = false;
+                                break;
+                            }
+                            b'=' => {
+                                if i + 2 >= b.len()
+                                    || !b[i + 1].is_ascii_hexdigit()
+                                    || !b[i + 2].is_ascii_hexdigit()
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                i += 3;
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                    if !ok {
+                        return None;
+                    }
+                    decode_quoted_printable(payload, true)
+                }
                 _ => return None,
             };
             let text = decode_charset(&bytes, charset);
@@ -9415,5 +9490,92 @@ mod proof109_tests {
             assert!(is_invisible_format(c), "{c:?}");
             assert_eq!(sanitize_display_text(&format!("a{c}b"), 80), "ab");
         }
+    }
+}
+
+#[cfg(test)]
+mod chief0025_tests {
+    use super::*;
+
+    #[test]
+    fn chief0025_header_block_exact_grammar() {
+        // Leading folding whitespace with no previous header, and
+        // whitespace before the colon, are not header lines another
+        // reader would agree on: the block is body, not metadata.
+        let (headers, body) = parse_headers(" Subject: spoofed\r\n\r\nreal body");
+        assert!(headers.is_empty(), "{headers:?}");
+        assert!(body.contains("spoofed"), "{body:?}");
+        let (headers, _) = parse_headers("Subject : spoofed\r\nFrom: a@example.com\r\n\r\nbody");
+        assert!(headers.is_empty(), "{headers:?}");
+        // Only SP/TAB is folding/field whitespace: a NBSP value
+        // prefix is data, never trim-repaired away.
+        let (headers, _) = parse_headers("Subject:\u{a0}hello\r\n\r\nbody");
+        assert_eq!(headers[0].value, "\u{a0}hello");
+        let (headers, _) = parse_headers("Subject: hello\r\n\t world \r\n\r\nbody");
+        assert_eq!(headers[0].value, "hello world");
+    }
+
+    #[test]
+    fn chief0025_base64_and_qp_exact_whitespace() {
+        for bad in ["Q\u{a0}Q==", "QQ==\u{2028}", "Q\u{c}Q==", "Q\u{b}Q=="] {
+            assert!(base64_decode(bad).is_none(), "{bad:?}");
+            assert_eq!(base64_decoded_len(bad), None, "{bad:?}");
+        }
+        assert_eq!(base64_decode("Q Q==\r\n").unwrap(), b"A".to_vec());
+        // A soft break eats exactly one CRLF/LF, never the blank
+        // line after it or a bare CR.
+        assert_eq!(decode_quoted_printable("a=\n\nb", false), b"a\nb".to_vec());
+        assert_eq!(
+            decode_quoted_printable("a=\r\n\r\nb", false),
+            b"a\r\nb".to_vec()
+        );
+        assert_eq!(decode_quoted_printable("a=\rb", false), b"a=\rb".to_vec());
+        assert_eq!(decode_quoted_printable("a=\r\nb", false), b"ab".to_vec());
+    }
+
+    #[test]
+    fn chief0025_date_year_and_separators() {
+        // Four-digit years are literal: 0099 is not 1999, and
+        // year 0000 is not silently remapped to 2000.
+        assert_eq!(
+            parse_rfc2822_date("1 Jan 0099 00:00:00 +0000"),
+            Some(days_from_civil(99, 1, 1) * 86_400)
+        );
+        assert!(parse_rfc2822_date("1 Jan 0000 00:00:00 +0000").is_none());
+        assert_eq!(parse_rfc2822_date("Thu, 1 Jan 70 00:00:00 +0000"), Some(0));
+        // NBSP is not date FWS and a comma belongs only after
+        // the weekday.
+        assert!(parse_rfc2822_date("1\u{a0}Jan 1970 00:00:00 +0000").is_none());
+        assert!(parse_rfc2822_date("1 Jan, 1970 00:00:00 +0000").is_none());
+        assert!(parse_rfc2822_date("Thu 1 Jan 1970 00:00:00 +0000").is_none());
+    }
+
+    #[test]
+    fn chief0025_encoded_word_and_address_exact() {
+        // NBSP between encoded-words is preserved text, not the
+        // linear whitespace RFC 2047 lets a reader drop.
+        assert_eq!(
+            decode_header_value("=?utf-8?Q?a?=\u{a0}=?utf-8?Q?b?="),
+            "a\u{a0}b"
+        );
+        assert_eq!(decode_header_value("=?utf-8?Q?a?= =?utf-8?Q?b?="), "ab");
+        // Malformed Q payloads stay literal instead of decoding
+        // around a bad escape / a raw '?'.
+        assert!(decode_header_value("=?utf-8?Q?a=ZZb?=").contains("=?"));
+        assert!(decode_header_value("=?utf-8?Q?a?b?=").contains("=?"));
+        assert!(decode_header_value("=?utf-8?Q??=").contains("=?"));
+        // Unicode-whitespace padding is not trim-repaired into
+        // a valid mailbox.
+        assert!(!is_valid_email("\u{a0}maya@example.com"));
+        assert!(!is_valid_email("maya@example.com\u{a0}"));
+        assert!(Address::parse("Maya <\u{a0}maya@example.com>").is_none());
+        assert!(Address::parse("\u{a0}maya@example.com").is_none());
+        // Multibyte junk where an IMAP keyword prefix is
+        // expected refuses instead of slicing mid-char.
+        assert!(parse_quota_response("\u{fffd}\u{fffd}\u{fffd} QUOTA").is_none());
+        assert!(crate::quota::parse_quotaroot_response(
+            "\u{fffd}\u{fffd}\u{fffd}\u{fffd} QUOTAROOT"
+        )
+        .is_none());
     }
 }
