@@ -115,7 +115,8 @@ pub fn parse_client_list(values: &[u32]) -> Vec<u64> {
 pub fn desktop_of(value: u32, count: usize) -> Option<Option<usize>> {
     match value {
         0xFFFF_FFFF => Some(None),
-        v if (v as usize) < count.max(1) => Some(Some(v as usize)),
+        // A zero count fabricates no desktop (proof149).
+        v if count > 0 && (v as usize) < count => Some(Some(v as usize)),
         _ => None,
     }
 }
@@ -134,7 +135,8 @@ pub fn desktop_or_current(
         None => None,
         Some(v) => match desktop_of(v, count) {
             Some(d) => d,
-            None => Some(current.unwrap_or(0).min(count.max(1) - 1)),
+            None if count == 0 => None,
+            None => Some(current.unwrap_or(0).min(count - 1)),
         },
     }
 }
@@ -954,5 +956,25 @@ mod proof105_tests {
         );
         let (inst, class) = parse_wm_class("fi\u{180f}re\0Fire\u{1bca1}fox\0".as_bytes());
         assert_eq!((inst.as_str(), class.as_str()), ("fire", "Firefox"));
+    }
+}
+
+#[cfg(test)]
+mod proof149_tests {
+    use super::*;
+    #[test]
+    fn proof149_desktop_count_zero_fabricates_nothing() {
+        // Pins: sticky and in-range desktops with a real count.
+        assert_eq!(desktop_of(0xFFFF_FFFF, 4), Some(None));
+        assert_eq!(desktop_of(0, 4), Some(Some(0)));
+        // A zero desktop count is corrupt/absent, not a
+        // one-desktop session: desktop 0 must not be minted,
+        // and the current-desktop fallback must not invent it.
+        assert_eq!(desktop_of(0, 0), None);
+        assert_eq!(desktop_or_current(Some(0), 0, None), None);
+        assert_eq!(desktop_or_current(Some(7), 0, Some(0)), None);
+        // Sticky stays sticky even with no count.
+        assert_eq!(desktop_of(0xFFFF_FFFF, 0), Some(None));
+        assert_eq!(desktop_or_current(Some(0xFFFF_FFFF), 0, None), None);
     }
 }

@@ -475,27 +475,41 @@ pub fn nemo_action(exe: &Path) -> String {
 /// Read the `[Default Applications]` handler for `mime` from
 /// mimeapps.list content.
 pub fn mimeapps_default(content: &str, mime: &str) -> Option<String> {
+    // Exact grammar (proof149): LF lines only (a CR stays in
+    // the spelling and matches nothing), exact section/key
+    // spellings with no trim-repair, first list entry only
+    // (an empty first entry is an explicit no-default, never
+    // a promotion of the second), format/whitespace-bearing
+    // handler ids refused, and a duplicate key is ambiguous
+    // rather than first-wins.
     let mut in_defaults = false;
-    for line in content.lines() {
-        let line = line.trim();
+    let mut found: Option<Option<String>> = None;
+    for line in content.split('\n') {
         if line.starts_with('[') {
             in_defaults = line == "[Default Applications]";
             continue;
         }
         if in_defaults {
             if let Some((key, value)) = line.split_once('=') {
-                if key.trim() == mime {
-                    // Value may be a ;-separated list; first wins.
-                    return value
-                        .split(';')
-                        .map(str::trim)
-                        .find(|v| !v.is_empty())
-                        .map(str::to_string);
+                if key == mime {
+                    if found.is_some() {
+                        return None; // duplicate key: ambiguous
+                    }
+                    let first = value.split(';').next().unwrap_or("");
+                    let ok = !first.is_empty()
+                        && first.len() <= 255
+                        && !first.chars().any(|c| {
+                            c.is_control()
+                                || c.is_whitespace()
+                                || crate::dnd::is_format_char(c)
+                                || matches!(c, '=' | '[' | ']')
+                        });
+                    found = Some(ok.then(|| first.to_string()));
                 }
             }
         }
     }
-    None
+    found.flatten()
 }
 
 /// Set (or, with `None`, remove) the `[Default Applications]`
@@ -515,6 +529,7 @@ pub fn mimeapps_set_default(
             && s.len() <= 255
             && !s.chars().any(|c| {
                 c.is_control()
+                    || c.is_whitespace()
                     || crate::dnd::is_format_char(c)
                     || matches!(c, '=' | ';' | '[' | ']')
             })
@@ -531,7 +546,11 @@ pub fn mimeapps_set_default(
     let mut saw_defaults = false;
     let mut handled = false;
     for raw in content.lines() {
-        let line = raw.trim();
+        // Exact section/key spellings, matching the reader
+        // (proof149): a padded section is preserved as-is and
+        // a fresh exact section is appended instead of writing
+        // an entry the reader would refuse.
+        let line = raw;
         if line.starts_with('[') {
             if in_defaults && !handled {
                 if let Some(id) = desktop_id {
@@ -546,7 +565,7 @@ pub fn mimeapps_set_default(
         }
         if in_defaults {
             if let Some((key, value)) = line.split_once('=') {
-                if key.trim() == mime {
+                if key == mime {
                     if handled {
                         continue; // drop duplicate entries for our mime
                     }
@@ -554,7 +573,7 @@ pub fn mimeapps_set_default(
                     match desktop_id {
                         Some(id) => out.push(format!("{mime}={id}")),
                         None => {
-                            let current = value.split(';').next().unwrap_or("").trim();
+                            let current = value.split(';').next().unwrap_or("");
                             if only_if.map(|o| o != current).unwrap_or(false) {
                                 out.push(raw.to_string());
                             }
@@ -2040,6 +2059,61 @@ mod proof104_tests {
                     .all(|v| !v.value.contains('\u{034f}') && !v.value.contains('\u{e0041}')),
                 "registry plan must not carry format chars raw"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof149_tests {
+    use super::*;
+    #[test]
+    fn proof149_mimeapps_default_exact_and_unambiguous() {
+        // Pins: canonical section/key/value, first list entry,
+        // trailing separator.
+        assert_eq!(
+            mimeapps_default(
+                "[Default Applications]\ninode/directory=a.desktop;b.desktop;\n",
+                "inode/directory"
+            )
+            .as_deref(),
+            Some("a.desktop")
+        );
+        // Padded/NBSP spellings are not repaired into the
+        // section/key/handler identity; an empty first entry is
+        // an explicit no-default, not a promotion of the second;
+        // duplicate section/key is ambiguous, not first-wins;
+        // format-spoofed handler ids are refused.
+        for content in [
+            " [Default Applications]\ninode/directory=a.desktop\n",
+            "[Default Applications] \ninode/directory=a.desktop\n",
+            "\u{a0}[Default Applications]\ninode/directory=a.desktop\n",
+            "[Default Applications]\n inode/directory=a.desktop\n",
+            "[Default Applications]\ninode/directory =a.desktop\n",
+            "[Default Applications]\ninode/directory= a.desktop\n",
+            "[Default Applications]\ninode/directory=a.desktop \n",
+            "[Default Applications]\ninode/directory=;b.desktop\n",
+            "[Default Applications]\ninode/directory=\n",
+            "[Default Applications]\ninode/directory=a\u{034f}.desktop\n",
+            "[Default Applications]\ninode/directory=a.desktop\ninode/directory=b.desktop\n",
+            "[Default Applications]\ninode/directory=a.desktop\n[Default Applications]\ninode/directory=b.desktop\n",
+            "[Default Applications]\r\ninode/directory=a.desktop\r\n",
+        ] {
+            assert_eq!(
+                mimeapps_default(content, "inode/directory"),
+                None,
+                "{content:?} must mint no default"
+            );
+        }
+        // Writer tokens with whitespace anywhere would write a
+        // padded identity the exact reader then refuses.
+        let content = "[Default Applications]\n";
+        for (mime, id) in [
+            ("inode/directory", "a b.desktop"),
+            ("inode/directory", " a.desktop"),
+            ("inode /directory", "a.desktop"),
+            ("inode/directory", "a\u{a0}.desktop"),
+        ] {
+            assert_eq!(mimeapps_set_default(content, mime, Some(id), None), content);
         }
     }
 }

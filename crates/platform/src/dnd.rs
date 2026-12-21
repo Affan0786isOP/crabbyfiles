@@ -56,12 +56,33 @@ pub const MAX_DROP_PATH_BYTES: usize = 32 * 1024;
 pub const MAX_MIME_BYTES: usize = 256;
 
 pub fn accepts_type(mime: &str) -> bool {
-    // Mime types are case-insensitive and may carry parameters
-    // (`text/plain;charset=utf-8`); compare the essence only.
-    let essence = mime.split(';').next().unwrap_or("").trim();
-    ACCEPTED_TYPES
+    // Mime types are case-insensitive and may carry one
+    // parameter (`text/plain;charset=utf-8`). The essence is
+    // exact (a padded spelling is a different offer, proof149)
+    // and the only parameter we can honour is a utf-8 charset:
+    // a foreign/malformed charset must not be decoded as the
+    // UTF-8 payload we read.
+    let mut parts = mime.split(';');
+    let essence = parts.next().unwrap_or("");
+    if !ACCEPTED_TYPES
         .iter()
         .any(|t| t.eq_ignore_ascii_case(essence))
+    {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(param) => {
+            if parts.next().is_some() {
+                return false;
+            }
+            let param = param.strip_prefix(' ').unwrap_or(param);
+            let Some((name, value)) = param.split_once('=') else {
+                return false;
+            };
+            name.eq_ignore_ascii_case("charset") && value.eq_ignore_ascii_case("utf-8")
+        }
+    }
 }
 
 // ---- XDND ClientMessage codecs -------------------------------------------
@@ -1131,6 +1152,39 @@ mod proof110_tests {
             '\u{10ffff}',
         ] {
             assert!(is_format_char(c), "{c:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof149_tests {
+    use super::*;
+    #[test]
+    fn proof149_accepts_type_exact_params() {
+        // Pins: bare types and a single utf-8 charset parameter
+        // (case-insensitive type/parameter spelling is the MIME
+        // grammar, not repair).
+        assert!(accepts_type("text/uri-list"));
+        assert!(accepts_type("Text/Plain; charset=utf-8"));
+        assert!(accepts_type("text/plain;charset=UTF-8"));
+        // Padded / NBSP essences are not the offered type, and a
+        // foreign or malformed charset must not be read as the
+        // UTF-8 payload we decode.
+        for mime in [
+            " text/plain",
+            "text/plain ",
+            "text/plain\u{a0}",
+            "text/plain ; charset=utf-8",
+            "text/plain;",
+            "text/plain; charset",
+            "text/plain; charset=",
+            "text/plain; charset=iso-8859-1",
+            "text/plain; charset=\"utf-8\"",
+            "text/plain; charset=utf-8; charset=utf-8",
+            "text/plain; foo=bar",
+            "text/uri-list; charset=iso-8859-1",
+        ] {
+            assert!(!accepts_type(mime), "{mime:?} must be refused");
         }
     }
 }

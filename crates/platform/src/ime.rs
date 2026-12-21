@@ -887,12 +887,15 @@ pub fn imm_target_clause(comp: &str, attrs: &[u8]) -> Option<(usize, usize)> {
 /// `96 * scale` (120 at 125%, 144 at 150%); it is the de-facto X11
 /// fractional-scale signal. Returns the scale factor.
 pub fn parse_xft_dpi(resources: &str) -> Option<f32> {
-    for line in resources.lines() {
-        let line = line.trim();
+    // Exact ASCII grammar (proof149): split on LF only so a
+    // CR stays in the value and fails canonical parsing, no
+    // Unicode trim-repair of padded spellings, and only
+    // space/tab may surround the colon.
+    for line in resources.split('\n') {
         let Some(rest) = line.strip_prefix("Xft.dpi") else {
             continue;
         };
-        let rest = rest.trim_start();
+        let rest = rest.trim_start_matches([' ', '\t']);
         let Some(value) = rest.strip_prefix(':') else {
             continue; // a different resource (Xft.dpix etc.)
         };
@@ -900,7 +903,7 @@ pub fn parse_xft_dpi(resources: &str) -> Option<f32> {
         // must not override it, and a bogus first value is not
         // rescued by a later one. Canonical decimal only
         // (no sign, no exponent).
-        let value = value.trim();
+        let value = value.trim_matches([' ', '\t']);
         let canonical = !value.is_empty()
             && value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
             && value.matches('.').count() <= 1
@@ -1272,5 +1275,29 @@ mod proof125_tests {
         assert_eq!(parse_xft_dpi("Xft.dpi: 096\n"), None);
         assert_eq!(parse_xft_dpi("Xft.dpi: 96.0\n"), Some(1.0));
         assert_eq!(parse_xft_dpi("Xft.dpi: 144\n"), Some(1.5));
+    }
+}
+
+#[cfg(test)]
+mod proof149_tests {
+    use super::*;
+    #[test]
+    fn proof149_xft_dpi_ascii_grammar_only() {
+        // Pins: ASCII space/tab around the colon and value.
+        assert_eq!(parse_xft_dpi("Xft.dpi:\t144\n"), Some(1.5));
+        assert_eq!(parse_xft_dpi("Xft.dpi : 144\n"), Some(1.5));
+        // Unicode padding / form-feed / CR are not X-resource
+        // whitespace; trim-repairing them mints a scale from a
+        // spelling xrdb never wrote.
+        for res in [
+            "\u{a0}Xft.dpi: 144\n",
+            "Xft.dpi:\u{a0}144\n",
+            "Xft.dpi: 144\u{a0}\n",
+            "Xft.dpi:\u{c}144\n",
+            "Xft.dpi: 144\r\n",
+            " Xft.dpi: 144\n",
+        ] {
+            assert_eq!(parse_xft_dpi(res), None, "{res:?} must be refused");
+        }
     }
 }
