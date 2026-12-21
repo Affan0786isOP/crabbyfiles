@@ -54,11 +54,15 @@ impl Prefs {
             }
         }
         let (mut theme_seen, mut section_seen, mut locale_seen) = (None, None, None);
-        for line in text.lines() {
+        // Exact writer spelling `key=value` per line: trim()
+        // (and lines() eating CR) repaired padded/NBSP/CRLF
+        // spellings into applied preferences. split('\n')
+        // keeps a CR in the value, where it fails to parse.
+        for line in text.split('\n') {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            match (k.trim(), v.trim()) {
+            match (k, v) {
                 ("theme", v) => fold(
                     &mut p.theme,
                     &mut theme_seen,
@@ -502,6 +506,30 @@ mod proof65_tests {
                 Prefs::load_from(std::path::Path::new("/tmp/../etc/prefs.txt")),
                 Prefs::default()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof144_tests {
+    use super::*;
+
+    #[test]
+    fn proof144_prefs_exact_key_value_spelling() {
+        // trim() on key and value (plus lines() eating CR)
+        // repaired padded/NBSP/CRLF spellings the writer never
+        // emits into applied preferences.
+        assert_eq!(Prefs::parse("theme=dark\n").theme, ThemeChoice::Dark);
+        for text in [
+            "theme = dark\n",
+            " theme=dark\n",
+            "theme=dark \n",
+            "theme=dark\r\n",
+            "\u{a0}theme=dark\n",
+            "theme=\u{a0}dark\n",
+            "\ttheme=dark\n",
+        ] {
+            assert_eq!(Prefs::parse(text).theme, ThemeChoice::Glass, "{text:?}");
         }
     }
 }

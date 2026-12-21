@@ -257,6 +257,7 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
                 // "Contained <n> shadow copies": n is a plain
                 // positive count, not free text.
                 !count.is_empty()
+                    && !(count.len() > 1 && count.starts_with('0'))
                     && count.len() <= 6
                     && count.bytes().all(|b| b.is_ascii_digit())
                     && count.parse::<u32>().map(|n| n >= 1).unwrap_or(false)
@@ -340,14 +341,17 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
             // different volume for one copy is ambiguous: clear
             // it instead of letting the last line win.
             let rest = rest.trim();
-            let vol = rest
-                .trim_start_matches('(')
-                .split(')')
-                .next()
-                .unwrap_or(rest);
-            let b = vol.as_bytes();
-            let parsed = if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-                Some(vol.to_string())
+            // Exact "(C:)\\..." shape: trim_start_matches('(')
+            // repaired "((C:)" and a missing ')' into volume C:.
+            let b = rest.as_bytes();
+            let parsed = if b.len() >= 4
+                && b[0] == b'('
+                && b[1].is_ascii_alphabetic()
+                && b[2] == b':'
+                && b[3] == b')'
+                && (b.len() == 4 || b[4] == b'\\')
+            {
+                Some(rest[1..3].to_string())
             } else {
                 None
             };
@@ -435,18 +439,43 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
             // prints. A UNC/network location (\\server\share or
             // \\?\UNC\...) is not a local WinRE store, however
             // well-formed its tail looks.
-            let absolute = (vb.len() >= 3
+            // Body after the recognised prefix: every component
+            // must be a real Windows component (non-empty, no
+            // ADS colon or invalid chars, no trailing dot/space
+            // Windows would strip). \\?\Volume{...} needs a
+            // GUID inside the braces, separator right after.
+            let body: Option<&str> = if vb.len() >= 3
                 && vb[0].is_ascii_alphabetic()
                 && vb[1] == b':'
-                && (vb[2] == b'\\' || vb[2] == b'/'))
-                || lower.starts_with("\\\\?\\globalroot\\")
-                || lower.starts_with("\\\\?\\volume{");
-            let parsed = if absolute
+                && (vb[2] == b'\\' || vb[2] == b'/')
+            {
+                Some(&v[3..])
+            } else if lower.starts_with("\\\\?\\globalroot\\") {
+                Some(&v["\\\\?\\globalroot\\".len()..])
+            } else if lower.starts_with("\\\\?\\volume{") {
+                let guid_start = "\\\\?\\volume{".len();
+                v[guid_start..].split_once('}').and_then(|(guid, rest)| {
+                    (is_guid(guid) && (rest.starts_with('\\') || rest.starts_with('/')))
+                        .then_some(&rest[1..])
+                })
+            } else {
+                None
+            };
+            let body_ok = body.is_some_and(|body| {
+                !body.is_empty()
+                    && body.split(['\\', '/']).all(|part| {
+                        !part.is_empty()
+                            && part != "."
+                            && part != ".."
+                            && !part.ends_with(['.', ' '])
+                            && !part.contains([':', '<', '>', '"', '|', '?', '*'])
+                    })
+            });
+            let parsed = if body_ok
                 && v.len() <= 512
                 && !v
                     .chars()
                     .any(|c| c.is_control() || crate::is_format_char(c))
-                && !v.split(['\\', '/']).any(|part| part == ".." || part == ".")
                 && (lower.ends_with("\\recovery\\windowsre")
                     || lower.ends_with("/recovery/windowsre"))
             {
@@ -530,14 +559,6 @@ fn parse_tm_destination_block(lines: &[&str]) -> TmDestination {
             continue;
         };
         let value = value.trim();
-        if value.is_empty()
-            || value.len() > 512
-            || value
-                .chars()
-                .any(|c| c.is_control() || crate::is_format_char(c))
-        {
-            continue;
-        }
         let slot = match key.trim() {
             "Name" => &mut dest.name,
             "Kind" => &mut dest.kind,
@@ -545,6 +566,18 @@ fn parse_tm_destination_block(lines: &[&str]) -> TmDestination {
             "ID" => &mut dest.id,
             _ => continue,
         };
+        // An invalid value for a known key is conflicting
+        // evidence, not a line to skip: skipping it left a
+        // complete block configured beside its own duplicate.
+        if value.is_empty()
+            || value.len() > 512
+            || value
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_char(c))
+        {
+            ambiguous = true;
+            continue;
+        }
         if slot.is_some() && slot.as_deref() != Some(value) {
             ambiguous = true;
         } else {
@@ -695,7 +728,16 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
     let mut seen_running = false;
     let mut seen_percent = false;
     for line in text.lines().take(4096) {
-        let line = line.trim().trim_end_matches(';');
+        // Exactly one ';' terminator, as tmutil prints:
+        // trim_end_matches(';') repaired ";;", and a missing
+        // terminator was accepted. A malformed terminator
+        // still counts as the key's evidence (parsed None),
+        // so it poisons a duplicate instead of vanishing.
+        let trimmed = line.trim();
+        let (line, terminated) = match trimmed.strip_suffix(';') {
+            Some(l) if !l.ends_with(';') => (l, true),
+            _ => (trimmed.trim_end_matches(';'), false),
+        };
         if let Some((key, value)) = line.split_once('=') {
             let raw_value = value.trim();
             let quoted = raw_value
@@ -707,7 +749,7 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
             let value = quoted.unwrap_or(raw_value);
             match key.trim() {
                 "Running" => {
-                    let parsed = match (quoted.is_none(), value) {
+                    let parsed = match (terminated && quoted.is_none(), value) {
                         (true, "1") => Some(true),
                         (true, "0") => Some(false),
                         _ => None,
@@ -723,7 +765,11 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
                 // exponents, signs and out-of-range values are
                 // not percents (never clamped into plausibility).
                 "Percent" => {
-                    let parsed = quoted.and_then(parse_percent_fraction);
+                    let parsed = if terminated {
+                        quoted.and_then(parse_percent_fraction)
+                    } else {
+                        None
+                    };
                     if seen_percent && status.percent != parsed {
                         status.percent = None;
                     } else if !seen_percent {
@@ -1296,5 +1342,78 @@ mod proof65_tests {
             "Windows RE location: C:\\\\evil\u{2061}\\\\Recovery\\\\WindowsRE\n",
         );
         assert_eq!(loc.winre_location, None);
+    }
+}
+
+#[cfg(test)]
+mod proof144_tests {
+    use super::*;
+
+    #[test]
+    fn proof144_reagentc_location_shape() {
+        // \\?\Volume{...} was prefix-matched with no GUID
+        // check, and empty/ADS/trailing-dot components were
+        // accepted in a WinRE store path.
+        for loc in [
+            r"\\?\Volume{garbage}\Recovery\WindowsRE",
+            r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}extra\Recovery\WindowsRE",
+            r"C:\\evil\\Recovery\WindowsRE",
+            r"C:\foo:bar\Recovery\WindowsRE",
+            r"C:\foo.\Recovery\WindowsRE",
+            r"C:\foo \Recovery\WindowsRE",
+        ] {
+            assert_eq!(
+                parse_reagentc_info(&format!("Windows RE location: {loc}\n")).winre_location,
+                None,
+                "{loc}"
+            );
+        }
+        assert!(parse_reagentc_info(
+            r"Windows RE location: \\?\Volume{12345678-1234-1234-1234-1234567890ab}\Recovery\WindowsRE"
+        )
+        .winre_location
+        .is_some());
+    }
+
+    #[test]
+    fn proof144_tm_invalid_duplicate_poisons_and_status_semicolon() {
+        // A duplicate destination field with an empty/format
+        // value was skipped before the ambiguity check, so a
+        // complete block stayed configured beside its own
+        // conflicting duplicate.
+        let good = "Name : Backup\nKind : Local\nMount Point : /Volumes/Backup\nID : 12345678-1234-1234-1234-1234567890AB\n";
+        assert!(parse_tmutil_destinationinfo(good).configured);
+        for dup in ["Name :\n", "Name : Bad\u{2061}\n", "Kind :\n"] {
+            assert!(
+                !parse_tmutil_destinationinfo(&format!("{good}{dup}")).configured,
+                "{dup:?}"
+            );
+        }
+        // tmutil prints exactly one ';' per entry:
+        // trim_end_matches(';') repaired ";;" and a missing
+        // terminator was accepted too.
+        assert_eq!(parse_tmutil_status("Running = 1;;\n").running, None);
+        assert_eq!(parse_tmutil_status("Running = 1\n").running, None);
+        assert_eq!(parse_tmutil_status("Running = 1;\n").running, Some(true));
+    }
+
+    #[test]
+    fn proof144_vss_volume_and_count_spelling() {
+        // "((C:)" / "(C:" were repaired into volume C:, and a
+        // leading-zero contained count verified a set.
+        for vol in [
+            "((C:)\\\\?\\Volume{99999999-8888-7777-6666-555555555555}\\",
+            "(C:",
+        ] {
+            let text = format!(
+                "Contained 1 shadow copies at creation time: 12/15/2026 10:00:00 AM\nShadow Copy ID: {{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}}\nOriginal Volume: {vol}\nType: ClientAccessible\n"
+            );
+            let pts = parse_vssadmin_shadows(&text);
+            assert_eq!(pts.len(), 1);
+            assert!(!pts[0].label.contains("C:"), "{vol} -> {}", pts[0].label);
+        }
+        let text = "Contained 001 shadow copies at creation time: 12/15/2026 10:00:00 AM\nShadow Copy ID: {AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}\nType: ClientAccessible\n";
+        let pts = parse_vssadmin_shadows(text);
+        assert!(pts.iter().all(|p| !p.verified), "{pts:?}");
     }
 }
