@@ -399,15 +399,18 @@ impl DemoAuthenticator {
 
 impl Authenticator for DemoAuthenticator {
     fn verify(&mut self, ctx: &AuthContext<'_>) -> AuthOutcome {
+        // Identities are exact: a padded or space-bearing
+        // user/session id is a different identity, not one to
+        // trim into acceptance on a login surface.
+        let identity_ok = |s: &str| {
+            !s.is_empty()
+                && !s
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || is_format_spoof(c))
+        };
         if self.reject_all
-            || ctx.user_id.trim().is_empty()
-            || ctx
-                .user_id
-                .chars()
-                .any(|c| c.is_control() || is_format_spoof(c))
-            || ctx.session_id.is_some_and(|s| {
-                s.trim().is_empty() || s.chars().any(|c| c.is_control() || is_format_spoof(c))
-            })
+            || !identity_ok(ctx.user_id)
+            || ctx.session_id.is_some_and(|s| !identity_ok(s))
             || ctx.entry_len < ctx.kind.min_len()
             || ctx.entry_len > ctx.kind.max_len()
         {
@@ -691,5 +694,34 @@ mod proof106_tests {
             assert!(is_format_spoof(c), "{c:?} must be format-spoof");
         }
         assert!(!(is_format_spoof('a')));
+    }
+    #[test]
+    fn proof140_demo_identity_is_exact_not_padded() {
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        let base = AuthContext {
+            user_id: "alice",
+            session_id: Some("crabby-shell"),
+            kind: CredentialKind::Password,
+            entry_len: 8,
+        };
+        assert_eq!(demo.verify(&base), AuthOutcome::Accepted);
+        for user_id in [" alice", "alice ", "al ice", "\talice"] {
+            assert_eq!(
+                demo.verify(&AuthContext { user_id, ..base }),
+                AuthOutcome::Rejected,
+                "{user_id:?}"
+            );
+        }
+        for session_id in [
+            Some(" crabby-shell"),
+            Some("crabby shell"),
+            Some("crabby-shell "),
+        ] {
+            assert_eq!(
+                demo.verify(&AuthContext { session_id, ..base }),
+                AuthOutcome::Rejected,
+                "{session_id:?}"
+            );
+        }
     }
 }

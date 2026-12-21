@@ -155,7 +155,10 @@ pub fn format_date_long(c: &Civil) -> String {
 
 /// Parse `+HHMM` / `-HHMM` (the `date +%z` shape) to offset minutes.
 pub fn parse_offset_hhmm(s: &str) -> Option<i32> {
-    let s = s.trim_ascii();
+    // `date +%z` emits exactly `+HHMM` plus one LF. Padded,
+    // tabbed or CRLF output is not that shape and is refused,
+    // not trim-repaired into an offset nobody reported.
+    let s = s.strip_suffix('\n').unwrap_or(s);
     // Sign is required: `date +%z` always emits one, and an
     // unsigned `0500` is not that shape.
     let (sign, rest) = match s.strip_prefix('-') {
@@ -386,6 +389,21 @@ mod proof57_tests {
                 weekday_from_days(days_from_civil(c.year, c.month, c.day)),
                 "weekday must match printed date at {v}"
             );
+        }
+    }
+    #[test]
+    fn proof140_offset_hhmm_is_exact_not_trim_repaired() {
+        assert_eq!(parse_offset_hhmm("+0530"), Some(330));
+        assert_eq!(parse_offset_hhmm("+0530\n"), Some(330));
+        for bad in [
+            " +0530",
+            "+0530 ",
+            "\t+0530",
+            "+0530\r\n",
+            "+0530\n\n",
+            "+0530\t",
+        ] {
+            assert_eq!(parse_offset_hhmm(bad), None, "{bad:?}");
         }
     }
 }

@@ -188,8 +188,13 @@ impl EnforcedLockPolicy {
             }
             match parts.as_slice() {
                 ["idle", v] => {
-                    if let Some(n) = parse_canonical_u64(v) {
-                        p.idle_timeout_secs = n.min(MAX_IDLE_TIMEOUT_SECS as u64) as i64;
+                    // Out-of-range is not writer output: keep the
+                    // restrictive default rather than clamping a
+                    // forged huge idle down to a still-weak 24h.
+                    if let Some(n) =
+                        parse_canonical_u64(v).filter(|n| *n <= MAX_IDLE_TIMEOUT_SECS as u64)
+                    {
+                        p.idle_timeout_secs = n as i64;
                     }
                 }
                 ["lock_on_sleep", v] => {
@@ -219,11 +224,17 @@ impl EnforcedLockPolicy {
                     }
                 }
                 ["attempts", max, base] => {
-                    if let (Some(max), Some(base)) =
-                        (parse_canonical_u64(max), parse_canonical_u64(base))
-                    {
-                        p.max_attempts = (max.clamp(1, 20)) as u32;
-                        p.base_lockout_secs = base.clamp(1, MAX_LOCKOUT_SECS as u64) as i64;
+                    // Whole row in writer range or defaults whole:
+                    // clamping attempts 21+ down to 20 (or base
+                    // 3601 to 3600) honours a forged weakening
+                    // the writer never emitted.
+                    if let (Some(max), Some(base)) = (
+                        parse_canonical_u64(max).filter(|n| (1..=20).contains(n)),
+                        parse_canonical_u64(base)
+                            .filter(|n| (1..=MAX_LOCKOUT_SECS as u64).contains(n)),
+                    ) {
+                        p.max_attempts = max as u32;
+                        p.base_lockout_secs = base as i64;
                     }
                 }
                 ["methods", v] => {
@@ -539,7 +550,7 @@ mod tests {
         );
         assert_eq!(p.idle_timeout_secs, 900);
         assert_eq!(p.preview_mode, PreviewMode::HideAll);
-        assert_eq!(p.max_attempts, 1);
+        assert_eq!(p.max_attempts, 5); // proof140: 0 is not writer output, no clamp
         assert!(p.method_allowed("password"));
     }
 
@@ -650,5 +661,24 @@ mod proof70_tests {
         let mut p = EnforcedLockPolicy::default();
         p.idle_timeout_secs = -5;
         assert!(p.summary().contains("idle off"), "{}", p.summary());
+    }
+    #[test]
+    fn proof140_out_of_range_rows_keep_restrictive_defaults_not_clamps() {
+        let p = EnforcedLockPolicy::from_text(
+            "crabby-lock-policy\t1\nidle\t86401\nattempts\t21\t3601\n",
+        );
+        assert_eq!(p.idle_timeout_secs, 900);
+        assert_eq!(p.max_attempts, 5);
+        assert_eq!(p.base_lockout_secs, 30);
+        let p = EnforcedLockPolicy::from_text("crabby-lock-policy\t1\nattempts\t0\t0\n");
+        assert_eq!((p.max_attempts, p.base_lockout_secs), (5, 30));
+        // In-range writer values still honoured, boundaries included.
+        let p = EnforcedLockPolicy::from_text(
+            "crabby-lock-policy\t1\nidle\t86400\nattempts\t20\t3600\n",
+        );
+        assert_eq!(
+            (p.idle_timeout_secs, p.max_attempts, p.base_lockout_secs),
+            (86400, 20, 3600)
+        );
     }
 }
