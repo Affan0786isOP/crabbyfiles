@@ -29,6 +29,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
+use crate::dup_detect::escape_display_text;
 use crate::duplicates::DuplicateGroup;
 use crate::sha256::{hash_file_capped, sha256, to_hex};
 use crate::trash::Trash;
@@ -335,14 +336,20 @@ pub fn format_plan_text(plan: &DuplicatePlan) -> String {
         out.push_str(&format!(
             "\n{} bytes, sha256 {}\n  keep    {}\n",
             group.size,
-            group.sha256_hex,
-            group.keep.display()
+            escape_display_text(&group.sha256_hex),
+            escape_display_text(&group.keep.to_string_lossy())
         ));
         for path in &group.remove {
-            out.push_str(&format!("  trash   {}\n", path.display()));
+            out.push_str(&format!(
+                "  trash   {}\n",
+                escape_display_text(&path.to_string_lossy())
+            ));
         }
         for path in &group.protected {
-            out.push_str(&format!("  protect {}\n", path.display()));
+            out.push_str(&format!(
+                "  protect {}\n",
+                escape_display_text(&path.to_string_lossy())
+            ));
         }
     }
     out
@@ -732,3 +739,25 @@ mod tests {
         assert!(validate_plan(&plan).is_empty());
     }
 }
+
+#[cfg(test)]
+mod chief1725_tests {
+    use super::*;
+    #[test]
+    fn chief1725_plan_text_sanitizes_format_spoof_paths() {
+        let plan = DuplicatePlan {
+            rule: KeepRule::default(),
+            groups: vec![PlanGroup {
+                size: 1, sha256_hex: "ab".into(),
+                keep: PathBuf::from("/tmp/keep\u{13430}.txt"),
+                remove: vec![PathBuf::from("/tmp/gone\u{202e}txt")],
+                protected: vec![PathBuf::from("/tmp/safe\u{fdd0}.txt")],
+            }],
+        };
+        let text = format_plan_text(&plan);
+        for c in ['\u{13430}', '\u{202e}', '\u{fdd0}'] {
+            assert!(!text.contains(c), "{c:?} in {text}");
+        }
+    }
+}
+

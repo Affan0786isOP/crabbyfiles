@@ -131,6 +131,9 @@ fn argb(a: u8, r: f64, g: f64, b: f64) -> u32 {
 }
 
 fn luma(color: u32) -> f32 {
+    if color >> 24 == 0 {
+        return 0.0;
+    }
     let (_, r, g, b) = channels(color);
     0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32
 }
@@ -266,6 +269,12 @@ pub fn linear_to_srgb(c: f32) -> f32 {
 }
 
 fn linear_rgb(color: u32) -> (f64, f64, f64) {
+    // Fully transparent is canonical transparent black:
+    // stored RGB is invisible (proof round 5). This also
+    // covers argb_to_xyz and, through it, CAM16.
+    if color >> 24 == 0 {
+        return (0.0, 0.0, 0.0);
+    }
     let (_, r, g, b) = channels(color);
     (
         srgb_to_linear(r as f32 / 255.0) as f64,
@@ -274,7 +283,8 @@ fn linear_rgb(color: u32) -> (f64, f64, f64) {
     )
 }
 
-/// ARGB to OKLab (alpha ignored).
+/// ARGB to OKLab (alpha ignored except that fully
+/// transparent is canonical transparent black).
 pub fn argb_to_oklab(color: u32) -> Oklab {
     let (r, g, b) = linear_rgb(color);
     let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();

@@ -133,6 +133,7 @@ pub fn parse_table(text: &str, delimiter: char) -> Table {
                      cell_chars: &mut usize,
                      cell_truncated: &mut bool| {
         if *cell_truncated {
+            table.truncated = true;
             push_diag(
                 table,
                 TableDiagKind::CellTruncated,
@@ -770,5 +771,10 @@ mod tests {
         let t = parse_table(&tall, ',');
         assert_eq!(t.row_count(), MAX_TABLE_ROWS);
         assert!(t.truncated);
+    }
+    #[test]
+    fn proof4_cell_truncation_flags_truncated() {
+        let t = parse_table(&"x".repeat(9_000), ',');
+        assert!(t.truncated, "cell truncation must flag the table");
     }
 }

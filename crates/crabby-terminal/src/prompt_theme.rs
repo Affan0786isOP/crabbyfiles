@@ -502,7 +502,10 @@ pub fn parse_format(format: &str) -> Result<Vec<Segment>, String> {
     }
     // Control characters in a theme are an injection attempt
     // or a paste accident; either way they do not render.
-    if format.chars().any(|c| c.is_control() && c != '\n') {
+    if format
+        .chars()
+        .any(|c| (c.is_control() && c != '\n') || crate::proof3::is_spoof_format(c))
+    {
         return Err("format contains control characters".into());
     }
     let mut parser = FormatParser {
@@ -518,7 +521,7 @@ pub fn parse_format(format: &str) -> Result<Vec<Segment>, String> {
 fn sanitize(field: &str) -> String {
     field
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !crate::proof3::is_spoof_format(*c))
         .take(MAX_FIELD_CHARS)
         .collect()
 }

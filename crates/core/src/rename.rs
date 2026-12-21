@@ -96,7 +96,10 @@ fn expand_pattern(
                 "parent" => out.push_str(parent),
                 "date" => out.push_str(&format_date_utc(modified_unix)),
                 "n" => {
-                    let width = arg.and_then(|a| a.parse::<usize>().ok()).unwrap_or(0);
+                    let width = arg
+                        .and_then(|a| a.parse::<usize>().ok())
+                        .unwrap_or(0)
+                        .min(32);
                     out.push_str(&format!("{n:0width$}"));
                 }
                 _ => {
@@ -123,31 +126,55 @@ fn replace_plain(haystack: &str, find: &str, replace: &str, case_sensitive: bool
     if case_sensitive {
         return haystack.replace(find, replace);
     }
-    let lower_hay = haystack.to_lowercase();
-    let lower_find = find.to_lowercase();
-    let mut out = String::new();
-    let mut rest = haystack;
-    let mut rest_lower = lower_hay.as_str();
-    while let Some(pos) = rest_lower.find(&lower_find) {
-        // Byte offsets in the lowercased string match the original for the
-        // common cases; guard against non-ASCII length changes by checking
-        // char boundaries and falling back to appending one char.
-        if !rest.is_char_boundary(pos) || !rest.is_char_boundary(pos + find.len()) {
-            let mut it = rest.chars();
-            if let Some(ch) = it.next() {
-                out.push(ch);
-                rest = it.as_str();
-                rest_lower = &rest_lower[ch.len_utf8().min(rest_lower.len())..];
-                continue;
-            }
-            break;
-        }
-        out.push_str(&rest[..pos]);
-        out.push_str(replace);
-        rest = &rest[pos + find.len()..];
-        rest_lower = &rest_lower[pos + lower_find.len()..];
+    // Lowercasing can change byte lengths and char counts
+    // (U+0130 -> i + combining dot), so offsets in the lowered
+    // string do not map linearly to the original. Build the
+    // lowered form with a per-char map back to original byte
+    // ranges and only accept matches aligned to original chars.
+    let mut lower_hay = String::new();
+    let mut map: Vec<(usize, usize, usize, usize)> = Vec::new(); // lower range, orig range
+    for (orig_start, ch) in haystack.char_indices() {
+        let lower_start = lower_hay.len();
+        lower_hay.extend(ch.to_lowercase());
+        map.push((
+            lower_start,
+            lower_hay.len(),
+            orig_start,
+            orig_start + ch.len_utf8(),
+        ));
     }
-    out.push_str(rest);
+    let lower_find = find.to_lowercase();
+    if lower_find.is_empty() {
+        return haystack.to_string();
+    }
+    let mut out = String::new();
+    let mut orig_cursor = 0usize;
+    let mut lower_cursor = 0usize;
+    while let Some(rel) = lower_hay[lower_cursor..].find(&lower_find) {
+        let pos = lower_cursor + rel;
+        let end = pos + lower_find.len();
+        let start_entry = map.iter().find(|e| e.0 == pos);
+        let end_entry = map.iter().find(|e| e.1 == end);
+        match (start_entry, end_entry) {
+            (Some(se), Some(ee)) if se.2 >= orig_cursor => {
+                out.push_str(&haystack[orig_cursor..se.2]);
+                out.push_str(replace);
+                orig_cursor = ee.3;
+                lower_cursor = end;
+            }
+            _ => {
+                // Unaligned (match starts/ends inside one char's
+                // lowercase expansion): advance one lowered char.
+                let next = lower_hay[pos..]
+                    .chars()
+                    .next()
+                    .map(|c| c.len_utf8())
+                    .unwrap_or(1);
+                lower_cursor = pos + next;
+            }
+        }
+    }
+    out.push_str(&haystack[orig_cursor..]);
     out
 }
 
@@ -216,7 +243,12 @@ pub fn plan_batch_rename(paths: &[PathBuf], spec: &RenameSpec) -> Vec<RenamePlan
         .enumerate()
         .map(|(i, path)| RenamePlan {
             from: path.clone(),
-            new_name: new_name_for(path, spec, spec.start + (i as u64) * spec.step.max(1)),
+            new_name: new_name_for(
+                path,
+                spec,
+                spec.start
+                    .saturating_add((i as u64).saturating_mul(spec.step.max(1))),
+            ),
             conflict: false,
         })
         .collect();
@@ -288,6 +320,14 @@ pub fn batch_rename(paths: &[PathBuf], spec: &RenameSpec) -> OpResult<Vec<PathBu
                 .unwrap_or_else(|| PathBuf::from(&bad.new_name)),
         ));
     }
+    {
+        let mut seen = std::collections::HashSet::new();
+        if paths.iter().any(|p| !seen.insert(p.clone())) {
+            return Err(OpError::InvalidInput(
+                "batch rename contains the same source twice".into(),
+            ));
+        }
+    }
     // Phase 1: move everything to temp names.
     let mut temps: Vec<PathBuf> = Vec::new();
     for (i, plan) in plans.iter().enumerate() {
@@ -300,7 +340,25 @@ pub fn batch_rename(paths: &[PathBuf], spec: &RenameSpec) -> OpResult<Vec<PathBu
             temps.push(plan.from.clone());
             continue;
         }
-        let temp_name = format!(".crabby-rename-{}-{i}", std::process::id());
+        // A pre-existing file squatting on the predictable temp
+        // name must not fail (or worse, be clobbered by) the batch.
+        let mut attempt = 0u32;
+        let temp_name = loop {
+            let candidate = if attempt == 0 {
+                format!(".crabby-rename-{}-{i}", std::process::id())
+            } else {
+                format!(".crabby-rename-{}-{i}-{attempt}", std::process::id())
+            };
+            let probe = plan
+                .from
+                .parent()
+                .map(|p| p.join(&candidate))
+                .unwrap_or_else(|| PathBuf::from(&candidate));
+            if std::fs::symlink_metadata(&probe).is_err() {
+                break candidate;
+            }
+            attempt += 1;
+        };
         match rename_path(&plan.from, &temp_name) {
             Ok(temp) => temps.push(temp),
             Err(e) => {
@@ -316,13 +374,40 @@ pub fn batch_rename(paths: &[PathBuf], spec: &RenameSpec) -> OpResult<Vec<PathBu
             }
         }
     }
-    // Phase 2: temp → final.
-    let mut results = Vec::new();
+    // Phase 2: temp -> final. On failure roll back best-effort:
+    // completed finals return to their temp names, then every
+    // temp returns to its original name, so a failed batch does
+    // not strand items under hidden temp names.
+    let mut results: Vec<PathBuf> = Vec::new();
     for (temp, plan) in temps.iter().zip(plans.iter()) {
         if temp == &plan.from {
             results.push(plan.from.clone());
-        } else {
-            results.push(rename_path(temp, &plan.new_name)?);
+            continue;
+        }
+        match rename_path(temp, &plan.new_name) {
+            Ok(done) => results.push(done),
+            Err(e) => {
+                for (done, temp, plan) in results
+                    .iter()
+                    .zip(temps.iter())
+                    .zip(plans.iter())
+                    .map(|((d, t), p)| (d, t, p))
+                {
+                    if temp != &plan.from && done != &plan.from {
+                        if let Some(temp_name) = temp.file_name() {
+                            let _ = rename_path(done, &temp_name.to_string_lossy());
+                        }
+                    }
+                }
+                for (temp, plan) in temps.iter().zip(plans.iter()) {
+                    if temp != &plan.from {
+                        if let Some(orig) = plan.from.file_name() {
+                            let _ = rename_path(temp, &orig.to_string_lossy());
+                        }
+                    }
+                }
+                return Err(e);
+            }
         }
     }
     Ok(results)
@@ -451,10 +536,14 @@ pub fn validate_new_name(name: &str) -> Result<(), &'static str> {
     if name.contains('/') || name.contains('\\') {
         return Err("contains a path separator");
     }
-    if name
-        .chars()
-        .any(|c| (c as u32) < 0x20 || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
-    {
+    if name.chars().any(|c| {
+        (c as u32) < 0x20
+            || (0x7f..=0x9f).contains(&(c as u32))
+            || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+            // Canonical format/bidi/invisible set: a name that
+            // displays as a different name is a spoofing vector.
+            || crate::dup_detect::is_hostile_char(c)
+    }) {
         return Err("contains a character Windows forbids");
     }
     if name.ends_with('.') || name.ends_with(' ') {
@@ -464,12 +553,16 @@ pub fn validate_new_name(name: &str) -> Result<(), &'static str> {
         return Err("longer than 255 bytes");
     }
     let stem = name.split('.').next().unwrap_or(name);
-    let upper = stem.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
-            && upper.len() == 4
-            && upper.as_bytes()[3].is_ascii_digit()
-            && upper.as_bytes()[3] != b'0')
+    // Windows strips trailing dots/spaces from the stem too, so
+    // "CON .txt" still opens the console device.
+    let upper = stem.trim_end_matches(['.', ' ']).to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+        && upper.len() == 4
+        && upper.as_bytes()[3].is_ascii_digit()
+        && upper.as_bytes()[3] != b'0')
     {
         return Err("reserved Windows device name");
     }
@@ -735,4 +828,104 @@ mod tests {
         assert_eq!(summary.unchanged, 1);
         assert!(!summary.can_apply());
     }
+
+    #[test]
+    fn chief_lane1_huge_width_and_sequence_overflow_bounded() {
+        let dir = TempDir::new("lane1-width");
+        let a = dir.write("a.txt", b"x");
+        let spec = RenameSpec {
+            pattern: "{n:999999}".into(),
+            ..Default::default()
+        };
+        assert!(new_name_for(&a, &spec, 1).len() <= 64);
+        let spec = RenameSpec {
+            pattern: "{n}".into(),
+            start: u64::MAX,
+            step: u64::MAX,
+            ..Default::default()
+        };
+        let plans = plan_batch_rename(&[a.clone(), a], &spec);
+        assert_eq!(plans[1].new_name, u64::MAX.to_string());
+    }
+    #[test]
+    fn chief_lane1_case_insensitive_replace_unicode_expansion() {
+        // U+0130 lowercases to two chars; offset math must not panic or corrupt.
+        assert_eq!(replace_plain("\u{130}a", "A", "b", false), "\u{130}b");
+        assert_eq!(replace_plain("STRASSE", "strasse", "x", false), "x");
+        assert_eq!(replace_plain("a\u{130}b", "b", "c", false), "a\u{130}c");
+    }
+    #[test]
+    fn chief_lane1_validate_reserved_and_bidi() {
+        for bad in [
+            "CONIN$.txt",
+            "CONOUT$",
+            "CLOCK$.txt",
+            "a\u{202e}txt",
+            "a\u{7f}.txt",
+            "a\u{85}.txt",
+            "CON .txt",
+        ] {
+            assert!(validate_new_name(bad).is_err(), "{bad:?}");
+        }
+    }
+    #[test]
+    fn chief_lane1_batch_temp_name_collision_avoided() {
+        let dir = TempDir::new("lane1-tempcol");
+        let a = dir.write("a.txt", b"a");
+        let squatter = dir.write(&format!(".crabby-rename-{}-0", std::process::id()), b"keep");
+        let spec = RenameSpec {
+            pattern: "b.txt".into(),
+            ..Default::default()
+        };
+        let out = batch_rename(std::slice::from_ref(&a), &spec).unwrap();
+        assert_eq!(fs::read(&out[0]).unwrap(), b"a");
+        assert_eq!(fs::read(&squatter).unwrap(), b"keep");
+    }
 }
+
+#[cfg(test)]
+mod proof112_tests {
+    use super::*;
+    #[test]
+    fn proof112_canonical_format_set() {
+        for c in [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{115f}',
+            '\u{17b4}',
+            '\u{180e}',
+            '\u{206a}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{ffa0}',
+            '\u{fff9}',
+            '\u{fffc}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0041}',
+            '\u{e0100}',
+            '\u{13430}',
+            '\u{fdd0}',
+            '\u{fff0}',
+            '\u{fffe}',
+            '\u{1fffe}',
+            '\u{10ffff}',
+        ] {
+            assert!(validate_new_name(&format!("a{c}b.txt")).is_err(), "{c:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod chief1725_tests {
+    use super::*;
+    #[test]
+    fn chief1725_validate_rejects_canonical_format_set() {
+        for c in ['\u{00ad}','\u{034f}','\u{061c}','\u{115f}','\u{1160}','\u{17b4}','\u{180b}','\u{180f}','\u{200b}','\u{2028}','\u{202e}','\u{2065}','\u{2800}','\u{3164}','\u{fe0f}','\u{feff}','\u{ffa0}','\u{fff9}','\u{fffc}','\u{1bca0}','\u{1d173}','\u{e0001}','\u{e0100}','\u{13430}','\u{1343f}','\u{fdd0}','\u{fdef}','\u{fff0}','\u{fff8}','\u{fffe}','\u{ffff}','\u{1fffe}','\u{10ffff}'] {
+            assert!(validate_new_name(&format!("report{c}.txt")).is_err(), "{c:?} accepted");
+        }
+        assert!(validate_new_name("report.txt").is_ok());
+    }
+}
+
