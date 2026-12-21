@@ -25,7 +25,7 @@
 //! the cap are dropped (extraction then shows U+FFFD for those
 //! codes rather than inventing text).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Hard cap on expanded mappings (a 2-byte CID space is 65536;
 /// this leaves room for several codespaces, nothing unbounded).
@@ -61,6 +61,9 @@ const MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
 pub struct ToUnicode {
     /// (code byte length, code value) -> Unicode text.
     map: HashMap<(u8, u32), String>,
+    /// Codes with two differing destinations: ambiguous,
+    /// decode as U+FFFD and never remint from a later entry.
+    poisoned: HashSet<(u8, u32)>,
     /// (byte length, low, high) from begincodespacerange.
     codespaces: Vec<(u8, u32, u32)>,
     /// Distinct code lengths seen, longest first.
@@ -201,9 +204,13 @@ impl ToUnicode {
         if dst_units.is_empty() || dst_units.len() > MAX_DST_UNITS {
             return;
         }
-        // The entry cap bounds new codes; updating an
-        // existing code stays possible at the cap.
-        if self.map.len() >= MAX_ENTRIES && !self.map.contains_key(&(len, code_value(src))) {
+        let key = (len, code_value(src));
+        if self.poisoned.contains(&key) {
+            return;
+        }
+        // The entry cap bounds new codes; an identical
+        // duplicate stays possible at the cap.
+        if self.map.len() >= MAX_ENTRIES && !self.map.contains_key(&key) {
             return;
         }
         // A producer-supplied destination must not inject
@@ -230,7 +237,20 @@ impl ToUnicode {
                 }
             })
             .collect();
-        self.map.insert((len, code_value(src)), text);
+        match self.map.get(&key) {
+            // Identical duplicate: unambiguous, keep it.
+            Some(existing) if *existing == text => {}
+            // Differing duplicate: last-wins would make the
+            // extracted text depend on which entry a reader
+            // honours. Poison the code instead.
+            Some(_) => {
+                self.map.remove(&key);
+                self.poisoned.insert(key);
+            }
+            None => {
+                self.map.insert(key, text);
+            }
+        }
     }
 }
 
@@ -310,21 +330,28 @@ fn tokenize(data: &[u8]) -> Vec<Tok> {
                 i += 2;
             }
             b'<' => {
-                let end = data[i..]
-                    .iter()
-                    .position(|&c| c == b'>')
-                    .map(|e| i + e)
-                    .unwrap_or(data.len());
+                let close = data[i..].iter().position(|&c| c == b'>').map(|e| i + e);
+                let end = close.unwrap_or(data.len());
                 let raw = &data[i + 1..end];
                 // Count digits before decoding: decoding a
                 // megabyte token only to reject it is the
                 // allocation the cap exists to prevent.
+                // Hex junk was filtered out, minting a
+                // mapping from digits never written as one
+                // token, and an unterminated token was
+                // accepted whole: both keep the oversize
+                // marker and are dropped downstream.
                 let digits = raw.iter().filter(|b| b.is_ascii_hexdigit()).count();
-                toks.push(Tok::Hex(if digits > MAX_TOKEN_BYTES * 2 {
-                    vec![0; MAX_TOKEN_BYTES + 1]
-                } else {
-                    crate::scan::decode_hex_bytes(raw)
-                }));
+                let junk = !raw
+                    .iter()
+                    .all(|b| b.is_ascii_hexdigit() || b.is_ascii_whitespace());
+                toks.push(Tok::Hex(
+                    if close.is_none() || junk || digits > MAX_TOKEN_BYTES * 2 {
+                        vec![0; MAX_TOKEN_BYTES + 1]
+                    } else {
+                        crate::scan::decode_hex_bytes(raw)
+                    },
+                ));
                 i = (end + 1).min(data.len());
             }
             b'(' => {
@@ -1056,5 +1083,50 @@ mod mutation_tests {
             parse_cmap(b"1 beginbfchar <0001> <0041>").decode(&[0, 1]),
             "A"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof174_tests {
+    use super::*;
+
+    #[test]
+    fn proof174_cmap_duplicate_and_hex_junk_poison() {
+        // A second, differing mapping for one code was
+        // last-wins: extracted/searchable text depended on
+        // which entry a reader honoured. Poison the code
+        // (U+FFFD) instead, and a third entry cannot remint it.
+        let cmap = parse_cmap(
+            b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+              3 beginbfchar <0001> <0041> <0001> <0042> <0001> <0041> endbfchar",
+        );
+        assert_eq!(cmap.decode(&[0, 1]), "\u{fffd}");
+        // Identical duplicates are unambiguous and keep working.
+        let cmap = parse_cmap(
+            b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+              2 beginbfchar <0001> <0041> <0001> <0041> endbfchar",
+        );
+        assert_eq!(cmap.decode(&[0, 1]), "A");
+        // A bfrange overlapping a bfchar with a different
+        // destination poisons only the contested code.
+        let cmap = parse_cmap(
+            b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+              1 beginbfchar <0002> <0058> endbfchar \
+              1 beginbfrange <0001> <0003> <0041> endbfrange",
+        );
+        assert_eq!(cmap.decode(&[0, 1, 0, 2, 0, 3]), "A\u{fffd}C");
+        // Hex junk was filtered out, minting a mapping from
+        // digits the producer never wrote as one token; an
+        // unterminated hex token is likewise not a mapping.
+        let cmap = parse_cmap(
+            b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+              1 beginbfchar <0001> <00ZZ41> endbfchar",
+        );
+        assert_eq!(cmap.decode(&[0, 1]), "\u{fffd}");
+        let cmap = parse_cmap(
+            b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+              1 beginbfchar <0001> <0041",
+        );
+        assert_eq!(cmap.decode(&[0, 1]), "\u{fffd}");
     }
 }

@@ -686,7 +686,9 @@ impl SmartPlaylist {
             return None;
         }
         let mut lines = text.lines();
-        if lines.next()?.trim() != "crabby-smart 1" {
+        // Exact header: a padded header was trim-repaired
+        // into a format identity the file does not state.
+        if lines.next()? != "crabby-smart 1" {
             return None;
         }
         let mut playlist = SmartPlaylist::new("Smart Playlist");
@@ -703,11 +705,24 @@ impl SmartPlaylist {
             }
         };
         for line in lines {
-            let line = line.trim();
-            // A bare known keyword is a malformed known line,
-            // not a future extension: ignoring a bare `limit`
-            // silently turned it into "unlimited".
-            if matches!(line, "name" | "mode" | "limit" | "sort" | "rule") {
+            // A near-miss spelling of a known line (case,
+            // tab separator, leading padding, bare keyword)
+            // is a malformed known line, not a future
+            // extension: ignoring it silently restored the
+            // default mode/limit/name. Lines are not trimmed,
+            // so a name/rule needle keeps its own spacing.
+            let first = line
+                .trim_start()
+                .split(|c: char| c.is_whitespace())
+                .next()
+                .unwrap_or("");
+            if ["name", "mode", "limit", "sort", "rule"]
+                .iter()
+                .any(|k| first.eq_ignore_ascii_case(k))
+                && !["name ", "mode ", "limit ", "sort ", "rule "]
+                    .iter()
+                    .any(|k| line.starts_with(k))
+            {
                 return None;
             }
             if let Some(rest) = line.strip_prefix("name ") {
@@ -715,7 +730,7 @@ impl SmartPlaylist {
                 // Over-cap name fails closed like other
                 // malformed known lines; truncating it (or a
                 // rule needle) silently changes the meaning.
-                if rest.chars().count() > MAX_SMART_TEXT_CHARS {
+                if rest.trim().is_empty() || rest.chars().count() > MAX_SMART_TEXT_CHARS {
                     return None;
                 }
                 playlist.name = rest.to_string();
@@ -732,30 +747,32 @@ impl SmartPlaylist {
                 };
             } else if let Some(rest) = line.strip_prefix("limit ") {
                 scalar("limit")?;
+                if !plain_uint(rest) {
+                    return None;
+                }
                 playlist.limit = Some(rest.parse::<usize>().ok()?.min(MAX_SMART_LIMIT));
             } else if let Some(rest) = line.strip_prefix("sort ") {
                 scalar("sort")?;
-                let mut parts = rest.split_whitespace();
-                playlist.sort = match parts.next() {
-                    Some("Title") => SmartSort::Title,
-                    Some("Artist") => SmartSort::Artist,
-                    Some("Album") => SmartSort::Album,
-                    Some("Year") => SmartSort::Year,
-                    Some("Duration") => SmartSort::Duration,
-                    Some("PlayCount") => SmartSort::PlayCount,
-                    Some("LastPlayed") => SmartSort::LastPlayed,
-                    Some("RecentlyAdded") => SmartSort::RecentlyAdded,
-                    Some("Rating") => SmartSort::Rating,
+                // Exactly "<Field> <asc|desc>": tab or extra
+                // spacing is not the writer's grammar.
+                let (field, dir) = rest.split_once(' ')?;
+                playlist.sort = match field {
+                    "Title" => SmartSort::Title,
+                    "Artist" => SmartSort::Artist,
+                    "Album" => SmartSort::Album,
+                    "Year" => SmartSort::Year,
+                    "Duration" => SmartSort::Duration,
+                    "PlayCount" => SmartSort::PlayCount,
+                    "LastPlayed" => SmartSort::LastPlayed,
+                    "RecentlyAdded" => SmartSort::RecentlyAdded,
+                    "Rating" => SmartSort::Rating,
                     _ => return None,
                 };
-                playlist.descending = match parts.next() {
-                    Some("desc") => true,
-                    Some("asc") => false,
+                playlist.descending = match dir {
+                    "desc" => true,
+                    "asc" => false,
                     _ => return None,
                 };
-                if parts.next().is_some() {
-                    return None;
-                }
             } else if let Some(rest) = line.strip_prefix("rule ") {
                 // A malformed or over-cap rule must not be
                 // silently dropped: dropping the only rule
@@ -770,6 +787,19 @@ impl SmartPlaylist {
         }
         Some(playlist)
     }
+}
+
+fn plain_uint(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'))
+}
+
+fn plain_decimal(s: &str) -> bool {
+    let s = s.strip_prefix('-').unwrap_or(s);
+    let (int, frac) = match s.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (s, None),
+    };
+    plain_uint(int) && frac.is_none_or(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn parse_rule(rest: &str) -> Option<Rule> {
@@ -802,18 +832,22 @@ fn parse_rule(rest: &str) -> Option<Rule> {
     };
     let kind = parts.next()?;
     let value = parts.next().unwrap_or("");
-    let finite = |v: &str| v.parse::<f64>().ok().filter(|n| n.is_finite());
+    // Plain decimal only, as the writer emits: exponent,
+    // sign-plus and bare-fraction spellings are not it.
+    let finite = |v: &str| {
+        plain_decimal(v)
+            .then(|| v.parse::<f64>().ok())
+            .flatten()
+            .filter(|n| n.is_finite())
+    };
     let value = match kind {
         "text" if !value.trim().is_empty() && value.chars().count() <= MAX_SMART_TEXT_CHARS => {
             RuleValue::Text(value.to_string())
         }
         "num" => RuleValue::Number(finite(value)?),
         "range" => {
-            let mut nums = value.split_whitespace();
-            let (lo, hi) = (finite(nums.next()?)?, finite(nums.next()?)?);
-            if nums.next().is_some() {
-                return None;
-            }
+            let (lo, hi) = value.split_once(' ')?;
+            let (lo, hi) = (finite(lo)?, finite(hi)?);
             // Normalize like Rule::between; a reversed range
             // otherwise silently matches nothing.
             RuleValue::Range(lo.min(hi), lo.max(hi))
@@ -1335,5 +1369,47 @@ mod proof21_tests {
         assert!(d.contains("1950.5") && d.contains("1969.5"), "{d}");
         let d = Rule::number(RuleField::Rating, RuleOp::AtLeast, 4.5).describe();
         assert!(d.contains("4.5"), "{d}");
+    }
+}
+
+#[cfg(test)]
+mod proof174_tests {
+    use super::*;
+
+    #[test]
+    fn proof174_smart_near_miss_known_lines_fail_closed() {
+        // Unknown lines are forward compatibility, but a
+        // near-miss spelling of a known line (case, tab
+        // separator, leading padding) was silently ignored,
+        // restoring the default mode/limit/name instead of
+        // the selection the file states.
+        for bad in [
+            " crabby-smart 1\n",
+            "crabby-smart 1 \n",
+            "crabby-smart 1\nMODE any\n",
+            "crabby-smart 1\nmode\tany\n",
+            "crabby-smart 1\n mode any\n",
+            "crabby-smart 1\nlimit\t5\n",
+            "crabby-smart 1\nLimit 5\n",
+            "crabby-smart 1\nname\tMine\n",
+            "crabby-smart 1\nsort Title\tasc\n",
+            "crabby-smart 1\nlimit +5\n",
+            "crabby-smart 1\nlimit 005\n",
+            "crabby-smart 1\nrule Year Is num 1e3\n",
+            "crabby-smart 1\nrule Year Is num .5\n",
+            "crabby-smart 1\nrule Year Is num +5\n",
+            "crabby-smart 1\nrule Year Between range 1950\t1969\n",
+        ] {
+            assert!(SmartPlaylist::from_text(bad).is_none(), "accepted {bad:?}");
+        }
+        // Genuinely unknown future lines and the writer's own
+        // grammar still load.
+        assert!(SmartPlaylist::from_text("crabby-smart 1\nfuture thing\n").is_some());
+        let ok = SmartPlaylist::from_text(
+            "crabby-smart 1\nname Mine\nmode any\nsort Year desc\nlimit 5\nrule Year Between range 1950 1969\n",
+        )
+        .unwrap();
+        assert_eq!(ok.mode, MatchMode::Any);
+        assert_eq!(ok.limit, Some(5));
     }
 }

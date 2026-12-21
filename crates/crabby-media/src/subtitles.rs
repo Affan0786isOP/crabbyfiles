@@ -860,6 +860,12 @@ fn parse_ass(text: &str) -> (Vec<Cue>, bool, usize) {
     let mut truncated = false;
     let mut dropped_cues = 0usize;
     let mut in_events = false;
+    let mut format_seen = false;
+    // A second Format or a duplicated field makes every
+    // Dialogue split ambiguous: poison
+    // the sheet (no cues, truncated) rather than minting
+    // cues from the occurrence this reader happens to use.
+    let mut format_poisoned = false;
     // Default SSA field order when no Format line precedes.
     let mut fields: Vec<String> = [
         "layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text",
@@ -883,6 +889,13 @@ fn parse_ass(text: &str) -> (Vec<Cue>, bool, usize) {
             continue;
         }
         if let Some(rest) = strip_prefix_ci(line, "format:") {
+            if format_seen {
+                truncated = true;
+                format_poisoned = true;
+                cues.clear();
+                continue;
+            }
+            format_seen = true;
             let declared: Vec<String> = rest
                 .split(',')
                 .map(|f| f.trim().to_ascii_lowercase())
@@ -890,13 +903,18 @@ fn parse_ass(text: &str) -> (Vec<Cue>, bool, usize) {
             // Past the field cap, or with a duplicated field,
             // the split of every Dialogue line is ambiguous:
             // signal it instead of silently first-wins.
-            if declared.len() > MAX_ASS_FIELDS
-                || declared
-                    .iter()
-                    .enumerate()
-                    .any(|(i, f)| declared[..i].contains(f))
+            if declared.len() > MAX_ASS_FIELDS {
+                // Bounded scan: retained fields still split
+                // unambiguously; the drop is signalled.
+                truncated = true;
+            } else if declared
+                .iter()
+                .enumerate()
+                .any(|(i, f)| declared[..i].contains(f))
             {
                 truncated = true;
+                format_poisoned = true;
+                cues.clear();
             }
             fields = declared.into_iter().take(MAX_ASS_FIELDS).collect();
             if fields.is_empty() {
@@ -916,6 +934,10 @@ fn parse_ass(text: &str) -> (Vec<Cue>, bool, usize) {
             }
             continue;
         };
+        if format_poisoned {
+            truncated = true;
+            continue;
+        }
         // Split into at most fields.len() parts; Text (wherever
         // the Format puts it, conventionally last) keeps commas.
         let text_idx = fields
@@ -2382,5 +2404,38 @@ mod mutation758_tests {
             }
             assert_sheet_sane(&sheet, &format!("{fmt:?} 10k"));
         }
+    }
+}
+
+#[cfg(test)]
+mod proof174_tests {
+    use super::*;
+
+    #[test]
+    fn proof174_ass_duplicate_format_poisons_cues() {
+        // A second, differing Format line redefined the field
+        // split mid-sheet, and a duplicated field minted cues
+        // from the first occurrence while merely flagging
+        // truncation. Both are ambiguous: no cue may be
+        // minted from a split another reader resolves
+        // differently, and the sheet must say so.
+        let second = "[Events]\nFormat: Layer, Start, End, Text\n\
+                      Format: Layer, End, Start, Text\n\
+                      Dialogue: 0,0:00:02.00,0:00:01.00,Hello\n";
+        let sheet = CueSheet::parse(SubtitleFormat::Ass, second);
+        assert!(sheet.truncated, "{sheet:?}");
+        assert!(sheet.cues.is_empty(), "{sheet:?}");
+        let dup_field = "[Events]\nFormat: Layer, Start, Start, End, Text\n\
+                         Dialogue: 0,0:00:01.00,0:00:09.00,0:00:02.00,Hello\n";
+        let sheet = CueSheet::parse(SubtitleFormat::Ass, dup_field);
+        assert!(sheet.truncated, "{sheet:?}");
+        assert!(sheet.cues.is_empty(), "{sheet:?}");
+        // One well-formed Format still parses.
+        let ok = "[Events]\nFormat: Layer, Start, End, Text\n\
+                  Dialogue: 0,0:00:01.00,0:00:02.00,Hello\n";
+        let sheet = CueSheet::parse(SubtitleFormat::Ass, ok);
+        assert!(!sheet.truncated, "{sheet:?}");
+        assert_eq!(sheet.cues.len(), 1);
+        assert_eq!(sheet.cues[0].text, "Hello");
     }
 }

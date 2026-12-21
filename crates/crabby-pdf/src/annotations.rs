@@ -1034,8 +1034,22 @@ impl AnnotationStore {
 /// skipped data. Refusing here routes the file through the
 /// corrupt-sidecar backup path instead, byte-for-byte.
 fn validate_sidecar_json(v: &Json) -> Result<(), String> {
-    if !matches!(v, Json::Obj(_)) {
+    let Json::Obj(top) = v else {
         return Err("annotations sidecar is not a JSON object".into());
+    };
+    // Unknown fields would be dropped by the load and
+    // destroyed by the next save: refuse the file whole
+    // (corrupt-sidecar backup path) instead.
+    if top
+        .keys()
+        .any(|k| !matches!(k.as_str(), "app" | "version" | "document" | "annotations"))
+    {
+        return Err("annotations sidecar has unknown top-level fields".into());
+    }
+    if let Some(document) = v.get("document") {
+        if document.as_str().is_none() {
+            return Err("annotations sidecar has an unreadable document name".into());
+        }
     }
     if let Some(app) = v.get("app") {
         if app.as_str() != Some("crabby-pdf") {
@@ -1090,6 +1104,37 @@ fn validate_sidecar_json(v: &Json) -> Result<(), String> {
                  refusing to load an altered store"
             )
         };
+        // Unknown or kind-irrelevant fields are dropped by
+        // `from_json`; missing kind fields are defaulted
+        // (yellow, empty text). Either alters the entry.
+        let kind = item.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+        let (extra, required): (&[&str], &[&str]) = match kind {
+            "highlight" | "underline" | "strikeout" => (&["color", "rects"], &["color", "rects"]),
+            "freetext" => (&["color", "rect", "text"], &["color", "rect", "text"]),
+            "note" => (&["x", "y", "text"], &["x", "y", "text"]),
+            _ => (&[], &[]),
+        };
+        if let Json::Obj(fields) = item {
+            let common = [
+                "id",
+                "page",
+                "created_unix",
+                "quote",
+                "author",
+                "modified_unix",
+                "resolved",
+                "kind",
+            ];
+            if fields
+                .keys()
+                .any(|k| !common.contains(&k.as_str()) && !extra.contains(&k.as_str()))
+            {
+                return Err(altered("unknown or kind-irrelevant fields"));
+            }
+        }
+        if required.iter().any(|k| item.get(k).is_none()) {
+            return Err(altered("missing kind fields"));
+        }
         for (key, cap) in [
             ("quote", MAX_ANNOTATION_QUOTE_CHARS),
             ("author", MAX_ANNOTATION_AUTHOR_CHARS),
@@ -1116,10 +1161,24 @@ fn validate_sidecar_json(v: &Json) -> Result<(), String> {
             }
         }
         let rect_json_canonical = |r: &Json| {
-            let get = |k: &str| r.get(k).and_then(|n| n.as_f64()).map(|n| n as f32);
+            // Exact f32 round-trip: a coordinate the store
+            // would round is altered data, not a rect.
+            let get = |k: &str| {
+                r.get(k)
+                    .and_then(|n| n.as_f64())
+                    .filter(|n| *n == (*n as f32) as f64)
+                    .map(|n| n as f32)
+            };
+            let keys_ok = match r {
+                Json::Obj(fields) => fields
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "x" | "y" | "w" | "h")),
+                _ => false,
+            };
             match (get("x"), get("y"), get("w"), get("h")) {
                 (Some(x), Some(y), Some(w), Some(h)) => {
-                    coord_canonical(x)
+                    keys_ok
+                        && coord_canonical(x)
                         && coord_canonical(y)
                         && size_canonical(w)
                         && size_canonical(h)
@@ -1133,7 +1192,12 @@ fn validate_sidecar_json(v: &Json) -> Result<(), String> {
             }
         }
         if item.get("kind").and_then(|k| k.as_str()) == Some("note") {
-            let get = |k: &str| item.get(k).and_then(|n| n.as_f64()).map(|n| n as f32);
+            let get = |k: &str| {
+                item.get(k)
+                    .and_then(|n| n.as_f64())
+                    .filter(|n| *n == (*n as f32) as f64)
+                    .map(|n| n as f32)
+            };
             match (get("x"), get("y")) {
                 (Some(x), Some(y)) if coord_canonical(x) && coord_canonical(y) => {}
                 _ => return Err(altered("an out-of-range note position")),
@@ -1142,6 +1206,9 @@ fn validate_sidecar_json(v: &Json) -> Result<(), String> {
         // `from_json` drops unreadable rects and truncates
         // past the cap; either would lose markup on save.
         if let Some(rects) = item.get("rects").and_then(|r| r.as_arr()) {
+            if rects.is_empty() {
+                return Err(altered("an empty rect list (invisible markup)"));
+            }
             if rects.len() > MAX_RECTS_PER_ANNOTATION {
                 return Err(format!(
                     "annotations sidecar entry {index} has {} rects, over the \
@@ -2081,5 +2148,56 @@ mod proof27_tests {
         assert!(store.save(&sidecar, "doc.pdf").is_err());
         assert!(!sidecar.exists(), "refused save writes nothing");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof174_tests {
+    use super::*;
+
+    fn validate(text: &str) -> Result<(), String> {
+        validate_sidecar_json(&Json::parse(text).unwrap())
+    }
+
+    #[test]
+    fn proof174_sidecar_unknown_or_altered_fields_refused() {
+        // The load validator exists so a partial/altered
+        // store is never cemented by the next save, yet
+        // unknown or kind-irrelevant fields were dropped,
+        // missing kind fields defaulted (yellow / empty
+        // text), an empty rect list minted an invisible
+        // highlight, and f64 coordinates that do not survive
+        // the f32 store were silently rounded.
+        for bad in [
+            // Unknown top-level / entry / rect keys.
+            r#"{"app":"crabby-pdf","version":1,"future":true,"annotations":[]}"#,
+            r#"{"annotations":[{"id":1,"page":0,"kind":"note","x":1,"y":2,"text":"hi","future":1}]}"#,
+            r#"{"annotations":[{"id":1,"page":0,"kind":"highlight","color":"yellow","rects":[{"x":0,"y":0,"w":1,"h":1,"z":9}]}]}"#,
+            // Kind-irrelevant fields.
+            r#"{"annotations":[{"id":1,"page":0,"kind":"note","x":1,"y":2,"text":"hi","color":"pink"}]}"#,
+            r#"{"annotations":[{"id":1,"page":0,"kind":"highlight","color":"yellow","text":"hi","rects":[{"x":0,"y":0,"w":1,"h":1}]}]}"#,
+            // Missing kind fields defaulted by from_json.
+            r#"{"annotations":[{"id":1,"page":0,"kind":"highlight","rects":[{"x":0,"y":0,"w":1,"h":1}]}]}"#,
+            r#"{"annotations":[{"id":1,"page":0,"kind":"note","x":1,"y":2}]}"#,
+            r#"{"annotations":[{"id":1,"page":0,"kind":"freetext","color":"yellow","rect":{"x":0,"y":0,"w":1,"h":1}}]}"#,
+            // Invisible markup.
+            r#"{"annotations":[{"id":1,"page":0,"kind":"highlight","color":"yellow","rects":[]}]}"#,
+            // Coordinates rounded by the f32 store.
+            r#"{"annotations":[{"id":1,"page":0,"kind":"note","x":0.1234567890123,"y":2,"text":"hi"}]}"#,
+            r#"{"annotations":[{"id":1,"page":0,"kind":"highlight","color":"yellow","rects":[{"x":0.1234567890123,"y":0,"w":1,"h":1}]}]}"#,
+            // Wrong-typed document identity.
+            r#"{"document":42,"annotations":[]}"#,
+        ] {
+            assert!(validate(bad).is_err(), "accepted {bad}");
+        }
+        // The writer's own shape still validates.
+        assert!(validate(
+            r#"{"app":"crabby-pdf","version":1,"document":"a.pdf","annotations":[{"id":1,"page":0,"created_unix":5,"kind":"highlight","color":"yellow","rects":[{"x":0,"y":0,"w":1,"h":1}]}]}"#
+        )
+        .is_ok());
+        assert!(validate(
+            r#"{"annotations":[{"id":1,"page":0,"kind":"note","x":1,"y":2,"text":"hi"}]}"#
+        )
+        .is_ok());
     }
 }

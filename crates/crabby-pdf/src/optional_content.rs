@@ -660,7 +660,47 @@ impl Value {
 }
 
 pub(crate) fn dict_get<'a>(dict: &'a [(String, Value)], key: &str) -> Option<&'a Value> {
-    dict.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+    // Duplicate keys are ambiguous (first-wins here vs
+    // last-wins in another reader is a spoof, and an
+    // escaped spelling unescapes to the same key): poison
+    // the value instead of honouring either occurrence.
+    let mut found = None;
+    for (k, v) in dict {
+        if k == key {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(v);
+        }
+    }
+    found
+}
+
+/// PDF number grammar: optional sign, digits with an
+/// optional fractional part (or a bare fraction). No
+/// exponent: `1e2` is not a PDF number and must not mint
+/// a zoom bound another reader rejects.
+fn pdf_number(tok: &str) -> Option<f64> {
+    let body = tok.strip_prefix(['+', '-']).unwrap_or(tok);
+    let (int, frac) = match body.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (body, None),
+    };
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(int) || frac.is_some_and(|f| !digits(f)) {
+        return None;
+    }
+    if int.is_empty() && frac.is_none_or(|f| f.is_empty()) {
+        return None;
+    }
+    tok.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+fn plain_uint(tok: &str) -> Option<u32> {
+    if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    tok.parse::<u32>().ok()
 }
 
 /// Parse one PDF value from dictionary text. Returns `None`
@@ -750,9 +790,22 @@ impl Parser<'_> {
                 while self.pos < self.bytes.len() && self.bytes[self.pos] != b'>' {
                     self.pos += 1;
                 }
-                let bytes = decode_hex_bytes(&self.bytes[start..self.pos]);
-                self.pos += 1; // '>' (or past end; caller tolerates)
-                Some(Value::Str(bytes))
+                if self.pos >= self.bytes.len() {
+                    // Unterminated hex string: not a string.
+                    return Some(Value::Other);
+                }
+                let raw = &self.bytes[start..self.pos];
+                self.pos += 1; // '>'
+                               // Hex junk was filtered out, minting a
+                               // different string (a /Lang or /Name
+                               // identity) from the digits that remained.
+                if !raw
+                    .iter()
+                    .all(|b| b.is_ascii_hexdigit() || b.is_ascii_whitespace())
+                {
+                    return Some(Value::Other);
+                }
+                Some(Value::Str(decode_hex_bytes(raw)))
             }
             b'[' => {
                 self.pos += 1;
@@ -800,11 +853,13 @@ impl Parser<'_> {
                     "null" => return Some(Value::Null),
                     _ => {}
                 }
-                if let Ok(num) = tok.parse::<u32>() {
+                // Object 0 is the free head, never a group,
+                // and a signed spelling is not a reference.
+                if let Some(num) = plain_uint(&tok).filter(|n| *n > 0) {
                     // Look ahead for "gen R".
                     let save = self.pos;
                     if let Some(gen) = self.keyword() {
-                        if gen.parse::<u32>().is_ok() {
+                        if plain_uint(&gen).is_some() {
                             let save2 = self.pos;
                             if self.keyword().as_deref() == Some("R") {
                                 return Some(Value::Ref(num));
@@ -814,10 +869,8 @@ impl Parser<'_> {
                     }
                     self.pos = save;
                 }
-                if let Ok(num) = tok.parse::<f64>() {
-                    if num.is_finite() {
-                        return Some(Value::Number(num));
-                    }
+                if let Some(num) = pdf_number(&tok) {
+                    return Some(Value::Number(num));
                 }
                 Some(Value::Other)
             }
@@ -3129,5 +3182,60 @@ mod proof30_tests {
         let oc = OptionalContent::from_catalog(catalog, &|n| map.get(&n).cloned());
         assert!(!oc.groups()[0].visible, "empty /Intent leaked OFF group");
         assert!(!oc.warnings().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof174_tests {
+    use super::*;
+
+    fn dict_of(text: &str) -> Vec<(String, Value)> {
+        match parse_value(text) {
+            Some(Value::Dict(d)) => d,
+            other => panic!("not a dict: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn proof174_oc_duplicate_dict_keys_poison() {
+        // dict_get was last-wins: a planted second /BaseState
+        // (or an escaped spelling of it) silently replaced
+        // the first, so layer visibility depended on which
+        // occurrence a reader honoured.
+        let d = dict_of("<< /BaseState /ON /BaseState /OFF >>");
+        assert_eq!(dict_get(&d, "BaseState"), None);
+        let d = dict_of("<< /BaseState /ON /Base#53tate /OFF >>");
+        assert_eq!(dict_get(&d, "BaseState"), None);
+        // Nested duplicates poison only their own key.
+        let d = dict_of("<< /D << /BaseState /ON /BaseState /OFF >> /OCGs [6 0 R] >>");
+        assert!(dict_get(&d, "OCGs").is_some());
+        let Some(Value::Dict(inner)) = dict_get(&d, "D") else {
+            panic!("inner dict missing");
+        };
+        assert_eq!(dict_get(inner, "BaseState"), None);
+        // A single occurrence still resolves.
+        let d = dict_of("<< /BaseState /OFF >>");
+        assert_eq!(
+            dict_get(&d, "BaseState").and_then(Value::as_name),
+            Some("OFF")
+        );
+    }
+
+    #[test]
+    fn proof174_oc_value_grammar_exact() {
+        // PDF numbers have no exponent; object 0 is the free
+        // head, not a group; a signed ref is not a ref; and
+        // hex-string junk must not be filtered into a
+        // different string (a /Lang or /Name identity).
+        assert_eq!(parse_value("1e2"), Some(Value::Other));
+        assert_eq!(parse_value("+1.5"), Some(Value::Number(1.5)));
+        assert_eq!(parse_value(".5"), Some(Value::Number(0.5)));
+        assert_eq!(parse_value("0 0 R"), Some(Value::Number(0.0)));
+        assert_ne!(parse_value("+6 0 R"), Some(Value::Ref(6)));
+        assert_eq!(parse_value("6 0 R"), Some(Value::Ref(6)));
+        assert_eq!(parse_value("<ZZ>"), Some(Value::Other));
+        assert_eq!(parse_value("<4Z41>"), Some(Value::Other));
+        assert_eq!(parse_value("<4142"), Some(Value::Other));
+        assert_eq!(parse_value("<41 42>"), Some(Value::Str(b"AB".to_vec())));
     }
 }
