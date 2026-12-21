@@ -992,12 +992,25 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
                 | "passwd"
                 | "passphrase"
         )
-    }) || segments
-        .windows(2)
-        .any(|w| w == ["private", "key"] || w == ["api", "key"] || w == ["access", "token"])
-        || (segments.first() == Some(&"ssh")
-            && segments.contains(&"host")
-            && segments.last() == Some(&"key"))
+    }) || segments.windows(2).any(|w| {
+        matches!(
+            w,
+            ["private", "key"]
+                | ["api", "key"]
+                | ["access", "token"]
+                | ["bearer", "token"]
+                | ["auth", "token"]
+                | ["session", "token"]
+                | ["refresh", "token"]
+                | ["signing", "key"]
+                | ["encryption", "key"]
+                | ["ssh", "key"]
+                | ["master", "key"]
+                | ["secret", "key"]
+        )
+    }) || (segments.first() == Some(&"ssh")
+        && segments.contains(&"host")
+        && segments.last() == Some(&"key"))
     {
         return true;
     }
@@ -1432,5 +1445,37 @@ mod proof86_tests {
             !j.contains('\u{202e}') && !j.contains('\u{7f}') && !j.contains('\u{2028}'),
             "{j}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof122_tests {
+    use super::*;
+
+    #[test]
+    fn proof122_sensitive_token_and_key_segment_names() {
+        for n in [
+            "bearer_token.txt",
+            "auth-token.json",
+            "session-token.txt",
+            "refresh-token.json",
+            "signing_key.txt",
+            "encryption-key.txt",
+            "ssh_key.txt",
+            "master-key.txt",
+            "secret-key.txt",
+        ] {
+            assert!(is_sensitive_file_name(n), "{n}");
+        }
+        for n in [
+            "monkey.txt",
+            "keyboard.key.txt",
+            "tokenizer.rs",
+            "keynote.txt",
+            "house_key.txt",
+            "notes.md",
+        ] {
+            assert!(!is_sensitive_file_name(n), "{n}");
+        }
     }
 }
