@@ -214,7 +214,10 @@ impl LockPolicy {
     /// never silently "fix" the user's choice; Settings shows them.
     pub fn warnings(&self) -> Vec<String> {
         let mut w = Vec::new();
-        if self.idle_timeout_secs == 0 {
+        // `<= 0`, not just `== 0`: a forged/hand-edited
+        // negative timeout also disables auto-lock
+        // (`tick_idle` requires `> 0`) and must warn too.
+        if self.idle_timeout_secs <= 0 {
             w.push("Auto-lock is off: the session stays unlocked until you lock it".into());
         }
         if !self.lock_on_sleep {
@@ -519,11 +522,14 @@ impl LockSession {
     }
 
     fn register_failure(&mut self, now_unix: i64, tag: &str) -> AttemptVerdict {
-        self.consecutive_failures += 1;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         self.log(now_unix, &format!("refused:{tag}"));
         if self.consecutive_failures >= self.policy.max_attempts.max(1) {
-            self.lockouts += 1;
-            let until = now_unix + self.policy.lockout_secs(self.lockouts);
+            self.lockouts = self.lockouts.saturating_add(1);
+            // Saturating: an attempt stamped near i64::MAX
+            // (hostile/forged clock) must still lock out,
+            // not overflow-panic or wrap into the past.
+            let until = now_unix.saturating_add(self.policy.lockout_secs(self.lockouts));
             self.state = LockState::Lockout { until_unix: until };
             self.consecutive_failures = 0;
             self.log(now_unix, "lockout-started");
@@ -583,7 +589,15 @@ impl LockSession {
             return false;
         }
         let since = *self.weak_since_unix.get_or_insert(now_unix);
-        if now_unix - since >= self.policy.dynamic_lock_grace_secs {
+        // Saturating subtraction: a clock step (or forged
+        // stamp) from i64::MAX to i64::MIN must not
+        // overflow; a backwards step reads as "not yet"
+        // rather than a huge elapsed span. A negative
+        // (forged) grace clamps to 0, i.e. lock at once —
+        // the fail-closed direction.
+        if now_unix.saturating_sub(since) >= self.policy.dynamic_lock_grace_secs.max(0)
+            && now_unix >= since
+        {
             self.lock(LockReason::DynamicLock, now_unix);
             true
         } else {
@@ -819,5 +833,41 @@ mod proof3_tests {
         assert!(p.media_controls_on_lock, "default true stands");
         assert!(!p.widgets_on_lock, "default false stands");
         assert!(!p.dynamic_lock);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_lockout_and_proximity_extreme_timestamps_no_panic() {
+        let mut p = LockPolicy::default();
+        p.max_attempts = 1;
+        p.configured_methods = [AuthMethod::Password].into_iter().collect();
+        let avail: BTreeSet<AuthMethod> = [AuthMethod::Password].into_iter().collect();
+        let mut s = LockSession::new(p.clone(), 0);
+        let v = s.attempt(
+            AuthMethod::Password,
+            AuthOutcome::WrongCredential,
+            &avail,
+            i64::MAX - 1,
+        );
+        assert!(matches!(v, AttemptVerdict::LockedOut { .. }), "{v:?}");
+        assert!(s.is_locked());
+        // Proximity with a clock step backwards/forwards.
+        p.dynamic_lock = true;
+        p.dynamic_lock_grace_secs = 30;
+        let mut s = LockSession::new(p, 0);
+        s.state = LockState::Unlocked;
+        assert!(!s.proximity_sample(None, i64::MAX));
+        let _ = s.proximity_sample(None, i64::MIN);
+        // Negative idle timeout disables auto-lock: must warn.
+        let mut p = LockPolicy::default();
+        p.idle_timeout_secs = -1;
+        assert!(
+            p.warnings().iter().any(|w| w.contains("Auto-lock is off")),
+            "{:?}",
+            p.warnings()
+        );
     }
 }

@@ -510,9 +510,15 @@ impl Board {
 
     /// Structural invariants every mutation path relies on:
     /// bounded count, unique non-zero ids, `next_id` ahead of
-    /// every live id (or saturated at exhaustion). Persistence
-    /// checks this before writing so a save can never produce
-    /// a store the loader would reject.
+    /// every live id (or saturated at exhaustion), and every
+    /// config already sanitised. Persistence checks this
+    /// before writing so a save can never produce a store
+    /// the loader would reject — or silently change: the
+    /// loader caps/sanitises config text and range-checks
+    /// `next_id`, so an unsanitised config or an out-of-range
+    /// `next_id` (even on an empty board, where no live id
+    /// bounds it) must refuse here instead of round-tripping
+    /// into a different board.
     pub fn validate(&self) -> Result<(), String> {
         if self.widgets.len() > MAX_WIDGETS {
             return Err(format!(
@@ -542,6 +548,12 @@ impl Board {
                 return Err(format!(
                     "next_id {} is not ahead of widget id {}",
                     self.next_id, w.id
+                ));
+            }
+            if w.config.clone().sanitised() != w.config {
+                return Err(format!(
+                    "widget {} config is not sanitised (oversized or unclean text)",
+                    w.id
                 ));
             }
         }

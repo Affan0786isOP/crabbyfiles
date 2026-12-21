@@ -757,12 +757,12 @@ fn xkb_field<'a>(output: &'a str, key: &str) -> Option<Option<&'a str>> {
     // Outer None: malformed/duplicate. Inner None: absent.
     // Checked on the whole output: lines() strips a trailing
     // CR, which would launder CRLF into query shape.
-    if output.contains('\r') {
+    if output.len() > 16_384 || output.contains('\r') {
         return None;
     }
     let mut found: Option<&str> = None;
     let mut seen = false;
-    for line in output.lines().take(64) {
+    for line in output.lines() {
         if line.contains('\r') {
             return None;
         }
@@ -817,9 +817,17 @@ pub fn verify_xkb_readback(code: &str, output: &str) -> Result<String, String> {
         .ok_or_else(|| "setxkbmap -query output had a malformed variant".to_string())?
         .map(str::to_string);
     if layout != want_layout || variant.as_deref() != want_variant {
+        // Cap the echoed values: they are command output, not
+        // trusted short identifiers.
+        let shown_layout: String = layout.chars().take(64).collect();
+        let shown_variant: String = variant
+            .as_deref()
+            .unwrap_or("(none)")
+            .chars()
+            .take(64)
+            .collect();
         return Err(format!(
-            "setxkbmap read back layout {layout} variant {}, not requested {code}",
-            variant.as_deref().unwrap_or("(none)")
+            "setxkbmap read back layout {shown_layout} variant {shown_variant}, not requested {code}"
         ));
     }
     Ok(layout)
@@ -1189,6 +1197,24 @@ mod proof4_tests {
         assert!(verify_xkb_readback("us-intl", "layout:     us\nvariant:    intl\n").is_ok());
         assert!(verify_xkb_readback("us", "layout:     us\nvariant:    intl\n").is_err());
         assert!(verify_xkb_readback("de", "no layout here\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_xkb_readback_rejects_ambiguous_output() {
+        // Multi-layout: requested is not the sole active layout.
+        assert!(verify_xkb_readback("us", "layout:     us,de\n").is_err());
+        // Duplicate layout/variant lines: last-wins is not proof.
+        assert!(verify_xkb_readback("us", "layout:     de\nlayout:     us\n").is_err());
+        assert!(verify_xkb_readback(
+            "us-intl",
+            "layout:     us\nvariant:    nodeadkeys\nvariant:    intl\n"
+        )
+        .is_err());
+        assert!(verify_xkb_readback("us", "layout:     us\nvariant:    intl,variant2\n").is_err());
     }
 }
 

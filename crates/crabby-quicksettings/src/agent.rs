@@ -281,7 +281,12 @@ impl AgentApi {
                 read,
                 false,
             ),
-            mk("undo", "Undo the last applied change", control, false),
+            mk(
+                "undo",
+                "Undo the last applied change (system changes need confirmation)",
+                control,
+                confirm,
+            ),
         ]
     }
 
@@ -347,7 +352,7 @@ impl AgentApi {
                     action,
                     note.clone(),
                     true,
-                    "undo() runs the inverse through the same backend",
+                    "undo runs the inverse through the same backend (confirmation for system changes)",
                 );
                 Ok(note)
             }
@@ -511,11 +516,33 @@ impl AgentApi {
         Ok(self.state.accessibility_tree())
     }
 
+    /// Undo without confirmation. Reversing a system change
+    /// is itself a system change, so when confirmation is
+    /// required this refuses (keeping the entry) and the
+    /// caller retries via [`AgentApi::undo_confirmed`].
     pub fn undo(&mut self, now: i64) -> Result<String, String> {
+        self.undo_confirmed(now, false)
+    }
+
+    pub fn undo_confirmed(&mut self, now: i64, confirmed: bool) -> Result<String, String> {
         if !self.permissions.can_control {
             let msg = "permission denied: agent may not control quick settings".to_string();
             self.log(now, "undo", String::new(), false, "");
             return Err(msg);
+        }
+        // Confirmation gate, checked against the pending
+        // inverse before popping it: a refused undo changes
+        // no state and keeps its entry for a confirmed retry.
+        if let Some(inverse) = self.undo_stack.last() {
+            let is_system = match inverse {
+                Change::Toggle(t, _) => t.is_system(),
+                _ => true,
+            };
+            if is_system && self.permissions.require_confirmation && !confirmed {
+                let detail = format!("undo of {} - confirmation required", inverse.describe());
+                self.log(now, "undo", detail.clone(), false, "");
+                return Err(detail);
+            }
         }
         match self.undo_stack.pop() {
             Some(inverse) => {
@@ -614,9 +641,11 @@ mod tests {
         assert_eq!(a.state.brightness, 30);
         a.set_power_profile(11, "performance", true).unwrap();
         assert_eq!(a.undo_depth(), 2);
-        a.undo(12).unwrap();
+        // Both inverses reverse system changes, so undoing
+        // them needs the same confirmation applying them did.
+        a.undo_confirmed(12, true).unwrap();
         assert_eq!(a.state.power_profile, PowerProfile::Balanced);
-        a.undo(13).unwrap();
+        a.undo_confirmed(13, true).unwrap();
         assert_eq!(a.state.brightness, 70);
         assert!(a.undo(14).is_err());
         assert_eq!(a.audit().len(), 5);
@@ -726,6 +755,35 @@ mod tests {
         assert_eq!(a.undo_depth(), MAX_UNDO_ENTRIES);
         // Undo still works at the cap.
         assert!(a.undo(9999).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    use crate::tray::demo_registry;
+    struct OkRunner;
+    impl CommandRunner for OkRunner {
+        fn run(&mut self, _argv: &[String]) -> Result<(), crate::backend::RunnerError> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn proof5_agent_undo_of_system_change_needs_confirmation() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let mut a = AgentApi::new(QuickState::default(), demo_registry(), perms)
+            .with_runner(Box::new(OkRunner), PathBuf::from("/nonexistent-backlight"));
+        a.set_toggle(0, "wifi", false, true).unwrap();
+        assert!(!a.state.wifi);
+        // Undo reverses a system change: unconfirmed undo refuses
+        // and keeps the entry for a confirmed retry.
+        assert!(a.undo(1).is_err(), "unconfirmed system undo must refuse");
+        assert!(!a.state.wifi, "refused undo must not change state");
+        assert_eq!(a.undo_depth(), 1);
     }
 }
 

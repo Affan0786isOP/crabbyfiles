@@ -249,10 +249,21 @@ pub struct PolicySet {
 
 impl PolicySet {
     pub fn get(&self, scope: PolicyScope, id: &str) -> PolicyState {
+        // `entries` is pub, so a forged entry can carry a
+        // state `set` would have refused (a Toggle with a
+        // value, a value with control characters, an unknown
+        // id). Only entries that pass the same validation as
+        // `set` count; anything else reads Not Configured
+        // rather than becoming the effective policy.
+        let Some(def) = policy_def(id) else {
+            return PolicyState::NotConfigured;
+        };
         self.entries
             .iter()
-            .find(|(s, i, _)| *s == scope && i == id)
-            .map(|(_, _, st)| st.clone())
+            .filter(|(s, i, _)| *s == scope && i == id)
+            .map(|(_, _, st)| st)
+            .find(|st| st.is_configured() && validate(def, st).is_ok())
+            .cloned()
             .unwrap_or(PolicyState::NotConfigured)
     }
 
@@ -301,13 +312,33 @@ impl PolicySet {
     }
 
     pub fn configured_count(&self, scope: PolicyScope) -> usize {
-        self.entries.iter().filter(|(s, _, _)| *s == scope).count()
+        // Count what `get` would honour, not raw (possibly
+        // forged or duplicated) entries.
+        POLICY_CATALOG
+            .iter()
+            .filter(|def| self.get(scope, def.id).is_configured())
+            .count()
     }
 
     pub fn to_text(&self) -> String {
+        // Serialize only entries `get` would honour, first
+        // valid entry per scope+id. A forged value carrying
+        // a newline must not inject a second policy line
+        // that flips the reloaded state, and a forged
+        // duplicate must not sort ahead of the real entry.
+        let mut seen: Vec<(PolicyScope, &str)> = Vec::new();
         let mut lines: Vec<String> = self
             .entries
             .iter()
+            .filter(|(scope, id, state)| {
+                state.is_configured()
+                    && policy_def(id).is_some_and(|def| validate(def, state).is_ok())
+                    && !seen.contains(&(*scope, id.as_str()))
+                    && {
+                        seen.push((*scope, id.as_str()));
+                        true
+                    }
+            })
             .map(|(scope, id, state)| {
                 let value = match state {
                     PolicyState::Enabled(Some(v)) => format!("enabled:{v}"),
@@ -565,16 +596,27 @@ impl PolicySettings {
                 "policy.configured_count",
                 "Configured policies",
                 "Only policies Crabby actually honours are offered; computer scope wins over user scope",
-                format!("{} configured", self.set.entries.len()),
+                format!(
+                    "{} configured",
+                    self.set.configured_count(PolicyScope::Computer)
+                        + self.set.configured_count(PolicyScope::User)
+                ),
             ),
         ];
-        for (scope, id, _state) in self.set.entries.iter().take(32) {
-            rows.push(row_info(
-                &format!("policy.entry.{}.{}", scope.slug(), id),
-                id,
-                scope.label(),
-                "Configured".into(),
-            ));
+        // Rows come from the catalog via `get`, so a forged
+        // entry (unknown id, invalid value) cannot mint a
+        // row or smuggle text into a row id.
+        for scope in [PolicyScope::Computer, PolicyScope::User] {
+            for def in POLICY_CATALOG {
+                if self.set.get(scope, def.id).is_configured() {
+                    rows.push(row_info(
+                        &format!("policy.entry.{}.{}", scope.slug(), def.id),
+                        def.id,
+                        scope.label(),
+                        "Configured".into(),
+                    ));
+                }
+            }
         }
         rows
     }
@@ -634,5 +676,33 @@ mod proof3_tests {
         .unwrap();
         assert!(skipped >= 1);
         assert_eq!(settings.open_scope, PolicyScope::User);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_forged_entries_cannot_inject_policy_lines() {
+        let mut set = PolicySet::default();
+        // Direct pub-field forgery: value smuggles a second line
+        // that sorts first and would flip the reloaded state.
+        set.entries.push((
+            PolicyScope::Computer,
+            "agent.access".into(),
+            PolicyState::Enabled(Some("x\npolicy.computer.agent.access=disabled".into())),
+        ));
+        let (reloaded, _) = PolicySet::from_text(&set.to_text()).unwrap();
+        assert_ne!(
+            reloaded.effective("agent.access").0,
+            PolicyState::Disabled,
+            "injected line flipped effective policy: {:?}",
+            set.to_text()
+        );
+        // The forged entry itself is not a valid effective state.
+        assert_ne!(
+            set.effective("agent.access").0,
+            PolicyState::Enabled(Some("x\npolicy.computer.agent.access=disabled".into()))
+        );
     }
 }

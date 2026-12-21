@@ -276,7 +276,12 @@ impl BadgeStore {
     pub fn add(&mut self, app_id: &str, delta: u32) -> u32 {
         let next = self.count(app_id).saturating_add(delta).min(MAX_BADGE);
         self.set(app_id, next);
-        next
+        // Report what is actually stored, not what was
+        // attempted: `set` drops a new app at capacity and
+        // refuses an invalid id, and claiming `next` there
+        // would tell the caller a badge exists when it does
+        // not.
+        self.count(app_id)
     }
     pub fn clear(&mut self, app_id: &str) -> bool {
         clean_id(app_id).is_some_and(|id| self.counts.remove(&id).is_some())
@@ -808,5 +813,20 @@ mod tests {
         let lists = JumpLists::deserialize(&text);
         assert_eq!(lists.len(), MAX_JUMP_LIST_APPS);
         assert!(lists.get(" app0 ").is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_badge_add_at_capacity_reports_actual() {
+        let mut b = BadgeStore::new();
+        for i in 0..MAX_BADGE_APPS {
+            b.set(&format!("app{i}"), 1);
+        }
+        assert_eq!(b.add("new-app", 5), 0, "dropped badge claimed success");
+        assert_eq!(b.count("new-app"), 0);
+        assert_eq!(b.add("bad\tid", 5), 0);
     }
 }

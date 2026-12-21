@@ -499,14 +499,23 @@ fn desktop_session_is_hidden(content: &str) -> bool {
         return false;
     }
     let mut in_entry = false;
-    for raw in content.split('\n') {
-        if raw.chars().count() > MAX_LINE_CHARS {
-            // An overlong hide line masks rather than resurrecting
-            // a lower-priority copy (parse refuses it in-entry).
-            if in_entry && (raw.contains("NoDisplay") || raw.contains("Hidden")) {
-                return true;
-            }
-            continue;
+    for raw in content.lines() {
+        // No overlong-line skip here (unlike the session
+        // parser, which fails closed on them): padding a
+        // `Hidden=true` line past the line cap must not make
+        // the hide invisible to masking while the parser
+        // rejects the file, or the lower-priority duplicate
+        // resurrects. The whole file is already capped at
+        // MAX_DESKTOP_BYTES, so trimming every line is
+        // bounded; a padded section header trims the same way.
+        // An overlong line merely mentioning a hide key
+        // in-entry also masks (proof171), rather than
+        // resurrecting a lower-priority copy.
+        if raw.chars().count() > MAX_LINE_CHARS
+            && in_entry
+            && (raw.contains("NoDisplay") || raw.contains("Hidden"))
+        {
+            return true;
         }
         // Fail-closed masking recognises the group even under
         // Unicode padding the strict parser refuses.
@@ -1109,6 +1118,35 @@ gina:x:1006:1006:Gina:/home/gina:/bin/bash\n";
         let sessions =
             discover_sessions_in(&[(hi, SessionKind::Wayland), (lo, SessionKind::Wayland)]);
         assert!(sessions.is_empty(), "hidden entry masks the duplicate");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+    #[test]
+    fn proof5_padded_hidden_line_still_masks_lower_duplicate() {
+        let base = std::env::temp_dir().join(format!("crabby-login-proof5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let hi = base.join("hi");
+        let lo = base.join("lo");
+        std::fs::create_dir_all(&hi).unwrap();
+        std::fs::create_dir_all(&lo).unwrap();
+        let pad = " ".repeat(5000);
+        std::fs::write(
+            hi.join("crabby.desktop"),
+            format!("[Desktop Entry]\nName=Crabby\nExec=crabby\nHidden=true{pad}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            lo.join("crabby.desktop"),
+            "[Desktop Entry]\nName=Crabby\nExec=crabby\n",
+        )
+        .unwrap();
+        let sessions =
+            discover_sessions_in(&[(hi, SessionKind::Wayland), (lo, SessionKind::Wayland)]);
+        assert!(sessions.is_empty(), "padded Hidden must mask: {sessions:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }
