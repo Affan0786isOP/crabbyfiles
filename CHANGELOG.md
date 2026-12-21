@@ -24,6 +24,20 @@ version (currently 0.2.0, pre-release; packaging prep on
   has not yet cached in `ROOT` (it downloads some on demand
   during its own chain building) is not enumerated until cached.
   Real-Windows verification still owed.
+### Mail: blank white window on launch fixed (2026-12-21)
+- Crabby Mail's event loop gated painting on background changes
+  only (sync/poll results, pending sends). On a fresh launch --
+  demo mailbox, no configured account -- all of those are false,
+  and window events never marked the frame dirty, so no frame was
+  ever presented and the window stayed blank white (reported on
+  the v0.2.0 standalone Windows build; other apps painted their
+  first frame unconditionally). The loop now paints the first
+  frame unconditionally and repaints on any window event, like
+  Crabby Calendar; an unhandled key no longer cancels a pending
+  paint, and `present` receives the framebuffer's real (non-zero)
+  size. Regression tests pin the fresh-launch paint decision and
+  assert the first-frame scene is non-blank in Light/Dark/Glass.
+  Real-Windows retest of a rebuilt standalone is still owed.
 
 ### Community contributors: ezherulutas third round + ItsYoshiSaikono (2026-12-21)
 - **Seven more PRs merged from [ezherulutas](https://github.com/ezherulutas)**
