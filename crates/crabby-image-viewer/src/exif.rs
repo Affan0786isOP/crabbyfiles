@@ -1701,7 +1701,10 @@ mod hostile_exif_tests {
     fn entries_past_the_512_cap_are_not_read() {
         for o in ORDERS {
             // Count 0xFFFF, 513 entries present: filler, then
-            // Model at index 511 (last read) and Make at 512.
+            // Model at index 511 and Make at 512. A count past
+            // the cap reads as a corrupt IFD (proof round 3),
+            // not as a silently truncated directory, so no
+            // field is reported from it at all.
             let n = 513;
             let strings_at = IFD0 + 2 + n * 12 + 4;
             let mut w = Writer::new(o);
@@ -1719,8 +1722,28 @@ mod hostile_exif_tests {
             assert_eq!(w.buf.len(), strings_at);
             w.buf.extend_from_slice(MAKE);
             w.buf.extend_from_slice(MODEL);
+            assert!(
+                assert_sane(&w.buf, "cap").is_empty(),
+                "{o:?}: count past the cap must not report fields"
+            );
+            // Boundary: exactly 512 entries is inside the cap,
+            // and the Model at index 511 (the last entry) reads.
+            let n = 512;
+            let strings_at = IFD0 + 2 + n * 12 + 4;
+            let mut w = Writer::new(o);
+            w.buf.extend_from_slice(o.mark());
+            w.u16(42);
+            w.u32(IFD0 as u32);
+            w.u16(512);
+            for _ in 0..511 {
+                w.short(0xC000, 1);
+            }
+            w.entry(0x0110, 2, MODEL.len() as u32, strings_at as u32);
+            w.u32(0);
+            assert_eq!(w.buf.len(), strings_at);
+            w.buf.extend_from_slice(MODEL);
             assert_eq!(
-                pairs(&assert_sane(&w.buf, "cap")),
+                pairs(&assert_sane(&w.buf, "cap boundary")),
                 vec![("Camera model", "CC-1 Mk II")],
                 "{o:?}"
             );
