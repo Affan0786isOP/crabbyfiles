@@ -122,8 +122,12 @@ fn dims(canvas: &Canvas) -> (usize, usize) {
     (canvas.width as usize, canvas.height as usize)
 }
 
-/// Rec.601 luma in `0.0..=1.0`, alpha ignored.
+/// Rec.601 luma in `0.0..=1.0`; fully transparent pixels
+/// are canonical transparent black via `rgb` (proof 5).
 fn luma(px: u32) -> f32 {
+    if px >> 24 == 0 {
+        return 0.0;
+    }
     let r = ((px >> 16) & 0xff) as f32;
     let g = ((px >> 8) & 0xff) as f32;
     let b = (px & 0xff) as f32;
@@ -135,6 +139,12 @@ fn luma_field(canvas: &Canvas) -> Vec<f32> {
 }
 
 fn rgb(px: u32) -> [f32; 3] {
+    // Fully transparent pixels are canonical transparent
+    // black: stored RGB is invisible and must not drive
+    // analysis (proof round 5).
+    if px >> 24 == 0 {
+        return [0.0; 3];
+    }
     [
         ((px >> 16) & 0xff) as f32 / 255.0,
         ((px >> 8) & 0xff) as f32 / 255.0,

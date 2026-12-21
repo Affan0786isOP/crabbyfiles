@@ -34,7 +34,9 @@ pub mod shaping;
 pub mod variable;
 
 pub use font::{Contour, Font, FontError, GlyphId, Outline, Point};
-pub use raster::{rasterize_outline, AlphaBitmap, MAX_BITMAP_DIM, MAX_BITMAP_PIXELS};
+pub use raster::{
+    rasterize_outline, AlphaBitmap, MAX_BITMAP_DIM, MAX_BITMAP_PIXELS, MAX_FLATTENED_POINTS,
+};
 pub use segment::{
     grapheme_boundaries, grapheme_count, graphemes, is_combining_mark, is_extended_pictographic,
     reverse_graphemes, snap_to_grapheme_boundary, tail_graphemes, truncate_graphemes,
