@@ -23,12 +23,17 @@
 //!   MacRoman, Standard, PDFDoc and MacExpert encodings, the
 //!   Symbol/ZapfDingbats built-in encodings, and `/Differences`
 //!   (unknown named bases mint no fallback text; a FontDescriptor
-//!   Symbolic claim, an unreadable Flags/descriptor, or a FontName
-//!   naming another face likewise mints no guessed fallback),
+//!   Symbolic claim, a symbolic/dingbat face name with no Flags
+//!   claim, an unreadable Flags/descriptor, or a FontName naming
+//!   another family likewise mints no guessed fallback; a style
+//!   variant of the same family is the same face),
 //!   Type0/CIDFontType2 with
 //!   Identity-H, `/ToUnicode` CMaps, `/Widths`/`/MissingWidth` and CID
 //!   `/W` widths,
-//!   embedded TrueType (`FontFile2`) glyphs, and system-font substitution
+//!   embedded TrueType (`FontFile2`) and OpenType (`FontFile3`)
+//!   glyphs (a present but unusable/mismatched descriptor or
+//!   font-file stream mints no substitute glyphs or guessed
+//!   metrics), and system-font substitution
 //!   for the Base-14 fonts. `Tj`/`TJ`/`'`/`"`, `Tc`/`Tw`/`Tz`/`TL`/`Ts`/`Tr`.
 //!
 //! Optional content (layers, §8.11) is evaluated under the catalog
@@ -3360,6 +3365,18 @@ struct FontInfo {
     /// no guessed metric. `None` is absent (heuristic).
     missing_width: Option<f32>,
     embedded: Option<Rc<Font>>,
+    /// A FontDescriptor/font-file claim was present but
+    /// unusable (mismatched or unreadable descriptor, or
+    /// a FontFile/FontFile2/FontFile3 stream that is
+    /// wrong-type, duplicate-differing, undecodable,
+    /// length-incoherent or not a loadable single face):
+    /// no system-substitute glyphs and no guessed metric
+    /// are minted for it. Exact Widths/MissingWidth/CID
+    /// widths and exact text still apply. A coherent
+    /// Type1/CFF program we do not decode is not
+    /// unusable: substitution there is the documented
+    /// limit, not a hostile claim.
+    embedded_unusable: bool,
     /// `None` is absent (or the Identity name, flagged
     /// separately); `Some(empty)` is a present but
     /// unusable map (odd-length, undecodable, wrong-type
@@ -3374,6 +3391,9 @@ impl FontInfo {
     fn glyph_font(&self) -> Option<Rc<Font>> {
         if let Some(f) = &self.embedded {
             return Some(f.clone());
+        }
+        if self.embedded_unusable {
+            return None;
         }
         let mut slot = self.system.borrow_mut();
         if slot.is_none() {
@@ -3397,6 +3417,13 @@ impl FontInfo {
             if let Some(w) = self.missing_width {
                 return w;
             }
+        }
+        // An unusable embedded claim mints no guessed
+        // metric: simple codes advance zero (the CID
+        // default width is the spec-declared DW default,
+        // not a guess, so it stands).
+        if self.embedded_unusable {
+            return if self.cid { self.default_width } else { 0.0 };
         }
         if let (Some(font), Some(text)) = (self.glyph_font(), unicode) {
             if let Some(ch) = text.chars().next() {
@@ -4052,14 +4079,129 @@ fn subset_tag_stripped(name: &str) -> &str {
     }
 }
 
+/// Style tokens that name a weight/slant variant of the
+/// same family (Arial-Bold, Arial,Bold, ArialBold,
+/// Helvetica-BoldOblique). Width tokens (Narrow,
+/// Condensed, Extended) are deliberately absent: a width
+/// variant is a distinct family with distinct metrics,
+/// so ArialNarrow does not match Arial.
+const STYLE_TOKENS: &[&str] = &[
+    "BoldItalic",
+    "BoldOblique",
+    "ExtraBold",
+    "UltraBold",
+    "SemiBold",
+    "Semibold",
+    "DemiBold",
+    "Bold",
+    "Italic",
+    "Oblique",
+    "Regular",
+    "Medium",
+    "Light",
+    "Black",
+    "Heavy",
+    "Thin",
+    "Book",
+    "Roman",
+    "Demi",
+];
+
+/// Vendor/foundry suffixes (ArialMT, CourierNewPS,
+/// ZapfDingbatsITC, SymbolStd): same family for
+/// FontName identity, but not proof of the exact
+/// built-in encoding table.
+const VENDOR_TOKENS: &[&str] = &["ITC", "Std", "MT", "PS"];
+
+/// The family core of a font name: subset tag stripped,
+/// then trailing style (and optionally vendor) tokens
+/// stripped repeatedly, whether separator-delimited
+/// (`Arial-Bold`, `Arial,Bold`, case-insensitive) or
+/// concatenated CamelCase (`ArialBold`, exact token
+/// after a lowercase letter, so `Highlight` keeps its
+/// `light`). A token alone is its own core (`Bold`
+/// matches nothing but `Bold`).
+fn family_core(name: &str, vendor: bool) -> &str {
+    let mut core = subset_tag_stripped(name);
+    loop {
+        let mut stripped = None;
+        let tokens = STYLE_TOKENS
+            .iter()
+            .chain(if vendor { VENDOR_TOKENS } else { &[] }.iter());
+        for token in tokens {
+            if core.len() <= token.len() {
+                continue;
+            }
+            let Some((head, tail)) = core
+                .get(..core.len() - token.len())
+                .zip(core.get(core.len() - token.len()..))
+            else {
+                continue;
+            };
+            if let Some(family) = head.strip_suffix(['-', ',']) {
+                if !family.is_empty() && tail.eq_ignore_ascii_case(token) {
+                    stripped = Some(family);
+                    break;
+                }
+            } else if tail == *token
+                && head
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            {
+                stripped = Some(head);
+                break;
+            }
+        }
+        match stripped {
+            Some(family) => core = family,
+            None => return core,
+        }
+    }
+}
+
+/// Does this face name identify a symbolic/dingbat/icon
+/// face? Known markers as substrings of the
+/// alphanumeric-lowercased name (Wingdings, Webdings,
+/// SymbolMT, ZapfDingbatsITC, NotoSansSymbols,
+/// FontAwesome). An unknown family name alone is not a
+/// symbolic indication — most are Latin, and guessing
+/// otherwise would kill extraction for ordinary
+/// non-Base-14 faces; that is the honest limit. An
+/// explicit Encoding/Differences/ToUnicode always
+/// overrides the name.
+fn symbolic_named(name: &str) -> bool {
+    let flat: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    [
+        "symbol",
+        "dingbat",
+        "wingding",
+        "webding",
+        "fontawesome",
+        "materialicons",
+        "glyphicons",
+        "octicons",
+        "ionicons",
+    ]
+    .iter()
+    .any(|marker| flat.contains(marker))
+}
+
 fn builtin_face_encoding(base_font: &str) -> Option<BaseEncoding> {
     // A `+` that is not a well-formed subset tag claims
     // no built-in table.
     if base_font.contains('+') && subset_tag_stripped(base_font) == base_font {
         return None;
     }
-    let name = subset_tag_stripped(base_font);
-    match name {
+    // Style variants of the carried faces keep the exact
+    // table (Symbol-Bold is still Symbol encoding);
+    // vendor variants (SymbolMT, ZapfDingbatsITC) do not
+    // claim it and fall to the symbolic-name refusal.
+    match family_core(base_font, false) {
         "Symbol" => Some(BaseEncoding::Symbol),
         "ZapfDingbats" => Some(BaseEncoding::ZapfDingbats),
         _ => None,
@@ -4802,15 +4944,25 @@ impl<'a> Interp<'a> {
             Some(_) => (None, true),
             None => (None, descriptor_present),
         };
-        let descriptor_mismatch = match &descriptor_dict {
+        // FontName identity: subset tags aside, a style
+        // variant of the same family (FontName Arial-Bold
+        // over BaseFont Arial, or the reverse) is the
+        // same face family and keeps the descriptor
+        // trusted; a different family core (including a
+        // width variant) belongs to some other face.
+        let descriptor_font_name = match &descriptor_dict {
             Some(fd) if fd.iter().any(|(k, _)| k == "FontName") => {
-                let font_name = clean_name(unique(fd, "FontName"));
-                font_name.is_empty()
-                    || (!base_font.is_empty()
-                        && subset_tag_stripped(&font_name) != subset_tag_stripped(&base_font))
+                clean_name(unique(fd, "FontName"))
             }
-            _ => false,
+            _ => String::new(),
         };
+        let font_name_present = descriptor_dict
+            .as_ref()
+            .is_some_and(|fd| fd.iter().any(|(k, _)| k == "FontName"));
+        let descriptor_mismatch = font_name_present
+            && (descriptor_font_name.is_empty()
+                || (!base_font.is_empty()
+                    && family_core(&descriptor_font_name, true) != family_core(&base_font, true)));
         let descriptor_trusted = descriptor_dict.is_some() && !descriptor_mismatch;
         // FontDescriptor Flags: bit 3 (value 4) Symbolic,
         // bit 6 (value 32) Nonsymbolic. A present Flags
@@ -4844,7 +4996,24 @@ impl<'a> Interp<'a> {
         // fallback. No descriptor, no Flags, or neither
         // bit keeps the lenient fallback above.
         let base_font_present = dict.iter().any(|(k, _)| k == "BaseFont");
-        let builtin = builtin_face_encoding(&base_font);
+        // Identity for the built-in/symbolic reading:
+        // BaseFont, or FontName when BaseFont is absent
+        // (a present but unidentifiable BaseFont claims
+        // nothing and poisons below, FontName or not).
+        let identity: &str = if !base_font.is_empty() {
+            &base_font
+        } else if !base_font_present {
+            &descriptor_font_name
+        } else {
+            ""
+        };
+        let builtin = builtin_face_encoding(identity);
+        // A symbolic/dingbat/icon face name with no Flags
+        // claim (no descriptor, no Flags, or neither bit)
+        // must not silently guess WinAnsi Latin either:
+        // the name itself is the symbolic indication.
+        // Only the exact carried tables mint text.
+        let symbolic_name = symbolic_named(identity);
         let symbolic = flags.map_or(false, |f| f & 4 != 0);
         let nonsymbolic = flags.map_or(false, |f| f & 32 != 0);
         let default_encoding = if descriptor_unusable || descriptor_mismatch || flags_unusable {
@@ -4854,7 +5023,7 @@ impl<'a> Interp<'a> {
         } else if symbolic {
             builtin.unwrap_or(BaseEncoding::Unsupported)
         } else if nonsymbolic {
-            if builtin.is_some() {
+            if builtin.is_some() || symbolic_name {
                 BaseEncoding::Unsupported
             } else {
                 BaseEncoding::WinAnsi
@@ -4862,6 +5031,7 @@ impl<'a> Interp<'a> {
         } else {
             match builtin {
                 Some(enc) => enc,
+                None if symbolic_name => BaseEncoding::Unsupported,
                 None if base_font_present && base_font.is_empty() => BaseEncoding::Unsupported,
                 None => BaseEncoding::WinAnsi,
             }
@@ -4880,6 +5050,7 @@ impl<'a> Interp<'a> {
             default_width: 1000.0,
             missing_width: None,
             embedded: None,
+            embedded_unusable: false,
             cid_to_gid: None,
             cid_to_gid_identity: false,
             system: std::cell::RefCell::new(None),
@@ -5029,9 +5200,15 @@ impl<'a> Interp<'a> {
             parse_cid_widths(&w, self.doc, &mut info.cid_widths);
         }
         // Only a trusted descriptor (readable, FontName
-        // matching BaseFont) contributes its MissingWidth
-        // and embedded font; an unusable or mismatched one
-        // was already refused above.
+        // matching BaseFont family) contributes its
+        // MissingWidth and embedded font. A present but
+        // unusable/mismatched descriptor also mints no
+        // substitute glyphs or guessed metric: its face
+        // identity is ambiguous, so painting a system
+        // face under it would be false-ready.
+        if descriptor_present && !descriptor_trusted {
+            info.embedded_unusable = true;
+        }
         if descriptor_trusted {
             if let Some(fd) = &descriptor_dict {
                 // MissingWidth: the declared width for codes
@@ -5047,15 +5224,135 @@ impl<'a> Interp<'a> {
                             .unwrap_or(0.0),
                     );
                 }
-                if let Some(Obj::Stream(d, raw)) = unique(fd, "FontFile2") {
-                    if let Ok(bytes) = self.doc.decode_stream(&d, &raw) {
-                        if let Ok(font) = Font::load(bytes) {
-                            info.embedded = Some(Rc::new(font));
+                // Embedded font program: at most one of
+                // FontFile (Type1), FontFile2 (TrueType),
+                // FontFile3 (CFF/OpenType). A present claim
+                // that is wrong-type, duplicate-differing,
+                // undecodable, length-incoherent (stream
+                // Length vs encoded bytes; Length1 vs
+                // decoded program; Type1 Length1+2+3 vs
+                // decoded program), of unknown FontFile3
+                // Subtype, a collection instead of a single
+                // face, or not loadable where loadable is
+                // claimed, poisons glyphs/metrics instead
+                // of falling back to system substitution as
+                // if no embedded face had been declared.
+                // A coherent Type1/CFF program keeps the
+                // documented limit: outlines are not
+                // decoded, substitution by name/unicode is
+                // used, and exact text/widths still apply.
+                let kinds: Vec<&str> = ["FontFile", "FontFile2", "FontFile3"]
+                    .into_iter()
+                    .filter(|kind| fd.iter().any(|(k, _)| k == kind))
+                    .collect();
+                if kinds.len() > 1 {
+                    info.embedded_unusable = true;
+                } else if let Some(kind) = kinds.first() {
+                    // Declared length entry: outer None is a
+                    // present but unreadable/differing
+                    // value, Some(None) absent.
+                    let declared = |d: &[(String, Obj)], key: &str| -> Option<Option<usize>> {
+                        if !d.iter().any(|(k, _)| k == key) {
+                            return Some(None);
+                        }
+                        match unique(d, key) {
+                            Some(Obj::Int(i)) if i >= 0 => usize::try_from(i).ok().map(Some),
+                            _ => None,
+                        }
+                    };
+                    let stream = match unique(fd, kind) {
+                        Some(Obj::Stream(d, raw)) => Some((d, raw)),
+                        _ => None,
+                    };
+                    let mut loadable: Option<Vec<u8>> = None;
+                    let mut coherent = false;
+                    if let Some((d, raw)) = &stream {
+                        // Differing duplicates of any stream
+                        // grammar key are ambiguous identity,
+                        // never last-wins.
+                        let dup_ok = [
+                            "Filter",
+                            "DecodeParms",
+                            "DP",
+                            "Length",
+                            "Length1",
+                            "Length2",
+                            "Length3",
+                            "Subtype",
+                        ]
+                        .iter()
+                        .all(|key| !d.iter().any(|(k, _)| k == key) || unique(d, key).is_some());
+                        let length_ok = matches!(declared(d, "Length"), Some(None))
+                            || declared(d, "Length") == Some(Some(raw.len()));
+                        if dup_ok && length_ok {
+                            if let Ok(bytes) = self.doc.decode_stream(d, raw) {
+                                let l1 = declared(d, "Length1");
+                                let l2 = declared(d, "Length2");
+                                let l3 = declared(d, "Length3");
+                                let subtype_present = d.iter().any(|(k, _)| k == "Subtype");
+                                coherent = match *kind {
+                                    "FontFile2" => {
+                                        !subtype_present
+                                            && l2 == Some(None)
+                                            && l3 == Some(None)
+                                            && (l1 == Some(None) || l1 == Some(Some(bytes.len())))
+                                    }
+                                    "FontFile" => {
+                                        !subtype_present
+                                            && match (l1, l2, l3) {
+                                                (Some(Some(a)), Some(Some(b)), Some(Some(c))) => {
+                                                    a > 0
+                                                        && a.checked_add(b)
+                                                            .and_then(|s| s.checked_add(c))
+                                                            == Some(bytes.len())
+                                                }
+                                                _ => false,
+                                            }
+                                    }
+                                    _ => {
+                                        // FontFile3
+                                        l2 == Some(None)
+                                            && l3 == Some(None)
+                                            && !bytes.is_empty()
+                                            && (l1 == Some(None) || l1 == Some(Some(bytes.len())))
+                                            && match unique(d, "Subtype") {
+                                                Some(Obj::Name(name))
+                                                    if name == "Type1C"
+                                                        || name == "CIDFontType0C" =>
+                                                {
+                                                    true
+                                                }
+                                                Some(Obj::Name(name)) if name == "OpenType" => {
+                                                    loadable = Some(bytes.clone());
+                                                    true
+                                                }
+                                                _ => false,
+                                            }
+                                    }
+                                };
+                                if coherent && *kind == "FontFile2" {
+                                    loadable = Some(bytes);
+                                }
+                            }
+                        }
+                    }
+                    if !coherent {
+                        info.embedded_unusable = true;
+                    } else if let Some(bytes) = loadable {
+                        // A collection (`ttcf`) does not name
+                        // which face the descriptor meant;
+                        // loading the first face guesses.
+                        let font = if bytes.starts_with(b"ttcf") {
+                            None
+                        } else {
+                            Font::load(bytes).ok()
+                        };
+                        match font {
+                            Some(font) => info.embedded = Some(Rc::new(font)),
+                            None => info.embedded_unusable = true,
                         }
                     }
                 }
-                // FontFile3 (CFF) outlines are not decoded; system substitution
-                // by name/unicode is used instead.
             }
         }
         if let Some(dd) = &descendant_dict {
@@ -9795,6 +10092,664 @@ mod tests {
             ),
         ]));
         assert!(info.embedded.is_some(), "CID matching FontFile2 refused");
+    }
+
+    fn proof184_ttf() -> &'static [u8] {
+        include_bytes!("../../text/assets/crabby-fallback-sans.ttf")
+    }
+
+    fn proof184_font_with_fd(fd: Vec<(String, Obj)>) -> FontInfo {
+        proof183_font("Helvetica", proof183_fd(fd))
+    }
+
+    /// A present but unusable embedded font must mint no
+    /// substitute glyphs and no guessed metric: exact
+    /// text/widths still apply, everything else is zero.
+    fn proof184_assert_poisoned(info: &FontInfo, what: &str) {
+        assert!(info.embedded.is_none(), "{what}: embedded loaded");
+        assert!(info.glyph_font().is_none(), "{what}: substitute glyphs");
+        assert_eq!(
+            info.width_of(0x61, Some("a")),
+            0.0,
+            "{what}: guessed metric"
+        );
+    }
+
+    #[test]
+    fn proof184_fontfile2_unusable_no_substitution() {
+        // Valid embedded TrueType keeps loading; identical
+        // duplicates keep.
+        let info = proof184_font_with_fd(vec![proof180_kv(
+            "FontFile2",
+            proof181_stream(proof184_ttf()),
+        )]);
+        assert!(info.embedded.is_some(), "valid FontFile2 refused");
+        let info = proof184_font_with_fd(vec![
+            proof180_kv("FontFile2", proof181_stream(proof184_ttf())),
+            proof180_kv("FontFile2", proof181_stream(proof184_ttf())),
+        ]);
+        assert!(info.embedded.is_some(), "identical duplicate refused");
+        // Wrong-type, undecodable, garbage, truncated,
+        // empty and differing-duplicate FontFile2 streams
+        // are a declared embedded face we cannot read:
+        // system substitution must not mint its glyphs or
+        // metrics as if it were that face. Exact encoding
+        // text still extracts.
+        let mut padded = proof184_ttf().to_vec();
+        padded.push(0);
+        for (what, fd) in [
+            (
+                "wrong-type name",
+                vec![proof180_kv("FontFile2", Obj::Name("Helvetica".into()))],
+            ),
+            (
+                "wrong-type dict",
+                vec![proof180_kv("FontFile2", Obj::Dict(Vec::new()))],
+            ),
+            (
+                "wrong-type string",
+                vec![proof180_kv("FontFile2", Obj::Str(proof184_ttf().to_vec()))],
+            ),
+            ("null", vec![proof180_kv("FontFile2", Obj::Null)]),
+            (
+                "undecodable",
+                vec![proof180_kv(
+                    "FontFile2",
+                    proof181_bad_stream(proof184_ttf()),
+                )],
+            ),
+            (
+                "garbage",
+                vec![proof180_kv(
+                    "FontFile2",
+                    proof181_stream(b"not a font at all"),
+                )],
+            ),
+            (
+                "truncated",
+                vec![proof180_kv(
+                    "FontFile2",
+                    proof181_stream(&proof184_ttf()[..100]),
+                )],
+            ),
+            (
+                "empty",
+                vec![proof180_kv("FontFile2", proof181_stream(&[]))],
+            ),
+            (
+                "differing duplicate",
+                vec![
+                    proof180_kv("FontFile2", proof181_stream(proof184_ttf())),
+                    proof180_kv("FontFile2", proof181_stream(&padded)),
+                ],
+            ),
+        ] {
+            let info = proof184_font_with_fd(fd);
+            proof184_assert_poisoned(&info, what);
+            assert_eq!(
+                info.unicode_of(0x61).as_deref(),
+                Some("a"),
+                "{what}: exact text lost"
+            );
+        }
+        // A TrueType Collection is not a single embedded
+        // face: loading its first face guesses which face
+        // the descriptor meant.
+        let ttf = proof184_ttf();
+        let shift = 16u32;
+        let mut ttc = Vec::new();
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc.extend_from_slice(&1u32.to_be_bytes());
+        ttc.extend_from_slice(&shift.to_be_bytes());
+        let mut face = ttf.to_vec();
+        let num_tables = u16::from_be_bytes([face[4], face[5]]) as usize;
+        for i in 0..num_tables {
+            let at = 12 + i * 16 + 8;
+            let off = u32::from_be_bytes(face[at..at + 4].try_into().unwrap());
+            face[at..at + 4].copy_from_slice(&(off + shift).to_be_bytes());
+        }
+        ttc.extend_from_slice(&face);
+        let info = proof184_font_with_fd(vec![proof180_kv("FontFile2", proof181_stream(&ttc))]);
+        proof184_assert_poisoned(&info, "ttcf collection");
+        // Exact Widths/MissingWidth still win over the
+        // poison; only guessed metrics are refused.
+        let info = proof180_font(vec![
+            proof180_kv("BaseFont", Obj::Name("Helvetica".into())),
+            proof180_kv("FirstChar", Obj::Int(65)),
+            proof180_kv("Widths", Obj::Array(vec![Obj::Int(700)])),
+            proof180_kv(
+                "FontDescriptor",
+                proof183_fd(vec![
+                    proof180_kv("MissingWidth", Obj::Int(250)),
+                    proof180_kv("FontFile2", proof181_stream(b"garbage")),
+                ]),
+            ),
+        ]);
+        assert_eq!(info.width_of(65, Some("A")), 700.0);
+        assert_eq!(info.width_of(66, Some("B")), 250.0);
+    }
+
+    #[test]
+    fn proof184_fontfile_lengths_and_kinds() {
+        let ttf = proof184_ttf();
+        let stream_with = |dict: Vec<(String, Obj)>, raw: &[u8]| Obj::Stream(dict, raw.to_vec());
+        // Length1 is the decoded font-program length for
+        // FontFile2: exact keeps, anything else (off by
+        // one, zero, negative, real, name, differing
+        // duplicate) is a truncated/padded program.
+        let info = proof184_font_with_fd(vec![proof180_kv(
+            "FontFile2",
+            stream_with(
+                vec![proof180_kv("Length1", Obj::Int(ttf.len() as i64))],
+                ttf,
+            ),
+        )]);
+        assert!(info.embedded.is_some(), "exact Length1 refused");
+        for (what, dict) in [
+            (
+                "Length1 short",
+                vec![proof180_kv("Length1", Obj::Int(ttf.len() as i64 - 1))],
+            ),
+            (
+                "Length1 long",
+                vec![proof180_kv("Length1", Obj::Int(ttf.len() as i64 + 1))],
+            ),
+            ("Length1 zero", vec![proof180_kv("Length1", Obj::Int(0))]),
+            (
+                "Length1 negative",
+                vec![proof180_kv("Length1", Obj::Int(-1))],
+            ),
+            (
+                "Length1 real",
+                vec![proof180_kv("Length1", Obj::Real(ttf.len() as f64))],
+            ),
+            (
+                "Length1 name",
+                vec![proof180_kv("Length1", Obj::Name("Long".into()))],
+            ),
+            (
+                "Length1 duplicate",
+                vec![
+                    proof180_kv("Length1", Obj::Int(ttf.len() as i64)),
+                    proof180_kv("Length1", Obj::Int(1)),
+                ],
+            ),
+            // Length2/Length3 and Subtype belong to other
+            // font-file kinds; on FontFile2 they make the
+            // stream grammar ambiguous.
+            (
+                "Length2 on FontFile2",
+                vec![proof180_kv("Length2", Obj::Int(1))],
+            ),
+            (
+                "Length3 on FontFile2",
+                vec![proof180_kv("Length3", Obj::Int(512))],
+            ),
+            (
+                "Subtype on FontFile2",
+                vec![proof180_kv("Subtype", Obj::Name("OpenType".into()))],
+            ),
+            // The stream /Length is the encoded byte count.
+            (
+                "Length mismatch",
+                vec![proof180_kv("Length", Obj::Int(ttf.len() as i64 - 1))],
+            ),
+            (
+                "Length duplicate",
+                vec![
+                    proof180_kv("Length", Obj::Int(ttf.len() as i64)),
+                    proof180_kv("Length", Obj::Int(1)),
+                ],
+            ),
+        ] {
+            let info =
+                proof184_font_with_fd(vec![proof180_kv("FontFile2", stream_with(dict, ttf))]);
+            proof184_assert_poisoned(&info, what);
+        }
+        let info = proof184_font_with_fd(vec![proof180_kv(
+            "FontFile2",
+            stream_with(vec![proof180_kv("Length", Obj::Int(ttf.len() as i64))], ttf),
+        )]);
+        assert!(info.embedded.is_some(), "exact Length refused");
+
+        // FontFile (Type1): Length1+Length2+Length3 must
+        // account for every decoded byte. A coherent
+        // program keeps the documented substitution limit
+        // (no Type1 outlines decoded); an incoherent one
+        // poisons glyphs/metrics instead.
+        let type1 = vec![b'x'; 527];
+        let type1_stream = |l1: i64, l2: i64, l3: i64| {
+            stream_with(
+                vec![
+                    proof180_kv("Length1", Obj::Int(l1)),
+                    proof180_kv("Length2", Obj::Int(l2)),
+                    proof180_kv("Length3", Obj::Int(l3)),
+                ],
+                &type1,
+            )
+        };
+        let info = proof184_font_with_fd(vec![proof180_kv("FontFile", type1_stream(10, 5, 512))]);
+        assert!(info.embedded.is_none(), "Type1 outlines claimed");
+        assert_eq!(info.width_of(0x61, None), 500.0, "coherent Type1 poisoned");
+        for (what, fd) in [
+            (
+                "Type1 length sum short",
+                vec![proof180_kv("FontFile", type1_stream(10, 5, 511))],
+            ),
+            (
+                "Type1 length sum long",
+                vec![proof180_kv("FontFile", type1_stream(10, 5, 513))],
+            ),
+            (
+                "Type1 missing Length2",
+                vec![proof180_kv(
+                    "FontFile",
+                    stream_with(
+                        vec![
+                            proof180_kv("Length1", Obj::Int(15)),
+                            proof180_kv("Length3", Obj::Int(512)),
+                        ],
+                        &type1,
+                    ),
+                )],
+            ),
+            (
+                "Type1 wrong-type",
+                vec![proof180_kv("FontFile", Obj::Name("Type1".into()))],
+            ),
+            (
+                "Type1 undecodable",
+                vec![proof180_kv("FontFile", proof181_bad_stream(&type1))],
+            ),
+            (
+                "Type1 differing duplicate",
+                vec![
+                    proof180_kv("FontFile", type1_stream(10, 5, 512)),
+                    proof180_kv("FontFile", type1_stream(11, 4, 512)),
+                ],
+            ),
+        ] {
+            let info = proof184_font_with_fd(fd);
+            proof184_assert_poisoned(&info, what);
+        }
+
+        // FontFile3: Subtype names the program kind.
+        // Type1C/CIDFontType0C keep the documented
+        // substitution limit when coherent; OpenType is a
+        // loadable sfnt and must actually load.
+        for subtype in ["Type1C", "CIDFontType0C"] {
+            let info = proof184_font_with_fd(vec![proof180_kv(
+                "FontFile3",
+                stream_with(
+                    vec![proof180_kv("Subtype", Obj::Name(subtype.into()))],
+                    b"bare-cff-bytes",
+                ),
+            )]);
+            assert!(info.embedded.is_none(), "{subtype} outlines claimed");
+            assert_eq!(
+                info.width_of(0x61, None),
+                500.0,
+                "coherent {subtype} poisoned"
+            );
+        }
+        let info = proof184_font_with_fd(vec![proof180_kv(
+            "FontFile3",
+            stream_with(
+                vec![
+                    proof180_kv("Subtype", Obj::Name("OpenType".into())),
+                    proof180_kv("Length1", Obj::Int(ttf.len() as i64)),
+                ],
+                ttf,
+            ),
+        )]);
+        assert!(info.embedded.is_some(), "OpenType FontFile3 refused");
+        for (what, stream) in [
+            (
+                "FontFile3 no Subtype",
+                stream_with(Vec::new(), b"bare-cff-bytes"),
+            ),
+            (
+                "FontFile3 unknown Subtype",
+                stream_with(
+                    vec![proof180_kv("Subtype", Obj::Name("Foo".into()))],
+                    b"bare-cff-bytes",
+                ),
+            ),
+            (
+                "FontFile3 wrong-type Subtype",
+                stream_with(vec![proof180_kv("Subtype", Obj::Int(1))], b"bare-cff"),
+            ),
+            (
+                "FontFile3 duplicate Subtype",
+                stream_with(
+                    vec![
+                        proof180_kv("Subtype", Obj::Name("Type1C".into())),
+                        proof180_kv("Subtype", Obj::Name("OpenType".into())),
+                    ],
+                    ttf,
+                ),
+            ),
+            (
+                "FontFile3 Length1 mismatch",
+                stream_with(
+                    vec![
+                        proof180_kv("Subtype", Obj::Name("Type1C".into())),
+                        proof180_kv("Length1", Obj::Int(1)),
+                    ],
+                    b"bare-cff-bytes",
+                ),
+            ),
+            (
+                "FontFile3 Length2",
+                stream_with(
+                    vec![
+                        proof180_kv("Subtype", Obj::Name("Type1C".into())),
+                        proof180_kv("Length2", Obj::Int(1)),
+                    ],
+                    b"bare-cff-bytes",
+                ),
+            ),
+            (
+                "OpenType garbage",
+                stream_with(
+                    vec![proof180_kv("Subtype", Obj::Name("OpenType".into()))],
+                    b"not a font",
+                ),
+            ),
+            ("FontFile3 wrong-type", Obj::Name("CFF".into())),
+            (
+                "FontFile3 undecodable",
+                proof181_bad_stream(b"bare-cff-bytes"),
+            ),
+        ] {
+            let info = proof184_font_with_fd(vec![proof180_kv("FontFile3", stream)]);
+            proof184_assert_poisoned(&info, what);
+        }
+        // Two font-file kinds at once claim two different
+        // embedded programs: neither may win.
+        let info = proof184_font_with_fd(vec![
+            proof180_kv("FontFile2", proof181_stream(ttf)),
+            proof180_kv(
+                "FontFile3",
+                stream_with(
+                    vec![proof180_kv("Subtype", Obj::Name("Type1C".into()))],
+                    b"bare-cff-bytes",
+                ),
+            ),
+        ]);
+        proof184_assert_poisoned(&info, "FontFile2+FontFile3");
+        let info = proof184_font_with_fd(vec![
+            proof180_kv("FontFile", type1_stream(10, 5, 512)),
+            proof180_kv("FontFile2", proof181_stream(ttf)),
+        ]);
+        proof184_assert_poisoned(&info, "FontFile+FontFile2");
+    }
+
+    #[test]
+    fn proof184_untrusted_descriptor_no_glyphs_metrics() {
+        // A mismatched/unusable descriptor already mints
+        // no guessed text (proof183); it must also mint
+        // no substitute glyphs and no guessed metric.
+        let info = proof183_font(
+            "Helvetica",
+            proof183_fd(vec![
+                proof180_kv("FontName", Obj::Name("Symbol".into())),
+                proof180_kv("FontFile2", proof181_stream(proof184_ttf())),
+            ]),
+        );
+        proof184_assert_poisoned(&info, "FontName mismatch");
+        for bad in [Obj::Int(4), Obj::Name("Symbolic".into()), Obj::Null] {
+            let info = proof183_font("Helvetica", bad);
+            proof184_assert_poisoned(&info, "unusable descriptor");
+        }
+        let info = proof180_font(vec![
+            proof180_kv("BaseFont", Obj::Name("Helvetica".into())),
+            proof180_kv(
+                "FontDescriptor",
+                proof183_fd(vec![proof180_kv("Flags", Obj::Int(4))]),
+            ),
+            proof180_kv(
+                "FontDescriptor",
+                proof183_fd(vec![proof180_kv("Flags", Obj::Int(32))]),
+            ),
+        ]);
+        proof184_assert_poisoned(&info, "differing duplicate descriptor");
+        // CID: ToUnicode text stays exact under a
+        // mismatched descendant descriptor, but no glyph
+        // face is minted for it.
+        let info = proof180_font(vec![
+            proof180_kv("Subtype", Obj::Name("Type0".into())),
+            proof180_kv("BaseFont", Obj::Name("ABCDEF+Custom".into())),
+            proof180_kv(
+                "ToUnicode",
+                proof181_stream(b"1 beginbfchar\n<0041> <03B1>\nendbfchar"),
+            ),
+            proof180_kv(
+                "DescendantFonts",
+                Obj::Array(vec![Obj::Dict(vec![
+                    proof180_kv("BaseFont", Obj::Name("ABCDEF+Custom".into())),
+                    proof180_kv(
+                        "FontDescriptor",
+                        proof183_fd(vec![
+                            proof180_kv("FontName", Obj::Name("Other".into())),
+                            proof180_kv("FontFile2", proof181_stream(proof184_ttf())),
+                        ]),
+                    ),
+                ])]),
+            ),
+        ]);
+        assert_eq!(info.unicode_of(65).as_deref(), Some("\u{03b1}"));
+        assert!(info.embedded.is_none(), "CID mismatch embedded");
+        assert!(info.glyph_font().is_none(), "CID mismatch substitute");
+        // Absent descriptor / trusted descriptor without a
+        // font file keep established substitution metrics.
+        assert_eq!(proof182_base("Helvetica").width_of(0x61, None), 500.0);
+        let info = proof184_font_with_fd(vec![proof180_kv("Flags", Obj::Int(32))]);
+        assert_eq!(info.width_of(0x61, None), 500.0);
+    }
+
+    #[test]
+    fn proof184_symbolic_name_no_flags() {
+        // A face whose name identifies it as symbolic /
+        // dingbat / icon, with no Flags claim at all, must
+        // not silently guess WinAnsi Latin. (Symbol and
+        // ZapfDingbats themselves carry exact tables.)
+        for base in [
+            "Wingdings",
+            "Wingdings2",
+            "Webdings",
+            "ABCDEF+Wingdings",
+            "SymbolMT",
+            "ZapfDingbatsITC",
+            "ITCZapfDingbats",
+            "NotoSansSymbols",
+            "SegoeUISymbol",
+            "FontAwesome",
+            "MaterialIcons",
+        ] {
+            assert_eq!(
+                proof182_base(base).unicode_of(0x61),
+                None,
+                "{base} no-Flags guessed WinAnsi"
+            );
+            // Descriptor present but no Flags, and Flags
+            // with neither symbolic bit, say no more.
+            let info = proof183_font(base, proof183_fd(Vec::new()));
+            assert_eq!(info.unicode_of(0x61), None, "{base} empty fd guessed");
+            for flags in [0, 2, 64] {
+                let info = proof183_flags(base, Obj::Int(flags));
+                assert_eq!(info.unicode_of(0x61), None, "{base} Flags {flags} guessed");
+            }
+            // A Nonsymbolic claim over a symbolic-named
+            // face is the same contradiction as over
+            // Symbol itself (proof183): guess neither.
+            let info = proof183_flags(base, Obj::Int(32));
+            assert_eq!(info.unicode_of(0x61), None, "{base} nonsymbolic guessed");
+        }
+        // Style variants of the two carried faces keep
+        // their exact built-in tables.
+        for base in ["Symbol-Bold", "Symbol,Bold", "ABCDEF+Symbol-Italic"] {
+            assert_eq!(
+                proof182_base(base).unicode_of(0x61).as_deref(),
+                Some("\u{03b1}"),
+                "{base} lost Symbol table"
+            );
+        }
+        assert_eq!(
+            proof182_base("ZapfDingbats-Bold")
+                .unicode_of(0x33)
+                .as_deref(),
+            Some("\u{2713}")
+        );
+        // Explicit claims still override the name: named
+        // Encoding, Differences and ToUnicode are exact,
+        // and their neighbours mint nothing.
+        let info = proof180_font(vec![
+            proof180_kv("BaseFont", Obj::Name("Wingdings".into())),
+            proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())),
+        ]);
+        assert_eq!(info.unicode_of(0x61).as_deref(), Some("a"));
+        let info = proof180_font(vec![
+            proof180_kv("BaseFont", Obj::Name("Wingdings".into())),
+            proof180_kv(
+                "Encoding",
+                Obj::Dict(vec![proof180_kv(
+                    "Differences",
+                    Obj::Array(vec![Obj::Int(65), Obj::Name("Alpha".into())]),
+                )]),
+            ),
+        ]);
+        assert_eq!(info.unicode_of(65).as_deref(), Some("\u{0391}"));
+        assert_eq!(info.unicode_of(66), None, "Wingdings neighbour guessed");
+        let info = proof180_font(vec![
+            proof180_kv("BaseFont", Obj::Name("Wingdings".into())),
+            proof180_kv(
+                "ToUnicode",
+                proof181_stream(b"1 beginbfchar\n<41> <03B1>\nendbfchar"),
+            ),
+        ]);
+        assert_eq!(info.unicode_of(65).as_deref(), Some("\u{03b1}"));
+        assert_eq!(info.unicode_of(66), None, "Wingdings neighbour guessed");
+        // FontName is the identity when BaseFont is absent.
+        for (font_name, want) in [
+            ("Wingdings", None),
+            ("Symbol", Some("\u{03b1}")),
+            ("Helvetica", Some("a")),
+        ] {
+            let info = proof180_font(vec![proof180_kv(
+                "FontDescriptor",
+                proof183_fd(vec![proof180_kv("FontName", Obj::Name(font_name.into()))]),
+            )]);
+            assert_eq!(
+                info.unicode_of(0x61).as_deref(),
+                want,
+                "FontName {font_name} identity"
+            );
+        }
+        // An unknown Latin family name alone is not a
+        // symbolic indication: the established fallback
+        // keeps (honest limit, documented in code).
+        for base in ["Arial", "Calibri", "ABCDEF+CustomSans", "HelveticaNeue"] {
+            assert_eq!(
+                proof182_base(base).unicode_of(0x61).as_deref(),
+                Some("a"),
+                "{base} lost lenient fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn proof184_fontname_style_variants() {
+        // Same family, different style claim: the
+        // descriptor is the same face family, so its
+        // MissingWidth and embedded font are trusted.
+        for (base, font_name) in [
+            ("Arial", "Arial-Bold"),
+            ("Arial-Bold", "Arial"),
+            ("Arial", "Arial,Bold"),
+            ("Arial-BoldMT", "Arial"),
+            ("Arial", "ArialMT"),
+            ("Helvetica", "Helvetica-BoldOblique"),
+            ("TimesNewRoman", "TimesNewRoman,BoldItalic"),
+            ("CourierNew", "CourierNewPS-BoldMT"),
+            ("ABCDEF+Arial", "Arial-Bold"),
+            ("Arial-Bold", "ABCDEF+Arial-Italic"),
+            ("Arial", "Arial-Light"),
+            ("Arial", "Arial-Black"),
+        ] {
+            let info = proof183_font(
+                base,
+                proof183_fd(vec![
+                    proof180_kv("FontName", Obj::Name(font_name.into())),
+                    proof180_kv("Flags", Obj::Int(32)),
+                    proof180_kv("MissingWidth", Obj::Int(250)),
+                    proof180_kv("FontFile2", proof181_stream(proof184_ttf())),
+                ]),
+            );
+            assert_eq!(
+                info.unicode_of(0x61).as_deref(),
+                Some("a"),
+                "{base} / {font_name} style variant poisoned text"
+            );
+            assert!(
+                info.embedded.is_some(),
+                "{base} / {font_name} embedded refused"
+            );
+            assert_eq!(
+                info.width_of(0x61, None),
+                250.0,
+                "{base} / {font_name} MissingWidth refused"
+            );
+        }
+        // A genuinely different family (including a width
+        // variant, which is a distinct family) still
+        // poisons, style suffix or not.
+        for (base, font_name) in [
+            ("Arial", "Helvetica-Bold"),
+            ("Arial", "ArialNarrow-Bold"),
+            ("ArialNarrow", "Arial-Bold"),
+            ("TimesNewRoman", "Times-Roman"),
+            ("Symbol", "Helvetica-Bold"),
+            ("Arial", "Arial-BoldX"),
+            ("Arial", "Bold"),
+        ] {
+            let info = proof183_font(
+                base,
+                proof183_fd(vec![
+                    proof180_kv("FontName", Obj::Name(font_name.into())),
+                    proof180_kv("Flags", Obj::Int(32)),
+                    proof180_kv("FontFile2", proof181_stream(proof184_ttf())),
+                ]),
+            );
+            assert_eq!(
+                info.unicode_of(0x61),
+                None,
+                "{base} / {font_name} different family guessed"
+            );
+            proof184_assert_poisoned(&info, "different family");
+        }
+        // Style variants of a symbolic face match too:
+        // text keeps the exact Symbol table, and a
+        // Wingdings descriptor's embedded font loads even
+        // though its codes mint no guessed text.
+        let info = proof183_font(
+            "Symbol",
+            proof183_fd(vec![proof180_kv(
+                "FontName",
+                Obj::Name("Symbol-Bold".into()),
+            )]),
+        );
+        assert_eq!(info.unicode_of(0x61).as_deref(), Some("\u{03b1}"));
+        let info = proof183_font(
+            "Wingdings",
+            proof183_fd(vec![
+                proof180_kv("FontName", Obj::Name("Wingdings-Bold".into())),
+                proof180_kv("FontFile2", proof181_stream(proof184_ttf())),
+            ]),
+        );
+        assert_eq!(info.unicode_of(0x61), None);
+        assert!(info.embedded.is_some(), "Wingdings embedded refused");
     }
 
     fn proof181_cid_font(map: Option<Obj>) -> FontInfo {
