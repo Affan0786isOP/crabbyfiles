@@ -671,7 +671,7 @@ def _(fx):
 def _(fx):
     p = fx / "README.md"
     t = p.read_text()
-    t2 = re.sub(r"\*\*(\d+) typed actions\*\*",
+    t2 = re.sub(r"\*\*([0-9,]+) typed actions\*\*",
                 r"<!-- **\1 typed actions** -->", t)
     assert t2 != t
     p.write_text(t2)
