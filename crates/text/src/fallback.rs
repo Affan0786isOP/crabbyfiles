@@ -539,12 +539,13 @@ pub fn fontconfig_dirs_from_conf(
     cleaned.push_str(rest0);
     let mut rest = cleaned.as_str();
     while let Some(start) = rest.find("<dir") {
-        // "<directory" etc. are not fontconfig dir elements.
+        // "<directory", "<dir-foo", "<dir:foo" etc. are not
+        // fontconfig dir elements: the tag name must end here.
         let after = &rest[start + 4..];
         if after
             .chars()
             .next()
-            .map_or(false, |c| c.is_ascii_alphanumeric())
+            .map_or(false, |c| !(c.is_whitespace() || c == '>' || c == '/'))
         {
             rest = after;
             continue;
@@ -565,12 +566,10 @@ pub fn fontconfig_dirs_from_conf(
         if raw.is_empty() {
             continue;
         }
-        // Exact attribute token only: `xprefix="xdg"` or a
-        // prefix-looking substring in another value must not
-        // select the xdg base.
-        let is_xdg = attrs
-            .split_whitespace()
-            .any(|a| a == "prefix=\"xdg\"" || a == "prefix='xdg'");
+        // Parsed attributes only: `xprefix="xdg"`, a prefix-looking
+        // token inside another attribute's quoted value, or a
+        // duplicated prefix attribute must not select the xdg base.
+        let is_xdg = dir_prefix_is_xdg(attrs);
         let path = if is_xdg {
             let base = xdg_data_home
                 .map(PathBuf::from)
@@ -596,6 +595,67 @@ pub fn fontconfig_dirs_from_conf(
         }
     }
     out
+}
+
+/// True only when `attrs` is a well-formed attribute list with
+/// exactly one `prefix` attribute whose quoted value is `xdg`.
+/// Anything unparseable (unquoted values, valueless attributes,
+/// duplicate names) selects nothing.
+fn dir_prefix_is_xdg(attrs: &str) -> bool {
+    let chars: Vec<char> = attrs.chars().collect();
+    let mut pos = 0usize;
+    let mut seen: Vec<String> = Vec::new();
+    let mut is_xdg = false;
+    loop {
+        while chars.get(pos).is_some_and(|c| c.is_whitespace()) {
+            pos += 1;
+        }
+        match chars.get(pos) {
+            None | Some('/') => return is_xdg,
+            _ => {}
+        }
+        let start = pos;
+        while chars
+            .get(pos)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+        {
+            pos += 1;
+        }
+        if start == pos {
+            return false;
+        }
+        let name: String = chars[start..pos].iter().collect();
+        if seen.contains(&name) {
+            return false;
+        }
+        seen.push(name.clone());
+        while chars.get(pos).is_some_and(|c| c.is_whitespace()) {
+            pos += 1;
+        }
+        if chars.get(pos) != Some(&'=') {
+            return false;
+        }
+        pos += 1;
+        while chars.get(pos).is_some_and(|c| c.is_whitespace()) {
+            pos += 1;
+        }
+        let Some(&quote) = chars.get(pos).filter(|c| **c == '"' || **c == '\'') else {
+            return false;
+        };
+        pos += 1;
+        let value_start = pos;
+        while chars.get(pos).is_some_and(|c| *c != quote) {
+            pos += 1;
+        }
+        if pos >= chars.len() {
+            return false;
+        }
+        let value: String = chars[value_start..pos].iter().collect();
+        pos += 1;
+        if name == "prefix" {
+            is_xdg = value == "xdg";
+        }
+    }
 }
 
 fn is_format_char(c: char) -> bool {
@@ -1362,6 +1422,52 @@ mod proof110_tests {
             '\u{10ffff}',
         ] {
             assert!(is_format_char(c), "{c:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof139_tests {
+    use super::*;
+    #[test]
+    fn proof139_fontconfig_dir_exact_tag_and_prefix() {
+        let home = Some("/home/u");
+        let xdg = Some("/home/u/.local/share");
+        // Tag-name lookalikes are not <dir> elements.
+        for tag in ["dir-foo", "dir_foo", "dir:foo"] {
+            let xml = format!("<{tag}>/evil</dir><dir>/good</dir>");
+            assert_eq!(
+                fontconfig_dirs_from_conf(&xml, home, xdg),
+                vec![PathBuf::from("/good")],
+                "{tag}"
+            );
+        }
+        // A prefix-looking token inside another attribute's quoted
+        // value, or a duplicated prefix attribute, must not select
+        // the xdg base (relative "fonts" then resolves nowhere).
+        for xml in [
+            "<dir foo=' prefix=\"xdg\" '>fonts</dir><dir>/good</dir>",
+            "<dir prefix=\"xdg\" prefix=\"default\">fonts</dir><dir>/good</dir>",
+            "<dir prefix=\"default\" prefix=\"xdg\">fonts</dir><dir>/good</dir>",
+            "<dir prefix=xdg>fonts</dir><dir>/good</dir>",
+        ] {
+            assert_eq!(
+                fontconfig_dirs_from_conf(xml, home, xdg),
+                vec![PathBuf::from("/good")],
+                "{xml}"
+            );
+        }
+        // Well-formed prefix still works, incl. XML whitespace
+        // around '='.
+        for xml in [
+            "<dir prefix=\"xdg\">fonts</dir>",
+            "<dir prefix = 'xdg' >fonts</dir>",
+        ] {
+            assert_eq!(
+                fontconfig_dirs_from_conf(xml, home, xdg),
+                vec![PathBuf::from("/home/u/.local/share/fonts")],
+                "{xml}"
+            );
         }
     }
 }
