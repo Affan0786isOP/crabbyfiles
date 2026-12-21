@@ -18690,12 +18690,18 @@ impl SemanticApp for BackupApp {
                 ok_read(Json::obj(vec![
                     ("job_id", Json::s(&job_id)),
                     ("lines", strs_json(&lines)),
-                    ("note", Json::s("recorded only; no catalog searched")),
+                    (
+                        "note",
+                        Json::s(
+                            "recorded queries; counts refresh from snapshot manifests via catalog_search_record refresh; nothing restored",
+                        ),
+                    ),
                 ]))
             }
             "catalog_search_record" => {
                 let job_id = arg_str(args, "job_id")?.to_string();
                 let entry = arg_str(args, "entry")?.to_string();
+                let refreshed = entry == "refresh";
                 let lines = self
                     .api
                     .catalog_search_record(&job_id, &entry, confirmed, now)
@@ -18705,7 +18711,11 @@ impl SemanticApp for BackupApp {
                         ("job_id", Json::s(&job_id)),
                         ("lines", strs_json(&lines)),
                     ]),
-                    "recorded only; nothing searched or restored",
+                    if refreshed {
+                        "counts refreshed from snapshot manifests; nothing restored"
+                    } else {
+                        "recorded only; nothing searched or restored"
+                    },
                 )
             }
             "orchestration_simulate" => {
