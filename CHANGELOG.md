@@ -7,6 +7,36 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: folder-compare + duplicate detection vs naive model (#826)
+- Model/property tests: 120 generated tree pairs vs a naive
+  classification model (Always/WhenSizeMatches/Never hashing,
+  same-size-different-bytes, case-only spellings, empty
+  files/dirs, type conflicts), 150 generated duplicate-candidate
+  sets vs a naive content model, and 25 generated on-disk trees
+  for the duplicate finder. Symlink policy pinned: links inside
+  a tree are compared by target and never followed; duplicate
+  finder never follows or counts links, including a linked root.
+- Fixes the model exposed: cross-side case-only spellings
+  (`Case.txt` vs `case.txt`) are reported and sync planning
+  conflicts them in every mode instead of copy-then-delete
+  destroying the survivor on case-insensitive volumes;
+  `Always` hashing now covers right-only and type-conflict
+  files; a hash failure never reads Identical; symlink mtimes
+  drive update/two-way planning; an empty folder at the depth
+  bound no longer claims truncation; non-UTF-8 names mark the
+  scan partial instead of lossy-merging entries.
+- Duplicate planner: proven-distinct pending copies are no
+  longer provisional deletes (jointly-possible set only),
+  provisional keeper prefers a known-hash anchor that can
+  duplicate another member, duplicate-path ties resolve
+  input-order-independently, extended-length Windows system
+  paths (`\\?\C:\Windows`) are system paths, and keeper
+  mtime ranking is exact at i64 extremes. Finder: deterministic
+  walk/group order regardless of root order, unreadable folders
+  reported as skipped, cap counts only new files, partial hash
+  refuses changed files, wasted-byte and cleanup reclaim sums
+  saturate.
+
 ### Community contributors: ezherulutas third round + ItsYoshiSaikono (2026-12-21)
 - **Seven more PRs merged from [ezherulutas](https://github.com/ezherulutas)**
   (with Claude / Claude Code, human-reviewed), detailed below:
