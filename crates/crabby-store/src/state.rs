@@ -241,15 +241,42 @@ pub fn generate_device_id() -> String {
 /// App ids become directory names; same strict rule as the
 /// signed manifest (reverse-DNS-ish, no separators or "..").
 pub fn valid_app_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && !id.starts_with('.')
-        && !id.ends_with('.')
-        && !id.contains("..")
-        && id
+    if id.is_empty()
+        || id.len() > 128
+        || id.starts_with('.')
+        || id.ends_with('.')
+        || id.contains("..")
+        || !id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return false;
+    }
+    // Same Windows reserved-device stem rule as the signed
+    // manifest gate (lib::app_id_ok): ids become directory
+    // names, and a planted state file must not record an
+    // install into CON/COM1 that the manifest could never
+    // have offered.
+    let stem = id.split('.').next().unwrap_or("").to_ascii_uppercase();
+    !(matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0'))
 }
+
+/// Last epoch any record here can legitimately carry:
+/// 9999-12-31T23:59:59Z, the largest manifest stamp the
+/// signed format expresses. Beyond it, a planted
+/// last-seen/hold/journal epoch poisons the anti-rollback
+/// clock (or the update hold) permanently, since no real
+/// manifest can ever outrank it.
+pub(crate) const MAX_STATE_EPOCH: i64 = 253_402_300_799;
+
+/// Most apps one state map (installed/pinned/skipped) may
+/// name: the signed manifest cap, so a state file cannot
+/// describe installs no manifest could have offered.
+const MAX_STATE_APPS: usize = 1024;
 
 /// `id|version` with the same app-id rule as `installed:`.
 fn parse_id_version(v: &str) -> Option<(String, Version)> {
@@ -297,6 +324,9 @@ impl StoreState {
     }
 
     pub fn decode(text: &str) -> Result<StoreState, String> {
+        if text.len() > 1024 * 1024 {
+            return Err("store state: too large".into());
+        }
         let mut lines = text.lines();
         if lines.next() != Some(HEADER) {
             return Err("store state: bad header".into());
@@ -327,7 +357,7 @@ impl StoreState {
                     return Err(bad("duplicate last-seen-manifest-epoch"));
                 }
                 let epoch: i64 = v.parse().map_err(|_| bad("bad epoch"))?;
-                if epoch < 0 || epoch.to_string() != v {
+                if epoch < 0 || epoch > MAX_STATE_EPOCH || epoch.to_string() != v {
                     return Err(bad("bad epoch"));
                 }
                 state.last_seen_manifest_epoch = Some(epoch);
@@ -346,6 +376,9 @@ impl StoreState {
                     return Err(bad("duplicate installed app"));
                 }
                 state.installed.insert(id.to_string(), version);
+                if state.installed.len() > MAX_STATE_APPS {
+                    return Err(bad("too many installed apps"));
+                }
             } else if let Some(v) = line.strip_prefix("history: ") {
                 let (id, rest) = v
                     .split_once('|')
@@ -374,6 +407,9 @@ impl StoreState {
                     return Err(bad("duplicate pinned app"));
                 }
                 state.pinned.insert(id, version);
+                if state.pinned.len() > MAX_STATE_APPS {
+                    return Err(bad("too many pinned apps"));
+                }
             } else if let Some(v) = line.strip_prefix("skipped: ") {
                 let (id, version) =
                     parse_id_version(v).ok_or_else(|| bad("skipped needs id|version"))?;
@@ -381,12 +417,15 @@ impl StoreState {
                     return Err(bad("duplicate skipped app"));
                 }
                 state.skipped.insert(id, version);
+                if state.skipped.len() > MAX_STATE_APPS {
+                    return Err(bad("too many skipped apps"));
+                }
             } else if let Some(v) = line.strip_prefix("hold-until-unix: ") {
                 if state.hold_until_unix.is_some() {
                     return Err(bad("duplicate hold-until-unix"));
                 }
                 let until: i64 = v.parse().map_err(|_| bad("bad hold epoch"))?;
-                if until < 0 || until.to_string() != v {
+                if until < 0 || until > MAX_STATE_EPOCH || until.to_string() != v {
                     return Err(bad("bad hold epoch"));
                 }
                 state.hold_until_unix = Some(until);
@@ -404,7 +443,7 @@ impl StoreState {
                     return Err(bad("journal needs epoch|kind|app|from|to"));
                 }
                 let epoch: i64 = parts[0].parse().map_err(|_| bad("bad journal epoch"))?;
-                if epoch <= 0 || epoch.to_string() != parts[0] {
+                if epoch <= 0 || epoch > MAX_STATE_EPOCH || epoch.to_string() != parts[0] {
                     return Err(bad("bad journal epoch"));
                 }
                 let kind =
@@ -422,12 +461,42 @@ impl StoreState {
                     }
                     Ok(Some(parsed))
                 };
+                let from_version = version(parts[3])?;
+                let to_version = version(parts[4])?;
+                // Only shapes the writers mint: store-wide
+                // kinds carry no app and no versions; per-app
+                // kinds carry an app and the version side they
+                // acted on (an "installed" with no target, or a
+                // hold naming an app, is fabricated activity).
+                let shape_ok = match kind {
+                    JournalKind::HoldSet
+                    | JournalKind::HoldCleared
+                    | JournalKind::PolicyCleared => {
+                        parts[2].is_empty() && from_version.is_none() && to_version.is_none()
+                    }
+                    JournalKind::Installed | JournalKind::Pinned | JournalKind::Skipped => {
+                        !parts[2].is_empty() && from_version.is_none() && to_version.is_some()
+                    }
+                    JournalKind::Updated => {
+                        !parts[2].is_empty()
+                            && from_version.is_some()
+                            && to_version.is_some()
+                            && from_version != to_version
+                    }
+                    JournalKind::RolledBack => !parts[2].is_empty() && to_version.is_some(),
+                    JournalKind::Uninstalled | JournalKind::Unpinned | JournalKind::SkipCleared => {
+                        !parts[2].is_empty() && from_version.is_some() && to_version.is_none()
+                    }
+                };
+                if !shape_ok {
+                    return Err(bad("journal entry shape does not match its kind"));
+                }
                 state.journal.push(JournalEntry {
                     epoch,
                     kind,
                     app_id: parts[2].to_string(),
-                    from_version: version(parts[3])?,
-                    to_version: version(parts[4])?,
+                    from_version,
+                    to_version,
                 });
                 if state.journal.len() > MAX_JOURNAL_ENTRIES {
                     return Err(bad("too many journal entries"));
@@ -953,6 +1022,57 @@ mod tests {
         ] {
             assert!(StoreState::decode(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn chief0025_store_state_reserved_ids_epoch_poison_and_journal_shape() {
+        // The manifest gate refuses Windows reserved device
+        // stems (ids become directory names); the persisted
+        // state gate must refuse the same ids, or a planted
+        // state file installs into CON/COM1 on Windows.
+        for bad in ["CON", "con.app", "PRN", "AUX.x", "NUL", "COM1", "lpt9.app"] {
+            assert!(!valid_app_id(bad), "{bad}");
+            let text = format!("crabby-store-state v1\nchannel: stable\ninstalled: {bad}|1.0.0\n");
+            assert!(StoreState::decode(&text).is_err(), "{bad}");
+        }
+        for good in [
+            "com.example.app",
+            "console.app",
+            "com0.app",
+            "auxiliary.app",
+        ] {
+            assert!(valid_app_id(good), "{good}");
+        }
+        // Epochs past the last manifest stamp the format can
+        // express (9999-12-31T23:59:59Z) poison the
+        // anti-rollback clock / hold forever: no real manifest
+        // or hold the writer mints can carry them.
+        for bad in [
+            "crabby-store-state v1\nchannel: stable\nlast-seen-manifest-epoch: 253402300800\n",
+            "crabby-store-state v1\nchannel: stable\nhold-until-unix: 999999999999999\n",
+            "crabby-store-state v1\nchannel: stable\njournal: 253402300800|hold-set||-|-\n",
+            // Journal rows the writer cannot mint: store-wide
+            // kinds carry no app/versions, per-app kinds carry
+            // an app and the version side they acted on.
+            "crabby-store-state v1\nchannel: stable\njournal: 100|hold-set|com.example.app|-|1.0.0\n",
+            "crabby-store-state v1\nchannel: stable\njournal: 100|policy-cleared|com.example.app|-|-\n",
+            "crabby-store-state v1\nchannel: stable\njournal: 100|installed||-|1.0.0\n",
+            "crabby-store-state v1\nchannel: stable\njournal: 100|installed|com.example.app|-|-\n",
+            "crabby-store-state v1\nchannel: stable\njournal: 100|updated|com.example.app|-|2.0.0\n",
+            "crabby-store-state v1\nchannel: stable\njournal: 100|updated|com.example.app|2.0.0|2.0.0\n",
+            "crabby-store-state v1\nchannel: stable\njournal: 100|uninstalled|com.example.app|1.0.0|2.0.0\n",
+            "crabby-store-state v1\nchannel: stable\njournal: 100|pinned|com.example.app|-|-\n",
+            "crabby-store-state v1\nchannel: stable\njournal: 100|unpinned|com.example.app|-|1.0.0\n",
+        ] {
+            assert!(StoreState::decode(bad).is_err(), "{bad}");
+        }
+        // Installed set is bounded like the manifest that can
+        // offer it (1024 apps), not by file size alone.
+        let mut text = String::from("crabby-store-state v1\nchannel: stable\n");
+        for i in 0..1025 {
+            text.push_str(&format!("installed: com.example.app{i}|1.0.0\n"));
+        }
+        assert!(StoreState::decode(&text).is_err());
     }
 
     #[test]

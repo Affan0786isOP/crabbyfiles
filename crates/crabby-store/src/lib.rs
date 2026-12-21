@@ -1793,7 +1793,14 @@ fn app_id_ok(id: &str) -> bool {
 /// even inside a signed manifest. Relative paths must stay
 /// relative on every OS: no `..`, backslashes, or drive colon.
 fn artifact_url_ok(url: &str) -> bool {
-    if !field_ok(url) || url.len() > 2048 || url.bytes().any(|b| b <= b' ' || b == 0x7f) {
+    if !field_ok(url)
+        || url.len() > 2048
+        || url.bytes().any(|b| b <= b' ' || b == 0x7f)
+        // Backslash is a path separator to some URL parsers
+        // (WHATWG) and a literal to others: a signed artifact
+        // URL must name the same path under every parser.
+        || url.contains('\\')
+    {
         return false;
     }
     if let Some(rest) = url.strip_prefix("https://") {
@@ -1801,6 +1808,59 @@ fn artifact_url_ok(url: &str) -> bool {
         // would leak into markers/logs), no empty host, and a
         // canonical port/host spelling so the audited bytes
         // name exactly one endpoint.
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        let (host, port, bracketed) = if let Some(v6) = authority.strip_prefix('[') {
+            match v6.split_once(']') {
+                Some((host, "")) => (host, None, true),
+                Some((host, rest)) => match rest.strip_prefix(':') {
+                    Some(port) => (host, Some(port), true),
+                    None => return false,
+                },
+                None => return false,
+            }
+        } else {
+            match authority.split_once(':') {
+                Some((host, port)) => (host, Some(port), false),
+                None => (authority, None, false),
+            }
+        };
+        if let Some(port) = port {
+            let canonical = !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && (port.len() == 1 || !port.starts_with('0'))
+                && port.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n));
+            if !canonical {
+                return false;
+            }
+        }
+        if bracketed {
+            // Bracketed host: a real IPv6 literal only. A
+            // shape check accepted [:::], nine groups, and
+            // [::ffff:999.1.1.1] as signed endpoints no fetcher
+            // could dial as written.
+            return host.parse::<std::net::Ipv6Addr>().is_ok();
+        }
+        return !host.is_empty()
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        // Loopback only, exact host: a prefix check would accept
+        // http://127.0.0.1.evil.example and
+        // http://localhost.evil.example as "loopback". The port
+        // gets the same canonical rule as https (1..=65535, no
+        // leading zeros, exactly one colon): the old digit-only
+        // check signed localhost:99999 and [::1]:80:90.
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         if authority.is_empty() || authority.contains('@') {
             return false;
@@ -1829,65 +1889,28 @@ fn artifact_url_ok(url: &str) -> bool {
                 return false;
             }
         }
-        if host.contains(':') {
-            // Bracketed IPv6 literal: hex groups and colons
-            // only, never empty.
-            return !host.is_empty()
-                && host
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.');
-        }
-        return !host.is_empty()
-            && host.split('.').all(|label| {
-                !label.is_empty()
-                    && label.len() <= 63
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            });
-    }
-    if let Some(rest) = url.strip_prefix("http://") {
-        // Loopback only, exact host: a prefix check would accept
-        // http://127.0.0.1.evil.example and
-        // http://localhost.evil.example as "loopback".
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let host = if let Some(v6) = authority.strip_prefix('[') {
-            match v6.split_once(']') {
-                Some((host, "")) => host,
-                Some((host, port)) if port.starts_with(':') => host,
-                _ => return false,
-            }
-        } else {
-            authority.split(':').next().unwrap_or("")
-        };
-        let port_ok = authority.rsplit(':').next().is_none_or(|port| {
-            authority == host || (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
-        });
-        let loopback = host == "localhost"
+        return host == "localhost"
             || host == "::1"
-            || host
-                .split('.')
-                .collect::<Vec<_>>()
-                .as_slice()
-                .first()
-                .is_some_and(|first| {
-                    *first == "127"
-                        && host.split('.').count() == 4
-                        && host.split('.').all(|o| {
-                            // Canonical octets only (see remote.rs):
-                            // 127.999.1.1 is a DNS name to some
-                            // resolvers, not a loopback literal.
-                            !o.is_empty()
-                                && o.bytes().all(|b| b.is_ascii_digit())
-                                && (o.len() == 1 || !o.starts_with('0'))
-                                && o.parse::<u16>().is_ok_and(|n| n <= 255)
-                        })
-                });
-        return port_ok && loopback && !authority.contains('@');
+            || (host.split('.').count() == 4
+                && host.split('.').next() == Some("127")
+                && host.split('.').all(|o| {
+                    // Canonical octets only (see remote.rs):
+                    // 127.999.1.1 is a DNS name to some
+                    // resolvers, not a loopback literal.
+                    !o.is_empty()
+                        && o.bytes().all(|b| b.is_ascii_digit())
+                        && (o.len() == 1 || !o.starts_with('0'))
+                        && o.parse::<u16>().is_ok_and(|n| n <= 255)
+                }));
     }
-    !url.contains("://")
+    // Percent-encoded dot/separator/NUL segments decode to
+    // traversal (or a truncated name) in downstream path
+    // handling; the literal-component check below cannot see
+    // them, so refuse the encodings outright.
+    !["%2e", "%2f", "%5c", "%00"]
+        .iter()
+        .any(|enc| url.to_ascii_lowercase().contains(enc))
+        && !url.contains("://")
         && !url.starts_with('/')
         && !url.contains('\\')
         && !url.contains(':')
@@ -3318,6 +3341,51 @@ mod tests {
         assert!(!artifact_url_ok("https:///a.zip"));
         assert!(artifact_url_ok("artifacts/a.zip"));
         assert!(!artifact_url_ok("../a.zip"));
+    }
+
+    #[test]
+    fn chief0025_store_artifact_url_hostile_authority_and_encoded_paths() {
+        // Loopback http got a weaker port check than https: an
+        // out-of-range / leading-zero / doubled port is not an
+        // endpoint any fetcher would dial as written.
+        for bad in [
+            "http://localhost:99999/a.zip",
+            "http://localhost:0/a.zip",
+            "http://localhost:08080/a.zip",
+            "http://localhost:80:90/a.zip",
+            "http://127.0.0.1:99999/a.zip",
+            "http://[::1]:80:90/a.zip",
+            "http://[::1]:99999/a.zip",
+            // Bracketed https hosts were shape-checked only:
+            // none of these is an IPv6 literal.
+            "https://[:::]/a.zip",
+            "https://[1:2:3:4:5:6:7:8:9]/a.zip",
+            "https://[::ffff:999.1.1.1]/a.zip",
+            "https://[12345::]/a.zip",
+            "https://[1.2.3.4]/a.zip",
+            // Backslash is a separator to some URL parsers; a
+            // signed artifact URL must name one path everywhere.
+            "https://example.com/a\\b.zip",
+            "http://localhost/a\\b.zip",
+            // Percent-encoded dot/separator segments in a local
+            // relative path decode to traversal downstream.
+            "%2e%2e/a.zip",
+            "artifacts/%2E%2E/secret.zip",
+            "artifacts/%2e%2e%2fsecret.zip",
+            "artifacts/a%5cb.zip",
+            "artifacts/a%2Fb.zip",
+        ] {
+            assert!(!artifact_url_ok(bad), "{bad}");
+        }
+        for good in [
+            "https://[::1]/a.zip",
+            "https://[2001:db8::1]:443/a.zip",
+            "https://[::ffff:127.0.0.1]/a.zip",
+            "http://[::1]:9000/a.zip",
+            "artifacts/a%20b.zip",
+        ] {
+            assert!(artifact_url_ok(good), "{good}");
+        }
     }
 
     #[test]
