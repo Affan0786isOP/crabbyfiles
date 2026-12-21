@@ -122,17 +122,72 @@ pub use platform::process_control::PriorityClass;
 
 use std::collections::HashMap;
 
+/// Canonical kernel decimal: digits only, no sign, no leading
+/// zero unless the value is exactly `0`. Rust's `parse` also
+/// accepts `+1`/`001`, which `/proc` never prints — accepting
+/// them lets a fake/hostile file pass as kernel output.
+fn canon_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn canon_u32(s: &str) -> Option<u32> {
+    canon_u64(s).and_then(|v| u32::try_from(v).ok())
+}
+
+/// Canonical kernel fixed-point with exactly two decimals
+/// (`12.34`, loadavg/PSI form), bounded by `max`.
+fn canon_decimal2(s: &str, max: f32) -> Option<f32> {
+    let (int, frac) = s.split_once('.')?;
+    if frac.len() != 2 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    canon_u64(int)?;
+    let v: f32 = s.parse().ok()?;
+    (v.is_finite() && (0.0..=max).contains(&v)).then_some(v)
+}
+
+/// Control / invisible-format / bidi / noncharacter code points
+/// that must never ride in a displayed kernel-supplied name.
+fn is_hostile_name_char(c: char) -> bool {
+    let u = c as u32;
+    c.is_control()
+        || matches!(u,
+            0x00AD | 0x061C | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E
+            | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF0..=0xFFFF
+            | 0xFDD0..=0xFDEF)
+        || (u & 0xFFFE) == 0xFFFE
+}
+
 /// Parse `/proc/<pid>/io`. Only `read_bytes`/`write_bytes` (bytes
 /// that reached the storage layer) are kept; the char-level
 /// counters include pipes/terminals and would mislead as "disk I/O".
 pub fn parse_proc_io(text: &str) -> (Option<u64>, Option<u64>) {
+    // A duplicate key poisons that counter (even a malformed
+    // second line): last-wins would let a fake tail overwrite
+    // the kernel's value, first-wins the reverse.
     let mut read = None;
     let mut write = None;
+    let mut seen_read = false;
+    let mut seen_write = false;
     for line in text.lines().take(64) {
-        if let Some(v) = line.strip_prefix("read_bytes:") {
-            read = v.trim().parse().ok();
-        } else if let Some(v) = line.strip_prefix("write_bytes:") {
-            write = v.trim().parse().ok();
+        if line.starts_with("read_bytes:") {
+            if seen_read {
+                read = None;
+            } else {
+                seen_read = true;
+                read = line.strip_prefix("read_bytes: ").and_then(canon_u64);
+            }
+        } else if line.starts_with("write_bytes:") {
+            if seen_write {
+                write = None;
+            } else {
+                seen_write = true;
+                write = line.strip_prefix("write_bytes: ").and_then(canon_u64);
+            }
         }
     }
     (read, write)
@@ -170,16 +225,32 @@ impl Pressure {
 
 /// Extract `some avg10=` from one `/proc/pressure/*` file body.
 pub fn parse_pressure_some_avg10(text: &str) -> Option<f32> {
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("some ") {
-            for field in rest.split_whitespace() {
-                if let Some(v) = field.strip_prefix("avg10=") {
-                    return v.parse().ok();
+    // Exactly one `some` line carrying exactly one canonical
+    // avg10 in 0..=100: NaN/inf/negative/over-100/scientific
+    // values and duplicates are unavailable, never a stall %.
+    let mut found: Option<f32> = None;
+    let mut saw_some = false;
+    for line in text.lines().take(64) {
+        if line != "some" && !line.starts_with("some ") {
+            continue;
+        }
+        if saw_some {
+            return None;
+        }
+        saw_some = true;
+        for field in line.split_whitespace().skip(1).take(16) {
+            if let Some(v) = field.strip_prefix("avg10=") {
+                if found.is_some() {
+                    return None;
+                }
+                found = canon_decimal2(v, 100.0);
+                if found.is_none() {
+                    return None;
                 }
             }
         }
     }
-    None
+    found
 }
 
 /// Clock ticks per second (`USER_HZ`). 100 on Linux x86_64/arm64, which
@@ -263,28 +334,49 @@ pub fn parse_stat(stat: &str) -> Option<ProcInfo> {
     if close <= open {
         return None;
     }
-    let pid: u32 = stat[..open].trim().parse().ok()?;
-    // comm is kernel-capped at 15 chars on Linux, but the
-    // parser must not trust that: a hostile/fake stat line
-    // cannot mint an unbounded process name.
-    let name = bounded::truncate_chars(&stat[open + 1..close], bounded::MAX_NAME_CHARS);
+    // Kernel form is `<pid> (<comm>) <state> ...`: canonical
+    // non-zero pid, comm non-empty with no control/format
+    // spoofing chars (comm is kernel-capped at 15 chars, but
+    // the parser must not trust that for length either).
+    let pid = canon_u32(stat[..open].strip_suffix(' ')?).filter(|p| *p > 0)?;
+    let raw_name = &stat[open + 1..close];
+    if raw_name.is_empty() || raw_name.chars().any(is_hostile_name_char) {
+        return None;
+    }
+    let name = bounded::truncate_chars(raw_name, bounded::MAX_NAME_CHARS);
     let rest: Vec<&str> = stat[close + 1..].split_whitespace().take(64).collect();
+    // Fields through vsize (23) must all be present; a short
+    // line is not a process row with invented defaults.
+    if rest.len() < 21 {
+        return None;
+    }
     let get = |field: usize| rest.get(field - 3).copied();
-    let num = |field: usize| get(field).and_then(|v| v.parse::<u64>().ok());
+    let num = |field: usize| get(field).and_then(canon_u64);
+    let state_token = get(3)?;
+    let mut state_chars = state_token.chars();
+    let state = state_chars.next()?;
+    if state_chars.next().is_some()
+        || !matches!(
+            state,
+            'R' | 'S' | 'D' | 'Z' | 'T' | 't' | 'W' | 'X' | 'x' | 'K' | 'P' | 'I'
+        )
+    {
+        return None;
+    }
     Some(ProcInfo {
         pid,
         ppid: u32::try_from(num(4)?).ok()?,
-        start_ticks: num(22).unwrap_or(0),
+        start_ticks: num(22)?,
         name,
         cmdline: String::new(),
         user: String::new(),
         uid: 0,
-        state: get(3)?.chars().next()?,
+        state,
         ticks: num(14)?.saturating_add(num(15)?),
         rss_kb: 0,
-        vsize_kb: num(23).unwrap_or(0) / 1024,
+        vsize_kb: num(23)? / 1024,
         swap_kb: 0,
-        threads: u32::try_from(num(20).unwrap_or(1)).unwrap_or(u32::MAX),
+        threads: u32::try_from(num(20)?).ok()?,
         io_read_bytes: None,
         io_write_bytes: None,
         fd_count: None,
@@ -294,41 +386,77 @@ pub fn parse_stat(stat: &str) -> Option<ProcInfo> {
 
 /// Fold `/proc/<pid>/status` fields (VmRSS, VmSwap, Uid, Threads) in.
 pub fn apply_status(p: &mut ProcInfo, status: &str) {
+    // Duplicate keys poison that field back to its pre-existing
+    // value; a malformed/wrong-unit value leaves it untouched.
+    // Neither last-wins nor an invented zero is kernel truth.
+    let original = (p.rss_kb, p.swap_kb, p.uid, p.threads);
+    let mut seen = [false; 4];
     for line in status.lines().take(256) {
         let Some((k, v)) = line.split_once(':') else {
             continue;
         };
-        let first = v.split_whitespace().next().unwrap_or("");
-        // An all-digits value too large for u64 saturates
-        // instead of becoming an invented 0; a malformed
-        // value leaves the field as it was.
-        let sat = |v: &str| -> Option<u64> {
-            v.parse().ok().or_else(|| {
-                (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).then_some(u64::MAX)
-            })
+        let slot = match k {
+            "VmRSS" => 0,
+            "VmSwap" => 1,
+            "Uid" => 2,
+            "Threads" => 3,
+            _ => continue,
         };
-        match k {
-            "VmRSS" => {
-                if let Some(n) = sat(first) {
+        if seen[slot] {
+            match slot {
+                0 => p.rss_kb = original.0,
+                1 => p.swap_kb = original.1,
+                2 => p.uid = original.2,
+                _ => p.threads = original.3,
+            }
+            continue;
+        }
+        seen[slot] = true;
+        if !v.starts_with(['\t', ' ']) {
+            continue;
+        }
+        let fields: Vec<&str> = v.split_whitespace().take(8).collect();
+        // An all-digits canonical value too large for u64
+        // saturates instead of becoming an invented 0.
+        let sat_kb = |f: &[&str]| -> Option<u64> {
+            if f.len() != 2 || f[1] != "kB" {
+                return None;
+            }
+            let n = f[0];
+            if n.is_empty()
+                || !n.bytes().all(|b| b.is_ascii_digit())
+                || (n.len() > 1 && n.starts_with('0'))
+            {
+                return None;
+            }
+            Some(n.parse().unwrap_or(u64::MAX))
+        };
+        match slot {
+            0 => {
+                if let Some(n) = sat_kb(&fields) {
                     p.rss_kb = n;
                 }
             }
-            "VmSwap" => {
-                if let Some(n) = sat(first) {
+            1 => {
+                if let Some(n) = sat_kb(&fields) {
                     p.swap_kb = n;
                 }
             }
-            "Uid" => {
-                if let Ok(n) = first.parse() {
-                    p.uid = n;
+            2 => {
+                // Real, effective, saved, fs uids: 1..=4, all
+                // canonical, or the line is not trusted at all.
+                if (1..=4).contains(&fields.len()) && fields.iter().all(|f| canon_u32(f).is_some())
+                {
+                    p.uid = canon_u32(fields[0]).unwrap_or(p.uid);
                 }
             }
-            "Threads" => {
-                if let Ok(n) = first.parse() {
-                    p.threads = n;
+            _ => {
+                if fields.len() == 1 {
+                    if let Some(n) = canon_u32(fields[0]) {
+                        p.threads = n;
+                    }
                 }
             }
-            _ => {}
         }
     }
 }
@@ -372,18 +500,50 @@ pub fn parse_cmdline(raw: &[u8], name: &str) -> String {
 
 /// uid -> username from `/etc/passwd` contents.
 pub fn parse_passwd(text: &str) -> HashMap<u32, String> {
-    let mut map = HashMap::new();
+    // Exactly the 7-field passwd grammar with canonical
+    // uid/gid. A duplicate uid or name poisons both entries:
+    // either could be the spoof, so neither is attributable.
+    let mut map: HashMap<u32, String> = HashMap::new();
+    let mut poison_uids = std::collections::HashSet::new();
+    let mut poison_names = std::collections::HashSet::new();
+    let clean = |v: &str| {
+        !v.is_empty()
+            && !v
+                .chars()
+                .any(|c| c.is_whitespace() || is_hostile_name_char(c))
+    };
     for line in text.lines().take(65_536) {
         if map.len() >= 8_192 {
             break;
         }
-        let mut f = line.split(':');
-        if let (Some(name), Some(_), Some(uid)) = (f.next(), f.next(), f.next()) {
-            if let Ok(uid) = uid.parse() {
-                map.entry(uid)
-                    .or_insert_with(|| bounded::truncate_chars(name, bounded::MAX_USER_CHARS));
-            }
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() != 7 {
+            continue;
         }
+        let (name, passwd, gecos, home, shell) = (f[0], f[1], f[4], f[5], f[6]);
+        let (Some(uid), Some(_gid)) = (canon_u32(f[2]), canon_u32(f[3])) else {
+            continue;
+        };
+        if !clean(name)
+            || name.starts_with(['#', '+', '-'])
+            || name.chars().count() > bounded::MAX_USER_CHARS
+            || !clean(passwd)
+            || gecos.chars().any(is_hostile_name_char)
+            || !clean(home)
+            || !clean(shell)
+        {
+            continue;
+        }
+        if poison_uids.contains(&uid) || poison_names.contains(name) {
+            continue;
+        }
+        if map.contains_key(&uid) || map.values().any(|n| n == name) {
+            map.retain(|u, n| *u != uid && n != name);
+            poison_uids.insert(uid);
+            poison_names.insert(name.to_string());
+            continue;
+        }
+        map.insert(uid, name.to_string());
     }
     map
 }
@@ -410,31 +570,88 @@ impl CpuTimes {
 /// Fields: user nice system idle iowait irq softirq steal guest guest_nice.
 /// guest is already inside user, so total sums the first 8 only.
 pub fn parse_proc_stat(text: &str) -> (CpuTimes, Vec<CpuTimes>) {
+    // A row whose counters do not all parse canonically is
+    // dropped whole — never filter-mapped, which would shift
+    // later counters into idle's slot and invent a busy%.
+    // Duplicate aggregate/core rows poison that entity.
     let mut total = CpuTimes::default();
-    let mut cores = Vec::new();
+    let mut saw_total = false;
+    let mut cores: Vec<(u32, CpuTimes)> = Vec::new();
+    let mut poison_cores = std::collections::HashSet::new();
     for line in text.lines().take(4_096) {
         let mut it = line.split_whitespace();
         let Some(label) = it.next() else { continue };
-        if !label.starts_with("cpu") {
+        let core_id = if label == "cpu" {
+            None
+        } else if let Some(rest) = label.strip_prefix("cpu") {
+            match canon_u32(rest) {
+                Some(id) => Some(id),
+                None => continue,
+            }
+        } else {
+            continue;
+        };
+        let duplicate = match core_id {
+            None => {
+                let d = saw_total;
+                saw_total = true;
+                if d {
+                    total = CpuTimes::default();
+                }
+                d
+            }
+            Some(id) => {
+                if poison_cores.contains(&id) {
+                    continue;
+                }
+                if cores.iter().any(|(c, _)| *c == id) {
+                    cores.retain(|(c, _)| *c != id);
+                    poison_cores.insert(id);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if duplicate {
             continue;
         }
-        let vals: Vec<u64> = it.take(16).filter_map(|v| v.parse().ok()).collect();
-        if vals.len() < 5 {
+        let raw: Vec<&str> = it.take(16).collect();
+        if !(5..=10).contains(&raw.len()) {
+            continue;
+        }
+        let mut vals = [0u64; 10];
+        let mut ok = true;
+        for (slot, v) in vals.iter_mut().zip(&raw) {
+            match canon_u64(v) {
+                Some(n) => *slot = n,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
             continue;
         }
         let t = CpuTimes {
             // Saturating: hostile counters near u64::MAX must
             // not overflow-panic the sampler.
-            total: vals.iter().take(8).fold(0u64, |a, v| a.saturating_add(*v)),
+            total: vals[..raw.len().min(8)]
+                .iter()
+                .fold(0u64, |a, v| a.saturating_add(*v)),
             idle: vals[3].saturating_add(vals[4]),
         };
-        if label == "cpu" {
-            total = t;
-        } else if label[3..].chars().all(|c| c.is_ascii_digit()) && cores.len() < 1_024 {
-            cores.push(t);
+        match core_id {
+            None => total = t,
+            Some(id) => {
+                if cores.len() < 1_024 {
+                    cores.push((id, t));
+                }
+            }
         }
     }
-    (total, cores)
+    (total, cores.into_iter().map(|(_, t)| t).collect())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -471,22 +688,66 @@ fn pct(part: u64, whole: u64) -> f32 {
 }
 
 pub fn parse_meminfo(text: &str) -> MemInfo {
-    let get = |k: &str| {
-        text.lines()
-            .take(256)
-            .find_map(|l| l.strip_prefix(k))
-            .and_then(|v| v.split_whitespace().next())
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-    };
-    MemInfo {
-        total_kb: get("MemTotal:"),
-        avail_kb: get("MemAvailable:"),
-        free_kb: get("MemFree:"),
-        cached_kb: get("Cached:"),
-        swap_total_kb: get("SwapTotal:"),
-        swap_free_kb: get("SwapFree:"),
+    // Exact `<Key>: <canonical> kB` grammar; a duplicate key
+    // poisons that field to unknown (0), and a component
+    // larger than its total (or present without one) is
+    // inconsistent kernel data, not a usable value.
+    let mut m = MemInfo::default();
+    let mut seen = [false; 6];
+    for line in text.lines().take(256) {
+        let Some((key, v)) = line.split_once(':') else {
+            continue;
+        };
+        let slot = match key {
+            "MemTotal" => 0,
+            "MemAvailable" => 1,
+            "MemFree" => 2,
+            "Cached" => 3,
+            "SwapTotal" => 4,
+            "SwapFree" => 5,
+            _ => continue,
+        };
+        if seen[slot] {
+            match slot {
+                0 => m.total_kb = 0,
+                1 => m.avail_kb = 0,
+                2 => m.free_kb = 0,
+                3 => m.cached_kb = 0,
+                4 => m.swap_total_kb = 0,
+                _ => m.swap_free_kb = 0,
+            }
+            continue;
+        }
+        seen[slot] = true;
+        let fields: Vec<&str> = v.split_whitespace().take(4).collect();
+        if fields.len() != 2 || fields[1] != "kB" {
+            continue;
+        }
+        let Some(n) = canon_u64(fields[0]) else {
+            continue;
+        };
+        match slot {
+            0 => m.total_kb = n,
+            1 => m.avail_kb = n,
+            2 => m.free_kb = n,
+            3 => m.cached_kb = n,
+            4 => m.swap_total_kb = n,
+            _ => m.swap_free_kb = n,
+        }
     }
+    if m.avail_kb > m.total_kb {
+        m.avail_kb = 0;
+    }
+    if m.free_kb > m.total_kb {
+        m.free_kb = 0;
+    }
+    if m.cached_kb > m.total_kb {
+        m.cached_kb = 0;
+    }
+    if m.swap_free_kb > m.swap_total_kb {
+        m.swap_free_kb = 0;
+    }
+    m
 }
 
 /// Which process sampler produced (or would produce) a snapshot.
@@ -935,15 +1196,12 @@ fn sample_linux() -> SystemSnapshot {
 }
 
 pub fn parse_loadavg(text: &str) -> (f32, f32, f32) {
-    // Non-finite/negative/hostile magnitudes become 0 or the
-    // cap, never NaN/inf poisoning health thresholds.
-    let mut it = text.split_whitespace().map(|v| {
-        v.parse::<f32>()
-            .ok()
-            .filter(|n| n.is_finite())
-            .map(|n| n.clamp(0.0, 100_000.0))
-            .unwrap_or(0.0)
-    });
+    // Canonical two-decimal kernel loads only: NaN/inf/
+    // negative/scientific/over-cap values become the unknown
+    // 0 slot, never clamped into a plausible-looking load.
+    let mut it = text
+        .split_whitespace()
+        .map(|v| canon_decimal2(v, 100_000.0).unwrap_or(0.0));
     (
         it.next().unwrap_or(0.0),
         it.next().unwrap_or(0.0),
@@ -5438,6 +5696,153 @@ mod tests {
             ..identity
         };
         assert!(verify_process_identity(&renamed).is_err());
+    }
+
+    #[test]
+    fn chief0100_proc_stat_never_shifts_or_duplicates() {
+        // A malformed counter must drop the row whole: filter_map
+        // shifting would read iowait as idle and invent a busy%.
+        let (total, cores) =
+            parse_proc_stat("cpu  100 0 X 800 0 0 0 0 0 0\ncpu0 60 0 40 400 0 0 0 0 0 0\n");
+        assert_eq!(total, CpuTimes::default());
+        assert_eq!(cores.len(), 1);
+        // Duplicate aggregate/core rows poison that entity; a
+        // non-canonical core index or counter drops the row.
+        let (total, cores) = parse_proc_stat(
+            "cpu 1 0 1 8 0 0 0 0 0 0\ncpu 2 0 2 6 0 0 0 0 0 0\n\
+             cpu0 1 0 1 8 0 0 0 0 0 0\ncpu0 1 0 1 8 0 0 0 0 0 0\n\
+             cpu01 1 0 1 8 0 0 0 0 0 0\ncpu1 +1 0 1 8 0 0 0 0 0 0\n\
+             cpu2 01 0 1 8 0 0 0 0 0 0\ncpu3 1 0 1 8 0 0 0 0 0 0 99\n",
+        );
+        assert_eq!(total, CpuTimes::default());
+        assert!(cores.is_empty(), "{cores:?}");
+    }
+
+    #[test]
+    fn chief0100_meminfo_exact_grammar_and_duplicates() {
+        let m = parse_meminfo(
+            "MemTotal: 8000000 kB\nMemTotal: 1 kB\nMemAvailable: 9000000 kB\n\
+             MemFree: 100 MB\nCached: 500000\nSwapTotal: +2000 kB\nSwapFree: 001500 kB\n",
+        );
+        // Duplicate poisons MemTotal; avail>total is inconsistent
+        // once total is known-good in the second fixture below.
+        assert_eq!(m.total_kb, 0);
+        assert_eq!(
+            (m.free_kb, m.cached_kb, m.swap_total_kb, m.swap_free_kb),
+            (0, 0, 0, 0)
+        );
+        let m = parse_meminfo(
+            "MemTotal: 8000 kB\nMemAvailable: 9000 kB\nMemFree: 9000 kB\n\
+             Cached: 9000 kB\nSwapTotal: 2000 kB\nSwapFree: 3000 kB\n",
+        );
+        assert_eq!(m.total_kb, 8000);
+        assert_eq!(
+            (m.avail_kb, m.free_kb, m.cached_kb, m.swap_free_kb),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(m.swap_total_kb, 2000);
+    }
+
+    #[test]
+    fn chief0100_pressure_and_loadavg_canonical() {
+        for bad in [
+            "some avg10=NaN avg60=0.00\n",
+            "some avg10=inf avg60=0.00\n",
+            "some avg10=-1.00 avg60=0.00\n",
+            "some avg10=100.01 avg60=0.00\n",
+            "some avg10=1e1 avg60=0.00\n",
+            "some avg10=+1.00 avg60=0.00\n",
+            "some avg10=01.00 avg60=0.00\n",
+            "some avg10=1.0 avg60=0.00\n",
+            "some avg10=1.00 avg10=2.00\n",
+            "some avg10=1.00\nsome avg10=2.00\n",
+        ] {
+            assert_eq!(parse_pressure_some_avg10(bad), None, "{bad}");
+        }
+        assert_eq!(
+            parse_pressure_some_avg10("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"),
+            Some(0.0)
+        );
+        // Non-canonical / over-cap loads are unknown (0 slot),
+        // never clamped into a plausible-looking value.
+        assert_eq!(parse_loadavg("1e2 +1.00 01.00 1/10 42"), (0.0, 0.0, 0.0));
+        assert_eq!(
+            parse_loadavg("100000.01 1.5 -0.50 1/10 42"),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            parse_loadavg("0.00 12.34 100000.00 1/10 42"),
+            (0.0, 12.34, 100000.0)
+        );
+    }
+
+    #[test]
+    fn chief0100_proc_io_and_passwd_duplicates() {
+        assert_eq!(
+            parse_proc_io("read_bytes: 10\nread_bytes: junk\nwrite_bytes: 5\nwrite_bytes: 6\n"),
+            (None, None)
+        );
+        assert_eq!(
+            parse_proc_io("read_bytes:+10\nwrite_bytes: 005\n"),
+            (None, None)
+        );
+        assert_eq!(
+            parse_proc_io("read_bytes: 10 junk\nwrite_bytes: 5\n"),
+            (None, Some(5))
+        );
+        let users = parse_passwd(
+            "root:x:0:0:root:/root:/bin/bash\n\
+             dup:x:1000:1000::/home/dup:/bin/sh\n\
+             other:x:1000:1000::/home/other:/bin/sh\n\
+             root:x:1001:1001::/home/root2:/bin/sh\n\
+             short:x:1002\n\
+             bad name:x:1003:1003::/home/bad:/bin/sh\n\
+             plus:x:+1004:1004::/home/plus:/bin/sh\n\
+             ok:x:1005:1005::/home/ok:/bin/sh\n",
+        );
+        assert_eq!(users.get(&0).map(String::as_str), None, "{users:?}");
+        assert_eq!(users.get(&1000), None);
+        assert_eq!(users.get(&1001), None);
+        assert_eq!(users.get(&1002), None);
+        assert_eq!(users.get(&1003), None);
+        assert_eq!(users.get(&1004), None);
+        assert_eq!(users.get(&1005).map(String::as_str), Some("ok"));
+    }
+
+    #[test]
+    fn chief0100_stat_and_status_false_ready() {
+        let good = "4242 (proc) R 100 4242 4242 0 -1 4194304 10 0 0 0 150 50 0 0 20 0 7 0 9999 104857600 2500";
+        assert!(parse_stat(good).is_some());
+        for bad in [
+            good.replacen("4242", "0", 1),
+            good.replacen("4242", "+4242", 1),
+            good.replacen("4242", "04242", 1),
+            good.replacen("(proc)", "()", 1),
+            good.replacen("(proc)", "(pro\u{202e}c)", 1),
+            good.replacen(" R ", " Rjunk ", 1),
+            good.replacen(" R ", " ? ", 1),
+            // num_threads / starttime / vsize malformed must
+            // not default to 1 / 0 / 0.
+            good.replacen(" 7 0 9999", " x 0 9999", 1),
+            good.replacen(" 7 0 9999", " 7 0 x", 1),
+            good.replacen("104857600", "x", 1),
+        ] {
+            assert!(parse_stat(&bad).is_none(), "{bad}");
+        }
+        // Duplicate / wrong-unit status fields restore the
+        // pre-existing value instead of last-wins or invented 0.
+        let mut p = parse_stat(good).unwrap();
+        p.rss_kb = 111;
+        p.uid = 222;
+        p.threads = 3;
+        apply_status(
+            &mut p,
+            "VmRSS:\t20480 kB\nVmRSS:\t1 kB\nUid:\t1000\t1000\t1000\t1000\nUid:\t0\nThreads:\t9\nThreads:\t1\nVmSwap:\t512 MB\n",
+        );
+        assert_eq!((p.rss_kb, p.uid, p.threads, p.swap_kb), (111, 222, 3, 0));
+        let mut p = parse_stat(good).unwrap();
+        apply_status(&mut p, "VmRSS:\t+20480 kB\nUid:\t01000\nThreads:\tx\n");
+        assert_eq!((p.rss_kb, p.uid, p.threads), (0, 0, 7));
     }
 
     #[test]
