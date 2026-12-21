@@ -73,18 +73,52 @@ pub fn default_store_path_from(
     // absolute by Unix rules and vice versa).
     let usable = |p: &PathBuf| {
         let text = p.to_string_lossy();
-        if text.is_empty() {
+        // Hostile env base (proof176): control/format payload,
+        // dot segments, doubled separators and root-only bases
+        // are not a config home to create directories under.
+        if text.is_empty()
+            || text.chars().any(|c| {
+                c.is_control()
+                    || (c as u32 & 0xffff) >= 0xfffe
+                    || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180b}'..='\u{180f}'
+                        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{ffa0}')
+            })
+        {
             return false;
         }
+        let trimmed = text
+            .strip_suffix('/')
+            .or_else(|| text.strip_suffix('\\'))
+            .unwrap_or(&text);
         if os == "windows" {
-            let b = text.as_bytes();
-            (b.len() >= 3
+            if trimmed.starts_with("\\\\?\\") || trimmed.starts_with("\\\\.\\") {
+                return false; // device namespace, not a profile dir
+            }
+            let b = trimmed.as_bytes();
+            let drive = b.len() >= 3
                 && b[0].is_ascii_alphabetic()
                 && b[1] == b':'
-                && (b[2] == b'\\' || b[2] == b'/'))
-                || text.starts_with("\\\\")
+                && (b[2] == b'\\' || b[2] == b'/');
+            let unc = trimmed.starts_with("\\\\");
+            if !drive && !unc {
+                return false;
+            }
+            let parts: Vec<&str> = trimmed
+                .split(['/', '\\'])
+                .filter(|part| !part.is_empty())
+                .collect();
+            // Drive root alone (C:\\) or UNC server without a
+            // share names no profile directory.
+            parts.len() >= 2
+                && !parts.iter().any(|part| matches!(*part, "." | ".."))
+                && !trimmed.contains("//")
+                && !trimmed[2..].contains("\\\\")
         } else {
-            text.starts_with('/')
+            trimmed.starts_with('/')
+                && trimmed.len() > 1
+                && !trimmed.contains("//")
+                && !trimmed.split('/').any(|part| matches!(part, "." | ".."))
         }
     };
     let dir = match os {
@@ -542,12 +576,18 @@ fn config_from_json(json: Option<&Json>, kind: WidgetKind) -> Result<WidgetConfi
         None => {}
         Some(v) => {
             let todos = v.as_arr().ok_or("config field \"todos\" is not an array")?;
-            // Bounded collection before sanitising caps it, so a
-            // hostile file cannot make us build an unbounded vec
-            // (the store byte cap already bounds this, belt and
-            // braces for direct deserialize_board callers).
+            // Over-cap todos are corruption, not a cue to load a
+            // silently truncated board (proof176); the writer
+            // never emits more than MAX_TODOS.
+            if todos.len() > crate::model::MAX_TODOS {
+                return Err(format!(
+                    "config field \"todos\" has {} items, over the {} cap",
+                    todos.len(),
+                    crate::model::MAX_TODOS
+                ));
+            }
             let mut parsed = Vec::new();
-            for t in todos.iter().take(crate::model::MAX_TODOS * 4) {
+            for t in todos.iter() {
                 let text = t
                     .get("text")
                     .and_then(Json::as_str)
@@ -1153,5 +1193,60 @@ mod proof135_tests {
             r#"{"format":"crabby-widgets-board","version":1,"next_id":2,"future":1.5,"widgets":[{"id":1,"kind":"clock"}]}"#
         )
         .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof176_tests {
+    use super::*;
+
+    #[test]
+    fn proof176_todos_over_cap_and_hostile_store_base() {
+        // Writer caps todos at MAX_TODOS; a store claiming more
+        // must not silently load as a truncated different board.
+        let todos: Vec<String> = (0..crate::model::MAX_TODOS + 1)
+            .map(|i| format!(r#"{{"text":"t{i}","done":false}}"#))
+            .collect();
+        let text = format!(
+            r#"{{"format":"crabby-widgets-board","version":1,"widgets":[{{"id":1,"kind":"notes","config":{{"todos":[{}]}}}}]}}"#,
+            todos.join(",")
+        );
+        assert!(deserialize_board(&text).is_err(), "todos over cap");
+        // Hostile env bases: control/format chars, dot segments
+        // and root-only bases are not a config home.
+        let home = Some(PathBuf::from("/home/u"));
+        for bad in [
+            "/home/u/../etc",
+            "/home/./u",
+            "/",
+            "/home/u\n",
+            "/home/\u{202e}u",
+            "//home/u",
+        ] {
+            assert_eq!(
+                default_store_path_from(Some(PathBuf::from(bad)), home.clone(), None, "linux"),
+                Some(PathBuf::from("/home/u/.config/crabby/widgets-board.json")),
+                "xdg {bad:?} ignored, home fallback"
+            );
+            assert_eq!(
+                default_store_path_from(None, Some(PathBuf::from(bad)), None, "linux"),
+                None,
+                "home {bad:?}"
+            );
+        }
+        for bad in [r"C:\", r"\\?\C:\Users\u", r"C:\Users\..\u", "C:/Users/u\n"] {
+            assert_eq!(
+                default_store_path_from(None, None, Some(PathBuf::from(bad)), "windows"),
+                None,
+                "appdata {bad:?}"
+            );
+        }
+        assert!(default_store_path_from(
+            None,
+            None,
+            Some(PathBuf::from(r"C:\Users\u\AppData\Roaming")),
+            "windows"
+        )
+        .is_some());
     }
 }
