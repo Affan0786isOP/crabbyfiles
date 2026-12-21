@@ -35,8 +35,8 @@ use std::io::{BufRead, Write};
 
 use crate::host::{Host, SessionId};
 use crate::json::{
-    is_canonical_confirmation_token, is_display_forgery, read_frame_line, sanitized_reflection,
-    Json,
+    frame_trim, is_canonical_confirmation_token, is_display_forgery, read_frame_line,
+    sanitized_reflection, Json,
 };
 
 pub const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -483,7 +483,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(
         if !read_frame_line(&mut input, &mut line)? {
             return Ok(());
         }
-        let trimmed = line.trim();
+        let trimmed = frame_trim(&line);
         if trimmed.is_empty() {
             continue;
         }
@@ -697,5 +697,43 @@ mod tests {
             assert!(is_error(&reply), "{frame}: {reply:?}");
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod proof169_tests {
+    use super::*;
+
+    #[test]
+    fn proof169_non_json_whitespace_padding_is_parse_error_not_trim_repair() {
+        let mut registry = crate::bus::Registry::new();
+        registry.grant("*");
+        let mut host = Host::new(registry);
+        let session = host.open_session("agent", vec!["*".into()]).unwrap();
+        // NBSP / ideographic-space padding is not JSON
+        // whitespace: the frame must be refused, not
+        // Unicode-trimmed into an executed request.
+        let mut input: Vec<u8> = Vec::new();
+        input.extend_from_slice(
+            "\u{a0}{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\u{a0}\n".as_bytes(),
+        );
+        input.extend_from_slice(
+            "\u{3000}{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n".as_bytes(),
+        );
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n");
+        let mut output: Vec<u8> = Vec::new();
+        serve_stdio(
+            &mut host,
+            &session,
+            std::io::Cursor::new(input),
+            &mut output,
+            &|| 100,
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(text.matches("-32700").count(), 2, "{text}");
+        assert!(text.contains("\"id\":7"), "{text}");
+        assert!(!text.contains("\"id\":1"), "{text}");
+        assert!(!text.contains("\"id\":2"), "{text}");
     }
 }

@@ -43,7 +43,10 @@ const MAX_THUMBNAIL_CX: u32 = 4096;
 const MAX_THUMBNAIL_PIXELS: usize = 16_777_216;
 
 fn decode_thumbnail(data: &[u8], cx: u32) -> Option<ThumbnailPixels> {
-    if cx == 0 || cx > MAX_THUMBNAIL_CX {
+    // Mirror the platform stream cap in the decoder itself:
+    // a future caller handing over unbounded bytes must not
+    // reach the image codecs with them.
+    if cx == 0 || cx > MAX_THUMBNAIL_CX || data.len() > windows_com::MAX_THUMBNAIL_STREAM_BYTES {
         return None;
     }
     let image = render::image::decode_image(data).ok()?;
@@ -277,5 +280,34 @@ mod tests {
         };
         assert!(thumbnail_pixels(img.clone(), 0).is_none());
         assert!(thumbnail_pixels(img, MAX_THUMBNAIL_CX + 1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof169_tests {
+    use super::*;
+
+    #[test]
+    fn proof169_thumbnail_data_cap_mirrors_stream_cap() {
+        // The platform stream read caps at 32 MiB; the decoder
+        // itself must refuse larger input rather than decode
+        // whatever a future caller hands it.
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&62u32.to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&2i32.to_le_bytes());
+        bmp.extend_from_slice(&1i32.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&[0; 24]);
+        bmp.extend_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+        assert!(decode_thumbnail(&bmp, 256).is_some());
+        bmp.resize(32 * 1024 * 1024 + 1, 0);
+        let len = bmp.len() as u32;
+        bmp[2..6].copy_from_slice(&len.to_le_bytes());
+        assert!(decode_thumbnail(&bmp, 256).is_none());
     }
 }

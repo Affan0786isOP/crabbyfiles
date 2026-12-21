@@ -384,6 +384,15 @@ impl Json {
     }
 }
 
+/// Trim a transport frame for parsing: JSON whitespace only
+/// (space/tab/CR/LF). Unicode `str::trim` also strips NBSP,
+/// ideographic space and friends, which would trim-repair a
+/// frame padded with non-JSON whitespace into an executed
+/// request instead of the parse error it is.
+pub(crate) fn frame_trim(line: &str) -> &str {
+    line.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+}
+
 /// Read one newline-delimited frame into `line`, bounded at
 /// [`MAX_JSON_BYTES`] + terminator. Returns `false` only at
 /// EOF with no data. An oversized line is truncated to the

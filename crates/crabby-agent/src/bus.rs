@@ -115,11 +115,20 @@ impl ActionDescriptor {
     /// must never be grantable: `files.*` covering `evil.copy`
     /// is a grant the operator never wrote.
     pub fn is_well_formed(&self) -> bool {
-        is_valid_grant_pattern(&self.id)
-            && self
-                .id
-                .split_once('.')
-                .is_some_and(|(app, name)| app == self.app && name == self.name)
+        // Segment-exact, not just grant-pattern-shaped:
+        // `files.*` is a grant pattern, and a descriptor
+        // naming itself that (app `files`, name `*`) must
+        // never be covered by `*` / `files.*` / `readonly`.
+        let segment = |seg: &str| {
+            !seg.is_empty()
+                && seg.len() <= 64
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        };
+        self.id.split_once('.').is_some_and(|(app, name)| {
+            segment(app) && segment(name) && app == self.app && name == self.name
+        })
     }
     pub fn to_json(&self, allowed: bool, reason: &str) -> Json {
         Json::obj(vec![
@@ -2717,6 +2726,34 @@ mod proof110_tests {
                 out.contains(&format!("\\u{{{:04x}}}", c as u32)),
                 "{c:?} not escaped: {out}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof169_tests {
+    use super::*;
+
+    #[test]
+    fn proof169_wildcard_named_descriptor_is_never_grantable() {
+        // `files.*` is a grant pattern, not an action id: a
+        // descriptor naming itself that must not be covered
+        // by `*` / `files.*` / readonly.
+        let d = ActionDescriptor {
+            id: "files.*".into(),
+            app: "files".into(),
+            name: "*".into(),
+            description: "wildcard".into(),
+            mutates: false,
+            requires_confirmation: false,
+            available: true,
+            sensitive: false,
+            host_confirmation_only: false,
+            input_schema: Json::obj(vec![]),
+        };
+        assert!(!d.is_well_formed());
+        for grant in ["*", "files.*", "readonly"] {
+            assert!(!grant_pattern_matches(&[grant.to_string()], &d), "{grant}");
         }
     }
 }
