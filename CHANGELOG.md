@@ -7,6 +7,19 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Performance: sluggish suite apps (2026-12-21)
+- Frame cost was dominated by per-pixel SDF rasterization:
+  every hover repaint re-rasterized the full-window background
+  scene and every card/button interior. Painter now uses
+  analytic span interiors (SDF only on AA edges), ring-band
+  borders, scanline polygon fill, and a cached-layer path;
+  platform coalesces mouse-move/resize bursts and Windows
+  present skips identical frames. Fast paths are pinned
+  bit-identical to the old rasterizer by test. Headless frame
+  bench (1280x820, this VM): ~990ms -> ~17ms Light/Dark,
+  Glass ~65ms (blur remains the next step). Real-Windows
+  smoothness retest still owed.
+
 ### Browser TLS on Windows: native ROOT certificate store
 - Fix for the v0.2.0 real-Windows failure where every HTTPS page
   (e.g. google.com) failed with "no system CA bundle found (set
