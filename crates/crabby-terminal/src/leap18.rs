@@ -1686,7 +1686,9 @@ pub mod kitty_color {
             return None;
         };
         let text = std::str::from_utf8(body).ok()?;
-        let rest = text.strip_prefix("21;")?;
+        let rest = crate::proof2::split_osc_command(text)
+            .filter(|(command, _)| *command == 21)
+            .map(|(_, rest)| rest)?;
         if rest.is_empty() {
             return None;
         }
@@ -1995,7 +1997,9 @@ pub mod iterm2_host {
             return None;
         };
         let text = std::str::from_utf8(body).ok()?;
-        let rest = text.strip_prefix("1337;")?;
+        let rest = crate::proof2::split_osc_command(text)
+            .filter(|(command, _)| *command == 1337)
+            .map(|(_, rest)| rest)?;
         let command = if let Some(var) = rest.strip_prefix("SetUserVar=") {
             let (name, encoded) = var.split_once('=')?;
             if !valid_var_name(name) {

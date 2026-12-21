@@ -163,8 +163,12 @@ fn field_ok(field: &[f32], width: usize, height: usize, lo: f32, hi: f32) -> boo
     field.iter().all(|&v| v.is_finite() && v >= lo && v <= hi)
 }
 
-/// Rec.601 luma in `0.0..=1.0`, alpha ignored.
+/// Rec.601 luma in `0.0..=1.0`. Fully transparent pixels
+/// are canonical transparent black (proof round 5).
 fn luma(px: u32) -> f32 {
+    if px >> 24 == 0 {
+        return 0.0;
+    }
     let r = ((px >> 16) & 0xff) as f32;
     let g = ((px >> 8) & 0xff) as f32;
     let b = (px & 0xff) as f32;

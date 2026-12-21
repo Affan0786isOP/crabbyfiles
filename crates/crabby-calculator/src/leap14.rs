@@ -1226,6 +1226,11 @@ impl Tape {
         let mut adj = vec![0.0f64; self.nodes.len()];
         for (&o, &s) in outputs.iter().zip(seeds) {
             adj[o.index] += s;
+            // Repeated outputs accumulate seeds here; a leaf
+            // has no parents for the sweep below to check.
+            if !adj[o.index].is_finite() {
+                return None;
+            }
         }
         for i in (0..self.nodes.len()).rev() {
             let node = self.nodes[i];
@@ -2064,8 +2069,10 @@ const GAUSS_W: [f64; 4] = [
 /// gauss| error estimate)`. `None` if `f` is non-finite at
 /// any node.
 fn kronrod_panel<F: FnMut(f64) -> f64>(f: &mut F, a: f64, b: f64) -> Option<(f64, f64)> {
-    let mid = 0.5 * (a + b);
-    let half = 0.5 * (b - a);
+    // Halve first: 0.5*(a+b) overflowed to inf on huge
+    // same-sign intervals, putting every node at inf.
+    let mid = a / 2.0 + b / 2.0;
+    let half = b / 2.0 - a / 2.0;
     let centre = f(mid);
     if !centre.is_finite() {
         return None;

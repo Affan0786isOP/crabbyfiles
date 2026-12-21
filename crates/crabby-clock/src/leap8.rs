@@ -160,8 +160,9 @@ fn hebrew_month_name(year: i64, month: u32) -> Option<&'static str> {
 }
 
 fn hebrew_is_leap(year: i64) -> bool {
-    // 7 leap years in each 19-year Metonic cycle.
-    (7 * year + 1).rem_euclid(19) < 7
+    // 7 leap years in each 19-year Metonic cycle. Reduce
+    // first so huge years cannot overflow (proof round 3).
+    (7 * year.rem_euclid(19) + 1) % 19 < 7
 }
 
 /// Days from the Hebrew epoch to the molad-based start of
@@ -271,7 +272,7 @@ fn jalali_days_before_year(year: i64) -> i64 {
 
 fn islamic_is_leap(year: i64) -> bool {
     // 11 leap years in each 30-year tabular cycle.
-    (11 * year + 14).rem_euclid(30) < 11
+    (11 * year.rem_euclid(30) + 14) % 30 < 11
 }
 
 impl CalendarKind {
@@ -311,7 +312,10 @@ impl CalendarKind {
     }
 
     pub fn days_in_month(self, year: i64, month: u32) -> Option<u32> {
-        if month == 0 || month > self.months_in_year(year) {
+        // Out-of-range years are refused: the Hebrew length
+        // computation overflowed on huge years (proof
+        // round 3), and is_valid already bounds years so.
+        if !self.year_in_range(year) || month == 0 || month > self.months_in_year(year) {
             return None;
         }
         let len = match self {
@@ -583,6 +587,11 @@ impl CalendarKind {
     /// Convert a proleptic Gregorian date into this
     /// calendar. `None` before the calendar's year 1.
     pub fn from_gregorian(self, date: CivilDate) -> Option<CalendarDate> {
+        // A forged CivilDate must not read as 1970-01-01 via
+        // the to_days fallback (proof round 3).
+        if !date.is_valid() {
+            return None;
+        }
         self.from_days(date.to_days())
     }
 
@@ -665,6 +674,9 @@ impl MayanDate {
 /// Count epoch (11 August 3114 BC proleptic Gregorian
 /// under the GMT correlation).
 pub fn mayan_from_gregorian(date: CivilDate) -> Option<MayanDate> {
+    if !date.is_valid() {
+        return None;
+    }
     let total = MAYA_ANCHOR_TOTAL + (date.to_days() - MAYA_ANCHOR_DAYS);
     if total < 0 {
         return None;
@@ -1642,10 +1654,12 @@ pub fn timecode_to_frames(tc: Timecode, rate: FrameRate) -> Option<i64> {
 /// Labels wrap at 24 hours; counts beyond a day (or
 /// negative) are refused instead of wrapping silently.
 pub fn frames_to_timecode(frames: i64, rate: FrameRate) -> Option<Timecode> {
-    if frames < 0 {
+    let nominal = rate.nominal_fps() as i64;
+    // Bound before the drop-frame adjustment, which
+    // overflowed on huge counts (proof round 3).
+    if frames < 0 || frames >= nominal * 86_400 {
         return None;
     }
-    let nominal = rate.nominal_fps() as i64;
     let drop = rate.drop_count() as i64;
     let adjusted = if drop > 0 {
         let per_10_min = nominal * 600 - drop * 9;

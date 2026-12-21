@@ -285,10 +285,10 @@ pub fn validate_placements(placements: &[Placement], columns: usize) -> Vec<Stri
     }
     for (i, a) in placements.iter().enumerate() {
         for b in &placements[i + 1..] {
-            let overlap = a.col < b.col + b.col_span
-                && b.col < a.col + a.col_span
-                && a.row < b.row + b.row_span
-                && b.row < a.row + a.row_span;
+            let overlap = a.col < b.col.saturating_add(b.col_span)
+                && b.col < a.col.saturating_add(a.col_span)
+                && a.row < b.row.saturating_add(b.row_span)
+                && b.row < a.row.saturating_add(a.row_span);
             if overlap {
                 problems.push(format!("widgets {} and {} overlap", a.id, b.id));
             }
@@ -805,5 +805,34 @@ mod tests {
             scroll_offset_for_row(3, 1, 10, 100.0, 10.0, 300.0, -50.0),
             130.0
         );
+    }
+}
+
+#[cfg(test)]
+mod proof4_tests {
+    use super::*;
+
+    #[test]
+    fn validate_placements_hostile_coordinates_no_panic() {
+        let problems = validate_placements(
+            &[
+                Placement {
+                    id: 1,
+                    col: 0,
+                    row: 0,
+                    col_span: 1,
+                    row_span: 1,
+                },
+                Placement {
+                    id: 2,
+                    col: usize::MAX,
+                    row: usize::MAX,
+                    col_span: 1,
+                    row_span: 1,
+                },
+            ],
+            4,
+        );
+        assert!(!problems.is_empty());
     }
 }

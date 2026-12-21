@@ -146,6 +146,11 @@ pub fn home_config_path(file: &str) -> Option<PathBuf> {
 
 fn home_config_path_from(home: Option<std::ffi::OsString>, file: &str) -> Option<PathBuf> {
     let home = home.filter(|h| !h.is_empty())?;
+    // Relative HOME scatters config under the launch CWD,
+    // the same failure empty HOME was refused for.
+    if !Path::new(&home).is_absolute() {
+        return None;
+    }
     // `file` must be a bare file name: a separator or `..`
     // would escape the config directory entirely.
     if file.is_empty() || file.contains('/') || file.contains('\\') || file == "." || file == ".." {
@@ -209,14 +214,13 @@ pub fn write_atomic_private(
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "crabby".into());
+    // Fixed short temp name: embedding the target name
+    // pushed a valid 255-byte sidecar name past the
+    // component limit, so it could never be saved.
     let mut last_err = None;
     for _ in 0..16 {
         let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(".{name}.tmp-{}-{n}", std::process::id()));
+        let tmp = dir.join(format!(".crabby-tmp-{}-{n}", std::process::id()));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
