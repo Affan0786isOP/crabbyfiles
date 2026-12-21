@@ -195,6 +195,57 @@ fn fold_for_sensitivity(text: &str) -> String {
             '\u{1040}'..='\u{1049}' => char::from_u32('0' as u32 + c as u32 - 0x1040).unwrap_or(c),
             _ => c,
         };
+        // Mathematical alphanumeric, circled/parenthesised
+        // and small-caps letters render as the plain keyword;
+        // fold them to ASCII (holes in the math blocks map to
+        // some letter, which is fail-closed for matching).
+        let c = match c {
+            '\u{1d400}'..='\u{1d6a5}' => {
+                let off = (c as u32 - 0x1d400) % 52;
+                char::from_u32(if off < 26 {
+                    'A' as u32 + off
+                } else {
+                    'a' as u32 + off - 26
+                })
+                .unwrap_or(c)
+            }
+            '\u{1d7ce}'..='\u{1d7ff}' => {
+                char::from_u32('0' as u32 + (c as u32 - 0x1d7ce) % 10).unwrap_or(c)
+            }
+            '\u{24b6}'..='\u{24cf}' => char::from_u32('A' as u32 + c as u32 - 0x24b6).unwrap_or(c),
+            '\u{24d0}'..='\u{24e9}' => char::from_u32('a' as u32 + c as u32 - 0x24d0).unwrap_or(c),
+            '\u{249c}'..='\u{24b5}' => char::from_u32('a' as u32 + c as u32 - 0x249c).unwrap_or(c),
+            '\u{1d00}' => 'a',
+            '\u{299}' => 'b',
+            '\u{1d04}' => 'c',
+            '\u{1d05}' => 'd',
+            '\u{1d07}' => 'e',
+            '\u{a730}' => 'f',
+            '\u{262}' => 'g',
+            '\u{29c}' => 'h',
+            '\u{26a}' => 'i',
+            '\u{1d0a}' => 'j',
+            '\u{1d0b}' => 'k',
+            '\u{29f}' => 'l',
+            '\u{1d0d}' => 'm',
+            '\u{274}' => 'n',
+            '\u{1d0f}' => 'o',
+            '\u{1d18}' => 'p',
+            '\u{a7af}' => 'q',
+            '\u{280}' => 'r',
+            '\u{a731}' => 's',
+            '\u{1d1b}' => 't',
+            '\u{1d1c}' => 'u',
+            '\u{1d20}' => 'v',
+            '\u{1d21}' => 'w',
+            '\u{28f}' => 'y',
+            '\u{1d22}' => 'z',
+            // Leet symbols that split the word form otherwise:
+            // p@ssword / pa$$word display as the keyword.
+            '@' => 'a',
+            '$' => 's',
+            _ => c,
+        };
         // Same extended format set the display sanitiser
         // strips: a narrower fold let a code/short term split
         // by U+206A/U+180B past the classifiers while
@@ -304,10 +355,13 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
     if SQUASHED_TERMS.iter().any(|t| squashed.contains(t)) {
         return true;
     }
-    // Digit-code heuristic: a run of 6-8 digits (optionally
-    // space/hyphen separated) is a code even with no keyword;
-    // 4-5 digits count with a keyword above already handled,
-    // so bare years/prices do not hide ordinary notifications.
+    // Digit-code heuristic: a run of 6 or more digits
+    // (optionally separated by one space/NBSP/hyphen/dot/
+    // slash/underscore/colon between groups) is a code even
+    // with no keyword — a longer run contains a code, it
+    // does not stop being one at 9 digits. 4-5 digits count
+    // with a keyword above already handled, so bare
+    // years/prices do not hide ordinary notifications.
     let digits: Vec<char> = folded.chars().collect();
     let mut run = 0usize;
     let mut i = 0usize;
@@ -315,20 +369,22 @@ pub fn notification_is_sensitive(app: &str, title: &str, body: &str, category: &
         if digits[i].is_ascii_digit() {
             run += 1;
             i += 1;
-        } else if (digits[i] == ' ' || digits[i] == '-')
-            && run > 0
+        } else if matches!(
+            digits[i],
+            ' ' | '-' | '.' | '/' | '_' | ':' | '\u{a0}' | '\u{2009}' | '\u{202f}'
+        ) && run > 0
             && digits.get(i + 1).is_some_and(|c| c.is_ascii_digit())
         {
             i += 1; // separator inside a digit run
         } else {
-            if (6..=8).contains(&run) {
+            if run >= 6 {
                 return true;
             }
             run = 0;
             i += 1;
         }
     }
-    (6..=8).contains(&run)
+    run >= 6
 }
 
 pub fn preview_notification(
@@ -2638,5 +2694,48 @@ mod proof29_tests {
             "12\u{e0041}3456",
             ""
         ));
+    }
+}
+
+#[cfg(test)]
+mod proof154_tests {
+    use super::*;
+
+    #[test]
+    fn proof154_digit_codes_long_and_separated() {
+        // A run longer than 8 digits still contains a code;
+        // it must not read as clean just for being long.
+        for body in [
+            "Your number is 123456789",
+            "1234567890",
+            "code 123\u{a0}456",
+            "code 123.456",
+            "code 123/456",
+            "code 123_456",
+            "code 12:34:56",
+            "code 123\u{2009}456",
+        ] {
+            assert!(notification_is_sensitive("app", "", body, ""), "{body:?}");
+        }
+        // Ordinary short numbers stay clean.
+        for body in ["Meeting in 2026", "Price 12.99 today", "Room 404"] {
+            assert!(!notification_is_sensitive("app", "", body, ""), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn proof154_leet_and_unicode_homoglyph_keywords() {
+        for body in [
+            "your p@ssword expires",
+            "pa$$word reset",
+            "p@55w0rd",
+            "\u{1d429}\u{1d41a}\u{1d42c}\u{1d42c}\u{1d430}\u{1d428}\u{1d42b}\u{1d41d} expires",
+            "\u{24df}\u{24d0}\u{24e2}\u{24e2}\u{24e6}\u{24de}\u{24e1}\u{24d3} expires",
+        ] {
+            assert!(notification_is_sensitive("app", "", body, ""), "{body:?}");
+        }
+        for body in ["the author spoke", "codec updated", "shipping today"] {
+            assert!(!notification_is_sensitive("app", "", body, ""), "{body:?}");
+        }
     }
 }

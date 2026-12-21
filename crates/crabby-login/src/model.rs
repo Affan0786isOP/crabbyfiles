@@ -469,17 +469,60 @@ impl LocalePicker {
     /// prefix-match its way to a locale.
     pub fn from_lang(lang: &str) -> Self {
         let mut p = Self::default();
-        let lang = lang.trim();
-        if lang.is_empty() || lang.len() > 64 {
+        // Exact LANG grammar, no trim-repair: a padded,
+        // format-spoofed or junk-suffixed value is not a
+        // locale anyone configured. Shape:
+        //   C | POSIX | lang[_territory][.encoding][@modifier]
+        // with lowercase language, uppercase territory,
+        // encoding of ASCII alphanumerics/'-'/'_' and a
+        // lowercase modifier.
+        if lang.is_empty()
+            || lang.len() > 64
+            || lang.chars().any(|c| c.is_control() || c.is_whitespace())
+            || lang.chars().any(crabby_auth::is_format_spoof)
+        {
+            return p;
+        }
+        if lang == "C" || lang == "POSIX" {
+            return p;
+        }
+        let (rest, modifier) = match lang.split_once('@') {
+            Some((rest, modifier)) => (rest, Some(modifier)),
+            None => (lang, None),
+        };
+        if let Some(m) = modifier {
+            if m.is_empty() || !m.bytes().all(|b| b.is_ascii_lowercase()) {
+                return p;
+            }
+        }
+        let (base, encoding) = match rest.split_once('.') {
+            Some((base, encoding)) => (base, Some(encoding)),
+            None => (rest, None),
+        };
+        if let Some(e) = encoding {
+            if e.is_empty()
+                || !e
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return p;
+            }
+        }
+        let language_ok =
+            |l: &str| (2..=3).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase());
+        let base_ok = match base.split_once('_') {
+            Some((language, territory)) => {
+                language_ok(language)
+                    && territory.len() == 2
+                    && territory.bytes().all(|b| b.is_ascii_uppercase())
+            }
+            None => language_ok(base),
+        };
+        if !base_ok {
             return p;
         }
         if let Some(i) = LOCALES.iter().position(|l| l.code == lang) {
             p.locale = i;
-            return p;
-        }
-        // Strip `.encoding` and `@modifier` suffixes.
-        let base = lang.split(['.', '@']).next().unwrap_or("").trim();
-        if base.is_empty() || base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX") {
             return p;
         }
         // Full language_territory match on a component boundary.
@@ -2001,5 +2044,54 @@ mod proof70_tests {
             "no session selected is not a sign-in"
         );
         assert!(c.entry.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof154_tests {
+    use super::*;
+
+    #[test]
+    fn proof154_from_lang_exact_grammar() {
+        // Canonical LANG shapes still match.
+        for (lang, code) in [
+            ("de_DE.UTF-8", "de_DE.UTF-8"),
+            ("de_DE", "de_DE.UTF-8"),
+            ("de", "de_DE.UTF-8"),
+            ("fr_FR@euro", "fr_FR.UTF-8"),
+            ("de_DE.UTF-8@euro", "de_DE.UTF-8"),
+            ("C", "en_US.UTF-8"),
+            ("POSIX", "en_US.UTF-8"),
+        ] {
+            assert_eq!(
+                LocalePicker::from_lang(lang).locale().code,
+                code,
+                "{lang:?}"
+            );
+        }
+        // Padded, format-spoofed or junk-suffixed values are
+        // not repaired into a locale nobody configured.
+        for lang in [
+            " de_DE.UTF-8",
+            "de_DE.UTF-8 ",
+            "de_DE.UTF-8\n",
+            "\u{a0}de_DE",
+            "de\u{200b}_DE",
+            "de_DE@!!!",
+            "de_DE.",
+            "de@",
+            "de.",
+            "de_DE.UTF-8.junk",
+            "de_DE .UTF-8",
+            "de_DE@euro@x",
+            "de_DE@euro.UTF-8",
+            "de_DE..UTF-8",
+        ] {
+            assert_eq!(
+                LocalePicker::from_lang(lang).locale().code,
+                "en_US.UTF-8",
+                "{lang:?}"
+            );
+        }
     }
 }
