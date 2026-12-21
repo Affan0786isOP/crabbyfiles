@@ -243,9 +243,12 @@ fn validate_mirrors(primary: &str, mirrors: &[String]) -> Result<Vec<String>> {
     }
     let mut out: Vec<String> = Vec::new();
     for mirror in mirrors {
-        let mirror = mirror.trim();
-        if mirror.is_empty() {
-            return invalid("manifest mirror URL must not be empty");
+        // Exact entries: a padded mirror is refused, not
+        // trim-repaired into a configured trust endpoint.
+        // (The env list grammar trims at its comma split.)
+        let mirror = mirror.as_str();
+        if mirror.is_empty() || mirror.trim() != mirror {
+            return invalid("manifest mirror URL must not be empty or padded");
         }
         require_secure_url(mirror)?;
         if mirror == primary || out.iter().any(|m| m == mirror) {
@@ -287,7 +290,10 @@ pub fn resolve_remote_config_with_mirrors(
         let mirrors = match env_mirrors.map(str::trim).filter(|m| !m.is_empty()) {
             Some(list) => validate_mirrors(
                 url,
-                &list.split(',').map(str::to_string).collect::<Vec<_>>(),
+                &list
+                    .split(',')
+                    .map(|m| m.trim().to_string())
+                    .collect::<Vec<_>>(),
             )?,
             None => Vec::new(),
         };
@@ -332,8 +338,13 @@ pub fn remote_config_from_env() -> Result<Option<RemoteConfig>> {
 }
 
 pub fn parse_pubkey_hex(hex: &str) -> Result<[u8; 32]> {
-    let bytes = hex_decode(hex.trim())
-        .ok_or_else(|| RemoteError::Invalid("public key is not hex".into()))?;
+    // Exact hex only: padded key material is refused, not
+    // trim-repaired (hex_decode itself trims, so guard here).
+    if hex.trim() != hex {
+        return invalid("public key is not hex");
+    }
+    let bytes =
+        hex_decode(hex).ok_or_else(|| RemoteError::Invalid("public key is not hex".into()))?;
     <[u8; 32]>::try_from(bytes.as_slice())
         .map_err(|_| RemoteError::Invalid("public key must be 32 bytes (64 hex chars)".into()))
 }
@@ -433,7 +444,13 @@ pub enum FetchOutcome {
 /// HTTP-date form returns `None` rather than guessing a
 /// clock conversion here.
 pub fn parse_retry_after(value: Option<&str>) -> Option<u64> {
-    let secs: u64 = value?.trim().parse().ok()?;
+    // Delta-seconds grammar is 1*DIGIT: no sign, no padding
+    // repair (`+60` / ` 60` are not a Retry-After value).
+    let value = value?;
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs: u64 = value.parse().ok()?;
     (secs <= 86_400).then_some(secs)
 }
 
@@ -669,11 +686,16 @@ fn parse_marker(text: &str, header: &str) -> Result<(String, Version, String, u6
     // Same strictness as the library audit parser: exact header,
     // each field once, no unknown lines except source:, canonical
     // version/size/hash spellings, bounded size.
+    // Writer grammar only: LF endings, final LF present.
+    if !text.ends_with('\n') || text.contains('\r') {
+        return invalid("bad staged marker grammar");
+    }
     let mut lines = text.lines();
     if lines.next() != Some(header) {
         return invalid("bad staged marker header");
     }
-    let (mut app, mut version, mut sha, mut size) = (None, None, None, None);
+    let (mut app, mut version, mut sha, mut size, mut source_seen) =
+        (None, None, None, None, false);
     for line in lines {
         let slot = if let Some(v) = line.strip_prefix("app: ") {
             app.replace(v.to_string()).map(|_| ())
@@ -694,7 +716,16 @@ fn parse_marker(text: &str, header: &str) -> Result<(String, Version, String, u6
                 }
                 _ => return invalid("bad staged marker size"),
             }
-        } else if line.starts_with("source: ") {
+        } else if let Some(v) = line.strip_prefix("source: ") {
+            // Exactly one source line, control/format-free:
+            // a second source line is not writer grammar.
+            if source_seen
+                || v.chars()
+                    .any(|c| c.is_control() || crate::is_format_char(c))
+            {
+                return invalid("bad staged marker source");
+            }
+            source_seen = true;
             None
         } else {
             return invalid(format!("unknown staged marker line {line:?}"));
@@ -1386,24 +1417,40 @@ pub fn load_cached_validators(cache_dir: &Path, url: &str) -> Validators {
     let Ok(text) = String::from_utf8(buf) else {
         return Validators::default();
     };
+    // Writer grammar only: LF endings, final LF present.
+    if !text.ends_with('\n') || text.contains('\r') {
+        return Validators::default();
+    }
     let mut lines = text.lines();
     if lines.next() != Some("crabby-store-validators v1") {
         return Validators::default();
     }
     let mut stored_url: Option<String> = None;
     let mut validators = Validators::default();
+    let (mut seen_etag, mut seen_modified) = (false, false);
     for line in lines {
         let Some((key, value)) = line.split_once(' ') else {
             return Validators::default();
         };
-        // Duplicate keys refuse (empty), never last-wins.
+        // Duplicate keys refuse (empty), never last-wins — and
+        // a first invalid value does not leave the slot open
+        // for a duplicate. Values must already be in sanitized
+        // form; padded values are not trim-repaired.
         match key {
             "url" if stored_url.is_none() => stored_url = Some(value.to_string()),
-            "etag" if validators.etag.is_none() => {
-                validators.etag = Validators::sanitized(Some(value))
+            "etag" if !seen_etag => {
+                seen_etag = true;
+                match Validators::sanitized(Some(value)) {
+                    Some(clean) if clean == value => validators.etag = Some(clean),
+                    _ => return Validators::default(),
+                }
             }
-            "last-modified" if validators.last_modified.is_none() => {
-                validators.last_modified = Validators::sanitized(Some(value))
+            "last-modified" if !seen_modified => {
+                seen_modified = true;
+                match Validators::sanitized(Some(value)) {
+                    Some(clean) if clean == value => validators.last_modified = Some(clean),
+                    _ => return Validators::default(),
+                }
             }
             _ => return Validators::default(),
         }
@@ -2411,6 +2458,14 @@ mod tests {
         assert!(parse_marker(&dup, "crabby-store-staged v1").is_err());
         let unknown = format!("{good}evil: 1\n");
         assert!(parse_marker(&unknown, "crabby-store-staged v1").is_err());
+        // Proof152: writer grammar only — one source line, LF
+        // endings, final LF, no format-spoofed source.
+        let dup_source = format!("{good}source: other\n");
+        assert!(parse_marker(&dup_source, "crabby-store-staged v1").is_err());
+        assert!(parse_marker(&good.replace('\n', "\r\n"), "crabby-store-staged v1").is_err());
+        assert!(parse_marker(good.trim_end_matches('\n'), "crabby-store-staged v1").is_err());
+        let spoof = good.replace("source: test", "source: te\u{200b}st");
+        assert!(parse_marker(&spoof, "crabby-store-staged v1").is_err());
     }
 
     /// Header-aware loopback fixture (Leap-18): routes carry

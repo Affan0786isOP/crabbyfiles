@@ -48,7 +48,12 @@ pub enum Channel {
 
 impl Channel {
     pub fn parse(name: &str) -> Channel {
-        match name.trim().to_ascii_lowercase().as_str() {
+        // Exact spellings only: a folded/padded/spoofed name
+        // (`STABLE`, ` stable`, `beta\u{200b}`) is a custom
+        // channel with its spelling preserved, never the
+        // built-in a device on that channel would accept.
+        // Distinct custom spellings stay distinct.
+        match name {
             "stable" => Channel::Stable,
             "beta" => Channel::Beta,
             "nightly" => Channel::Nightly,

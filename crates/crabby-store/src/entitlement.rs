@@ -99,7 +99,10 @@ impl EntitlementState {
         }
     }
     pub fn parse(text: &str) -> Option<Self> {
-        Some(match text.trim().to_ascii_lowercase().as_str() {
+        // Exact label only: a padded/folded/spoofed token
+        // must not mint an entitlement state (above all
+        // `Owned`).
+        Some(match text {
             "none" => EntitlementState::None,
             "trial" => EntitlementState::Trial,
             "owned" => EntitlementState::Owned,
