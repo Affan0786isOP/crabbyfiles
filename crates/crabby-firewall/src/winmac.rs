@@ -33,7 +33,8 @@ pub struct NetshProfile {
 /// Exact netsh policy token -> (is_inbound, action). Lookalikes
 /// (`AllowInboundEvil`) are not policy tokens.
 fn policy_token(word: &str) -> Option<(bool, Action)> {
-    Some(match word.trim() {
+    // No trim: a padded segment is not a policy token.
+    Some(match word {
         "BlockInbound" | "BlockInboundAlways" => (true, Action::Block),
         "AllowInbound" => (true, Action::Allow),
         "BlockOutbound" => (false, Action::Block),
@@ -72,25 +73,27 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
         if line.len() > MAX_BACKEND_LINE_BYTES {
             continue;
         }
-        let line = line.trim();
+        // Exact netsh lines: no trim repair of a padded
+        // heading/state line into a profile verdict.
         let lower = line.to_ascii_lowercase();
         if lower.ends_with("profile settings:") {
-            // Exact headings only: a lookalike ("PublicEvil ...") or
-            // unknown section must not mint a profile verdict.
-            let profile = match lower.as_str() {
-                "public profile settings:" => Profile::Public,
+            // Exact headings only: a lookalike ("PublicEvil ..."),
+            // a case variant, or an unknown section must not
+            // mint a profile verdict (its fields are ignored).
+            let profile = match line {
+                "Public Profile Settings:" => Profile::Public,
                 // Domain is the managed variant of Private for our model.
-                "private profile settings:" | "domain profile settings:" => Profile::Home,
+                "Private Profile Settings:" | "Domain Profile Settings:" => Profile::Home,
                 _ => {
                     in_duplicate = true;
                     continue;
                 }
             };
-            if seen_headings.iter().any(|h| h == &lower) {
+            if seen_headings.iter().any(|h| h == line) {
                 in_duplicate = true;
                 continue;
             }
-            seen_headings.push(lower.clone());
+            seen_headings.push(line.to_string());
             in_duplicate = false;
             if out.len() >= 64 {
                 in_duplicate = true;
@@ -109,24 +112,22 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
         }
         let idx = out.len() - 1;
         let cur = &mut out[idx];
-        // Exact label: `StateON`/`StateEvil ON` are not the field.
-        if let Some(rest) = line
-            .strip_prefix("State")
-            .filter(|r| r.starts_with(|c: char| c.is_whitespace()))
-        {
+        // Exact label: `StateON`/`StateEvil ON` are not the field,
+        // and the value column is ASCII spaces with exact
+        // ON/OFF (no case-fold or NBSP/tab repair).
+        if let Some(rest) = line.strip_prefix("State").filter(|r| r.starts_with(' ')) {
             if state_seen.contains(&idx) {
                 continue;
             }
             state_seen.push(idx);
-            let v = rest.trim();
-            if v.eq_ignore_ascii_case("ON") {
-                cur.state_on = Some(true);
-            } else if v.eq_ignore_ascii_case("OFF") {
-                cur.state_on = Some(false);
+            match rest.trim_start_matches(' ') {
+                "ON" => cur.state_on = Some(true),
+                "OFF" => cur.state_on = Some(false),
+                _ => {}
             }
         } else if let Some(rest) = line
             .strip_prefix("Firewall Policy")
-            .filter(|r| r.starts_with(|c: char| c.is_whitespace()))
+            .filter(|r| r.starts_with(' '))
         {
             if policy_seen.contains(&idx) {
                 continue;
@@ -138,7 +139,7 @@ pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
             let (mut inbound, mut outbound) = (None, None);
             let (mut inbound_conflict, mut outbound_conflict) = (false, false);
             let mut unknown_token = false;
-            for part in rest.trim().split(',') {
+            for part in rest.trim_start_matches(' ').split(',') {
                 match policy_token(part) {
                     Some((true, a)) => {
                         if inbound.is_some_and(|x| x != a) {
@@ -1140,5 +1141,42 @@ mod proof126_tests {
         let rules = parse_socketfilterfw_apps(apps);
         assert_eq!(rules.len(), 1, "{rules:?}");
         assert_eq!(rules[0].name, "A.app");
+    }
+}
+
+#[cfg(test)]
+mod proof161_tests {
+    use super::*;
+
+    #[test]
+    fn proof161_netsh_profiles_exact_grammar() {
+        // netsh profile sections are exact headings with exact
+        // ON/OFF and comma-joined policy tokens. Case-folding a
+        // heading/state or trim-repairing a padded policy
+        // segment mints an enabled/default-policy verdict from
+        // text netsh never emitted.
+        let good = parse_netsh_profiles(
+            "Public Profile Settings:\nState ON\nFirewall Policy BlockInbound,AllowOutbound\n",
+        );
+        assert_eq!(good.len(), 1);
+        assert_eq!(good[0].state_on, Some(true));
+        assert_eq!(good[0].default_inbound, Some(Action::Block));
+        for bad in [
+            "public profile settings:\nState ON\n",
+            "Public Profile Settings:\nState on\n",
+            "Public Profile Settings:\nState\u{a0}ON\n",
+            "\u{a0}Public Profile Settings:\nState ON\n",
+        ] {
+            let p = parse_netsh_profiles(bad);
+            assert!(
+                p.iter().all(|x| x.state_on != Some(true)),
+                "{bad:?} -> {p:?}"
+            );
+        }
+        let padded = parse_netsh_profiles(
+            "Public Profile Settings:\nState ON\nFirewall Policy BlockInbound, AllowOutbound\n",
+        );
+        assert_eq!(padded[0].default_outbound, None, "{padded:?}");
+        assert_eq!(padded[0].default_inbound, None, "{padded:?}");
     }
 }

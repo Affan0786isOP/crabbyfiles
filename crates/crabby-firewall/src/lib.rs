@@ -2146,12 +2146,16 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
     if text.lines().any(|l| l.len() > MAX_BACKEND_LINE_BYTES) {
         return None;
     }
+    // Exact netsh grammar: field labels at column 0 with exact
+    // case, values column-aligned with ASCII spaces only. A
+    // padded/lowercase label or an NBSP/tab-padded value is not
+    // a netsh line and must not be repaired into a field.
     let get_all = |key: &str| -> Vec<String> {
         text.lines()
             .filter_map(|l| {
                 let (k, v) = l.split_once(':')?;
-                if k.trim().eq_ignore_ascii_case(key) {
-                    Some(v.trim().to_string())
+                if k == key {
+                    Some(v.trim_start_matches(' ').to_string())
                 } else {
                     None
                 }
@@ -2179,51 +2183,60 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
         "Edge traversal",
     ] {
         let values = get_all(key);
-        if values.iter().any(|v| !v.eq_ignore_ascii_case(&values[0])) {
+        if values.iter().any(|v| v != &values[0]) {
             return None;
         }
     }
     let name = get("Rule Name")?;
-    if name.is_empty() || name.chars().count() > 512 {
+    if name.is_empty() || name.trim() != name.as_str() || name.chars().count() > 512 {
         return None;
     }
     // Missing/garbage Action or Direction: refuse the record rather
     // than inventing Block/Inbound.
-    // netsh actions are Allow/Block only; Limit/Log here are
-    // spoofed or foreign records, not Defender rules.
-    let action = match get("Action").and_then(|a| action_word(&a)) {
-        Some(a @ (Action::Allow | Action::Block)) => a,
+    // netsh actions are Allow/Block only, exact case; aliases
+    // (accept/allow) and Limit/Log here are spoofed or foreign
+    // records, not Defender rules.
+    let action = match get("Action").as_deref() {
+        Some("Allow") => Action::Allow,
+        Some("Block") => Action::Block,
         _ => return None,
     };
     let direction = match get("Direction").as_deref() {
-        Some(d) if d.eq_ignore_ascii_case("Out") => Direction::Outbound,
-        Some(d) if d.eq_ignore_ascii_case("In") => Direction::Inbound,
+        Some("Out") => Direction::Outbound,
+        Some("In") => Direction::Inbound,
         _ => return None,
     };
     // Scope fields the model cannot represent must refuse the
     // record, never widen it: a port list is not "any port", a
     // specific LocalIP is not "any local address", garbage protocol
     // is not Any, an address range is not a CIDR remote.
-    let protocol = match get("Protocol") {
-        None => Protocol::Any,
-        Some(p) => Protocol::parse(&p)?,
+    // Exact netsh protocol tokens only: Protocol::parse
+    // leniency (lowercase, all/both/icmp aliases) is for
+    // backend tokens elsewhere, not this record shape -- an
+    // "all" here must not widen the rule to Any.
+    let protocol = match get("Protocol").as_deref() {
+        None | Some("Any") => Protocol::Any,
+        Some("TCP") => Protocol::Tcp,
+        Some("UDP") => Protocol::Udp,
+        Some("ICMPv4" | "ICMPv6") => Protocol::Icmp,
+        Some(_) => return None,
     };
-    if get("LocalIP").is_some_and(|v| !v.eq_ignore_ascii_case("Any")) {
+    if get("LocalIP").is_some_and(|v| v != "Any") {
         return None;
     }
     // Ok(None) = absent/Any; Err = present but unrepresentable.
     let port_field = |key: &str| -> Result<Option<(u16, u16)>, ()> {
         match get(key) {
             None => Ok(None),
-            Some(v) if v.eq_ignore_ascii_case("Any") => Ok(None),
+            Some(v) if v == "Any" => Ok(None),
             Some(v) => {
                 if let Some((a, b)) = v.split_once('-') {
-                    match (strict_port(a.trim()), strict_port(b.trim())) {
+                    match (strict_port(a), strict_port(b)) {
                         (Some(a), Some(b)) if a <= b => Ok(Some((a, b))),
                         _ => Err(()),
                     }
                 } else {
-                    strict_port(v.trim()).map(|p| Some((p, p))).ok_or(())
+                    strict_port(&v).map(|p| Some((p, p))).ok_or(())
                 }
             }
         }
@@ -2261,7 +2274,7 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
         ),
     ] {
         if let Some(v) = get(key) {
-            let ok = defaults.iter().any(|d| v.eq_ignore_ascii_case(d));
+            let ok = defaults.iter().any(|d| v == *d);
             if !ok {
                 return None;
             }
@@ -2274,18 +2287,21 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
     if get("Program").is_some_and(|p| p.is_empty()) {
         return None;
     }
-    let app = get("Program").filter(|p| !p.eq_ignore_ascii_case("Any"));
+    let app = get("Program").filter(|p| p != "Any");
     if app.is_some() && ports.is_some() {
         return None; // app+port scope is not representable
     }
     if let Some(app) = &app {
-        if app.chars().any(|c| c.is_control() || c == '"') || has_identity_format_char(app) {
+        if app.trim() != app.as_str()
+            || app.chars().any(|c| c.is_control() || c == '"')
+            || has_identity_format_char(app)
+        {
             return None;
         }
     }
     let remote = match get("RemoteIP") {
         None => None,
-        Some(v) if v.eq_ignore_ascii_case("Any") => None,
+        Some(v) if v == "Any" => None,
         Some(v) if valid_remote(&v) => Some(analysis::canonical_remote(&v).unwrap_or(v)),
         Some(_) => return None,
     };
@@ -2293,11 +2309,20 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
         None => Profile::All,
         Some(p) => {
             let (mut home, mut public) = (false, false);
+            let mut seen: Vec<&str> = Vec::new();
             for tok in p.split(',') {
-                match tok.trim().to_ascii_lowercase().as_str() {
+                // Exact comma-joined tokens: a padded or
+                // lowercase segment ("Public, private") must
+                // not widen the profile, and a duplicated
+                // token is not a netsh list.
+                if seen.contains(&tok) {
+                    return None;
+                }
+                seen.push(tok);
+                match tok {
                     // Domain is the managed variant of Private.
-                    "domain" | "private" => home = true,
-                    "public" => public = true,
+                    "Domain" | "Private" => home = true,
+                    "Public" => public = true,
                     _ => return None,
                 }
             }
@@ -2309,10 +2334,10 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
             }
         }
     };
-    let enabled = match get("Enabled") {
+    let enabled = match get("Enabled").as_deref() {
         None => false,
-        Some(e) if e.eq_ignore_ascii_case("Yes") => true,
-        Some(e) if e.eq_ignore_ascii_case("No") => false,
+        Some("Yes") => true,
+        Some("No") => false,
         Some(_) => return None,
     };
     if has_identity_format_char(&name) || name.chars().any(|c| c.is_control() || c == '"') {
@@ -6604,6 +6629,52 @@ mod proof117_tests {
             let snap = parse_nft_ruleset(&wrap(rule));
             assert_eq!(snap.rules.len(), 1, "{rule}: {:?}", snap.rules);
             assert_eq!(snap.rules[0].handle, want, "{rule}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof161_tests {
+    use super::*;
+
+    #[test]
+    fn proof161_netsh_rule_exact_value_grammar() {
+        // netsh emits exact field labels and value tokens
+        // (Allow/Block, In/Out, Yes/No, TCP/UDP/ICMPv4/Any,
+        // Domain/Private/Public, Any). Case-folding, aliases
+        // (accept/all/both), padded list segments and padded
+        // port ranges repair foreign text into a Defender rule
+        // identity/scope netsh never reported -- Profiles
+        // padding/case even widens a Public rule to All.
+        let base = "Rule Name: X\nEnabled: Yes\nDirection: In\nAction: Allow\n";
+        let good = parse_netsh_rule(&format!(
+            "{base}Protocol: TCP\nLocalPort: 80\nProfiles: Domain,Private,Public\nRemoteIP: Any\n"
+        ))
+        .unwrap();
+        assert_eq!(good.profile, Profile::All);
+        assert_eq!(good.ports, Some((80, 80)));
+        for bad in [
+            format!("{base}Protocol: TCP\nLocalPort: 80\nProfiles: Public, Private\n"),
+            format!("{base}Protocol: TCP\nLocalPort: 80\nProfiles: public,private\n"),
+            format!("{base}Protocol: TCP\nLocalPort: 80\nProfiles: Public,Public\n"),
+            format!("{base}Protocol: all\nLocalPort: 80\n"),
+            format!("{base}Protocol: both\nLocalPort: 80\n"),
+            format!("{base}Protocol: tcp\nLocalPort: 80\n"),
+            format!("{base}Protocol: ICMP\nLocalPort: Any\n"),
+            format!("{base}Protocol: TCP\nLocalPort: 80 - 90\n"),
+            "Rule Name: X\nEnabled: yes\nDirection: In\nAction: Allow\nProtocol: TCP\nLocalPort: 80\n".into(),
+            "Rule Name: X\nEnabled: Yes\nDirection: in\nAction: Allow\nProtocol: TCP\nLocalPort: 80\n".into(),
+            "Rule Name: X\nEnabled: Yes\nDirection: In\nAction: accept\nProtocol: TCP\nLocalPort: 80\n".into(),
+            "Rule Name: X\nEnabled: Yes\nDirection: In\nAction: allow\nProtocol: TCP\nLocalPort: 80\n".into(),
+            format!("{base}Protocol: TCP\nLocalPort: 80\nRemoteIP: any\n"),
+            format!("{base}Protocol: TCP\nLocalPort: 80\nProgram: any\n"),
+            format!("{base}Protocol: TCP\nLocalPort: 80\nLocalIP: any\n"),
+            // NBSP-padded value / padded label are not netsh lines.
+            "Rule Name: X\nEnabled: Yes\nDirection: In\nAction:\u{a0}Allow\nProtocol: TCP\nLocalPort: 80\n".into(),
+            "Rule Name: X\nEnabled: Yes\nDirection: In\n Action: Allow\nProtocol: TCP\nLocalPort: 80\n".into(),
+            "Rule Name: X\nEnabled: Yes\nDirection: In\naction: Allow\nProtocol: TCP\nLocalPort: 80\n".into(),
+        ] {
+            assert_eq!(parse_netsh_rule(&bad), None, "{bad:?}");
         }
     }
 }

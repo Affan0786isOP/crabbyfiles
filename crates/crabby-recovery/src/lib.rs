@@ -527,15 +527,21 @@ pub fn now_unix() -> i64 {
 /// able to inject terminal escape sequences or fake lines into
 /// a report a human or agent reads.
 pub(crate) fn is_format_char(c: char) -> bool {
-    matches!(c,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
-        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2028}' | '\u{2029}'
+    // Canonical extended identity-format set (proof161 parity
+    // with firewall/agent helpers): Mongolian separators,
+    // Egyptian format controls, noncharacters and specials
+    // spoof an identity here exactly as they do there.
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
         | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff9}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
-        | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}'
-        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+        | '\u{fff0}'..='\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{13430}'..='\u{1343f}'
+        | '\u{fdd0}'..='\u{fdef}'
+        | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 pub fn sanitize_text(s: &str) -> String {
@@ -961,7 +967,11 @@ fn json_field_inner(json: &str, key: &str) -> Option<Option<Option<String>>> {
 /// inside a comment is not a field), duplicate fields are
 /// ambiguous and refuse, nested markup inside the field refuses,
 /// and entities are decoded (invalid entities refuse). Text is
-/// trimmed; empty is `None`.
+/// exact: snapper writes field values unpadded, so a value with
+/// leading/trailing whitespace (ASCII, NBSP/Unicode space, an
+/// entity spelling, or a whitespace format char) is refused
+/// instead of trim-repaired into the identity it names; empty
+/// is `None`.
 ///
 /// The scan is tag-aware, not substring search: a field spelled
 /// inside another element's attribute value
@@ -1103,10 +1113,9 @@ fn xml_field_scan(xml: &str, tag: &str, direct_only: bool) -> Option<String> {
         if bytes.get(j) != Some(&b'>') {
             return None;
         }
-        let text = decode_xml_entities(&xml[content..close_lt])?
-            .trim()
-            .to_string();
-        if text.chars().any(|c| c.is_control() || is_format_char(c)) {
+        let text = decode_xml_entities(&xml[content..close_lt])?;
+        if text.trim() != text.as_str() || text.chars().any(|c| c.is_control() || is_format_char(c))
+        {
             return None;
         }
         result = if text.is_empty() { None } else { Some(text) };
@@ -1220,7 +1229,10 @@ pub fn parse_timeshift_dir_name(name: &str) -> Option<i64> {
 }
 
 pub fn parse_snapper_date(s: &str) -> Option<i64> {
-    let (date, time) = s.trim().split_once(' ')?;
+    // Exact writer spelling `YYYY-MM-DD HH:MM:SS`: no trim
+    // repair of padded text, one ASCII-space separator (the
+    // exact field widths below refuse any other spacing).
+    let (date, time) = s.split_once(' ')?;
     let d: Vec<&str> = date.split('-').collect();
     let t: Vec<&str> = time.split(':').collect();
     if d.len() != 3 || t.len() != 3 {
@@ -1469,6 +1481,68 @@ fn timeshift_point(name: &str, info: &str, now: i64) -> Option<RestorePoint> {
     })
 }
 
+/// The `<snapshot>` body of a snapper `info.xml`, or `None`
+/// when the document is not the shape snapper writes: XML
+/// whitespace (space/tab/CR/LF only -- NBSP/BOM padding is not
+/// trimmed into a document) around one `<snapshot>` element,
+/// optionally preceded by a real XML declaration
+/// (`version="1.0"`, optional UTF-8 encoding / standalone).
+/// A declaration lookalike (`<?xmlfoo?>`, `<?xml?>`, a foreign
+/// encoding the UTF-8 read would misdecode) verifies nothing.
+fn snapper_info_inner(info: &str) -> Option<&str> {
+    let xml_ws = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n');
+    let t = info.trim_matches(xml_ws);
+    let t = if let Some(rest) = t.strip_prefix("<?xml") {
+        // Declaration grammar: whitespace, then version, then
+        // optional encoding, then optional standalone, in
+        // order, each `name="value"` (either quote).
+        fn attr<'a>(rest: &'a str, name: &str, values: &[&str]) -> Option<&'a str> {
+            let rest = rest.strip_prefix(name)?.strip_prefix('=')?;
+            let (quote, rest) = rest.split_at_checked(1)?;
+            if quote != "\"" && quote != "'" {
+                return None;
+            }
+            let (value, rest) = rest.split_once(quote)?;
+            values.contains(&value).then_some(rest)
+        }
+        let mut rest = rest;
+        let mut seen_ws = false;
+        while let Some(r) = rest.strip_prefix(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n')) {
+            seen_ws = true;
+            rest = r;
+        }
+        if !seen_ws {
+            return None;
+        }
+        rest = attr(rest, "version", &["1.0"])?;
+        for (name, values) in [
+            ("encoding", &["UTF-8"][..]),
+            ("standalone", &["yes", "no"][..]),
+        ] {
+            let mut r = rest;
+            let mut ws = false;
+            while let Some(x) = r.strip_prefix(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n')) {
+                ws = true;
+                r = x;
+            }
+            if ws {
+                if let Some(x) = attr(r, name, values) {
+                    rest = x;
+                }
+            }
+        }
+        let rest = rest.trim_start_matches(xml_ws);
+        rest.strip_prefix("?>")?.trim_start_matches(xml_ws)
+    } else {
+        t
+    };
+    let body = t.strip_prefix("<snapshot>")?.strip_suffix("</snapshot>")?;
+    if body.contains("<snapshot>") || body.contains("</snapshot>") {
+        return None;
+    }
+    Some(body)
+}
+
 /// Build a snapper point from a numeric store directory + its
 /// info.xml text. `verified` only when the metadata parses
 /// (snapshot element, known type, sane date).
@@ -1482,22 +1556,11 @@ fn snapper_point(num: &str, info: &str, now: i64) -> Option<RestorePoint> {
     {
         return None;
     }
-    // Fields count only inside the single <snapshot> element:
-    // a date/type after </snapshot> (or in a second element)
-    // verifies nothing.
-    let inner = (|| {
-        let t = info.trim();
-        let t = t
-            .strip_prefix("<?xml")
-            .and_then(|r| r.split_once("?>").map(|(_, rest)| rest.trim()))
-            .unwrap_or(t);
-        let body = t.strip_prefix("<snapshot>")?.strip_suffix("</snapshot>")?;
-        if body.contains("<snapshot>") || body.contains("</snapshot>") {
-            return None;
-        }
-        Some(body)
-    })()
-    .unwrap_or("");
+    // Fields count only inside the single <snapshot> element
+    // of an exact-shape document: a date/type after
+    // </snapshot> (or in a second element) verifies nothing.
+    let document = snapper_info_inner(info);
+    let inner = document.unwrap_or("");
     let date_label = xml_direct_child_field(inner, "date").unwrap_or_default();
     let desc: String = xml_direct_child_field(inner, "description")
         .unwrap_or_default()
@@ -1524,14 +1587,8 @@ fn snapper_point(num: &str, info: &str, now: i64) -> Option<RestorePoint> {
         }),
     };
     let created = parse_snapper_date(&date_label);
-    let info_t = info.trim();
-    let info_t = info_t
-        .strip_prefix("<?xml")
-        .and_then(|r| r.split_once("?>").map(|(_, rest)| rest.trim()))
-        .unwrap_or(info_t);
     let verified = num_agrees
-        && info_t.starts_with("<snapshot>")
-        && info_t.ends_with("</snapshot>")
+        && document.is_some()
         && matches!(typ.as_str(), "single" | "pre" | "post")
         && created.map(|t| sane_point_time(t, now)).unwrap_or(false);
     Some(RestorePoint {
@@ -4803,5 +4860,118 @@ mod proof158_tests {
         }
         let good = format!("{{\"comments\":\"x\",\"created\":\"{epoch}\"}}");
         assert!(timeshift_point(name, &good, now).unwrap().verified);
+    }
+}
+
+#[cfg(test)]
+mod proof161_tests {
+    use super::*;
+
+    #[test]
+    fn proof161_snapper_xml_field_padding_not_trim_repaired() {
+        // Snapper writes field text unpadded. Trimming a padded
+        // <type>/<num>/<date> into the identity it names verifies
+        // a point on metadata snapper never wrote, whether the
+        // padding is ASCII, NBSP/Unicode space, an entity, or a
+        // format char that is also whitespace (U+2028).
+        let now = 1_800_000_000;
+        let good = "<snapshot><type>single</type><num>3</num>\
+                    <date>2026-12-14 09:30:00</date></snapshot>";
+        assert!(snapper_point("3", good, now).unwrap().verified);
+        for bad in [
+            "<snapshot><type> single</type><num>3</num><date>2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>single </type><num>3</num><date>2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>\u{a0}single</type><num>3</num><date>2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>&#32;single</type><num>3</num><date>2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>&#xa0;single</type><num>3</num><date>2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>\u{2028}single</type><num>3</num><date>2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>single</type><num> 3</num><date>2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>single</type><num>3 </num><date>2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>single</type><num>3</num><date> 2026-12-14 09:30:00</date></snapshot>",
+            "<snapshot><type>single</type><num>3</num><date>2026-12-14 09:30:00\n</date></snapshot>",
+        ] {
+            assert!(!snapper_point("3", bad, now).unwrap().verified, "{bad:?}");
+        }
+        assert_eq!(xml_field("<type> single</type>", "type"), None);
+        assert_eq!(
+            xml_field("<type>single</type>", "type").as_deref(),
+            Some("single")
+        );
+        // Internal spaces in a description are writer text, kept.
+        assert_eq!(
+            xml_field("<description>dnf update</description>", "description").as_deref(),
+            Some("dnf update")
+        );
+    }
+
+    #[test]
+    fn proof161_snapper_date_and_document_exact_grammar() {
+        // parse_snapper_date is the exact writer spelling; outer
+        // padding (ASCII or Unicode) is not repaired, and the
+        // date/time separator is one ASCII space.
+        assert!(parse_snapper_date("2026-12-14 09:30:00").is_some());
+        for bad in [
+            " 2026-12-14 09:30:00",
+            "2026-12-14 09:30:00 ",
+            "\u{a0}2026-12-14 09:30:00",
+            "2026-12-14  09:30:00",
+            "2026-12-14\t09:30:00",
+            "2026-12-14\u{a0}09:30:00",
+        ] {
+            assert_eq!(parse_snapper_date(bad), None, "{bad:?}");
+        }
+        // Document level: XML whitespace around the root and a
+        // real XML declaration are writer shape; NBSP padding and
+        // a declaration lookalike (`<?xmlfoo?>`, no version, a
+        // foreign encoding) are not.
+        let now = 1_800_000_000;
+        let body = "<snapshot><type>single</type><num>3</num>\
+                    <date>2026-12-14 09:30:00</date></snapshot>";
+        for good in [
+            body.to_string(),
+            format!("{body}\n"),
+            format!("<?xml version=\"1.0\"?>\n{body}\n"),
+            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{body}"),
+        ] {
+            assert!(snapper_point("3", &good, now).unwrap().verified, "{good:?}");
+        }
+        for bad in [
+            format!("\u{a0}{body}"),
+            format!("{body}\u{a0}"),
+            format!("\u{feff}{body}"),
+            format!("<?xmlfoo?>{body}"),
+            format!("<?xml?>{body}"),
+            format!("<?xml evil?>{body}"),
+            format!("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>{body}"),
+            format!("<?xml version=\"2.0\"?>{body}"),
+        ] {
+            assert!(!snapper_point("3", &bad, now).unwrap().verified, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn proof161_recovery_format_char_parity() {
+        // The canonical identity-format set (firewall/agent
+        // parity): Mongolian vowel separators, Egyptian format
+        // controls, noncharacters and specials must not spoof a
+        // snapper description or a restore-point label here
+        // while being refused everywhere else.
+        for c in [
+            '\u{180b}',
+            '\u{180d}',
+            '\u{fffc}',
+            '\u{e0000}',
+            '\u{13430}',
+            '\u{fdd0}',
+            '\u{fff0}',
+            '\u{fffe}',
+            '\u{ffff}',
+            '\u{1fffe}',
+        ] {
+            let xml = format!("<description>a{c}b</description>");
+            assert_eq!(xml_field(&xml, "description"), None, "{c:?}");
+            assert!(validate_label(&format!("a{c}b")).is_err(), "{c:?}");
+        }
+        assert!(validate_label("before update").is_ok());
     }
 }
