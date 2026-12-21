@@ -100,7 +100,7 @@ impl VerifySchedule {
     /// Parse `7d`, `weekly`, `daily`, `monthly`, or
     /// `every:<days>d[:<tier>][@HH:MM+<mins>m]`.
     pub fn parse(text: &str) -> Result<VerifySchedule, String> {
-        let text = text.trim();
+        // Exact grammar (proof153): no trim repair.
         let mut schedule = VerifySchedule::default();
         match text {
             "daily" => schedule.interval_days = 1,
@@ -796,5 +796,13 @@ mod proof23_tests {
         assert!(rec(1, VerifyTier::FullHash, false, 0, 1)
             .validate()
             .is_err());
+    }
+
+    #[test]
+    fn proof153_verify_schedule_exact_no_trim_repair() {
+        for bad in [" weekly", "weekly ", "\u{a0}weekly", " every:7d"] {
+            assert!(VerifySchedule::parse(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(VerifySchedule::parse("weekly").is_ok());
     }
 }

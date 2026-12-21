@@ -135,17 +135,16 @@ impl SetJob {
                 "backup set job spec {spec:?} wants name|sources|destination|schedule|retention|exclusions"
             ));
         }
+        // Exact grammar (proof153): no trim repair, and an
+        // empty source segment poisons instead of being
+        // filtered away.
         let job = SetJob {
-            name: parts[0].trim().to_string(),
-            sources: parts[1]
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            destination: parts[2].trim().to_string(),
-            schedule: parts[3].trim().to_string(),
-            retention: parts[4].trim().to_string(),
-            exclusions: crate::parse_canonical_u64(parts[5].trim())
+            name: parts[0].to_string(),
+            sources: parts[1].split(',').map(str::to_string).collect(),
+            destination: parts[2].to_string(),
+            schedule: parts[3].to_string(),
+            retention: parts[4].to_string(),
+            exclusions: crate::parse_canonical_u64(parts[5])
                 .ok_or_else(|| format!("backup set job spec {spec:?} has a bad exclusion count"))?,
         };
         job.validate()?;
@@ -192,11 +191,10 @@ impl BackupSet {
         let name = parts
             .next()
             .ok_or_else(|| format!("backup set spec {spec:?} is empty"))?
-            .trim()
             .to_string();
         let mut jobs = Vec::new();
         for part in parts {
-            jobs.push(SetJob::parse_spec(part.trim())?);
+            jobs.push(SetJob::parse_spec(part)?);
         }
         let set = BackupSet { name, jobs };
         set.validate()?;
@@ -1099,5 +1097,25 @@ mod tests {
             assert!(save_backup_sets(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof153_backup_set_spec_exact_no_trim_repair() {
+        for bad in [
+            " Docs|~/Documents|/media/x|daily 02:00|keep 7|2",
+            "Docs| ~/Documents|/media/x|daily 02:00|keep 7|2",
+            "Docs|~/Documents,,~/Desktop|/media/x|daily 02:00|keep 7|2",
+            "Docs|~/Documents|/media/x|daily 02:00|keep 7| 2",
+            "Docs|~/Documents|/media/x|daily 02:00|keep 7|2 ",
+        ] {
+            assert!(SetJob::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(
+            BackupSet::parse_spec(" Home;Docs|~/Documents|/media/x|daily 02:00|keep 7|2").is_err()
+        );
+        assert!(
+            BackupSet::parse_spec("Home; Docs|~/Documents|/media/x|daily 02:00|keep 7|2").is_err()
+        );
+        assert!(SetJob::parse_spec("Docs|~/Documents|/media/x|daily 02:00|keep 7|2").is_ok());
     }
 }

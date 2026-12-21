@@ -62,8 +62,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    crate::parse_canonical_u64(text.trim())
-        .ok_or_else(|| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text).ok_or_else(|| format!("{what} wants a number, got {text:?}"))
 }
 fn esc(text: &str) -> String {
     text.replace('%', "%25")
@@ -174,14 +173,14 @@ impl NotificationRule {
             return Err(format!("notification_rules spec {spec:?} wants name|event|severity|channel|quiet-start-min|quiet-end-min|throttle-min|enabled yes/no"));
         }
         let entry = NotificationRule {
-            name: parts[0].trim().into(),
-            event: parts[1].trim().into(),
-            severity: parts[2].trim().into(),
-            channel: parts[3].trim().into(),
+            name: parts[0].into(),
+            event: parts[1].into(),
+            severity: parts[2].into(),
+            channel: parts[3].into(),
             quiet_start: num(parts[4], "notification_rules quiet-start")?,
             quiet_end: num(parts[5], "notification_rules quiet-end")?,
             throttle_min: num(parts[6], "notification_rules throttle-min")?,
-            enabled: yes_no(parts[7].trim(), "notification_rules enabled")?,
+            enabled: yes_no(parts[7], "notification_rules enabled")?,
         };
         entry.validate()?;
         Ok(entry)
@@ -302,21 +301,22 @@ impl NotificationRulesBook {
         entries: &str,
     ) -> Result<NotificationRulesBook, String> {
         let mut book = NotificationRulesBook {
-            job: owner.trim().into(),
+            job: owner.into(),
             ..Default::default()
         };
-        if !header.trim().is_empty() {
+        if !header.is_empty() {
             book.quiet_cap_min = num(header, "notification quiet cap minutes")?;
         }
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
     }
     /// Record one entry, or a step: `enable:<name>`, `disable:<name>` or `throttle:<name>:<min>`.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         for (prefix, what) in [
             ("enable:", "enable"),
             ("disable:", "disable"),
@@ -694,5 +694,31 @@ mod tests {
             assert!(save_notification_rules(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof153_notification_spec_exact_no_trim_repair() {
+        for bad in [
+            " Failure page|failure|critical|desktop|0|0|0|yes",
+            "Failure page| failure|critical|desktop|0|0|0|yes",
+            "Failure page|failure|critical|desktop| 0|0|0|yes",
+            "Failure page|failure|critical|desktop|0|0|0| yes",
+        ] {
+            assert!(NotificationRule::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(NotificationRulesBook::parse_spec(" nightly", "600", "").is_err());
+        assert!(NotificationRulesBook::parse_spec("nightly", " 600", "").is_err());
+        assert!(NotificationRulesBook::parse_spec(
+            "nightly",
+            "600",
+            "A|failure|critical|desktop|0|0|0|yes;;B|success|info|desktop|0|0|0|yes"
+        )
+        .is_err());
+        let mut book = NotificationRulesBook::demo();
+        assert!(book.apply_record(" enable:Verify warn").is_err());
+        assert!(book.apply_record("throttle:Verify warn: 30").is_err());
+        assert!(
+            NotificationRule::parse_spec("Failure page|failure|critical|desktop|0|0|0|yes").is_ok()
+        );
     }
 }

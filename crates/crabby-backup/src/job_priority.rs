@@ -39,8 +39,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    crate::parse_canonical_u64(text.trim())
-        .ok_or_else(|| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text).ok_or_else(|| format!("{what} wants a number, got {text:?}"))
 }
 pub const JOB_PRIORITY_FILE: &str = "job-priority.txt";
 
@@ -107,12 +106,12 @@ impl PriorityJob {
             ));
         }
         let job = PriorityJob {
-            job: p[0].trim().into(),
-            priority: p[1].trim().into(),
+            job: p[0].into(),
+            priority: p[1].into(),
             weight: num(p[2], "job weight")?,
             queued_day: num(p[3], "job queued day")?,
             est_minutes: num(p[4], "job estimate")?,
-            state: p[5].trim().into(),
+            state: p[5].into(),
         };
         job.validate()?;
         Ok(job)
@@ -147,8 +146,10 @@ impl JobPriorityBook {
     }
     pub fn parse_spec(entries: &str) -> Result<JobPriorityBook, String> {
         let mut book = JobPriorityBook::default();
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record(PriorityJob::parse_spec(part.trim())?)?;
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record(PriorityJob::parse_spec(part)?)?;
+            }
         }
         book.validate()?;
         Ok(book)
@@ -172,13 +173,11 @@ impl JobPriorityBook {
     /// transitions queued->running|paused, running->done|
     /// paused, paused->queued. Done is terminal.
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         let mut next = self.clone();
         let line = if let Some(rest) = spec.strip_prefix("state:") {
             let (job, state) = rest.split_once(':').ok_or_else(|| {
                 format!("priority state record {spec:?} wants state:<job>:<state>")
             })?;
-            let state = state.trim();
             if !STATES.contains(&state) {
                 return Err(format!(
                     "job queue state {state:?} wants {}; refusing",
@@ -188,7 +187,7 @@ impl JobPriorityBook {
             let entry = next
                 .jobs
                 .iter_mut()
-                .find(|j| j.job == job.trim())
+                .find(|j| j.job == job)
                 .ok_or_else(|| format!("priority job {job:?} is not recorded; refusing"))?;
             let legal = matches!(
                 (entry.state.as_str(), state),
@@ -560,5 +559,24 @@ mod tests {
             assert!(save_job_priority(&dir, &book).is_err());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof153_job_priority_spec_exact_no_trim_repair() {
+        for bad in [
+            " photos|high|80|480|95|queued",
+            "photos| high|80|480|95|queued",
+            "photos|high| 80|480|95|queued",
+            "photos|high|80|480|95| queued",
+        ] {
+            assert!(PriorityJob::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(JobPriorityBook::parse_spec("a|high|1|1|1|queued;;b|low|1|1|1|queued").is_err());
+        assert!(JobPriorityBook::parse_spec("a|high|1|1|1|queued; b|low|1|1|1|queued").is_err());
+        let mut book = JobPriorityBook::demo();
+        assert!(book.apply_record(" state:photos:running").is_err());
+        assert!(book.apply_record("state: photos:running").is_err());
+        assert!(book.apply_record("state:photos: running").is_err());
+        assert!(PriorityJob::parse_spec("photos|high|80|480|95|queued").is_ok());
     }
 }

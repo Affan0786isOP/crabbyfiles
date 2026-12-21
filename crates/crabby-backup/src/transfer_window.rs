@@ -151,7 +151,9 @@ impl TransferWindow {
         let mut metered = MeteredPolicy::Allow;
         let mut battery = false;
         let mut seen: Vec<&str> = Vec::new();
-        for part in spec.split(',').map(str::trim) {
+        // Exact grammar (proof153): padded parts refuse
+        // instead of trimming into key=value identity.
+        for part in spec.split(',') {
             if part.is_empty() {
                 return Err("transfer window spec has an empty part; refusing".into());
             }
@@ -649,5 +651,22 @@ mod tests {
         assert!(
             TransferWindow::new("j\u{200b}", 0, 0, 0, 0, MeteredPolicy::Allow, false, 1).is_err()
         );
+    }
+
+    #[test]
+    fn proof153_transfer_window_spec_exact_no_trim_repair() {
+        for bad in [
+            " rate=512",
+            "rate=512 ",
+            "rate=512, metered=pause",
+            "rate= 512",
+            "rate =512",
+        ] {
+            assert!(
+                TransferWindow::parse_spec("j", bad, 1).is_err(),
+                "spec {bad:?}"
+            );
+        }
+        assert!(TransferWindow::parse_spec("j", "rate=512,metered=pause", 1).is_ok());
     }
 }

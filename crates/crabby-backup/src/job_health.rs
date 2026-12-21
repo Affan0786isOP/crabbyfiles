@@ -41,8 +41,7 @@ fn valid_text(text: &str, what: &str, max: usize) -> Result<(), String> {
 }
 #[allow(dead_code)]
 fn num(text: &str, what: &str) -> Result<u64, String> {
-    crate::parse_canonical_u64(text.trim())
-        .ok_or_else(|| format!("{what} wants a number, got {text:?}"))
+    crate::parse_canonical_u64(text).ok_or_else(|| format!("{what} wants a number, got {text:?}"))
 }
 fn esc(text: &str) -> String {
     text.replace('%', "%25")
@@ -151,7 +150,7 @@ impl JobHealthEntry {
             ));
         }
         let entry = JobHealthEntry {
-            job: parts[0].trim().into(),
+            job: parts[0].into(),
             last_success_day: num(parts[1], "job health last-success-day")?,
             last_failure_day: num(parts[2], "job health last-failure-day")?,
             successes_30d: num(parts[3], "job health successes-30d")?,
@@ -310,15 +309,18 @@ impl JobHealthBook {
     /// Entries: `job|last-success-day|last-failure-day|successes-30d|failures-30d|verify-age-days|drill-age-days|target-free-pct;...`.
     pub fn parse_spec(entries: &str) -> Result<JobHealthBook, String> {
         let mut book = JobHealthBook::default();
-        for part in entries.split(';').filter(|p| !p.trim().is_empty()) {
-            book.record_entry(part.trim())?;
+        // Whole-empty = no entries; empty entries between
+        // separators poison (proof153).
+        if !entries.is_empty() {
+            for part in entries.split(';') {
+                book.record_entry(part)?;
+            }
         }
         book.validate()?;
         Ok(book)
     }
     /// Record one entry, or a named step (see module docs).
     pub fn apply_record(&mut self, spec: &str) -> Result<Vec<String>, String> {
-        let spec = spec.trim();
         if let Some(rest) = spec.strip_prefix("outcome:") {
             let parts: Vec<&str> = rest.split(':').collect();
             if parts.len() != 3 {
@@ -333,9 +335,9 @@ impl JobHealthBook {
             let entry = self
                 .entries
                 .iter_mut()
-                .find(|e| e.job.eq_ignore_ascii_case(parts[0].trim()))
+                .find(|e| e.job.eq_ignore_ascii_case(parts[0]))
                 .ok_or_else(|| format!("health job {:?} is not recorded; refusing", parts[0]))?;
-            match parts[1].trim() {
+            match parts[1] {
                 "success" => {
                     if entry.successes_30d >= 10_000 {
                         return Err(format!(
@@ -756,5 +758,24 @@ mod proof23_tests {
         );
         assert_eq!(book.entries[0].last_success_day, 10);
         assert!(book.validate().is_ok());
+    }
+
+    #[test]
+    fn proof153_job_health_spec_exact_no_trim_repair() {
+        for bad in [
+            " documents|21000|0|1|0|1|1|50",
+            "documents| 21000|0|1|0|1|1|50",
+            "documents|21000|0|1|0|1|1|50 ",
+        ] {
+            assert!(JobHealthEntry::parse_spec(bad).is_err(), "spec {bad:?}");
+        }
+        assert!(JobHealthBook::parse_spec("a|1|0|1|0|1|1|50;;b|1|0|1|0|1|1|50").is_err());
+        assert!(JobHealthBook::parse_spec("a|1|0|1|0|1|1|50; b|1|0|1|0|1|1|50").is_err());
+        let mut book = JobHealthBook::parse_spec("a|10|0|1|0|1|1|50").unwrap();
+        assert!(book.apply_record(" outcome:a:success:11").is_err());
+        assert!(book.apply_record("outcome: a:success:11").is_err());
+        assert!(book.apply_record("outcome:a: success:11").is_err());
+        assert!(book.apply_record("outcome:a:success: 11").is_err());
+        assert!(JobHealthEntry::parse_spec("a|10|0|1|0|1|1|50").is_ok());
     }
 }
