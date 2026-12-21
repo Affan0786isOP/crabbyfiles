@@ -7,6 +7,29 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Browser: URLSearchParams + Fetch Headers/Request-init spec depth
+- WHATWG URL/Fetch spec vectors (AI-assisted, Muse Spark):
+  urlencoded parse/serialize edge cases (invalid percent/UTF-8
+  to U+FFFD, `;` not a separator, encode set incl. `~`/`*`),
+  header normalization/combining/sort-and-combine iteration,
+  `getSetCookie`, live FormData/URLSearchParams iterators,
+  method normalization (PATCH/custom keep case), and hostile
+  inputs failing explicitly.
+- Fixes the vectors exposed: header names/values are now
+  validated (token names, no CR/LF/NUL/>U+00FF values, no
+  silent trimming); Headers guards implemented (request /
+  response / request-no-cors -- forbidden headers such as
+  Cookie/Host/Content-Length/Sec-*/Proxy-* are dropped and
+  never sent by fetch); missing-argument and pair-length
+  TypeErrors; `has`/`delete` value argument only for
+  URLSearchParams; Request/Response/fetch init validate
+  method (CONNECT/TRACE/TRACK forbidden), mode/credentials/
+  cache/redirect/referrerPolicy enums, GET/HEAD body ban,
+  null-body statuses, and statusText; Request inherits and
+  clones mode/credentials/cache/redirect/referrer/keepalive/
+  integrity/signal; URLSearchParams/FormData bodies set their
+  Content-Type on Request/Response as fetch already did.
+
 ### Files: folder-compare + duplicate detection vs naive model (#826)
 - Model/property tests: 120 generated tree pairs vs a naive
   classification model (Always/WhenSizeMatches/Never hashing,

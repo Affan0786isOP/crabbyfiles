@@ -272,6 +272,9 @@ impl Value {
                         IterSource::Set(set, _) => work.push(Value::Set(set.clone())),
                         IterSource::Array(items, _) => work.push(Value::Array(items.clone())),
                         IterSource::Pairs(..) | IterSource::Text(_) => {}
+                        IterSource::EntryList(owner, _) => {
+                            work.push(std::mem::replace(owner, Value::Undefined))
+                        }
                     }
                     work.extend(data.props.drain(..).map(|(_, value)| value));
                 }
@@ -362,10 +365,14 @@ pub enum IterSource {
     Array(Rc<RefCell<Vec<Value>>>, IterKind),
     /// Snapshot values (typed-array keys/values/entries).
     Snapshot(Vec<Value>, IterKind),
-    /// Snapshot pairs for the entry lists
-    /// (Headers/FormData/URLSearchParams), whose storage is a
-    /// plain pair array replaced on mutation.
+    /// Snapshot pairs (Headers iteration: the spec's
+    /// sort-and-combine result is fixed when the iterator is
+    /// created).
     Pairs(Vec<(String, String)>, IterKind),
+    /// Live entry list (FormData/URLSearchParams): index-based
+    /// over the owner's current pairs, so appends during
+    /// iteration are visited and deletes shift, per spec.
+    EntryList(Value, IterKind),
     Text(Vec<char>),
 }
 
@@ -812,6 +819,20 @@ fn iterator_next(data: &Rc<RefCell<IteratorData>>) -> Value {
                 }),
                 None => Step::Done,
             },
+            IterSource::EntryList(owner, kind) => {
+                let pairs = entry_list_entries(owner).unwrap_or_default();
+                match pairs.get(index) {
+                    Some((key, value)) => Step::Value(match kind {
+                        IterKind::Keys => Value::Str(key.clone()),
+                        IterKind::Values => Value::Str(value.clone()),
+                        IterKind::Entries => Value::arr(vec![
+                            Value::Str(key.clone()),
+                            Value::Str(value.clone()),
+                        ]),
+                    }),
+                    None => Step::Done,
+                }
+            }
             IterSource::Snapshot(values, kind) => {
                 if index >= values.len() {
                     Step::Done
@@ -882,17 +903,29 @@ fn default_iterator(value: &Value) -> Option<Value> {
             ),
             "Array Iterator",
         )),
-        Value::Object(_) if entry_list_type(value).is_some() => Some(make_iterator(
-            IterSource::Pairs(
-                entry_list_entries(value).unwrap_or_default(),
-                IterKind::Entries,
-            ),
-            match entry_list_type(value).as_deref() {
-                Some("Headers") => "Headers Iterator",
-                Some("FormData") => "FormData Iterator",
-                _ => "URLSearchParams Iterator",
-            },
-        )),
+        Value::Object(_) if entry_list_type(value).is_some() => {
+            let (source, tag) = match entry_list_type(value).as_deref() {
+                Some("Headers") => (
+                    IterSource::Pairs(
+                        entry_list_view(
+                            EntryListKind::Headers,
+                            &entry_list_entries(value).unwrap_or_default(),
+                        ),
+                        IterKind::Entries,
+                    ),
+                    "Headers Iterator",
+                ),
+                Some("FormData") => (
+                    IterSource::EntryList(value.clone(), IterKind::Entries),
+                    "FormData Iterator",
+                ),
+                _ => (
+                    IterSource::EntryList(value.clone(), IterKind::Entries),
+                    "URLSearchParams Iterator",
+                ),
+            };
+            Some(make_iterator(source, tag))
+        }
         _ => None,
     }
 }
@@ -5701,14 +5734,20 @@ impl<'d> Interp<'d> {
             "Headers" => {
                 let mut entries: Vec<(String, String)> = Vec::new();
                 for (name, value) in pairs_from_init(&arg0).map_err(type_error)? {
-                    entries_append(EntryListKind::Headers, &mut entries, &name, &value);
+                    entries_append(EntryListKind::Headers, &mut entries, &name, &value)
+                        .map_err(type_error)?;
                 }
                 make_entry_list(EntryListKind::Headers, entries)
             }
             "URLSearchParams" => {
                 let entries = match &arg0 {
                     Value::Undefined | Value::Null => Vec::new(),
-                    Value::Str(text) => parse_urlencoded(text),
+                    // USVString init: strings parse as a query;
+                    // other primitives stringify first
+                    // (new URLSearchParams(123) is "123=").
+                    Value::Str(_) | Value::Num(_) | Value::Bool(_) => {
+                        parse_urlencoded(&arg0.to_js_string())
+                    }
                     other => pairs_from_init(other).map_err(type_error)?,
                 };
                 make_entry_list(EntryListKind::UrlSearchParams, entries)
@@ -5730,12 +5769,8 @@ impl<'d> Interp<'d> {
             }
             "Response" => {
                 // new Response(body?, {status, statusText, headers})
-                let body = match &arg0 {
-                    Value::Undefined | Value::Null => String::new(),
-                    other => other.to_js_string(),
-                };
                 let init = args.get(1).cloned().unwrap_or(Value::Undefined);
-                let status = object_get_own(&init, "status")
+                let status = init_get(&init, "status")
                     .map(|v| v.to_number())
                     .filter(|n| n.is_finite())
                     .map(|n| n as i64)
@@ -5746,13 +5781,48 @@ impl<'d> Interp<'d> {
                         format!("Response constructor: status {status} is outside 200..599"),
                     ));
                 }
-                let status_text = object_get_own(&init, "statusText")
-                    .map(|v| v.to_js_string())
-                    .unwrap_or_else(|| status_text_for(status as u16).to_string());
-                let headers = match object_get_own(&init, "headers") {
+                let status_text = match init_get(&init, "statusText") {
+                    Some(value) => {
+                        let text = value.to_js_string();
+                        // ByteString reason phrase: CR/LF/NUL
+                        // would smuggle response headers.
+                        if text
+                            .chars()
+                            .any(|c| matches!(c, '\0' | '\n' | '\r') || c as u32 > 0xff)
+                        {
+                            return Err(type_error(format!(
+                                "Response constructor: invalid statusText {text:?}"
+                            )));
+                        }
+                        text
+                    }
+                    None => status_text_for(status as u16).to_string(),
+                };
+                let mut headers = match init_get(&init, "headers") {
                     Some(init_headers) => pairs_from_init(&init_headers).map_err(type_error)?,
                     None => Vec::new(),
                 };
+                for (name, value) in &headers {
+                    validate_header(name, value).map_err(type_error)?;
+                }
+                let body_init = body_init_value(&arg0);
+                if body_init.is_some() && matches!(status, 204 | 205 | 304) {
+                    return Err(type_error(format!(
+                        "Response constructor: status {status} cannot have a body"
+                    )));
+                }
+                let (body, content_type) = match body_init {
+                    Some((body, content_type)) => (body, content_type),
+                    None => (String::new(), None),
+                };
+                if let Some(content_type) = content_type {
+                    if !headers
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                    {
+                        headers.push(("content-type".into(), content_type));
+                    }
+                }
                 response_object(
                     status as u16,
                     status_text,
@@ -5763,55 +5833,199 @@ impl<'d> Interp<'d> {
                 )
             }
             "Request" => {
-                // new Request(url|Request, {method, headers, body})
-                let (mut url, mut method, mut headers, mut body) = match &arg0 {
-                    Value::Object(_) if entry_list_type(&arg0).as_deref() == Some("Request") => (
-                        object_get_own(&arg0, "url")
-                            .map(|v| v.to_js_string())
-                            .unwrap_or_default(),
-                        object_get_own(&arg0, "method")
-                            .map(|v| v.to_js_string())
-                            .unwrap_or_else(|| "GET".into()),
-                        object_get_own(&arg0, "headers")
-                            .and_then(|h| pairs_from_init(&h).ok())
-                            .unwrap_or_default(),
-                        object_get_own(&arg0, "__crabby_body")
-                            .map(|v| v.to_js_string())
-                            .unwrap_or_default(),
-                    ),
-                    other => (
-                        resolve_url(&self.doc.base_url.clone(), &other.to_js_string())
-                            .unwrap_or_else(|| other.to_js_string()),
-                        "GET".to_string(),
-                        Vec::new(),
-                        String::new(),
-                    ),
-                };
-                let init = args.get(1).cloned().unwrap_or(Value::Undefined);
-                if let Some(m) = object_get_own(&init, "method") {
-                    method = m.to_js_string().to_ascii_uppercase();
+                // new Request(url|Request, init): full RequestInit
+                // validation (method normalization/forbidden,
+                // header validation + guard, mode/credentials/
+                // cache/redirect/referrerPolicy enums, GET/HEAD
+                // body ban), inheriting from a Request argument.
+                if args.is_empty() {
+                    return Err(type_error(
+                        "Failed to construct 'Request': 1 argument required".into(),
+                    ));
                 }
-                if let Some(h) = object_get_own(&init, "headers") {
+                let init = args.get(1).cloned().unwrap_or(Value::Undefined);
+                let inherited = |name: &str| {
+                    if entry_list_type(&arg0).as_deref() == Some("Request") {
+                        object_get_own(&arg0, name).map(|v| v.to_js_string())
+                    } else {
+                        None
+                    }
+                };
+                let (mut url, mut method, mut headers, mut body, mut has_body) =
+                    match &arg0 {
+                        Value::Object(_)
+                            if entry_list_type(&arg0).as_deref() == Some("Request") =>
+                        {
+                            let body = object_get_own(&arg0, "__crabby_body")
+                                .map(|v| v.to_js_string())
+                                .unwrap_or_default();
+                            (
+                                inherited("url").unwrap_or_default(),
+                                inherited("method").unwrap_or_else(|| "GET".into()),
+                                object_get_own(&arg0, "headers")
+                                    .and_then(|h| pairs_from_init(&h).ok())
+                                    .unwrap_or_default(),
+                                body.clone(),
+                                !body.is_empty(),
+                            )
+                        }
+                        other => (
+                            resolve_url(&self.doc.base_url.clone(), &other.to_js_string())
+                                .unwrap_or_else(|| other.to_js_string()),
+                            "GET".to_string(),
+                            Vec::new(),
+                            String::new(),
+                            false,
+                        ),
+                    };
+                if let Some(m) = init_get(&init, "method") {
+                    method = m.to_js_string();
+                }
+                method = normalize_method(&method).map_err(type_error)?;
+                let mut fields = RequestFields {
+                    mode: inherited("mode").unwrap_or_else(|| "cors".into()),
+                    destination: inherited("destination").unwrap_or_default(),
+                    credentials: inherited("credentials")
+                        .unwrap_or_else(|| "same-origin".into()),
+                    cache: inherited("cache").unwrap_or_else(|| "default".into()),
+                    redirect: inherited("redirect").unwrap_or_else(|| "follow".into()),
+                    referrer: inherited("referrer")
+                        .unwrap_or_else(|| "about:client".into()),
+                    referrer_policy: inherited("referrerPolicy").unwrap_or_default(),
+                    keepalive: matches!(
+                        object_get_own(&arg0, "keepalive"),
+                        Some(Value::Bool(true))
+                    ) && entry_list_type(&arg0).as_deref() == Some("Request"),
+                    integrity: inherited("integrity").unwrap_or_default(),
+                };
+                fields.mode = init_enum(
+                    &init,
+                    "mode",
+                    &["same-origin", "no-cors", "cors"],
+                    &fields.mode,
+                )
+                .map_err(|e| {
+                    if init_get(&init, "mode")
+                        .is_some_and(|v| v.to_js_string() == "navigate")
+                    {
+                        type_error("Request constructor: mode navigate is not allowed".into())
+                    } else {
+                        type_error(e)
+                    }
+                })?;
+                fields.credentials = init_enum(
+                    &init,
+                    "credentials",
+                    &["omit", "same-origin", "include"],
+                    &fields.credentials,
+                )
+                .map_err(type_error)?;
+                fields.cache = init_enum(
+                    &init,
+                    "cache",
+                    &[
+                        "default",
+                        "no-store",
+                        "reload",
+                        "no-cache",
+                        "force-cache",
+                        "only-if-cached",
+                    ],
+                    &fields.cache,
+                )
+                .map_err(type_error)?;
+                if fields.cache == "only-if-cached" && fields.mode != "same-origin" {
+                    return Err(type_error(
+                        "Request constructor: cache only-if-cached requires mode same-origin"
+                            .into(),
+                    ));
+                }
+                fields.redirect = init_enum(
+                    &init,
+                    "redirect",
+                    &["follow", "error", "manual"],
+                    &fields.redirect,
+                )
+                .map_err(type_error)?;
+                fields.referrer_policy = init_enum(
+                    &init,
+                    "referrerPolicy",
+                    &[
+                        "",
+                        "no-referrer",
+                        "no-referrer-when-downgrade",
+                        "same-origin",
+                        "origin",
+                        "strict-origin",
+                        "origin-when-cross-origin",
+                        "strict-origin-when-cross-origin",
+                        "unsafe-url",
+                    ],
+                    &fields.referrer_policy,
+                )
+                .map_err(type_error)?;
+                if let Some(referrer) = init_get(&init, "referrer") {
+                    fields.referrer = referrer.to_js_string();
+                }
+                if let Some(keepalive) = init_get(&init, "keepalive") {
+                    fields.keepalive = keepalive.truthy();
+                }
+                if let Some(integrity) = init_get(&init, "integrity") {
+                    fields.integrity = integrity.to_js_string();
+                }
+                let mut signal = if entry_list_type(&arg0).as_deref() == Some("Request") {
+                    object_get_own(&arg0, "__crabby_signal")
+                } else {
+                    None
+                };
+                if let Some(value) = init_get(&init, "signal") {
+                    if matches!(value, Value::Null) {
+                        signal = None;
+                    } else if abort_state(&value).is_some() {
+                        signal = Some(value);
+                    } else {
+                        return Err(type_error(
+                            "Request constructor: signal is not an AbortSignal".into(),
+                        ));
+                    }
+                }
+                if let Some(h) = init_get(&init, "headers") {
                     headers = pairs_from_init(&h).map_err(type_error)?;
                 }
-                if let Some(b) = object_get_own(&init, "body") {
-                    if !matches!(b, Value::Undefined | Value::Null) {
-                        body = b.to_js_string();
+                for (name, value) in &headers {
+                    validate_header(name, value).map_err(type_error)?;
+                }
+                if let Some(b) = init_get(&init, "body") {
+                    match body_init_value(&b) {
+                        Some((text, content_type)) => {
+                            body = text;
+                            has_body = true;
+                            if let Some(content_type) = content_type {
+                                if !headers
+                                    .iter()
+                                    .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                                {
+                                    headers.push(("content-type".into(), content_type));
+                                }
+                            }
+                        }
+                        None => {
+                            body = String::new();
+                            has_body = false;
+                        }
                     }
+                }
+                if has_body && matches!(method.as_str(), "GET" | "HEAD") {
+                    return Err(type_error(format!(
+                        "Request constructor: {method} requests cannot have a body"
+                    )));
                 }
                 if url.is_empty() {
                     url = self.doc.base_url.clone();
                 }
-                let request = request_object(&url, &method, headers, &body, "cors", "");
-                // referrer/referrerPolicy init (inherited from
-                // a Request argument, overridden by init).
-                for prop in ["referrer", "referrerPolicy"] {
-                    if let Some(value) = object_get_own(&arg0, prop) {
-                        object_set_own(&request, prop, value);
-                    }
-                    if let Some(value) = object_get_own(&init, prop) {
-                        object_set_own(&request, prop, value);
-                    }
+                let request = request_object(&url, &method, headers, &body, fields);
+                if let Some(signal) = signal {
+                    object_set_own(&request, "__crabby_signal", signal);
                 }
                 request
             }
@@ -10584,8 +10798,10 @@ fn ctor_object(name: &str, props: Vec<(String, Value)>) -> Value {
 // and spread by the existing __crabby_ filtering).
 // `entries()`/`keys()`/`values()` return real iterator
 // objects over a snapshot of the pair list, and the lists
-// themselves are iterable (entries). Honest limits: no
-// `Request` object yet (fetch takes url + init directly);
+// themselves are iterable (entries; Headers sort-and-combine,
+// FormData/URLSearchParams live). Headers validate names/values
+// and carry spec guards (request/response/request-no-cors);
+// Request/Response/fetch init validate methods and enums.
 // `Blob`/`File` bodies and `AbortSignal` are real (see the
 // webapi section); fetch is synchronous under the hood, so
 // the promise is already settled.
@@ -10608,11 +10824,151 @@ impl EntryListKind {
     fn normalize(self, name: &str) -> String {
         match self {
             // Header names are case-insensitive; the spec
-            // lowercases them in iteration too.
-            EntryListKind::Headers => name.trim().to_ascii_lowercase(),
+            // lowercases them in iteration too. No trimming:
+            // surrounding whitespace makes the name invalid
+            // (see normalize_header_name).
+            EntryListKind::Headers => name.to_ascii_lowercase(),
             _ => name.to_string(),
         }
     }
+}
+
+/// WHATWG Fetch header name: a non-empty RFC 9110 token,
+/// lowercased. Anything else (empty, whitespace, separators,
+/// non-ASCII) is a TypeError, never silently trimmed/fixed.
+fn normalize_header_name(name: &str) -> Result<String, String> {
+    fn is_token_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    }
+    if name.is_empty() || !name.bytes().all(is_token_byte) {
+        return Err(format!("invalid header name: {name:?}"));
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
+/// WHATWG Fetch header value normalization: strip leading and
+/// trailing HTTP whitespace (tab/space); NUL/CR/LF and code
+/// points above U+00FF (ByteString conversion) are TypeErrors,
+/// so a value can never smuggle a second header line.
+fn normalize_header_value(value: &str) -> Result<String, String> {
+    let trimmed = value.trim_matches(['\t', ' ']);
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '\0' | '\n' | '\r') || c as u32 > 0xff)
+    {
+        return Err(format!("invalid header value: {value:?}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_header(name: &str, value: &str) -> Result<(String, String), String> {
+    Ok((
+        normalize_header_name(name)?,
+        normalize_header_value(value)?,
+    ))
+}
+
+/// Forbidden request-header name (lowercased input): script
+/// must never set these; the guard makes append/set/delete a
+/// silent no-op rather than an error, per spec.
+fn is_forbidden_request_header(name: &str) -> bool {
+    matches!(
+        name,
+        "accept-charset"
+            | "accept-encoding"
+            | "access-control-request-headers"
+            | "access-control-request-method"
+            | "connection"
+            | "content-length"
+            | "cookie"
+            | "cookie2"
+            | "date"
+            | "dnt"
+            | "expect"
+            | "host"
+            | "keep-alive"
+            | "origin"
+            | "referer"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "via"
+    ) || name.starts_with("proxy-")
+        || name.starts_with("sec-")
+}
+
+fn is_forbidden_response_header(name: &str) -> bool {
+    matches!(name, "set-cookie" | "set-cookie2")
+}
+
+/// Whether a Headers guard permits mutating `name` (already
+/// normalized). `value` is None for delete, where the
+/// request-no-cors guard checks the name only.
+fn header_guard_allows(guard: &str, name: &str, value: Option<&str>) -> bool {
+    match guard {
+        "request" => !is_forbidden_request_header(name),
+        "response" => !is_forbidden_response_header(name),
+        "request-no-cors" => match value {
+            Some(value) => crate::web_security::is_safelisted_header(name, value),
+            None => matches!(
+                name,
+                "accept" | "accept-language" | "content-language" | "content-type" | "range"
+            ),
+        },
+        _ => true,
+    }
+}
+
+fn entry_list_guard(this: &Value) -> String {
+    match object_get_own(this, "__crabby_guard") {
+        Some(Value::Str(ref guard)) => guard.clone(),
+        _ => "none".to_string(),
+    }
+}
+
+/// Iteration view: Headers sort-and-combine (stable sort by
+/// name; values already combined on append, Set-Cookie stays
+/// as separate entries); other lists keep insertion order.
+fn entry_list_view(kind: EntryListKind, entries: &[(String, String)]) -> Vec<(String, String)> {
+    let mut view = entries.to_vec();
+    if kind == EntryListKind::Headers {
+        view.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    view
+}
+
+/// WHATWG Fetch method normalization: token validation,
+/// CONNECT/TRACE/TRACK forbidden (case-insensitive), and only
+/// DELETE/GET/HEAD/OPTIONS/POST/PUT uppercase -- PATCH and
+/// custom methods keep their case.
+fn normalize_method(method: &str) -> Result<String, String> {
+    let name = normalize_header_name(method)
+        .map_err(|_| format!("invalid method: {method:?}"))?;
+    if matches!(name.as_str(), "connect" | "trace" | "track") {
+        return Err(format!("forbidden method: {method}"));
+    }
+    Ok(match name.as_str() {
+        "delete" | "get" | "head" | "options" | "post" | "put" => name.to_ascii_uppercase(),
+        _ => method.to_string(),
+    })
 }
 
 fn entry_list_type(value: &Value) -> Option<String> {
@@ -10661,16 +11017,23 @@ fn entries_append(
     entries: &mut Vec<(String, String)>,
     name: &str,
     value: &str,
-) {
-    let name = kind.normalize(name);
+) -> Result<(), String> {
     if kind == EntryListKind::Headers {
-        if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == name) {
-            slot.1.push_str(", ");
-            slot.1.push_str(value);
-            return;
+        let (name, value) = validate_header(name, value)?;
+        // Append combines with ", " -- except Set-Cookie, which
+        // stays as separate entries (see getSetCookie).
+        if name != "set-cookie" {
+            if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == name) {
+                slot.1.push_str(", ");
+                slot.1.push_str(&value);
+                return Ok(());
+            }
         }
+        entries.push((name, value));
+        return Ok(());
     }
-    entries.push((name, value.to_string()));
+    entries.push((name.to_string(), value.to_string()));
+    Ok(())
 }
 
 fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value {
@@ -10686,41 +11049,95 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
             Value::native(name, move |interp, this, args| f(kind, interp, &this, args)),
         )
     };
+    // Required-argument and header validation shared by the
+    // mutators: WebIDL throws TypeError on a missing argument;
+    // Headers additionally validate name/value and then apply
+    // the guard (forbidden mutations are silent no-ops).
+    fn checked_pair(
+        kind: EntryListKind,
+        this: &Value,
+        args: &[Value],
+        what: &str,
+    ) -> JsResult<Option<(String, String)>> {
+        if args.len() < 2 {
+            return Err(type_error(format!(
+                "{} {what}: 2 arguments required",
+                kind.type_name()
+            )));
+        }
+        let name = args[0].to_js_string();
+        let value = args[1].to_js_string();
+        if kind == EntryListKind::Headers {
+            let (name, value) = validate_header(&name, &value).map_err(type_error)?;
+            if !header_guard_allows(&entry_list_guard(this), &name, Some(&value)) {
+                return Ok(None);
+            }
+            return Ok(Some((name, value)));
+        }
+        Ok(Some((name, value)))
+    }
+    fn checked_name(kind: EntryListKind, args: &[Value], what: &str) -> JsResult<String> {
+        if args.is_empty() {
+            return Err(type_error(format!(
+                "{} {what}: 1 argument required",
+                kind.type_name()
+            )));
+        }
+        let name = args[0].to_js_string();
+        if kind == EntryListKind::Headers {
+            return normalize_header_name(&name).map_err(type_error);
+        }
+        Ok(name)
+    }
     pairs.push(method("append", |kind, _i, this, args| {
         let mut entries =
             entry_list_entries(this).ok_or_else(|| type_error("illegal invocation".into()))?;
-        let name = args.first().map(|v| v.to_js_string()).unwrap_or_default();
-        let value = args.get(1).map(|v| v.to_js_string()).unwrap_or_default();
-        entries_append(kind, &mut entries, &name, &value);
-        entry_list_store(this, &entries);
+        if let Some((name, value)) = checked_pair(kind, this, args, "append")? {
+            entries_append(kind, &mut entries, &name, &value).map_err(type_error)?;
+            entry_list_store(this, &entries);
+        }
         Ok(Value::Undefined)
     }));
     pairs.push(method("set", |kind, _i, this, args| {
         let mut entries =
             entry_list_entries(this).ok_or_else(|| type_error("illegal invocation".into()))?;
-        let name = kind.normalize(&args.first().map(|v| v.to_js_string()).unwrap_or_default());
-        let value = args.get(1).map(|v| v.to_js_string()).unwrap_or_default();
-        let mut replaced = false;
-        entries.retain(|(k, _)| {
-            if *k == name {
-                if replaced {
-                    return false;
+        if let Some((name, value)) = checked_pair(kind, this, args, "set")? {
+            let mut replaced = false;
+            entries.retain(|(k, _)| {
+                if *k == name {
+                    if replaced {
+                        return false;
+                    }
+                    replaced = true;
                 }
-                replaced = true;
+                true
+            });
+            if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == name) {
+                slot.1 = value;
+            } else {
+                entries.push((name, value));
             }
-            true
-        });
-        if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == name) {
-            slot.1 = value;
-        } else {
-            entries.push((name, value));
+            entry_list_store(this, &entries);
         }
-        entry_list_store(this, &entries);
         Ok(Value::Undefined)
     }));
     pairs.push(method("get", |kind, _i, this, args| {
         let entries = entry_list_entries(this).unwrap_or_default();
-        let name = kind.normalize(&args.first().map(|v| v.to_js_string()).unwrap_or_default());
+        let name = checked_name(kind, args, "get")?;
+        if kind == EntryListKind::Headers {
+            // Combine every match with ", " (Set-Cookie entries
+            // included; getSetCookie is the uncombined view).
+            let values: Vec<&str> = entries
+                .iter()
+                .filter(|(k, _)| *k == name)
+                .map(|(_, v)| v.as_str())
+                .collect();
+            return Ok(if values.is_empty() {
+                Value::Null
+            } else {
+                Value::Str(values.join(", "))
+            });
+        }
         Ok(entries
             .iter()
             .find(|(k, _)| *k == name)
@@ -10730,7 +11147,7 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
     if kind != EntryListKind::Headers {
         pairs.push(method("getAll", |kind, _i, this, args| {
             let entries = entry_list_entries(this).unwrap_or_default();
-            let name = kind.normalize(&args.first().map(|v| v.to_js_string()).unwrap_or_default());
+            let name = checked_name(kind, args, "getAll")?;
             Ok(Value::arr(
                 entries
                     .iter()
@@ -10739,12 +11156,28 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
                     .collect(),
             ))
         }));
+    } else {
+        pairs.push(method("getSetCookie", |_kind, _i, this, _args| {
+            let entries = entry_list_entries(this).unwrap_or_default();
+            Ok(Value::arr(
+                entries
+                    .iter()
+                    .filter(|(k, _)| k == "set-cookie")
+                    .map(|(_, v)| Value::Str(v.clone()))
+                    .collect(),
+            ))
+        }));
     }
     pairs.push(method("has", |kind, _i, this, args| {
         let entries = entry_list_entries(this).unwrap_or_default();
-        let name = kind.normalize(&args.first().map(|v| v.to_js_string()).unwrap_or_default());
-        // URLSearchParams.has(name, value) checks the pair too.
-        let value = args.get(1).map(|v| v.to_js_string());
+        let name = checked_name(kind, args, "has")?;
+        // Only URLSearchParams.has(name, value) checks the pair;
+        // Headers/FormData ignore the extra argument.
+        let value = if kind == EntryListKind::UrlSearchParams {
+            args.get(1).map(|v| v.to_js_string())
+        } else {
+            None
+        };
         Ok(Value::Bool(entries.iter().any(|(k, v)| {
             *k == name && value.as_ref().is_none_or(|want| want == v)
         })))
@@ -10752,58 +11185,65 @@ fn make_entry_list(kind: EntryListKind, entries: Vec<(String, String)>) -> Value
     pairs.push(method("delete", |kind, _i, this, args| {
         let mut entries =
             entry_list_entries(this).ok_or_else(|| type_error("illegal invocation".into()))?;
-        let name = kind.normalize(&args.first().map(|v| v.to_js_string()).unwrap_or_default());
-        let value = args.get(1).map(|v| v.to_js_string());
+        let name = checked_name(kind, args, "delete")?;
+        if kind == EntryListKind::Headers
+            && !header_guard_allows(&entry_list_guard(this), &name, None)
+        {
+            return Ok(Value::Undefined);
+        }
+        let value = if kind == EntryListKind::UrlSearchParams {
+            args.get(1).map(|v| v.to_js_string())
+        } else {
+            None
+        };
         entries.retain(|(k, v)| !(*k == name && value.as_ref().is_none_or(|want| want == v)));
         entry_list_store(this, &entries);
         Ok(Value::Undefined)
     }));
-    pairs.push(method("entries", |kind, _i, this, _args| {
-        Ok(make_iterator(
-            IterSource::Pairs(
-                entry_list_entries(this).unwrap_or_default(),
-                IterKind::Entries,
-            ),
-            match kind {
-                EntryListKind::Headers => "Headers Iterator",
-                EntryListKind::FormData => "FormData Iterator",
-                EntryListKind::UrlSearchParams => "URLSearchParams Iterator",
-            },
-        ))
-    }));
-    pairs.push(method("keys", |kind, _i, this, _args| {
-        Ok(make_iterator(
-            IterSource::Pairs(entry_list_entries(this).unwrap_or_default(), IterKind::Keys),
-            match kind {
-                EntryListKind::Headers => "Headers Iterator",
-                EntryListKind::FormData => "FormData Iterator",
-                EntryListKind::UrlSearchParams => "URLSearchParams Iterator",
-            },
-        ))
-    }));
-    pairs.push(method("values", |kind, _i, this, _args| {
-        Ok(make_iterator(
-            IterSource::Pairs(
-                entry_list_entries(this).unwrap_or_default(),
-                IterKind::Values,
-            ),
-            match kind {
-                EntryListKind::Headers => "Headers Iterator",
-                EntryListKind::FormData => "FormData Iterator",
-                EntryListKind::UrlSearchParams => "URLSearchParams Iterator",
-            },
-        ))
-    }));
-    pairs.push(method("forEach", |_kind, interp, this, args| {
-        let entries = entry_list_entries(this).unwrap_or_default();
-        if let Some(callback) = args.first() {
-            for (name, value) in entries {
-                interp.call_value(
-                    callback,
-                    args.get(1).cloned().unwrap_or(Value::Undefined),
-                    &[Value::Str(value), Value::Str(name), this.clone()],
-                )?;
-            }
+    for (name, iter_kind) in [
+        ("entries", IterKind::Entries),
+        ("keys", IterKind::Keys),
+        ("values", IterKind::Values),
+    ] {
+        pairs.push((
+            name.into(),
+            Value::native(name, move |_i, this, _args| {
+                let source = if kind == EntryListKind::Headers {
+                    IterSource::Pairs(
+                        entry_list_view(
+                            kind,
+                            &entry_list_entries(&this).unwrap_or_default(),
+                        ),
+                        iter_kind,
+                    )
+                } else {
+                    IterSource::EntryList(this.clone(), iter_kind)
+                };
+                Ok(make_iterator(
+                    source,
+                    match kind {
+                        EntryListKind::Headers => "Headers Iterator",
+                        EntryListKind::FormData => "FormData Iterator",
+                        EntryListKind::UrlSearchParams => "URLSearchParams Iterator",
+                    },
+                ))
+            }),
+        ));
+    }
+    pairs.push(method("forEach", |kind, interp, this, args| {
+        let Some(callback) = args.first().filter(|v| is_callable(v)) else {
+            return Err(type_error(format!(
+                "{} forEach: callback is not a function",
+                kind.type_name()
+            )));
+        };
+        let entries = entry_list_view(kind, &entry_list_entries(this).unwrap_or_default());
+        for (name, value) in entries {
+            interp.call_value(
+                callback,
+                args.get(1).cloned().unwrap_or(Value::Undefined),
+                &[Value::Str(value), Value::Str(name), this.clone()],
+            )?;
         }
         Ok(Value::Undefined)
     }));
@@ -10876,8 +11316,8 @@ fn pairs_from_init(value: &Value) -> Result<Vec<(String, String)>, String> {
                 match &item {
                     Value::Array(pair) => {
                         let pair = pair.borrow();
-                        if pair.len() < 2 {
-                            return Err("sequence entry must have two elements".into());
+                        if pair.len() != 2 {
+                            return Err("sequence entry must have exactly two elements".into());
                         }
                         out.push((pair[0].to_js_string(), pair[1].to_js_string()));
                     }
@@ -10892,8 +11332,14 @@ fn pairs_from_init(value: &Value) -> Result<Vec<(String, String)>, String> {
             Ok(out)
         }
         Value::Object(_) => {
-            if entry_list_type(value).is_some() {
-                return Ok(entry_list_entries(value).unwrap_or_default());
+            if let Some(kind) = entry_list_type(value) {
+                let entries = entry_list_entries(value).unwrap_or_default();
+                // Copying Headers iterates sort-and-combine.
+                return Ok(if kind == "Headers" {
+                    entry_list_view(EntryListKind::Headers, &entries)
+                } else {
+                    entries
+                });
             }
             let Value::Object(pairs) = value else {
                 unreachable!()
@@ -11001,6 +11447,93 @@ fn form_element_entries(form: &Element) -> Vec<(String, String)> {
     out
 }
 
+/// Extract a Request/Response body init: (body text, default
+/// Content-Type). URLSearchParams encodes urlencoded, FormData
+/// multipart, Blob/File/typed arrays contribute their bytes
+/// (lossy as text here -- the fetch path keeps real bytes),
+/// anything else stringifies as text/plain. None for
+/// null/undefined (no body).
+fn body_init_value(value: &Value) -> Option<(String, Option<String>)> {
+    match entry_list_type(value).as_deref() {
+        Some("URLSearchParams") => Some((
+            encode_entry_list(&entry_list_entries(value).unwrap_or_default()),
+            Some("application/x-www-form-urlencoded;charset=UTF-8".into()),
+        )),
+        Some("FormData") => {
+            let boundary = format!(
+                "----CrabbyFormBoundary{:016x}{:08x}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0),
+                std::process::id()
+            );
+            let form_entries: Vec<crate::forms::FormEntry> =
+                entry_list_entries(value)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(name, value)| crate::forms::FormEntry {
+                        name,
+                        value,
+                        file: None,
+                    })
+                    .collect();
+            Some((
+                String::from_utf8_lossy(&crate::forms::encode_multipart(
+                    &form_entries,
+                    &boundary,
+                ))
+                .into_owned(),
+                Some(format!("multipart/form-data; boundary={boundary}")),
+            ))
+        }
+        _ => match value {
+            Value::Undefined | Value::Null => None,
+            other => {
+                if let Some(bytes) = view_bytes(other) {
+                    Some((
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                        object_get_own(other, "__crabby_blob_type")
+                            .map(|v| v.to_js_string())
+                            .filter(|t| !t.is_empty()),
+                    ))
+                } else {
+                    Some((
+                        other.to_js_string(),
+                        Some("text/plain;charset=UTF-8".into()),
+                    ))
+                }
+            }
+        },
+    }
+}
+
+/// Dictionary member lookup: an explicit `undefined` counts as
+/// absent, per WebIDL.
+fn init_get(init: &Value, name: &str) -> Option<Value> {
+    object_get_own(init, name).filter(|v| !matches!(v, Value::Undefined))
+}
+
+/// Validate a RequestInit/ResponseInit enum member.
+fn init_enum(
+    init: &Value,
+    name: &str,
+    allowed: &[&str],
+    inherited: &str,
+) -> Result<String, String> {
+    match init_get(init, name) {
+        None => Ok(inherited.to_string()),
+        Some(value) => {
+            let value = value.to_js_string();
+            if allowed.contains(&value.as_str()) {
+                Ok(value)
+            } else {
+                Err(format!("invalid {name}: {value}"))
+            }
+        }
+    }
+}
+
 /// The JS `Response` object over a settled engine fetch.
 /// Forbidden response headers (Set-Cookie) never reach script.
 fn response_object(
@@ -11021,8 +11554,17 @@ fn response_object(
         .collect();
     let mut header_entries: Vec<(String, String)> = Vec::new();
     for (name, value) in &visible {
-        entries_append(EntryListKind::Headers, &mut header_entries, name, value);
+        // Invalid names/values from the network or init are
+        // dropped here; script init validates (and throws)
+        // before reaching this constructor path.
+        let _ = entries_append(EntryListKind::Headers, &mut header_entries, name, value);
     }
+    let headers_value = make_entry_list(EntryListKind::Headers, header_entries);
+    object_set_own(
+        &headers_value,
+        "__crabby_guard",
+        Value::Str("response".into()),
+    );
     let text_used = used.clone();
     let text_body = body.clone();
     let json_used = used.clone();
@@ -11056,10 +11598,7 @@ fn response_object(
         ("statusText".into(), Value::Str(status_text)),
         ("url".into(), Value::Str(url)),
         ("redirected".into(), Value::Bool(redirected)),
-        (
-            "headers".into(),
-            make_entry_list(EntryListKind::Headers, header_entries),
-        ),
+        ("headers".into(), headers_value),
         (
             "__crabby_get_bodyUsed".into(),
             Value::native("bodyUsed", move |_i, _t, _a| {
@@ -13291,26 +13830,73 @@ fn rejected_named(name: &str, message: String) -> Value {
     ]))
 }
 
+/// Request fields beyond url/method/headers/body, carried
+/// through clone() and Request-from-Request inheritance.
+#[derive(Clone)]
+struct RequestFields {
+    mode: String,
+    destination: String,
+    credentials: String,
+    cache: String,
+    redirect: String,
+    referrer: String,
+    referrer_policy: String,
+    keepalive: bool,
+    integrity: String,
+}
+
+impl Default for RequestFields {
+    fn default() -> Self {
+        RequestFields {
+            mode: "cors".into(),
+            destination: String::new(),
+            credentials: "same-origin".into(),
+            cache: "default".into(),
+            redirect: "follow".into(),
+            referrer: "about:client".into(),
+            referrer_policy: String::new(),
+            keepalive: false,
+            integrity: String::new(),
+        }
+    }
+}
+
 /// The JS `Request` object (url/method/headers + hidden body).
+/// Its headers carry the request guard (request-no-cors in
+/// no-cors mode): forbidden names from init or the network
+/// never reach script and cannot be appended/set/deleted.
 fn request_object(
     url: &str,
     method: &str,
     headers: Vec<(String, String)>,
     body: &str,
-    mode: &str,
-    destination: &str,
+    fields: RequestFields,
 ) -> Value {
+    let guard = if fields.mode == "no-cors" {
+        "request-no-cors"
+    } else {
+        "request"
+    };
     let mut header_entries: Vec<(String, String)> = Vec::new();
     for (name, value) in &headers {
-        entries_append(EntryListKind::Headers, &mut header_entries, name, value);
+        if let Ok((name, value)) = validate_header(name, value) {
+            if header_guard_allows(guard, &name, Some(&value)) {
+                let _ = entries_append(EntryListKind::Headers, &mut header_entries, &name, &value);
+            }
+        }
     }
+    let headers_value = make_entry_list(EntryListKind::Headers, header_entries);
+    object_set_own(
+        &headers_value,
+        "__crabby_guard",
+        Value::Str(guard.into()),
+    );
     let clone_parts = (
         url.to_string(),
         method.to_string(),
         headers,
         body.to_string(),
-        mode.to_string(),
-        destination.to_string(),
+        fields.clone(),
     );
     let text_body = body.to_string();
     Value::obj(vec![
@@ -13318,15 +13904,28 @@ fn request_object(
         ("__crabby_body".into(), Value::Str(body.to_string())),
         ("url".into(), Value::Str(url.to_string())),
         ("method".into(), Value::Str(method.to_string())),
-        ("mode".into(), Value::Str(mode.to_string())),
-        ("destination".into(), Value::Str(destination.to_string())),
-        ("credentials".into(), Value::Str("same-origin".into())),
-        ("referrer".into(), Value::Str("about:client".into())),
-        ("referrerPolicy".into(), Value::Str(String::new())),
+        ("mode".into(), Value::Str(fields.mode.clone())),
         (
-            "headers".into(),
-            make_entry_list(EntryListKind::Headers, header_entries),
+            "destination".into(),
+            Value::Str(fields.destination.clone()),
         ),
+        (
+            "credentials".into(),
+            Value::Str(fields.credentials.clone()),
+        ),
+        ("cache".into(), Value::Str(fields.cache.clone())),
+        ("redirect".into(), Value::Str(fields.redirect.clone())),
+        ("referrer".into(), Value::Str(fields.referrer.clone())),
+        (
+            "referrerPolicy".into(),
+            Value::Str(fields.referrer_policy.clone()),
+        ),
+        ("keepalive".into(), Value::Bool(fields.keepalive)),
+        (
+            "integrity".into(),
+            Value::Str(fields.integrity.clone()),
+        ),
+        ("headers".into(), headers_value),
         (
             "text".into(),
             Value::native("text", move |_i, _t, _a| {
@@ -13336,15 +13935,8 @@ fn request_object(
         (
             "clone".into(),
             Value::native("clone", move |_i, _t, _a| {
-                let (url, method, headers, body, mode, destination) = clone_parts.clone();
-                Ok(request_object(
-                    &url,
-                    &method,
-                    headers,
-                    &body,
-                    &mode,
-                    &destination,
-                ))
+                let (url, method, headers, body, fields) = clone_parts.clone();
+                Ok(request_object(&url, &method, headers, &body, fields))
             }),
         ),
     ])
@@ -14430,8 +15022,11 @@ fn sw_fetch_interceptor(
         &request.method,
         headers,
         &String::from_utf8_lossy(&request.body),
-        if is_navigation { "navigate" } else { "cors" },
-        if is_navigation { "document" } else { "" },
+        RequestFields {
+            mode: if is_navigation { "navigate" } else { "cors" }.into(),
+            destination: if is_navigation { "document" } else { "" }.into(),
+            ..RequestFields::default()
+        },
     );
     // Navigation preload (Leap-18): when enabled, the preload
     // fetch runs before dispatch (synchronous engine, so no
@@ -14934,7 +15529,7 @@ fn cache_object(origin: &str, name: &str, base_url: &str) -> Value {
             Value::native("keys", move |_i, _t, _a| {
                 let keys: Vec<Value> = sw::cache_keys(&o7, &n7)
                     .iter()
-                    .map(|url| request_object(url, "GET", Vec::new(), "", "cors", ""))
+                    .map(|url| request_object(url, "GET", Vec::new(), "", RequestFields::default()))
                     .collect();
                 Ok(resolved_promise(Value::arr(keys)))
             }),
@@ -16153,7 +16748,21 @@ impl<'d> Interp<'d> {
                 let url =
                     resolve_url(&interp.doc.base_url.clone(), &raw).unwrap_or_else(|| raw.clone());
                 let init = args.get(1).cloned().unwrap_or(Value::Undefined);
-                let init_prop = |name: &str| object_get_own(&init, name);
+                let init_prop = |name: &str| init_get(&init, name);
+                let request_prop = |name: &str| {
+                    request_arg
+                        .and_then(|req| object_get_own(req, name))
+                        .map(|v| v.to_js_string())
+                };
+                if init_prop("signal").is_none() {
+                    if let Some(signal) =
+                        request_arg.and_then(|req| object_get_own(req, "__crabby_signal"))
+                    {
+                        if signal_aborted(&signal) {
+                            return Ok(rejected_promise(signal_reason(&signal)));
+                        }
+                    }
+                }
                 if let Some(signal) = init_prop("signal") {
                     if !matches!(signal, Value::Undefined | Value::Null) {
                         if abort_state(&signal).is_none() {
@@ -16172,13 +16781,12 @@ impl<'d> Interp<'d> {
                             .map(|v| v.to_js_string())
                     })
                     .unwrap_or_else(|| "GET".into());
-                // Standard methods normalize to uppercase; custom
-                // methods keep their case, per spec.
-                let method = match method.to_ascii_uppercase().as_str() {
-                    "GET" | "POST" | "PUT" | "DELETE" | "HEAD" | "OPTIONS" | "PATCH" => {
-                        method.to_ascii_uppercase()
-                    }
-                    _ => method,
+                // Spec normalization: only DELETE/GET/HEAD/
+                // OPTIONS/POST/PUT uppercase (PATCH/custom keep
+                // case); CONNECT/TRACE/TRACK and non-tokens fail.
+                let method = match normalize_method(&method) {
+                    Ok(method) => method,
+                    Err(e) => return reject(format!("fetch: {e}")),
                 };
                 let mut headers: Vec<(String, String)> = Vec::new();
                 if init_prop("headers").is_none() {
@@ -16187,7 +16795,16 @@ impl<'d> Interp<'d> {
                     {
                         if let Ok(pairs) = pairs_from_init(&req_headers) {
                             for (name, value) in pairs {
-                                entries_append(EntryListKind::Headers, &mut headers, &name, &value);
+                                if let Ok((name, value)) = validate_header(&name, &value) {
+                                    if !is_forbidden_request_header(&name) {
+                                        let _ = entries_append(
+                                            EntryListKind::Headers,
+                                            &mut headers,
+                                            &name,
+                                            &value,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -16196,7 +16813,21 @@ impl<'d> Interp<'d> {
                     match pairs_from_init(&headers_init) {
                         Ok(pairs) => {
                             for (name, value) in pairs {
-                                entries_append(EntryListKind::Headers, &mut headers, &name, &value);
+                                // Invalid names/values reject;
+                                // forbidden names are dropped by
+                                // the request guard, never sent.
+                                let (name, value) = match validate_header(&name, &value) {
+                                    Ok(pair) => pair,
+                                    Err(e) => return reject(format!("fetch headers: {e}")),
+                                };
+                                if !is_forbidden_request_header(&name) {
+                                    let _ = entries_append(
+                                        EntryListKind::Headers,
+                                        &mut headers,
+                                        &name,
+                                        &value,
+                                    );
+                                }
                             }
                         }
                         Err(e) => return reject(format!("fetch headers: {e}")),
@@ -16285,13 +16916,21 @@ impl<'d> Interp<'d> {
                         content_type = Some(value);
                     }
                 }
-                let redirect = match init_prop("redirect").map(|v| v.to_js_string()).as_deref() {
+                let redirect = match init_prop("redirect")
+                    .map(|v| v.to_js_string())
+                    .or_else(|| request_prop("redirect"))
+                    .as_deref()
+                {
+                    None | Some("follow") => RedirectMode::Follow,
                     Some("manual") => RedirectMode::Manual,
                     Some("error") => RedirectMode::Error,
-                    _ => RedirectMode::Follow,
+                    Some(other) => {
+                        return reject(format!("fetch: invalid redirect mode {other}"))
+                    }
                 };
                 let credentials = match init_prop("credentials")
                     .map(|v| v.to_js_string())
+                    .or_else(|| request_prop("credentials"))
                     .as_deref()
                 {
                     None | Some("same-origin") => CredentialsMode::SameOrigin,
@@ -16346,12 +16985,40 @@ impl<'d> Interp<'d> {
                 };
                 let mode = init_prop("mode")
                     .map(|v| v.to_js_string())
+                    .or_else(|| request_prop("mode"))
                     .unwrap_or_else(|| "cors".into());
-                if !matches!(
-                    mode.as_str(),
-                    "cors" | "same-origin" | "no-cors" | "navigate"
-                ) {
+                if mode == "navigate" {
+                    return reject("fetch: mode navigate is not allowed".into());
+                }
+                if !matches!(mode.as_str(), "cors" | "same-origin" | "no-cors") {
                     return reject(format!("fetch: invalid mode {mode}"));
+                }
+                let cache = init_prop("cache")
+                    .map(|v| v.to_js_string())
+                    .or_else(|| request_prop("cache"))
+                    .unwrap_or_else(|| "default".into());
+                if !matches!(
+                    cache.as_str(),
+                    "default"
+                        | "no-store"
+                        | "reload"
+                        | "no-cache"
+                        | "force-cache"
+                        | "only-if-cached"
+                ) {
+                    return reject(format!("fetch: invalid cache mode {cache}"));
+                }
+                if cache == "only-if-cached" && mode != "same-origin" {
+                    return reject(
+                        "fetch: cache only-if-cached requires mode same-origin".into(),
+                    );
+                }
+                // request-no-cors guard: only CORS-safelisted
+                // request headers survive.
+                if mode == "no-cors" {
+                    headers.retain(|(name, value)| {
+                        crate::web_security::is_safelisted_header(name, value)
+                    });
                 }
                 let document_url = interp.doc.source_url.clone();
                 // CSP connect-src + mixed content first: a
@@ -21956,6 +22623,289 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn fetch_headers_urlsearchparams_request_spec_vectors() {
+        // WHATWG URL/Fetch vectors (AI-assisted): encoding edge
+        // cases, header normalization/combining/sort-and-combine,
+        // guards, method rules, hostile inputs failing explicitly.
+        let html = r#"<body><h1 id="h">before</h1><script>
+          const out = [];
+          const t = (label, fn) => {
+            try { out.push(label + "=" + fn()); }
+            catch (e) { out.push(label + "=!" + e.name); }
+          };
+          // URLSearchParams parsing/serialization.
+          t("parse", () => new URLSearchParams(
+            "a=%FF&b=%C3%28&c=%zz&d=%2&e=a+b&f=a%2Bb&g=%7E&h=1;h=2&i&&=empty&j=").toString());
+          t("encset", () => { const p = new URLSearchParams();
+            p.append("k", "~!*'() "); return p.toString(); });
+          t("unicode", () => { const p = new URLSearchParams();
+            p.append("é", "✓"); return p.toString(); });
+          t("ctorNum", () => new URLSearchParams(123).toString());
+          t("ctorBool", () => new URLSearchParams(true).toString());
+          t("ctorQ", () => new URLSearchParams("??a=1").toString());
+          t("pair3", () => new URLSearchParams([["a", "1", "x"]]).toString());
+          t("pair1", () => new URLSearchParams([["a"]]).toString());
+          t("record", () => new URLSearchParams({b: "2", a: "1"}).toString());
+          t("appendArg", () => { new URLSearchParams().append("x"); return "ok"; });
+          t("getArg", () => { new URLSearchParams().get(); return "ok"; });
+          t("hasArg", () => { new URLSearchParams().has(); return "ok"; });
+          t("sortStable", () => { const p = new URLSearchParams(
+            [["b", "1"], ["a", "2"], ["b", "0"]]); p.sort(); return p.toString(); });
+          t("hasPair", () => { const p = new URLSearchParams("a=1&a=2");
+            return [p.has("a", "2"), p.has("a", "3")].join(","); });
+          t("deletePair", () => { const p = new URLSearchParams("a=1&a=2&b=3");
+            p.delete("a", "1"); return p.toString(); });
+          t("liveIter", () => { const p = new URLSearchParams("a=1");
+            const it = p.entries(); const first = it.next().value.join("=");
+            p.append("b", "2"); const second = it.next();
+            return first + "," + (second.done ? "done" : second.value.join("=")); });
+          // Headers normalization, combining, sort-and-combine.
+          t("hSort", () => { const h = new Headers();
+            h.append("Zebra", "1"); h.append("apple", "2"); h.append("Mango", "3");
+            const keys = []; for (const [k] of h) keys.push(k);
+            return keys.join(","); });
+          t("hCombine", () => { const h = new Headers();
+            h.append("X-A", "  one\t"); h.append("x-a", "two");
+            return h.get("X-a"); });
+          t("hSet", () => { const h = new Headers([["x-a", "1"], ["x-a", "2"]]);
+            h.set("X-A", " three "); return h.get("x-a"); });
+          t("hToken", () => { const h = new Headers();
+            h.append("!#$%&'*+-.^_`|~", "v"); return h.get("!#$%&'*+-.^_`|~"); });
+          for (const bad of ["", "x y", "x:y", "é", " x", "x\ty", "x(y)"]) {
+            t("hBadName", () => { new Headers().append(bad, "v"); return "ok"; });
+          }
+          for (const bad of ["a\nb", "a\rb", "a\u0000b", "✓"]) {
+            t("hBadValue", () => { new Headers().append("x-a", bad); return "ok"; });
+          }
+          t("hLatin1", () => { const h = new Headers();
+            h.append("x-a", "café"); return h.get("x-a"); });
+          t("hGetBad", () => { new Headers().get("x y"); return "ok"; });
+          t("hHasBad", () => { new Headers().has(""); return "ok"; });
+          t("hDeleteBad", () => { new Headers().delete("x:y"); return "ok"; });
+          t("hAppendArg", () => { new Headers().append("x-a"); return "ok"; });
+          t("hPair3", () => new Headers([["a", "1", "x"]]).get("a"));
+          t("hHasExtra", () => { const h = new Headers({"x-a": "1"});
+            return h.has("x-a", "nope"); });
+          t("hPlainCookie", () => { const h = new Headers();
+            h.set("Cookie", "a=1"); const had = h.has("cookie");
+            h.delete("cookie"); return had + "," + h.has("cookie"); });
+          t("setCookie", () => { const h = new Headers();
+            h.append("b", "1"); h.append("Set-Cookie", "a=1");
+            h.append("set-cookie", "b=2"); h.append("a", "1");
+            const entries = []; for (const [k, v] of h) entries.push(k + ":" + v);
+            return h.getSetCookie().join(";") + "|" + h.get("set-cookie")
+              + "|" + entries.join(","); });
+          t("hCopySorted", () => { const h = new Headers(
+            new Headers([["b", "2"], ["a", "1"]]));
+            const keys = []; h.forEach((v, k) => keys.push(k));
+            return keys.join(","); });
+          t("fdHasExtra", () => { const fd = new FormData();
+            fd.append("a", "1"); return fd.has("a", "nope"); });
+          // Request init.
+          t("reqMethods", () => ["post", "patch", "custom", "delete", "options"]
+            .map(m => new Request("https://example.com/", {method: m}).method).join(","));
+          for (const m of ["connect", "TRACE", "Track", "GE T", ""]) {
+            t("reqBadMethod", () => new Request("https://example.com/", {method: m}).method);
+          }
+          t("reqGetBody", () => new Request("https://example.com/",
+            {method: "GET", body: "x"}).method);
+          t("reqHeadBody", () => new Request("https://example.com/",
+            {method: "head", body: "x"}).method);
+          t("reqForbidden", () => { const r = new Request("https://example.com/", {
+              headers: {"Cookie": "a=1", "Host": "evil", "Content-Length": "9",
+                "Sec-Foo": "1", "Proxy-Authorization": "x", "Origin": "https://evil",
+                "X-Ok": "yes"}});
+            r.headers.append("Referer", "https://evil/");
+            r.headers.set("Date", "today");
+            const keys = []; for (const [k] of r.headers) keys.push(k);
+            return keys.join(",") + "=" + r.headers.get("x-ok"); });
+          t("reqBadHeader", () => new Request("https://example.com/",
+            {headers: {"x y": "1"}}).method);
+          t("reqBadHeaderValue", () => new Request("https://example.com/",
+            {headers: {"x-a": "a\nb"}}).method);
+          t("reqEnums", () => { const r = new Request("https://example.com/", {
+              mode: "no-cors", credentials: "include", cache: "no-store",
+              redirect: "manual", referrerPolicy: "origin"});
+            return [r.mode, r.credentials, r.cache, r.redirect,
+              r.referrerPolicy].join(","); });
+          for (const init of [{mode: "bogus"}, {mode: "navigate"},
+              {credentials: "bogus"}, {cache: "bogus"}, {redirect: "bogus"},
+              {referrerPolicy: "bogus"}, {cache: "only-if-cached"}]) {
+            t("reqBadEnum", () => new Request("https://example.com/", init).method);
+          }
+          t("reqOnlyIfCached", () => new Request("https://example.com/",
+            {cache: "only-if-cached", mode: "same-origin"}).cache);
+          t("reqNoArgs", () => new Request().method);
+          t("reqInherit", () => { const a = new Request("https://example.com/a",
+              {method: "post", headers: {"x-a": "1"}, credentials: "omit"});
+            const b = new Request(a, {headers: {"x-b": "2"}});
+            return [b.method, b.credentials, b.headers.get("x-a"),
+              b.headers.get("x-b"), b.url].join(","); });
+          t("reqClone", () => { const r = new Request("https://example.com/",
+              {method: "post", mode: "same-origin", headers: {"x-a": "1"}});
+            const c = r.clone();
+            return [c.method, c.mode, c.headers.get("x-a")].join(","); });
+          // Response init.
+          t("resp204Body", () => new Response("x", {status: 204}).status);
+          t("resp304Body", () => new Response("x", {status: 304}).status);
+          t("resp204", () => new Response(null, {status: 204}).status);
+          t("respBadStatusText", () => new Response("x",
+            {statusText: "ok\nInjected: 1"}).status);
+          t("respGuard", () => { const r = new Response("x", {headers: {
+              "Set-Cookie": "a=1", "X-A": "1"}});
+            r.headers.append("set-cookie", "b=2");
+            return [r.headers.has("set-cookie"), r.headers.get("x-a"),
+              r.headers.getSetCookie().length].join(","); });
+          document.getElementById("h").textContent = out.join("|");
+        </script></body>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        let expected = concat!(
+            "parse=a=%EF%BF%BD&b=%EF%BF%BD%28&c=%25zz&d=%252&e=a+b&f=a%2Bb",
+            "&g=%7E&h=1%3Bh%3D2&i=&=empty&j=",
+            "|encset=k=%7E%21*%27%28%29+",
+            "|unicode=%C3%A9=%E2%9C%93",
+            "|ctorNum=123=|ctorBool=true=|ctorQ=%3Fa=1",
+            "|pair3=!TypeError|pair1=!TypeError|record=b=2&a=1",
+            "|appendArg=!TypeError|getArg=!TypeError|hasArg=!TypeError",
+            "|sortStable=a=2&b=1&b=0|hasPair=true,false|deletePair=a=2&b=3",
+            "|liveIter=a=1,b=2",
+            "|hSort=apple,mango,zebra|hCombine=one, two|hSet=three",
+            "|hToken=v",
+            "|hBadName=!TypeError|hBadName=!TypeError|hBadName=!TypeError",
+            "|hBadName=!TypeError|hBadName=!TypeError|hBadName=!TypeError",
+            "|hBadName=!TypeError",
+            "|hBadValue=!TypeError|hBadValue=!TypeError",
+            "|hBadValue=!TypeError|hBadValue=!TypeError",
+            "|hLatin1=café|hGetBad=!TypeError|hHasBad=!TypeError",
+            "|hDeleteBad=!TypeError|hAppendArg=!TypeError|hPair3=!TypeError",
+            "|hHasExtra=true|hPlainCookie=true,false",
+            "|setCookie=a=1;b=2|a=1, b=2|a:1,b:1,set-cookie:a=1,set-cookie:b=2",
+            "|hCopySorted=a,b|fdHasExtra=true",
+            "|reqMethods=POST,patch,custom,DELETE,OPTIONS",
+            "|reqBadMethod=!TypeError|reqBadMethod=!TypeError",
+            "|reqBadMethod=!TypeError|reqBadMethod=!TypeError",
+            "|reqBadMethod=!TypeError",
+            "|reqGetBody=!TypeError|reqHeadBody=!TypeError",
+            "|reqForbidden=x-ok=yes",
+            "|reqBadHeader=!TypeError|reqBadHeaderValue=!TypeError",
+            "|reqEnums=no-cors,include,no-store,manual,origin",
+            "|reqBadEnum=!TypeError|reqBadEnum=!TypeError",
+            "|reqBadEnum=!TypeError|reqBadEnum=!TypeError",
+            "|reqBadEnum=!TypeError|reqBadEnum=!TypeError",
+            "|reqBadEnum=!TypeError",
+            "|reqOnlyIfCached=only-if-cached|reqNoArgs=!TypeError",
+            "|reqInherit=POST,omit,,2,https://example.com/a",
+            "|reqClone=POST,same-origin,1",
+            "|resp204Body=!TypeError|resp304Body=!TypeError|resp204=204",
+            "|respBadStatusText=!TypeError|respGuard=false,1,0",
+        );
+        assert!(text.contains(expected), "{text}");
+    }
+
+    #[test]
+    fn fetch_init_validation_and_forbidden_headers_not_sent() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).into_owned();
+                    if let Some(split) = text.find("\r\n\r\n") {
+                        let len = text[..split]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= split + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                requests.push(String::from_utf8_lossy(&raw).into_owned());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                      Content-Length: 2\r\n\r\nok",
+                );
+            }
+            requests
+        });
+        let html = format!(
+            r#"<body><h1 id="h">before</h1><script>
+            async function main() {{
+              const out = [];
+              const t = async (label, fn) => {{
+                try {{ await fn(); out.push(label + "=ok"); }}
+                catch (e) {{ out.push(label + "=!" + e.name); }}
+              }};
+              await t("badMethod", () => fetch("http://127.0.0.1:{port}/a",
+                {{method: "TRACE"}}));
+              await t("badHeader", () => fetch("http://127.0.0.1:{port}/a",
+                {{headers: {{"x y": "1"}}}}));
+              await t("badValue", () => fetch("http://127.0.0.1:{port}/a",
+                {{headers: {{"x-a": "a\nb"}}}}));
+              await t("badRedirect", () => fetch("http://127.0.0.1:{port}/a",
+                {{redirect: "bogus"}}));
+              await t("navigate", () => fetch("http://127.0.0.1:{port}/a",
+                {{mode: "navigate"}}));
+              await t("badCache", () => fetch("http://127.0.0.1:{port}/a",
+                {{cache: "bogus"}}));
+              const uspReq = new Request("http://127.0.0.1:{port}/usp", {{
+                method: "post", body: new URLSearchParams([["q", "a b"]])}});
+              out.push("uspCt=" + uspReq.headers.get("content-type"));
+              out.push("uspBody=" + await uspReq.text());
+              await fetch("http://127.0.0.1:{port}/patch", {{
+                method: "patch", body: "x",
+                headers: {{"Cookie": "secret=1", "X-Ok": "yes",
+                  "Content-Length": "999"}}}});
+              await fetch(uspReq);
+              document.getElementById("h").textContent = out.join("|");
+            }}
+            main();
+            </script></body>"#
+        );
+        let mut doc = parse_html(&html, &format!("http://127.0.0.1:{port}/page.html"));
+        let report = run_document_scripts(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(concat!(
+                "badMethod=!TypeError|badHeader=!TypeError|badValue=!TypeError",
+                "|badRedirect=!TypeError|navigate=!TypeError|badCache=!TypeError",
+                "|uspCt=application/x-www-form-urlencoded;charset=UTF-8",
+                "|uspBody=q=a+b",
+            )),
+            "{text}"
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        // Forbidden script headers never sent (the engine may
+        // still send its own jar Cookie). Wire method case is
+        // the engine HTTP layer's (it uppercases); the script-
+        // observable normalization is covered above.
+        assert!(requests[0].starts_with("PATCH /patch "), "{}", requests[0]);
+        assert!(!requests[0].contains("secret=1"), "{}", requests[0]);
+        assert!(!requests[0].contains("999"), "{}", requests[0]);
+        assert!(requests[0].to_ascii_lowercase().contains("x-ok: yes"), "{}", requests[0]);
+        assert!(requests[1].starts_with("POST /usp "), "{}", requests[1]);
+        assert!(requests[1].ends_with("q=a+b"), "{}", requests[1]);
     }
 
     #[test]
