@@ -30,6 +30,18 @@ version (currently 0.2.0, pre-release; packaging prep on
   intermediates has asserted behaviour; every truncated prefix
   finishes without panic and reports exactly one end-of-stream abort.
 
+### Editor rope vs String model sweep (#765)
+- `rope` tests now run a seeded (in-test SplitMix64) sweep of
+  7,000 random insert/delete/replace/split+concat/rebalance ops
+  over 5 seeds, from an empty doc and from a multi-chunk CRLF +
+  multi-byte document, asserting byte-identical text and agreeing
+  char/line/column/slice queries plus offset round-trips after
+  every op.
+- Fix: deleting a span that covered a whole chunk (e.g. from a
+  chunk seam to the end) left an empty chunk among others, so
+  `Rope::validate` failed; empty chunks are now dropped after a
+  delete.
+
 ### Browser public-suffix test vectors (#761)
 - `public_suffix` tests now embed 53 canonical Public Suffix List
   vectors (publicsuffix/list `tests/test_psl.txt`) plus 16
