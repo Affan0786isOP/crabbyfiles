@@ -272,6 +272,30 @@ fn unescape_notes_field(s: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// Exact `ReminderRepeat::encode()` shape as the notes writer
+/// emits it (proof155): lowercase freq label, canonical
+/// interval 1..=366, remaining `-`/canonical <=10000, until
+/// `-`/canonical sane instant not before the due time, anchor
+/// day 1..=31. Aliases the model parser accepts for humans
+/// (day/annual/case/padding) are not writer spellings.
+fn valid_reminder_repeat(
+    text: &str,
+    due: i64,
+    canon_u64: &dyn Fn(&str) -> Option<u64>,
+    canon_i64: &dyn Fn(&str) -> Option<i64>,
+) -> bool {
+    let f: Vec<&str> = text.split(':').collect();
+    if f.len() != 5 || !matches!(f[0], "daily" | "weekly" | "monthly" | "yearly") {
+        return false;
+    }
+    let interval_ok = canon_u64(f[1]).is_some_and(|v| (1..=366).contains(&v));
+    let remaining_ok = f[2] == "-" || canon_u64(f[2]).is_some_and(|v| v <= 10_000);
+    let until_ok = f[3] == "-"
+        || canon_i64(f[3]).is_some_and(|u| (0..=4_102_444_800).contains(&u) && u >= due);
+    let anchor_ok = canon_u64(f[4]).is_some_and(|v| (1..=31).contains(&v));
+    interval_ok && remaining_ok && until_ok && anchor_ok
+}
+
 /// Parse the `crabby-notes-store` line format (see crabby-notes
 /// `persist.rs`): v1, and v2 as the writer now emits it
 /// (note-tag/note-reminder/revision* records). Bodies and
@@ -279,7 +303,17 @@ fn unescape_notes_field(s: &str) -> Result<String, String> {
 /// flags are all a glance needs, and note bodies stay out of
 /// the widget surface.
 pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
-    let mut lines = text.lines();
+    // Exact LF grammar (proof155): lines() would silently
+    // strip CR and repair a CRLF file the writer never emits
+    // (field CRs are escaped). One trailing LF ends the file.
+    let mut split: Vec<&str> = text.split('\n').collect();
+    if split.last() == Some(&"") {
+        split.pop();
+    }
+    if split.iter().any(|l| l.contains('\r')) {
+        return Err("notes store: CR line ending is not the writer grammar".into());
+    }
+    let mut lines = split.into_iter();
     let version = match lines.next() {
         Some("crabby-notes-store\tv1") => 1,
         Some("crabby-notes-store\tv2") => 2,
@@ -292,6 +326,8 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
     }
     let mut rows: Vec<Row> = Vec::new();
     let mut seen_ids: Vec<u64> = Vec::new();
+    let mut seen_notebooks: Vec<u64> = Vec::new();
+    let mut seen_reminders: Vec<u64> = Vec::new();
     let mut seen_next_id = false;
     let canon_u64 = |s: &str| -> Option<u64> {
         if s.is_empty()
@@ -400,20 +436,40 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                     && match kind {
                         "next-id" => f.len() == 1 && id(f[0]).is_some() && !seen_next_id,
                         "notebook" => {
+                            // Colour is {:06x} lowercase as
+                            // written; notebook ids are unique
+                            // (proof155).
                             f.len() == 3
-                                && id(f[0]).is_some()
+                                && id(f[0]).is_some_and(|v| !seen_notebooks.contains(&v))
                                 && f[1].len() == 6
-                                && f[1].bytes().all(|b| b.is_ascii_hexdigit())
+                                && f[1]
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                                 && unescape_notes_field(f[2]).is_ok()
                         }
                         "body" | "note-tag" | "revision-tag" => {
                             f.len() == 2 && id(f[0]).is_some() && unescape_notes_field(f[1]).is_ok()
                         }
                         "note-reminder" => {
+                            // Exact reminder grammar (proof155):
+                            // known note (writer order), one per
+                            // note, due in the sane range, and a
+                            // repeat field in exact encode() form
+                            // freq:interval:remaining:until:anchor.
+                            let due = canon_i64(f.get(1).copied().unwrap_or(""));
                             (f.len() == 3 || f.len() == 4)
-                                && id(f[0]).is_some()
-                                && canon_i64(f[1]).is_some()
+                                && id(f[0]).is_some_and(|v| {
+                                    seen_ids.contains(&v) && !seen_reminders.contains(&v)
+                                })
+                                && due.is_some_and(|d| (0..=4_102_444_800).contains(&d))
                                 && matches!(f[2], "0" | "1")
+                                && (f.len() == 3
+                                    || valid_reminder_repeat(
+                                        f[3],
+                                        due.unwrap_or(0),
+                                        &canon_u64,
+                                        &canon_i64,
+                                    ))
                         }
                         "attachment" | "revision-attachment" => {
                             f.len() == 7
@@ -444,6 +500,16 @@ pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
                 }
                 if kind == "next-id" {
                     seen_next_id = true;
+                }
+                if kind == "notebook" {
+                    if let Some(v) = id(f[0]) {
+                        seen_notebooks.push(v);
+                    }
+                }
+                if kind == "note-reminder" {
+                    if let Some(v) = id(f[0]) {
+                        seen_reminders.push(v);
+                    }
                 }
             }
             Some(other) => {
@@ -481,9 +547,16 @@ pub fn parse_clock_alarms(
     now_unix: i64,
     offset_min: i32,
 ) -> Result<ClockSummary, String> {
-    let mut lines = text.lines();
+    // Exact writer grammar (proof155): LF lines, header and
+    // records unpadded, no blank lines; trim()/lines() repair
+    // of CRLF/Unicode padding is a second spelling.
+    let mut split: Vec<&str> = text.split('\n').collect();
+    if split.last() == Some(&"") {
+        split.pop();
+    }
+    let mut lines = split.into_iter();
     match lines.next() {
-        Some(h) if h.trim() == "crabby-clock-alarms 1" => {}
+        Some("crabby-clock-alarms 1") => {}
         _ => return Err("not a crabby-clock alarms file (bad header)".into()),
     }
     struct Alarm {
@@ -496,11 +569,10 @@ pub fn parse_clock_alarms(
     let mut alarms: Vec<Alarm> = Vec::new();
     let mut seen_alarm_ids: Vec<u64> = Vec::new();
     for (n, line) in lines.enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
         let bad = |what: &str| format!("clock alarms line {}: bad {what}", n + 2);
+        if alarms.len() >= 4096 {
+            return Err(bad("alarm count over cap"));
+        }
         let mut parts = line.splitn(6, ' ');
         if parts.next() != Some("alarm") {
             return Err(bad("record"));
@@ -517,7 +589,7 @@ pub fn parse_clock_alarms(
                     v.parse().ok()
                 }
             })
-            .filter(|v| *v != 0)
+            .filter(|v| *v != 0 && *v != u64::MAX)
             .ok_or_else(|| bad("id"))?;
         if seen_alarm_ids.contains(&id) {
             return Err(bad("duplicate id"));
@@ -553,8 +625,16 @@ pub fn parse_clock_alarms(
             Some("0") => false,
             _ => return Err(bad("enabled flag")),
         };
+        // Writer label is clean_label output: unpadded, no
+        // control/format characters to sanitise away.
         let label = match parts.next() {
-            Some(l) if !l.trim().is_empty() => l,
+            Some(l)
+                if !l.is_empty()
+                    && l.trim() == l
+                    && !l.chars().any(|c| c.is_control() || is_format_spoof_card(c)) =>
+            {
+                l
+            }
             _ => return Err(bad("label")),
         };
         alarms.push(Alarm {
@@ -1086,7 +1166,7 @@ mod tests {
             note\t1\t1\t1\t0\t0\t100\t500\twork,urgent\tShip it\n\
             body\t1\tbody text\n\
             note-tag\t1\twork\n\
-            note-reminder\t1\t9999999999\t0\n\
+            note-reminder\t1\t1999999999\t0\n\
             attachment\t1\t2\t12\ttext/plain\t-\ta.txt\tfiles/a.txt\n\
             revision\t3\t1\t450\t1\tShip it\told body\n\
             revision-tag\t3\twork\n\
@@ -1267,6 +1347,74 @@ mod proof135_tests {
             .unwrap();
             assert!(s.upcoming.is_empty(), "{body:?} -> {s:?}");
             assert_eq!(s.tz_unresolved, 1, "{body:?} -> {s:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof155_tests {
+    use super::*;
+    const NOW: i64 = 1_797_372_330;
+    const OFFSET: i32 = -300;
+    const NOTE: &str = "note\t1\t-\t0\t0\t0\t100\t100\t\tTitle\nbody\t1\tbody\n";
+
+    #[test]
+    fn proof155_notes_reminder_exact_and_referential() {
+        let ok = format!(
+            "crabby-notes-store\tv2\nnext-id\t2\n{NOTE}note-reminder\t1\t1800000000\t0\tweekly:2:-:-:15\n"
+        );
+        assert!(parse_notes_store(&ok).is_ok(), "{ok:?}");
+        for bad in [
+            // Repeat field was wholly unvalidated.
+            "note-reminder\t1\t1800000000\t0\tjunk\n",
+            "note-reminder\t1\t1800000000\t0\tWeekly:1:-:-:15\n",
+            "note-reminder\t1\t1800000000\t0\tday:1:-:-:15\n",
+            "note-reminder\t1\t1800000000\t0\tweekly:0:-:-:15\n",
+            "note-reminder\t1\t1800000000\t0\tweekly:367:-:-:15\n",
+            "note-reminder\t1\t1800000000\t0\tweekly:01:-:-:15\n",
+            "note-reminder\t1\t1800000000\t0\tweekly:1:10001:-:15\n",
+            "note-reminder\t1\t1800000000\t0\tweekly:1:-:1799999999:15\n",
+            "note-reminder\t1\t1800000000\t0\tweekly:1:-:-:0\n",
+            "note-reminder\t1\t1800000000\t0\tweekly:1:-:-:32\n",
+            // Due outside the sane reminder range.
+            "note-reminder\t1\t-1\t0\n",
+            "note-reminder\t1\t4102444801\t0\n",
+            // Ghost / duplicate reminder.
+            "note-reminder\t99\t1800000000\t0\n",
+            "note-reminder\t1\t1800000000\t0\nnote-reminder\t1\t1800000001\t1\n",
+        ] {
+            let text = format!("crabby-notes-store\tv2\nnext-id\t2\n{NOTE}{bad}");
+            assert!(parse_notes_store(&text).is_err(), "{bad:?}");
+        }
+        // Notebook colour is lowercase hex as written; ids unique.
+        for bad in [
+            "notebook\t1\t2F6FED\tWork\n",
+            "notebook\t1\t2f6fed\tWork\nnotebook\t1\t2f6fed\tAgain\n",
+        ] {
+            let text = format!("crabby-notes-store\tv2\nnext-id\t2\n{bad}{NOTE}");
+            assert!(parse_notes_store(&text).is_err(), "{bad:?}");
+        }
+        // CRLF is not the writer grammar (fields escape CR).
+        let crlf = format!("crabby-notes-store\tv2\r\nnext-id\t2\r\n{NOTE}");
+        assert!(parse_notes_store(&crlf).is_err());
+    }
+
+    #[test]
+    fn proof155_clock_exact_writer_grammar() {
+        let ok = "crabby-clock-alarms 1\nalarm 1 07:30 1111100 1 Wake up\n";
+        assert!(parse_clock_alarms(ok, NOW, OFFSET).is_ok());
+        for bad in [
+            " crabby-clock-alarms 1\nalarm 1 07:30 1111100 1 Wake\n",
+            "crabby-clock-alarms 1 \nalarm 1 07:30 1111100 1 Wake\n",
+            "crabby-clock-alarms 1\r\nalarm 1 07:30 1111100 1 Wake\r\n",
+            "crabby-clock-alarms 1\n alarm 1 07:30 1111100 1 Wake\n",
+            "crabby-clock-alarms 1\nalarm 1 07:30 1111100 1 Wake \n",
+            "crabby-clock-alarms 1\nalarm 1 07:30 1111100 1 \u{a0}Wake\n",
+            "crabby-clock-alarms 1\nalarm 1 07:30 1111100 1 Wa\u{200b}ke\n",
+            "crabby-clock-alarms 1\n\nalarm 1 07:30 1111100 1 Wake\n",
+            "crabby-clock-alarms 1\nalarm 18446744073709551615 07:30 1111100 1 Wake\n",
+        ] {
+            assert!(parse_clock_alarms(bad, NOW, OFFSET).is_err(), "{bad:?}");
         }
     }
 }

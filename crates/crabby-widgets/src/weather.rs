@@ -1285,6 +1285,32 @@ pub fn parse_geocode(bytes: &[u8]) -> Result<GeoPlace, String> {
     })
 }
 
+/// Exact Open-Meteo `current.time` shape `YYYY-MM-DDTHH:MM`
+/// with a valid civil date/time (proof155).
+fn valid_provider_time(t: &str) -> bool {
+    let b = t.as_bytes();
+    if b.len() != 16 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' {
+        return false;
+    }
+    let num = |from: usize, len: usize| -> Option<u32> {
+        let part = &t[from..from + len];
+        part.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| part.parse().ok())
+            .flatten()
+    };
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute)) =
+        (num(0, 4), num(5, 2), num(8, 2), num(11, 2), num(14, 2))
+    else {
+        return false;
+    };
+    (1..=12).contains(&month)
+        && day >= 1
+        && day <= crate::time::days_in_month(i64::from(year), month)
+        && hour <= 23
+        && minute <= 59
+}
+
 pub fn parse_forecast(
     bytes: &[u8],
     place_label: &str,
@@ -1303,10 +1329,65 @@ pub fn parse_forecast(
         .and_then(Json::as_num)
         .filter(|v| (-90.0..=60.0).contains(v))
         .ok_or_else(|| "forecast temperature missing or implausible".to_string())?;
+    // Present time/interval are judged whole (proof155):
+    // exact provider shape, valid civil time, integral
+    // positive interval seconds.
+    match current.get("time") {
+        None | Some(Json::Null) => {}
+        Some(v) => {
+            let t = v.as_str().filter(|t| valid_provider_time(t));
+            if t.is_none() {
+                return Err("forecast current time malformed".into());
+            }
+        }
+    }
+    match current.get("interval") {
+        None | Some(Json::Null) => {}
+        Some(v) => {
+            let ok = v
+                .as_num()
+                .is_some_and(|n| n.fract() == 0.0 && (1.0..=86_400.0).contains(&n));
+            if !ok {
+                return Err("forecast interval malformed".into());
+            }
+        }
+    }
     let code_num = current
         .get("weather_code")
         .and_then(Json::as_num)
-        .filter(|v| v.fract() == 0.0 && (0.0..=99.0).contains(v))
+        .filter(|v| {
+            v.fract() == 0.0
+                && matches!(
+                    *v as i32,
+                    0 | 1
+                        | 2
+                        | 3
+                        | 45
+                        | 48
+                        | 51
+                        | 53
+                        | 55
+                        | 56
+                        | 57
+                        | 61
+                        | 63
+                        | 65
+                        | 66
+                        | 67
+                        | 71
+                        | 73
+                        | 75
+                        | 77
+                        | 80
+                        | 81
+                        | 82
+                        | 85
+                        | 86
+                        | 95
+                        | 96
+                        | 99
+                )
+        })
         .ok_or_else(|| "forecast weather code missing or implausible".to_string())?;
     let weather_code = code_num as i32;
     // Optional fields: present-but-implausible is an error,
@@ -1316,7 +1397,7 @@ pub fn parse_forecast(
         Some(v) => {
             let h = v
                 .as_num()
-                .filter(|h| (0.0..=100.0).contains(h))
+                .filter(|h| h.fract() == 0.0 && (0.0..=100.0).contains(h))
                 .ok_or_else(|| "forecast humidity implausible".to_string())?;
             Some(h.round() as u8)
         }
@@ -2141,5 +2222,41 @@ mod proof137_tests {
         assert!(parse_geocode(geo2).is_err());
         let geo3 = "{\"results\":[{\"name\":\"Oslo\",\"country\":\"\\u200b\",\"latitude\":59.9,\"longitude\":10.7}]}";
         assert!(parse_geocode(geo3.as_bytes()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof155_tests {
+    use super::*;
+    #[test]
+    fn proof155_forecast_provider_shapes_exact() {
+        // Humidity is an integer percent as sent; a fractional
+        // value must not be rounded into a clean reading.
+        let bad =
+            br#"{"current":{"temperature_2m":4,"weather_code":0,"relative_humidity_2m":55.5}}"#;
+        assert!(parse_forecast(bad, "X", 0).is_err());
+        // A weather code outside the WMO table is malformed,
+        // not "Unknown conditions" presented as a reading.
+        for code in [4, 50, 98] {
+            let bad = format!("{{\"current\":{{\"temperature_2m\":4,\"weather_code\":{code}}}}}");
+            assert!(parse_forecast(bad.as_bytes(), "X", 0).is_err(), "{code}");
+        }
+        // Present current.time/interval are judged whole:
+        // exact provider shape, valid civil time, positive
+        // canonical interval seconds.
+        for current in [
+            r#"{"time":"2026-13-19T11:00","interval":900,"temperature_2m":4,"weather_code":0}"#,
+            r#"{"time":"2026-12-19 11:00","interval":900,"temperature_2m":4,"weather_code":0}"#,
+            r#"{"time":"2026-12-19T24:00","interval":900,"temperature_2m":4,"weather_code":0}"#,
+            r#"{"time":42,"interval":900,"temperature_2m":4,"weather_code":0}"#,
+            r#"{"time":"2026-12-19T11:00","interval":0,"temperature_2m":4,"weather_code":0}"#,
+            r#"{"time":"2026-12-19T11:00","interval":900.5,"temperature_2m":4,"weather_code":0}"#,
+            r#"{"time":"2026-12-19T11:00","interval":"900","temperature_2m":4,"weather_code":0}"#,
+        ] {
+            let bad = format!("{{\"current\":{current}}}");
+            assert!(parse_forecast(bad.as_bytes(), "X", 0).is_err(), "{current}");
+        }
+        let ok = br#"{"current":{"time":"2026-12-19T11:00","interval":900,"temperature_2m":4,"weather_code":0,"relative_humidity_2m":55}}"#;
+        assert!(parse_forecast(ok, "X", 0).is_ok());
     }
 }

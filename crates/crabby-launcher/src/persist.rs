@@ -278,7 +278,10 @@ impl LauncherPrefs {
         let mut saw_header = false;
         let mut saw_style = false;
         let mut line_count = 0usize;
-        for raw in text.lines() {
+        // split('\n'), not lines(): lines() silently strips a
+        // trailing CR, repairing CRLF into the writer grammar
+        // (proof155).
+        for raw in text.split('\n') {
             line_count += 1;
             if line_count > MAX_STORE_LINES {
                 return Err(format!(
@@ -348,9 +351,16 @@ impl LauncherPrefs {
                     // style must not silently override it.
                     if !saw_style {
                         saw_style = true;
-                        if let Some(style) = StartStyle::from_slug(parts[1]) {
-                            prefs.style = style;
-                        }
+                        // Exact slug only in the store: CLI
+                        // aliases/case (win/LINUX/crab) are a
+                        // second spelling the writer never
+                        // emits (proof155).
+                        prefs.style = match parts[1] {
+                            "windows" => StartStyle::Windows,
+                            "linux" => StartStyle::Linux,
+                            "crabby" => StartStyle::Crabby,
+                            _ => prefs.style,
+                        };
                     }
                 }
                 "pin" if parts.len() == 2 => {
@@ -628,7 +638,7 @@ mod tests {
         assert!(LauncherPrefs::deserialize("style linux\n").is_err());
         assert!(LauncherPrefs::deserialize("crabby-launcher 99\n").is_err());
         let ok = LauncherPrefs::deserialize(
-            "crabby-launcher 1\nfuture-record x y\nstyle crab\npin suite:files\npin suite:files\n",
+            "crabby-launcher 1\nfuture-record x y\nstyle crabby\npin suite:files\npin suite:files\n",
         )
         .unwrap();
         assert_eq!(ok.style, StartStyle::Crabby);
@@ -855,5 +865,30 @@ mod proof137_tests {
         assert_eq!(prefs.style, StartStyle::Linux, "first style wins");
         assert_eq!(prefs.pinned, vec!["suite:browser"]);
         assert!(prefs.usage.is_empty(), "{:?}", prefs.usage);
+    }
+}
+
+#[cfg(test)]
+mod proof155_tests {
+    use super::*;
+    #[test]
+    fn proof155_store_crlf_and_style_alias_not_repaired() {
+        // Writer emits LF lines and the exact style slug; CRLF
+        // (lines() silently strips CR) and CLI aliases/case are
+        // second spellings, never repaired into records.
+        assert!(LauncherPrefs::deserialize("crabby-launcher 1\r\nstyle linux\n").is_err());
+        let prefs = LauncherPrefs::deserialize(
+            "crabby-launcher 1\nstyle linux\r\npin suite:files\r\npin suite:clock\n",
+        )
+        .unwrap();
+        assert_eq!(prefs.style, StartStyle::host_default());
+        assert_eq!(prefs.pinned, vec!["suite:clock"]);
+        for alias in ["win", "LINUX", "crab", "Windows"] {
+            let prefs =
+                LauncherPrefs::deserialize(&format!("crabby-launcher 1\nstyle {alias}\n")).unwrap();
+            assert_eq!(prefs.style, StartStyle::host_default(), "{alias}");
+        }
+        let prefs = LauncherPrefs::deserialize("crabby-launcher 1\nstyle crabby\n").unwrap();
+        assert_eq!(prefs.style, StartStyle::Crabby);
     }
 }
