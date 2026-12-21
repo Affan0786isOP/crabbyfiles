@@ -153,7 +153,16 @@ pub fn parse_lrc(text: &str) -> Lyrics {
     // same here.
     let text = text.trim_start_matches('\u{feff}');
     let mut out = Lyrics::default();
-    let mut offset_ms: i64 = 0;
+    let mut offset_ms: Option<i64> = None;
+    // Differing duplicate [ti:]/[ar:]/[offset:] tags poison
+    // the field: last-wins presented a title/shift that
+    // depended on which duplicate a reader honours, and a
+    // third tag must not remint it. Identical duplicates
+    // are unambiguous; empty/malformed tags are no value
+    // and neither set nor poison (existing behaviour).
+    let mut title_poisoned = false;
+    let mut artist_poisoned = false;
+    let mut offset_poisoned = false;
     // Every raw line is scanned (input is byte-capped by the
     // loaders, per-line work is linear) so `dropped_lines`
     // is exact: a raw-line scan bound here under-reported
@@ -183,22 +192,45 @@ pub fn parse_lrc(text: &str) -> Lyrics {
                     "ti" => {
                         // An empty [ti:] must not erase a real
                         // title seen earlier in the sheet.
-                        if !v.trim().is_empty() {
+                        if !v.trim().is_empty() && !title_poisoned {
                             let (title, capped) = cap_chars_capped(v.trim(), MAX_LYRIC_META_CHARS);
                             out.truncated |= capped;
-                            out.title = Some(title);
+                            match &out.title {
+                                Some(existing) if *existing != title => {
+                                    out.title = None;
+                                    title_poisoned = true;
+                                }
+                                Some(_) => {}
+                                None => out.title = Some(title),
+                            }
                         }
                     }
                     "ar" => {
-                        if !v.trim().is_empty() {
+                        if !v.trim().is_empty() && !artist_poisoned {
                             let (artist, capped) = cap_chars_capped(v.trim(), MAX_LYRIC_META_CHARS);
                             out.truncated |= capped;
-                            out.artist = Some(artist);
+                            match &out.artist {
+                                Some(existing) if *existing != artist => {
+                                    out.artist = None;
+                                    artist_poisoned = true;
+                                }
+                                Some(_) => {}
+                                None => out.artist = Some(artist),
+                            }
                         }
                     }
                     "offset" => {
                         if let Some(parsed) = parse_offset_ms(v.trim()) {
-                            offset_ms = parsed;
+                            if !offset_poisoned {
+                                match offset_ms {
+                                    Some(existing) if existing != parsed => {
+                                        offset_ms = None;
+                                        offset_poisoned = true;
+                                    }
+                                    Some(_) => {}
+                                    None => offset_ms = Some(parsed),
+                                }
+                            }
                         }
                     }
                     // Standard ID tags we do not surface.
@@ -241,6 +273,7 @@ pub fn parse_lrc(text: &str) -> Lyrics {
             }
         }
     }
+    let offset_ms = offset_ms.unwrap_or(0);
     out.offset_ms = offset_ms;
     if offset_ms != 0 {
         let shift = offset_ms as f64 / 1000.0;
@@ -1117,5 +1150,38 @@ mod mutation758_tests {
         let notice = l.truncation_notice().expect("notice");
         assert!(notice.contains("8000 line(s) dropped"), "{notice}");
         assert_lyrics_sane(&l, "10k");
+    }
+}
+
+#[cfg(test)]
+mod proof178_tests {
+    use super::*;
+
+    #[test]
+    fn proof178_lyrics_differing_duplicate_meta_poisons() {
+        // Differing duplicate [ti:]/[offset:] were last-wins:
+        // the presented title and every stamp shift depended
+        // on which duplicate a reader honours. Poison the
+        // field (no title, no shift) and do not let a third
+        // tag remint it; identical duplicates are unambiguous.
+        let l = parse_lrc(
+            "[ti:Song]\n[ti:Other]\n[ti:Song]\n[ar:Band]\n[ar:Band]\n\
+             [offset:+1000]\n[offset:-1000]\n[offset:+1000]\n[00:10.00]hello\n",
+        );
+        assert_eq!(l.title, None, "differing duplicate title presented");
+        assert_eq!(l.artist.as_deref(), Some("Band"));
+        assert_eq!(l.offset_ms, 0, "differing duplicate offset applied");
+        assert_eq!(l.lines[0].at_secs, Some(10.0));
+        // Duplicate detection is case-insensitive like the
+        // tag names themselves.
+        let l = parse_lrc("[TI:Song]\n[ti:Other]\n[00:01.00]hello\n");
+        assert_eq!(l.title, None);
+        // Identical duplicate offset keeps applying, and an
+        // empty/malformed duplicate is still no value, not a
+        // differing one (existing pin).
+        let l = parse_lrc("[ti:Song]\n[ti:]\n[offset:+1000]\n[offset:+1000]\n[00:10.00]hello\n");
+        assert_eq!(l.title.as_deref(), Some("Song"));
+        assert_eq!(l.offset_ms, 1000);
+        assert_eq!(l.lines[0].at_secs, Some(11.0));
     }
 }

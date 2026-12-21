@@ -476,7 +476,10 @@ fn read_literal_bounded(bytes: &[u8], start: usize) -> (Vec<u8>, usize) {
 
 /// Parse a (already filter-decoded) ToUnicode CMap stream.
 /// Malformed sections are skipped, never fatal: a partial map
-/// still extracts the glyphs it does describe.
+/// still extracts the glyphs it does describe. The count
+/// prefix is part of the section grammar (`n beginbfchar`):
+/// a missing/malformed count drops the section, and entries
+/// past the declared count are not minted.
 pub fn parse_cmap(data: &[u8]) -> ToUnicode {
     let toks = tokenize(data);
     let mut cmap = ToUnicode::default();
@@ -503,6 +506,29 @@ pub fn parse_cmap(data: &[u8]) -> ToUnicode {
                 continue;
             }
         };
+        // The count prefix immediately before `begin*` is
+        // the section's entry budget. It must be a plain
+        // decimal integer: a missing, signed, fractional or
+        // non-numeric count is not the grammar, and minting
+        // the section anyway presented mappings no
+        // count-honouring reader sees. A huge count
+        // saturates: it bounds nothing present and must
+        // neither allocate nor iterate.
+        let mut budget = match i.checked_sub(1).and_then(|p| toks.get(p)) {
+            Some(Tok::Word(w)) if !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()) => {
+                w.bytes().fold(0u64, |v, b| {
+                    v.saturating_mul(10).saturating_add((b - b'0') as u64)
+                })
+            }
+            _ => {
+                i += 1;
+                while i < toks.len() && !matches!(&toks[i], Tok::Word(w) if w == end_word) {
+                    i += 1;
+                }
+                i = (i + 1).min(toks.len());
+                continue;
+            }
+        };
         i += 1;
         while i < toks.len() {
             if matches!(&toks[i], Tok::Word(w) if w == end_word) {
@@ -513,7 +539,10 @@ pub fn parse_cmap(data: &[u8]) -> ToUnicode {
                 "begincodespacerange" => {
                     if let (Some(Tok::Hex(lo)), Some(Tok::Hex(hi))) = (toks.get(i), toks.get(i + 1))
                     {
-                        if !lo.is_empty()
+                        let in_budget = budget > 0;
+                        budget = budget.saturating_sub(1);
+                        if in_budget
+                            && !lo.is_empty()
                             && lo.len() <= 4
                             && lo.len() == hi.len()
                             && code_value(lo) <= code_value(hi)
@@ -535,8 +564,11 @@ pub fn parse_cmap(data: &[u8]) -> ToUnicode {
                     if let (Some(Tok::Hex(src)), Some(Tok::Hex(dst))) =
                         (toks.get(i), toks.get(i + 1))
                     {
-                        let (src, dst) = (src.clone(), utf16_units(dst));
-                        cmap.insert(&src, &dst);
+                        if budget > 0 {
+                            budget -= 1;
+                            let (src, dst) = (src.clone(), utf16_units(dst));
+                            cmap.insert(&src, &dst);
+                        }
                         i += 2;
                     } else {
                         i += 1;
@@ -551,6 +583,13 @@ pub fn parse_cmap(data: &[u8]) -> ToUnicode {
                     };
                     let (lo, hi) = (lo.clone(), hi.clone());
                     i += 2;
+                    if budget == 0 {
+                        // Past the declared count: consume the
+                        // destination, mint nothing.
+                        i = skip_destination(&toks, i);
+                        continue;
+                    }
+                    budget -= 1;
                     if lo.is_empty() || lo.len() > 4 || lo.len() != hi.len() {
                         // Still consume the destination token(s).
                         i = skip_destination(&toks, i);
@@ -744,7 +783,7 @@ mod tests {
 
     #[test]
     fn codespace_flood_is_capped() {
-        let mut cmap_text = String::from("begincodespacerange\n");
+        let mut cmap_text = String::from("5000 begincodespacerange\n");
         for i in 0..5000u32 {
             cmap_text.push_str(&format!("<{:04X}> <{:04X}>\n", i % 65536, i % 65536));
         }
@@ -1000,16 +1039,12 @@ mod mutation_tests {
 
     #[test]
     fn declared_count_bombs_are_ignored() {
-        // The count before begin* is advisory: a declared 10^9
-        // (or overflowing / negative / non-numeric) count must
-        // neither allocate nor iterate it.
-        for count in [
-            "1000000000",
-            "4294967296",
-            "99999999999999999999999",
-            "-1",
-            "NaN",
-        ] {
+        // A huge declared count must neither allocate nor
+        // iterate it: it saturates as the section budget and
+        // the entries present still map. (proof178: a
+        // negative/non-numeric count is not the grammar and
+        // drops its section instead of being ignored.)
+        for count in ["1000000000", "4294967296", "99999999999999999999999"] {
             let data = format!(
                 "{count} begincodespacerange <0000> <FFFF> endcodespacerange \
                  {count} beginbfchar <0001> <0041> endbfchar \
@@ -1018,6 +1053,15 @@ mod mutation_tests {
             let cmap = parse_cmap(data.as_bytes());
             assert_eq!(cmap.len(), 3, "count {count}");
             assert_eq!(cmap.decode(&[0, 1, 0, 0x10, 0, 0x11]), "Aab");
+        }
+        for count in ["-1", "NaN"] {
+            let data = format!(
+                "{count} begincodespacerange <0000> <FFFF> endcodespacerange \
+                 {count} beginbfchar <0001> <0041> endbfchar \
+                 {count} beginbfrange <0010> <0011> <0061> endbfrange"
+            );
+            let cmap = parse_cmap(data.as_bytes());
+            assert_eq!(cmap.len(), 0, "malformed count {count} minted");
         }
     }
 
@@ -1128,5 +1172,66 @@ mod proof174_tests {
               1 beginbfchar <0001> <0041",
         );
         assert_eq!(cmap.decode(&[0, 1]), "\u{fffd}");
+    }
+}
+
+#[cfg(test)]
+mod proof178_tests {
+    use super::*;
+
+    #[test]
+    fn proof178_cmap_count_prefix_bounds_section_entries() {
+        // The declared count is the section grammar
+        // (`n beginbfchar ... endbfchar`), not decoration:
+        // entries past it were minted anyway, so extracted
+        // text included mappings a count-honouring reader
+        // never sees.
+        let cmap = parse_cmap(
+            b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+              1 beginbfchar <0001> <0041> <0002> <0042> endbfchar \
+              1 beginbfrange <0010> <0011> <0061> <0020> <0021> <0062> endbfrange",
+        );
+        assert_eq!(cmap.decode(&[0, 1]), "A");
+        assert_eq!(cmap.decode(&[0, 2]), "\u{fffd}", "excess bfchar minted");
+        assert_eq!(cmap.decode(&[0, 0x10, 0, 0x11]), "ab");
+        assert_eq!(cmap.decode(&[0, 0x20]), "\u{fffd}", "excess bfrange minted");
+        // Excess codespace ranges are not registered either:
+        // <0020> is outside the one declared codespace.
+        let cmap = parse_cmap(
+            b"1 begincodespacerange <0000> <000F> <0010> <FFFF> endcodespacerange \
+              2 beginbfchar <0001> <0041> <0020> <0042> endbfchar",
+        );
+        assert_eq!(cmap.decode(&[0, 1]), "A");
+        assert_eq!(cmap.decode(&[0, 0x20]), "\u{fffd}", "excess codespace kept");
+        // A zero count declares an empty section.
+        let cmap = parse_cmap(b"0 beginbfchar <0001> <0041> endbfchar");
+        assert!(cmap.is_empty(), "zero-count section minted a mapping");
+        // A count larger than the entries present is a
+        // partial section, not a bomb: what is present maps,
+        // and a huge digit string saturates instead of
+        // allocating or overflowing.
+        let cmap = parse_cmap(b"5 beginbfchar <0001> <0041> endbfchar");
+        assert_eq!(cmap.decode(&[0, 1]), "A");
+        let cmap = parse_cmap(b"99999999999999999999999 beginbfchar <0001> <0041> endbfchar");
+        assert_eq!(cmap.decode(&[0, 1]), "A");
+    }
+
+    #[test]
+    fn proof178_cmap_malformed_or_missing_count_drops_section() {
+        // Missing, signed, fractional, exponent or
+        // non-numeric counts are not the section grammar;
+        // the section was minted anyway.
+        for prefix in ["", "-1 ", "+1 ", "1.0 ", "1e2 ", "NaN "] {
+            let data = format!(
+                "1 begincodespacerange <0000> <FFFF> endcodespacerange \
+                 {prefix}beginbfchar <0001> <0041> endbfchar"
+            );
+            let cmap = parse_cmap(data.as_bytes());
+            assert_eq!(
+                cmap.decode(&[0, 1]),
+                "\u{fffd}",
+                "count prefix {prefix:?} minted a mapping"
+            );
+        }
     }
 }
