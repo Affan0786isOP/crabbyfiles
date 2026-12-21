@@ -485,10 +485,14 @@ pub fn settings_from_shared_config(text: &str) -> AccessibilitySettings {
             }
         }
     }
-    if let Some(reduce) = cfg
-        .get_bool("behavior.reduce_motion")
-        .or_else(|| cfg.get_bool("accessibility.reduce_motion"))
-    {
+    // Present-but-malformed primary blocks legacy (proof156,
+    // density parity).
+    let reduce = if cfg.contains("behavior.reduce_motion") {
+        cfg.get_bool("behavior.reduce_motion")
+    } else {
+        cfg.get_bool("accessibility.reduce_motion")
+    };
+    if let Some(reduce) = reduce {
         s.reduced_motion = if reduce {
             Preference::On
         } else {
@@ -868,5 +872,20 @@ mod tests {
             "{:?}",
             tree.name
         );
+    }
+}
+
+#[cfg(test)]
+mod proof156_tests {
+    use super::*;
+
+    #[test]
+    fn proof156_primary_reduce_motion_blocks_legacy_fallback() {
+        let s = settings_from_shared_config(
+            "[behavior]\nreduce_motion = \"yes\"\n[accessibility]\nreduce_motion = true\n",
+        );
+        assert_eq!(s.reduced_motion, Preference::System);
+        let s = settings_from_shared_config("[accessibility]\nreduce_motion = true\n");
+        assert_eq!(s.reduced_motion, Preference::On);
     }
 }

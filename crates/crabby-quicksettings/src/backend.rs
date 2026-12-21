@@ -612,19 +612,47 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
             }
         }
         (Change::Toggle(Toggle::Bluetooth, on), "bluetoothctl") => {
-            // Exactly one tab-indented Powered line: duplicates
-            // (contradictory or not) or a non-canonical spelling
-            // make the probe unverifiable; first-wins would
-            // false-verify.
+            // Exact `bluetoothctl show` shape (proof156): one
+            // Controller header with a MAC address, then only
+            // tab-indented `Key: value` fields, exactly one of
+            // them Powered. Garbage/blank lines around a Powered
+            // line used to verify a change the tool never made.
             if stdout.contains('\r') {
                 return None;
             }
+            let body = stdout.strip_suffix('\n').unwrap_or(stdout);
+            let mut lines = body.lines();
+            let header = lines.next()?;
+            let mac = header
+                .strip_prefix("Controller ")?
+                .strip_suffix(" (public)")
+                .or_else(|| {
+                    header
+                        .strip_prefix("Controller ")?
+                        .strip_suffix(" (random)")
+                })?;
+            let octets: Vec<&str> = mac.split(':').collect();
+            if octets.len() != 6
+                || !octets
+                    .iter()
+                    .all(|o| o.len() == 2 && o.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return None;
+            }
             let mut found: Vec<bool> = Vec::new();
-            for l in stdout.lines() {
-                if let Some(v) = l.strip_prefix("\tPowered:") {
-                    found.push(yes_no(v)?);
-                } else if l.contains("Powered:") {
+            for l in lines {
+                let field = l.strip_prefix('\t')?;
+                let (key, value) = field.split_once(':')?;
+                if key.is_empty()
+                    || !key.bytes().all(|b| b.is_ascii_alphabetic() || b == b' ')
+                    || key.trim() != key
+                    || value.is_empty()
+                    || value.chars().any(|c| c.is_control())
+                {
                     return None;
+                }
+                if key == "Powered" {
+                    found.push(yes_no(value)?);
                 }
             }
             match found.as_slice() {
@@ -759,6 +787,10 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
                         || !frac.bytes().all(|b| b.is_ascii_digit())
                         || (int.len() > 1 && int.starts_with('0'))
                     {
+                        return None;
+                    }
+                    // pactl prints 0.00, never -0.00 (proof156).
+                    if db == "-0.00" {
                         return None;
                     }
                     let db_v: f64 = db.parse().ok()?;
@@ -1384,7 +1416,11 @@ mod tests {
         assert_eq!(parse_readback(&wifi_off, "nmcli", ""), None);
         let bt_on = Change::Toggle(Toggle::Bluetooth, true);
         assert_eq!(
-            parse_readback(&bt_on, "bluetoothctl", "Controller AA\n\tPowered: yes\n"),
+            parse_readback(
+                &bt_on,
+                "bluetoothctl",
+                "Controller AA:BB:CC:DD:EE:FF (public)\n\tPowered: yes\n"
+            ),
             Some(true)
         );
         assert_eq!(parse_readback(&bt_on, "bluetoothctl", "no adapter"), None);
@@ -1856,9 +1892,57 @@ mod proof124_tests {
             parse_readback(
                 &bt_on,
                 "bluetoothctl",
-                "Controller AA\r\n\tPowered: yes\r\n"
+                "Controller AA:BB:CC:DD:EE:FF (public)\r\n\tPowered: yes\r\n"
             ),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod proof156_tests {
+    use super::*;
+
+    #[test]
+    fn proof156_bluetoothctl_exact_shape_and_pactl_db_spelling() {
+        let bt_on = Change::Toggle(Toggle::Bluetooth, true);
+        let good = "Controller AA:BB:CC:DD:EE:FF (public)\n\tName: host\n\tPowered: yes\n\tDiscoverable: no\n";
+        assert_eq!(parse_readback(&bt_on, "bluetoothctl", good), Some(true));
+        for bad in [
+            // Garbage around a Powered line verified the change.
+            "garbage\n\tPowered: yes\n",
+            "Controller AA:BB:CC:DD:EE:FF (public)\n\n\tPowered: yes\n",
+            "Controller AA:BB:CC:DD:EE:FF (public)\nnot-a-field\n\tPowered: yes\n",
+            "Controller AA\n\tPowered: yes\n",
+            "Controller AA:BB:CC:DD:EE:FF (public)\nController AA:BB:CC:DD:EE:FF (public)\n\tPowered: yes\n",
+            "\tPowered: yes\n",
+            "Controller AA:BB:CC:DD:EE:FF (public)\n\tPowered: yes\ntrailing\n",
+            "Controller AA:BB:CC:DD:EE:FF (public)\n\tPowered: yes\n\tBad\u{202e}Key: x\n",
+        ] {
+            assert_eq!(
+                parse_readback(&bt_on, "bluetoothctl", bad),
+                None,
+                "{bad:?}"
+            );
+        }
+        // pactl never prints -0.00 dB; it is a second spelling
+        // of the 0.00 dB full-volume readout.
+        let vol = Change::Slider(Slider::Volume, 100);
+        assert_eq!(
+            parse_readback(
+                &vol,
+                "pactl",
+                "Volume: front-left: 65536 / 100% / -0.00 dB\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &vol,
+                "pactl",
+                "Volume: front-left: 65536 / 100% / 0.00 dB\n"
+            ),
+            Some(true)
         );
     }
 }

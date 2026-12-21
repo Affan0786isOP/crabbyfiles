@@ -259,9 +259,12 @@ fn valid_app_id(id: &str) -> bool {
 /// path-like or spaced value is cleared to the generic glyph
 /// rather than carried as a lookup key.
 fn valid_icon_name(name: &str) -> bool {
+    // Starts and ends alphanumeric (proof156): "+icon"/"icon."/
+    // "icon-"/"icon+" are not themed names any writer emits.
     !name.is_empty()
         && name.len() <= MAX_ID_CHARS
-        && !name.starts_with(['.', '-'])
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name.as_bytes()[name.len() - 1].is_ascii_alphanumeric()
         && !name.contains("..")
         && name
             .bytes()
@@ -345,8 +348,13 @@ impl TrayItem {
         }
         self.tooltip = sanitize_text(&self.tooltip, MAX_TOOLTIP_CHARS);
         if !self.menu_path.is_empty() {
-            self.menu_path = validate_identity(&self.menu_path, "menu path")?;
-            if !valid_tray_object_path(&self.menu_path) {
+            // A spoof-bearing menu path clears the menu like an
+            // invalid-shaped one (proof156); refusing the whole
+            // addressable item over its menu identity was the
+            // inconsistent half of this rule.
+            if validate_identity(&self.menu_path, "menu path").is_err()
+                || !valid_tray_object_path(&self.menu_path)
+            {
                 // No usable menu, but the item itself is real:
                 // clear the menu identity (and its entries, which
                 // could otherwise be clicked through a path the
@@ -1199,5 +1207,48 @@ mod proof106_tests {
             assert!(is_format_spoof(c), "{c:?} must be format-spoof");
         }
         assert!(!(is_format_spoof('a')));
+    }
+}
+
+#[cfg(test)]
+mod proof156_tests {
+    use super::*;
+
+    #[test]
+    fn proof156_icon_name_shape_and_menu_path_clearing() {
+        for bad in ["+icon", "icon.", "icon-", "icon+", ".icon", "-icon"] {
+            assert!(!valid_icon_name(bad), "{bad:?} accepted as icon name");
+        }
+        assert!(valid_icon_name("audio-volume-high"));
+        assert!(valid_icon_name("org.example.App"));
+        // A spoof-bearing menu path clears the menu like an
+        // invalid-shaped one; it must not refuse the whole
+        // otherwise-addressable item (or keep clickable entries).
+        let mut item = TrayItem {
+            service: "org.example.App".into(),
+            path: "/StatusNotifierItem".into(),
+            menu_path: "/Menu\u{202e}evil".into(),
+            menu_entries: vec![TrayMenuEntry {
+                id: 1,
+                label: "Open".into(),
+                enabled: true,
+                visible: true,
+                separator: false,
+                depth: 0,
+            }],
+            app_id: String::new(),
+            title: String::new(),
+            category: TrayCategory::ApplicationStatus,
+            status: TrayStatus::Active,
+            icon_name: String::new(),
+            tooltip: String::new(),
+            menu_items: Vec::new(),
+            pinned: false,
+            seq: 0,
+        };
+        item.validate_and_sanitize()
+            .expect("item survives bad menu path");
+        assert!(item.menu_path.is_empty());
+        assert!(item.menu_entries.is_empty());
     }
 }

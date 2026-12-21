@@ -18,7 +18,10 @@
 //! ```
 //! Unknown/malformed lines become repair notes on load (forward
 //! compatibility without silent data loss); only a missing or
-//! unsupported header, or an oversized file, is an error. Version
+//! unsupported header, or an oversized file, is an error. Records
+//! are exact writer grammar (proof156): LF-terminated, exact
+//! field counts, no CRLF repair, a torn final record is dropped
+//! with a note, and a foreign BOM is noted, never silent. Version
 //! 0 stores migrate forward; non-UTF-8 damage is recovered
 //! lossily with a note. Battery is deliberately NOT persisted:
 //! it is a live readout, and restoring a stale percentage would be
@@ -227,11 +230,18 @@ pub fn deserialize_with_tray_pins(
             text.len()
         ));
     }
-    // Editors on other platforms may prepend a UTF-8 BOM.
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut state = QuickState::default();
     let mut tray_pins: Vec<(String, String)> = Vec::new();
     let mut repairs = Vec::new();
+    // Editors on other platforms may prepend a UTF-8 BOM; the
+    // writer never does, so stripping it is a noted repair.
+    let text = match text.strip_prefix('\u{feff}') {
+        Some(rest) => {
+            repairs.push("UTF-8 BOM stripped from store header".into());
+            rest
+        }
+        None => text,
+    };
     let mut saw_header = false;
     let mut seen: Vec<String> = Vec::new();
     // First value wins: an appended duplicate record must
@@ -246,7 +256,17 @@ pub fn deserialize_with_tray_pins(
             false
         }
     };
-    for (lineno, raw) in text.lines().enumerate() {
+    // split('\n'), not lines(): lines() strips a trailing CR,
+    // laundering a CRLF file into canonical records. A final
+    // segment with no LF is a torn record, dropped with a note.
+    let mut raw_lines: Vec<&str> = text.split('\n').collect();
+    if text.ends_with('\n') {
+        raw_lines.pop();
+    } else if !text.is_empty() {
+        raw_lines.pop();
+        repairs.push("unterminated final record ignored (torn write?)".into());
+    }
+    for (lineno, raw) in raw_lines.into_iter().enumerate() {
         if lineno >= MAX_STORE_LINES {
             repairs.push(format!(
                 "store truncated at {MAX_STORE_LINES} lines; rest ignored"
@@ -257,7 +277,23 @@ pub fn deserialize_with_tray_pins(
             repairs.push(format!("line {} too long; ignored", lineno + 1));
             continue;
         }
-        if raw.is_empty() || raw.starts_with('#') {
+        if raw.is_empty() {
+            repairs.push(format!("line {}: blank line ignored", lineno + 1));
+            continue;
+        }
+        if raw.starts_with('#') {
+            // Comments are allowed, but they do not bypass the
+            // canonical check: control/format payload in a
+            // comment spoofs the file a human reviews.
+            if raw
+                .chars()
+                .any(|c| (c.is_whitespace() && c != ' ') || crate::tray::is_format_spoof(c))
+            {
+                repairs.push(format!(
+                    "line {}: non-canonical comment ignored",
+                    lineno + 1
+                ));
+            }
             continue;
         }
         // Canonical records only: single-space separated, no
@@ -279,38 +315,23 @@ pub fn deserialize_with_tray_pins(
         }
         let line = raw;
         let parts: Vec<&str> = line.split_whitespace().collect();
-        let trailing_note = |expected: usize, repairs: &mut Vec<String>| {
-            if parts.len() > expected {
-                repairs.push(format!(
-                    "line {}: extra fields after {} record ignored",
-                    lineno + 1,
-                    parts[0]
-                ));
-            }
-        };
         match parts[0] {
             "crabby-quicksettings" => {
                 if saw_header {
                     repairs.push("duplicate store header ignored".into());
                     continue;
                 }
-                match parts.get(1).copied() {
-                    Some("1") => {}
-                    Some("0") => {
+                match (parts.get(1).copied(), parts.len()) {
+                    (Some("1"), 2) => {}
+                    (Some("0"), 2) => {
                         repairs.push("migrated version 0 store (schedules default to off)".into())
                     }
-                    other => {
+                    (other, _) => {
                         return Err(format!(
                             "unsupported quick-settings store version {:?}",
                             other.unwrap_or("")
                         ));
                     }
-                }
-                if parts.len() > 2 {
-                    repairs.push(format!(
-                        "line {}: extra fields after store header ignored",
-                        lineno + 1
-                    ));
                 }
                 saw_header = true;
             }
@@ -318,10 +339,13 @@ pub fn deserialize_with_tray_pins(
                 return Err("not a crabby-quicksettings store (header must come first)".into());
             }
             "toggle" => {
-                trailing_note(3, &mut repairs);
                 match (
-                    parts.get(1).and_then(|id| Toggle::from_id(id)),
-                    parse_on_off(parts.get(2).copied()),
+                    (parts.len() == 3)
+                        .then(|| parts.get(1).and_then(|id| Toggle::from_id(id)))
+                        .flatten(),
+                    (parts.len() == 3)
+                        .then(|| parse_on_off(parts.get(2).copied()))
+                        .flatten(),
                 ) {
                     (Some(t), Some(on)) => {
                         if !is_duplicate(&format!("toggle {}", t.id()), &mut repairs) {
@@ -335,10 +359,13 @@ pub fn deserialize_with_tray_pins(
                 }
             }
             "slider" => {
-                trailing_note(3, &mut repairs);
                 match (
-                    parts.get(1).and_then(|id| Slider::from_id(id)),
-                    parts.get(2).and_then(|v| canon_i64(v)),
+                    (parts.len() == 3)
+                        .then(|| parts.get(1).and_then(|id| Slider::from_id(id)))
+                        .flatten(),
+                    (parts.len() == 3)
+                        .then(|| parts.get(2).and_then(|v| canon_i64(v)))
+                        .flatten(),
                 ) {
                     (Some(s), Some(v)) => {
                         if is_duplicate(&format!("slider {}", s.id()), &mut repairs) {
@@ -362,8 +389,10 @@ pub fn deserialize_with_tray_pins(
                 }
             }
             "muted" => {
-                trailing_note(2, &mut repairs);
-                match parse_on_off(parts.get(1).copied()) {
+                match (parts.len() == 2)
+                    .then(|| parse_on_off(parts.get(1).copied()))
+                    .flatten()
+                {
                     Some(m) => {
                         if !is_duplicate("muted", &mut repairs) {
                             state.muted = m;
@@ -376,8 +405,10 @@ pub fn deserialize_with_tray_pins(
                 }
             }
             "profile" => {
-                trailing_note(2, &mut repairs);
-                match parts.get(1).and_then(|id| PowerProfile::from_id(id)) {
+                match (parts.len() == 2)
+                    .then(|| parts.get(1).and_then(|id| PowerProfile::from_id(id)))
+                    .flatten()
+                {
                     Some(p) => {
                         if !is_duplicate("profile", &mut repairs) {
                             state.power_profile = p;
@@ -390,10 +421,13 @@ pub fn deserialize_with_tray_pins(
                 }
             }
             "saved-radios" => {
-                trailing_note(3, &mut repairs);
                 match (
-                    parse_on_off(parts.get(1).copied()),
-                    parse_on_off(parts.get(2).copied()),
+                    (parts.len() == 3)
+                        .then(|| parse_on_off(parts.get(1).copied()))
+                        .flatten(),
+                    (parts.len() == 3)
+                        .then(|| parse_on_off(parts.get(2).copied()))
+                        .flatten(),
                 ) {
                     (Some(w), Some(b)) => {
                         if !is_duplicate("saved-radios", &mut repairs) {
@@ -412,9 +446,9 @@ pub fn deserialize_with_tray_pins(
                     Some("dnd") => Some("dnd"),
                     _ => None,
                 };
-                let parsed = match (parts.get(2).copied(), parts.get(3).copied()) {
-                    (Some("off"), _) => Some(None),
-                    (Some(start), Some(end)) => {
+                let parsed = match (parts.get(2).copied(), parts.get(3).copied(), parts.len()) {
+                    (Some("off"), None, 3) => Some(None),
+                    (Some(start), Some(end), 4) => {
                         match (DaySchedule::parse_hhmm(start), DaySchedule::parse_hhmm(end)) {
                             (Some(a), Some(b)) if a != b => Some(Some(DaySchedule {
                                 start_min: a,
@@ -427,7 +461,6 @@ pub fn deserialize_with_tray_pins(
                 };
                 match (target, parsed) {
                     (Some(id), Some(schedule)) => {
-                        trailing_note(if schedule.is_some() { 4 } else { 3 }, &mut repairs);
                         if !is_duplicate(&format!("schedule {id}"), &mut repairs) {
                             if id == "night-light" {
                                 state.night_schedule = schedule;
@@ -443,8 +476,10 @@ pub fn deserialize_with_tray_pins(
                 }
             }
             "tray-pin" => {
-                trailing_note(3, &mut repairs);
-                let pin = match (parts.get(1), parts.get(2)) {
+                let pin = match (
+                    (parts.len() == 3).then(|| parts.get(1)).flatten(),
+                    (parts.len() == 3).then(|| parts.get(2)).flatten(),
+                ) {
                     (Some(svc), Some(path)) => match (unesc_tray_id(svc), unesc_tray_id(path)) {
                         (Some(svc), Some(path)) => clean_tray_pin(&svc, &path),
                         _ => None,
@@ -849,7 +884,10 @@ future-thing xyz
             "first duplicate wins; appended record cannot override"
         );
         assert_eq!(state.volume, 100, "huge slider clamps, not wraps");
-        assert!(state.dnd, "valid record with trailing junk still applies");
+        assert!(
+            !state.dnd,
+            "record with trailing junk does not apply (proof156)"
+        );
         assert_eq!(state.night_schedule, None);
         // duplicate + gps + loud + clamp + turbo + muted + 2 schedule + trailing
         assert!(repairs.len() >= 8, "{repairs:?}");
@@ -869,11 +907,13 @@ future-thing xyz
         );
         // Records before the header are not a store we trust.
         assert!(deserialize("toggle dnd on\ncrabby-quicksettings 1\n").is_err());
-        // BOM + CRLF from a foreign editor still loads.
+        // BOM from a foreign editor loads as a noted repair;
+        // CRLF is not writer grammar and does not load (proof156).
         let (state, repairs) =
-            deserialize("\u{feff}crabby-quicksettings 1\r\ntoggle dnd on\r\n").unwrap();
+            deserialize("\u{feff}crabby-quicksettings 1\ntoggle dnd on\n").unwrap();
         assert!(state.dnd);
-        assert!(repairs.is_empty(), "{repairs:?}");
+        assert!(repairs.iter().any(|r| r.contains("BOM")), "{repairs:?}");
+        assert!(deserialize("crabby-quicksettings 1\r\ntoggle dnd on\r\n").is_err());
         // Duplicate header is a note, not a failure.
         let (_, repairs) = deserialize("crabby-quicksettings 1\ncrabby-quicksettings 1\n").unwrap();
         assert!(repairs.iter().any(|r| r.contains("duplicate store header")));
@@ -965,7 +1005,7 @@ future-thing xyz
     #[test]
     fn proof41_tray_strict_escapes_slider_canonical_header_fields() {
         let (_s, repairs, pins) = deserialize_with_tray_pins(
-            "crabby-quicksettings 1 junk\nslider brightness +72\nslider volume 072\n\
+            "crabby-quicksettings 1\nslider brightness +72\nslider volume 072\n\
              tray-pin %41pp /x\ntray-pin svc %2fetc\ntray-pin caf%C3%A9 /x\n\
              tray-pin a\u{200b}b /x\ntray-pin a%20b /ok\n",
         )
@@ -977,7 +1017,11 @@ future-thing xyz
         assert_eq!(state.brightness, 70);
         assert_eq!(state.volume, 45);
         assert!(repairs2.len() >= 2, "{repairs2:?}");
-        assert!(!repairs.is_empty(), "header trailing fields noted");
+        assert!(!repairs.is_empty(), "malformed records noted");
+        assert!(
+            deserialize("crabby-quicksettings 1 junk\n").is_err(),
+            "header trailing fields refused (proof156)"
+        );
     }
 
     #[test]
@@ -1147,5 +1191,65 @@ mod proof82_tests {
         let text =
             serialize_with_tray_pins(&QuickState::default(), &[("evil app".into(), "/x".into())]);
         assert!(!text.contains("tray-pin"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod proof156_tests {
+    use super::*;
+
+    #[test]
+    fn proof156_store_exact_writer_grammar() {
+        // CRLF is not the writer grammar: lines() used to strip
+        // the CR and apply every record with no repair note.
+        assert!(
+            deserialize("crabby-quicksettings 1\r\ntoggle dnd on\r\n").is_err(),
+            "CRLF store must not load as canonical"
+        );
+        // BOM loads only as a noted repair, never silently.
+        let (state, repairs) =
+            deserialize("\u{feff}crabby-quicksettings 1\ntoggle dnd on\n").unwrap();
+        assert!(state.dnd);
+        assert!(
+            repairs.iter().any(|r| r.contains("BOM")),
+            "BOM repair noted: {repairs:?}"
+        );
+        // Extra fields poison the record whole: a setting the
+        // writer never wrote must not apply on a prefix match.
+        for text in [
+            "crabby-quicksettings 1 extra\ntoggle dnd on\n",
+            "crabby-quicksettings 1\ntoggle dnd on junk\n",
+            "crabby-quicksettings 1\nslider volume 33 junk\n",
+            "crabby-quicksettings 1\nmuted on junk\n",
+            "crabby-quicksettings 1\nprofile performance junk\n",
+            "crabby-quicksettings 1\nsaved-radios on on junk\n",
+            "crabby-quicksettings 1\nschedule dnd off 01:00 02:00\n",
+            "crabby-quicksettings 1\nschedule dnd 01:00 02:00 junk\n",
+        ] {
+            match deserialize(text) {
+                Ok((state, repairs)) => {
+                    assert_eq!(state, QuickState::default(), "{text:?} applied");
+                    assert!(!repairs.is_empty(), "{text:?} silent");
+                }
+                Err(_) => {}
+            }
+        }
+        let (_s, _r, pins) = deserialize_with_tray_pins(
+            "crabby-quicksettings 1\ntray-pin org.example.App /StatusNotifierItem junk\n",
+        )
+        .unwrap();
+        assert!(
+            pins.is_empty(),
+            "tray-pin with extra field pinned: {pins:?}"
+        );
+        // A torn final record (no LF) is not applied.
+        let (state, repairs) = deserialize("crabby-quicksettings 1\ntoggle dnd on").unwrap();
+        assert!(!state.dnd, "unterminated record applied");
+        assert!(!repairs.is_empty(), "torn record silent: {repairs:?}");
+        // Blank lines and spoof-bearing comments are noted,
+        // not silently skipped past the canonical check.
+        let (_state, repairs) =
+            deserialize("crabby-quicksettings 1\n\n# note\u{202e}evil\ntoggle dnd on\n").unwrap();
+        assert!(repairs.len() >= 2, "blank/spoof-comment noted: {repairs:?}");
     }
 }

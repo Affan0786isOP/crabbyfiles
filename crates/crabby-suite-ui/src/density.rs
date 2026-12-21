@@ -33,19 +33,29 @@ fn parse_env_pct(v: &str) -> Option<i64> {
 
 /// Parse settings from config text (pure; unit-tested).
 pub fn from_config(cfg: &Config) -> UiScaleSettings {
-    let density = cfg
-        .get_string("appearance.density")
-        .or_else(|| cfg.get_string("personalization.density"))
-        .and_then(Density::from_id)
-        .unwrap_or_default();
-    let ui = cfg
-        .get_int("appearance.ui_scale_pct")
-        .or_else(|| cfg.get_int("display.scale_pct"))
-        .unwrap_or(100);
-    let text = cfg
-        .get_int("appearance.text_scale_pct")
-        .or_else(|| cfg.get_int("accessibility.text_scale_pct"))
-        .unwrap_or(100);
+    // A present-but-malformed primary key blocks the legacy
+    // fallback (proof156): it is the current setting gone
+    // wrong (defaults), not an absent key a stale legacy value
+    // may resurrect over.
+    let density = if cfg.contains("appearance.density") {
+        cfg.get_string("appearance.density")
+            .and_then(Density::from_id)
+            .unwrap_or_default()
+    } else {
+        cfg.get_string("personalization.density")
+            .and_then(Density::from_id)
+            .unwrap_or_default()
+    };
+    let ui = if cfg.contains("appearance.ui_scale_pct") {
+        cfg.get_int("appearance.ui_scale_pct").unwrap_or(100)
+    } else {
+        cfg.get_int("display.scale_pct").unwrap_or(100)
+    };
+    let text = if cfg.contains("appearance.text_scale_pct") {
+        cfg.get_int("appearance.text_scale_pct").unwrap_or(100)
+    } else {
+        cfg.get_int("accessibility.text_scale_pct").unwrap_or(100)
+    };
     UiScaleSettings::new(density, ui, text)
 }
 
@@ -675,5 +685,28 @@ mod density_tests {
             assert_eq!(clean_absolute_path(p), None, "{p:?}");
         }
         assert!(clean_absolute_path("/home/me/.config/crabby/settings.toml").is_some());
+    }
+}
+
+#[cfg(test)]
+mod proof156_tests {
+    use super::*;
+
+    #[test]
+    fn proof156_primary_key_present_blocks_legacy_fallback() {
+        // A present-but-malformed primary key is the user's
+        // current setting gone wrong: defaults, not a stale
+        // legacy value resurrecting as if chosen.
+        let s = from_config_str(
+            "[appearance]\ndensity = 123\nui_scale_pct = \"125\"\ntext_scale_pct = true\n[personalization]\ndensity = \"compact\"\n[display]\nscale_pct = 150\n[accessibility]\ntext_scale_pct = 115\n",
+        );
+        assert_eq!(s.density, Density::Comfortable);
+        assert_eq!((s.ui_scale_pct, s.text_scale_pct), (100, 100));
+        // Absent primary still honours legacy (existing pin).
+        let s = from_config_str(
+            "[personalization]\ndensity = \"compact\"\n[display]\nscale_pct = 150\n",
+        );
+        assert_eq!(s.density, Density::Compact);
+        assert_eq!(s.ui_scale_pct, 150);
     }
 }
