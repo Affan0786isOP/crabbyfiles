@@ -2033,15 +2033,24 @@ impl Counter<'_> {
             // Every completion of the free variables is a
             // model: add 2^free, saturating at the cap.
             let free = assignment.iter().filter(|v| v.is_none()).count();
-            let add = if free >= 64 { u64::MAX } else { 1u64 << free };
             let room = self.cap.saturating_sub(self.count);
-            if add >= room {
+            if free >= 64 {
+                // True addend 2^free exceeds u64::MAX >= room:
+                // saturating it at u64::MAX made it equal the
+                // room exactly and reported a false exact
+                // count.
                 self.count = self.cap;
-                if add > room {
-                    self.stopped = true;
-                }
+                self.stopped = true;
             } else {
-                self.count += add;
+                let add = 1u64 << free;
+                if add >= room {
+                    self.count = self.cap;
+                    if add > room {
+                        self.stopped = true;
+                    }
+                } else {
+                    self.count += add;
+                }
             }
             return;
         }
@@ -2391,12 +2400,17 @@ pub fn cnf_from_dimacs(text: &str) -> Option<Cnf> {
     let mut ended = false;
     for line in text.lines() {
         let line = line.trim();
-        if ended || line.is_empty() {
+        if line.is_empty() {
             continue;
         }
         if line.starts_with('c') && (line.len() == 1 || line[1..].starts_with(char::is_whitespace))
         {
             continue;
+        }
+        // Strict: anything but blanks/comments after the `%`
+        // end marker is garbage, not silently skipped.
+        if ended {
+            return None;
         }
         if line == "%" {
             ended = true;
@@ -2410,6 +2424,12 @@ pub fn cnf_from_dimacs(text: &str) -> Option<Cnf> {
             if parts.len() != 4 || parts[0] != "p" || parts[1] != "cnf" {
                 return None;
             }
+            // Digits only: usize parsing accepts a leading '+'.
+            if !parts[2].bytes().all(|b| b.is_ascii_digit())
+                || !parts[3].bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
             let vars: usize = parts[2].parse().ok()?;
             let count: usize = parts[3].parse().ok()?;
             if vars > MAX_SAT_VARS || count > MAX_SAT_CLAUSES {
@@ -2419,10 +2439,18 @@ pub fn cnf_from_dimacs(text: &str) -> Option<Cnf> {
             continue;
         }
         let (vars, _) = header?;
-        for token in line.split_whitespace() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        for (idx, token) in tokens.iter().enumerate() {
+            let token = *token;
             if token == "%" {
+                if idx + 1 != tokens.len() {
+                    return None; // trailing garbage after %
+                }
                 ended = true;
                 break;
+            }
+            if token.starts_with('+') {
+                return None;
             }
             // Parse as i64 so -2147483648 is a range refusal,
             // not a parse wrap.

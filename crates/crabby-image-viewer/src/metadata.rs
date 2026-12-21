@@ -196,11 +196,14 @@ pub(crate) fn tiff_tag_bytes(data: &[u8], want: u16, cap: usize) -> Option<Vec<u
             return None;
         }
         let ty = u16v(&e[2..4])?;
-        let unit: usize = match ty {
-            1 | 2 | 6 | 7 => 1,
-            3 | 8 => 2,
-            4 | 9 | 11 | 13 => 4,
-            5 | 10 | 12 | 16 | 17 | 18 => 8,
+        // Payload tags have defined types: XMP (700) is BYTE,
+        // ICC (34675) and Photoshop IRB (34377) are UNDEFINED,
+        // IPTC-NAA (33723) is LONG (count in 4-byte units).
+        // Reading any other type as raw bytes reinterpreted
+        // SHORT/LONG arrays in file byte order as metadata.
+        let unit: usize = match (want, ty) {
+            (700, 1) | (34675, 7) | (34377, 7) => 1,
+            (33723, 4) => 4,
             _ => return None,
         };
         let n = if big {
@@ -221,33 +224,111 @@ pub(crate) fn tiff_tag_bytes(data: &[u8], want: u16, cap: usize) -> Option<Vec<u
             } else {
                 u32v(&e[8..12])? as usize
             };
+            // Payload pointing into the header or its own IFD
+            // is parser-confusion geometry, not metadata.
+            let ifd_end = entries_at.checked_add(count.checked_mul(entry_len)?)?;
+            if off < header_len || (off >= ifd && off < ifd_end) {
+                return None;
+            }
             data.get(off..off.checked_add(total)?)?.to_vec()
         });
     }
     found
 }
 
-fn jpeg_xmp(data: &[u8]) -> Option<&[u8]> {
-    const NS: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+/// Walk every JPEG segment in the header *and* between
+/// progressive scans, calling `f(marker, payload)` for each
+/// length-bearing segment. Returns false on structural
+/// breakage. Metadata readers, strip and embed must agree on
+/// what segments exist: the old per-reader walks stopped at
+/// the first SOS, so interleaved/appended metadata was
+/// invisible to readers, reported by the audit, and removed
+/// by strip — three answers about one file.
+fn walk_jpeg_segments<'a>(data: &'a [u8], f: &mut dyn FnMut(u8, &'a [u8])) -> bool {
     let mut pos = 2usize;
     loop {
         if data.get(pos) != Some(&0xFF) {
-            return None;
+            return false;
         }
-        let marker = *data.get(pos + 1)?;
-        if marker == 0xDA || marker == 0xD9 {
-            return None;
+        let mut marker_at = pos + 1;
+        while data.get(marker_at) == Some(&0xFF) {
+            marker_at += 1;
         }
-        let len = u16::from_be_bytes([*data.get(pos + 2)?, *data.get(pos + 3)?]) as usize;
+        let Some(&marker) = data.get(marker_at) else {
+            return false;
+        };
+        if marker == 0xD9 {
+            // Bytes after EOI are appended data. A reader
+            // that stops here reports the header metadata
+            // as the whole story while a second packet sits
+            // appended (strip removes it, audit flags it):
+            // the claim is ambiguous, not clean.
+            return marker_at + 1 == data.len();
+        }
+        if marker == 0x00 || marker == 0xD8 {
+            return false;
+        }
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            pos = marker_at + 1;
+            continue;
+        }
+        let len_at = marker_at + 1;
+        let (Some(&hi), Some(&lo)) = (data.get(len_at), data.get(len_at + 1)) else {
+            return false;
+        };
+        let len = u16::from_be_bytes([hi, lo]) as usize;
         if len < 2 {
-            return None;
+            return false;
         }
-        let seg = data.get(pos + 4..pos + 2 + len)?;
-        if marker == 0xE1 && seg.starts_with(NS) {
-            return Some(&seg[NS.len()..]);
+        let Some(seg) = data.get(len_at + 2..len_at + len) else {
+            return false;
+        };
+        f(marker, seg);
+        pos = len_at + len;
+        if marker == 0xDA {
+            // Entropy data to the next real marker.
+            let mut i = pos;
+            loop {
+                if i + 1 >= data.len() {
+                    return false;
+                }
+                if data[i] == 0xFF && !matches!(data[i + 1], 0x00 | 0xD0..=0xD7) {
+                    if data[i + 1] == 0xFF {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += if data[i] == 0xFF { 2 } else { 1 };
+            }
+            pos = i;
         }
-        pos += 2 + len;
     }
+}
+
+fn jpeg_xmp(data: &[u8]) -> Option<&[u8]> {
+    const NS: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+    const EXT_NS: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
+    let mut found: Option<&[u8]> = None;
+    let mut ambiguous = false;
+    let ok = walk_jpeg_segments(data, &mut |marker, seg| {
+        if marker == 0xE1 && seg.starts_with(NS) {
+            if found.is_some() {
+                ambiguous = true;
+            }
+            found = Some(&seg[NS.len()..]);
+        }
+        if marker == 0xE1 && seg.starts_with(EXT_NS) {
+            // Extended XMP carries the overflow of a >64 KiB
+            // packet; reading only the main packet reports
+            // truncated fields as the whole story.
+            ambiguous = true;
+        }
+    });
+    if !ok || ambiguous {
+        return None;
+    }
+    found
 }
 
 fn png_xmp(data: &[u8]) -> Option<Vec<u8>> {
@@ -255,13 +336,29 @@ fn png_xmp(data: &[u8]) -> Option<Vec<u8>> {
     // language\0 translated\0 text. Compressed text is a zlib
     // stream, inflated with the render crate's decoder capped
     // at MAX_XMP_BYTES so a zip-bomb packet cannot expand past
-    // what the parser would examine anyway.
+    // what the parser would examine anyway. Exactly one XMP
+    // iTXt, CRC-verified, after IHDR: duplicates are
+    // ambiguous, not first-wins.
     let mut pos = 8usize;
+    let mut found: Option<Vec<u8>> = None;
+    let mut first = true;
     loop {
         let len = u32::from_be_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
         let kind = data.get(pos + 4..pos + 8)?;
         let chunk = data.get(pos + 8..pos.checked_add(8)?.checked_add(len)?)?;
+        if first && kind != b"IHDR" {
+            return None;
+        }
+        first = false;
         if kind == b"iTXt" && chunk.starts_with(b"XML:com.adobe.xmp\0") {
+            if found.is_some() {
+                return None;
+            }
+            let stored =
+                u32::from_be_bytes(data.get(pos + 8 + len..pos + 12 + len)?.try_into().ok()?);
+            if crate::hostile::crc32(&data[pos + 4..pos + 8 + len]) != stored {
+                return None;
+            }
             let rest = &chunk[b"XML:com.adobe.xmp\0".len()..];
             if rest.len() < 2 || rest[1] != 0 {
                 return None; // unknown compression method
@@ -272,30 +369,68 @@ fn png_xmp(data: &[u8]) -> Option<Vec<u8>> {
             let rest = &rest[lang_end + 1..];
             let translated_end = rest.iter().position(|&b| b == 0)?;
             let text = &rest[translated_end + 1..];
-            return if compressed {
-                render::image::inflate_zlib_limited(text, MAX_XMP_BYTES).ok()
+            found = Some(if compressed {
+                render::image::inflate_zlib_limited(text, MAX_XMP_BYTES).ok()?
             } else {
-                Some(text[..text.len().min(MAX_XMP_BYTES)].to_vec())
-            };
+                text[..text.len().min(MAX_XMP_BYTES)].to_vec()
+            });
         }
         if kind == b"IEND" {
-            return None;
+            // Trailing bytes after IEND are appended data;
+            // an XMP packet before them is not the whole
+            // story (same rule as JPEG EOI).
+            return if pos.checked_add(12)?.checked_add(len)? == data.len() {
+                found
+            } else {
+                None
+            };
         }
         pos = pos.checked_add(12)?.checked_add(len)?;
     }
 }
 
 fn webp_xmp(data: &[u8]) -> Option<&[u8]> {
+    let riff_len = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
+    let end = if riff_len == 0 {
+        data.len()
+    } else {
+        8usize.checked_add(riff_len)?.min(data.len())
+    };
     let mut pos = 12usize;
-    loop {
+    let mut found: Option<&[u8]> = None;
+    // XMP exists only in extended WebP: VP8X must be the
+    // first chunk and its XMP flag (0x04) must agree with
+    // the chunk's presence, exactly as the ICC reader
+    // already required for ICCP. A flag/chunk disagreement
+    // is the false-ready shape a privacy UI must not trust.
+    let mut vp8x_xmp_flag: Option<bool> = None;
+    let mut first = true;
+    while pos + 8 <= end {
         let kind = data.get(pos..pos + 4)?;
         let len = u32::from_le_bytes(data.get(pos + 4..pos + 8)?.try_into().ok()?) as usize;
-        let chunk = data.get(pos + 8..pos + 8 + len)?;
-        if kind == b"XMP " {
-            return Some(chunk);
+        let chunk = data.get(pos.checked_add(8)?..pos.checked_add(8)?.checked_add(len)?)?;
+        if pos + 8 + len > end {
+            return None;
         }
-        pos += 8 + len + (len % 2);
+        if kind == b"VP8X" {
+            if !first || vp8x_xmp_flag.is_some() || len != 10 {
+                return None;
+            }
+            vp8x_xmp_flag = Some(chunk[0] & 0x04 != 0);
+        }
+        if kind == b"XMP " {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(chunk);
+        }
+        first = false;
+        pos = pos.checked_add(8 + len + (len % 2))?;
     }
+    if found.is_some() && vp8x_xmp_flag != Some(true) {
+        return None;
+    }
+    found
 }
 
 /// Parse the fields the viewer surfaces from an XMP packet.
@@ -310,21 +445,223 @@ pub fn parse_xmp(xml: &str) -> XmpMetadata {
     while cap > 0 && !xml.is_char_boundary(cap) {
         cap -= 1;
     }
-    let xml = &xml[..cap];
+    let xml = normalize_xml(&xml[..cap]);
+    let xml = &xml;
     XmpMetadata {
-        title: first_li(xml, "dc:title").or_else(|| element_text(xml, "dc:title")),
-        description: first_li(xml, "dc:description")
-            .or_else(|| element_text(xml, "dc:description")),
-        creator: first_li(xml, "dc:creator").or_else(|| element_text(xml, "dc:creator")),
-        rights: first_li(xml, "dc:rights").or_else(|| element_text(xml, "dc:rights")),
+        title: field_value(xml, "dc:title"),
+        description: field_value(xml, "dc:description"),
+        creator: field_value(xml, "dc:creator"),
+        rights: field_value(xml, "dc:rights"),
         keywords: all_li(xml, "dc:subject"),
-        rating: attr_value(xml, "xmp:Rating")
-            .or_else(|| element_text(xml, "xmp:Rating"))
-            .and_then(|v| v.trim().parse::<i8>().ok())
-            .filter(|r| (-1..=5).contains(r)),
-        label: attr_value(xml, "xmp:Label").or_else(|| element_text(xml, "xmp:Label")),
-        create_date: attr_value(xml, "xmp:CreateDate")
-            .or_else(|| element_text(xml, "xmp:CreateDate")),
+        rating: unique_value(
+            attr_values(xml, "xmp:Rating")
+                .into_iter()
+                .chain(element_texts(xml, "xmp:Rating"))
+                .collect(),
+        )
+        .and_then(|v| v.trim().parse::<i8>().ok())
+        .filter(|r| (-1..=5).contains(r)),
+        label: unique_value(
+            attr_values(xml, "xmp:Label")
+                .into_iter()
+                .chain(element_texts(xml, "xmp:Label"))
+                .collect(),
+        ),
+        create_date: unique_value(
+            attr_values(xml, "xmp:CreateDate")
+                .into_iter()
+                .chain(element_texts(xml, "xmp:CreateDate"))
+                .collect(),
+        )
+        .filter(|d| valid_xmp_date(d)),
+    }
+}
+
+/// An XMP date is an ISO-8601 calendar date, optionally with
+/// a time and zone: `9999-99-99T99:99:99` reported as
+/// "Created" is a false claim, and embedding it writes the
+/// lie into the copy. Validate the calendar, not just the
+/// shape.
+fn valid_xmp_date(text: &str) -> bool {
+    let b = text.as_bytes();
+    let digits = |range: std::ops::Range<usize>| -> Option<u32> {
+        let part = text.get(range)?;
+        part.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| part.parse().ok())?
+    };
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let (Some(year), Some(month), Some(day)) = (digits(0..4), digits(5..7), digits(8..10)) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    if year == 0 || day == 0 || day > days {
+        return false;
+    }
+    if b.len() == 10 {
+        return true;
+    }
+    // Time: THH:MM:SS, optional fraction, optional zone.
+    if b[10] != b'T' || b.len() < 19 || b[13] != b':' || b[16] != b':' {
+        return false;
+    }
+    let (Some(h), Some(m), Some(s)) = (digits(11..13), digits(14..16), digits(17..19)) else {
+        return false;
+    };
+    if h > 23 || m > 59 || s > 59 {
+        return false;
+    }
+    let mut rest = &text[19..];
+    if let Some(frac) = rest.strip_prefix('.') {
+        let n = frac.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if n == 0 {
+            return false;
+        }
+        rest = &frac[n..];
+    }
+    if rest.is_empty() || rest == "Z" {
+        return true;
+    }
+    // Zone: +HH:MM or +HHMM, within a day of UTC.
+    let zone = rest.strip_prefix(['+', '-']).unwrap_or("");
+    let (zh, zm) = if zone.len() == 5 && zone.as_bytes()[2] == b':' {
+        (&zone[..2], &zone[3..])
+    } else if zone.len() == 4 {
+        (&zone[..2], &zone[2..])
+    } else {
+        return false;
+    };
+    matches!(
+        (zh.parse::<u32>(), zm.parse::<u32>()),
+        (Ok(h), Ok(m)) if h <= 14 && m <= 59 && (h < 14 || m == 0)
+    )
+}
+
+/// The one value a field claims, or `None` when duplicate
+/// occurrences disagree: entry order must not decide which
+/// rating/title the viewer reports.
+fn unique_value(values: Vec<String>) -> Option<String> {
+    let mut iter = values.into_iter();
+    let first = iter.next()?;
+    if iter.any(|v| v != first) {
+        None
+    } else {
+        Some(first)
+    }
+}
+
+/// A dc:* field across every occurrence of its element:
+/// language alternatives resolve to `x-default` (not file
+/// order), plain text is the fallback, and occurrences
+/// that disagree make the field ambiguous.
+fn field_value(xml: &str, tag: &str) -> Option<String> {
+    let inners = element_inners(xml, tag);
+    if inners.len() > 128 {
+        return None; // too many occurrences: ambiguous
+    }
+    let mut values = Vec::new();
+    for inner in inners {
+        let entries = li_entries(inner);
+        let value = entries
+            .iter()
+            .find(|(lang, _)| lang.as_deref() == Some("x-default"))
+            .or_else(|| entries.first())
+            .map(|(_, text)| text.clone())
+            .or_else(|| clean_markup(inner));
+        if let Some(value) = value {
+            values.push(value);
+        }
+    }
+    unique_value(values)
+}
+
+/// Make the packet safe for the substring readers below:
+/// CDATA sections become entity-escaped text (their
+/// content is text, not markup), and comments are removed
+/// (a rating mentioned in a comment is not a rating).
+/// Unterminated constructs drop the rest of the packet
+/// rather than leaking their contents as fields.
+fn normalize_xml(xml: &str) -> String {
+    // Single forward scan (the old two-find version was
+    // quadratic on comment/CDATA-dense packets: each
+    // iteration searched for the absent construct to EOF).
+    // CDATA becomes entity-escaped text; comments,
+    // processing instructions and declarations/doctype are
+    // removed — a field mentioned inside `<?pi ...?>` or a
+    // doctype internal subset is not a packet field.
+    // Unterminated constructs drop the rest of the packet
+    // rather than leaking their contents as fields.
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    loop {
+        let Some(at) = rest.find('<') else {
+            out.push_str(rest);
+            return out;
+        };
+        let tail = &rest[at..];
+        let (terminator, is_cdata) = if tail.starts_with("<![CDATA[") {
+            ("]]>", true)
+        } else if tail.starts_with("<!--") {
+            ("-->", false)
+        } else if tail.starts_with("<?") {
+            ("?>", false)
+        } else if tail.starts_with("<!") {
+            // Declaration/doctype: an internal subset
+            // `[...]` may itself contain '>'.
+            // Find '>' first and only look for '[' inside
+            // the declaration itself: searching the whole
+            // tail for '[' per declaration was quadratic on
+            // a packet of `<!>` repeats with one late '['.
+            let end = match tail.find('>') {
+                Some(gt) if tail[..gt].contains('[') => tail.find("]>").map(|e| e + 2),
+                Some(gt) => Some(gt + 1),
+                None => None,
+            };
+            out.push_str(&rest[..at]);
+            match end {
+                Some(end) => {
+                    rest = &tail[end..];
+                    continue;
+                }
+                None => return out,
+            }
+        } else {
+            out.push_str(&rest[..=at]);
+            rest = &rest[at + 1..];
+            continue;
+        };
+        out.push_str(&rest[..at]);
+        let body_start = if is_cdata {
+            9
+        } else if terminator == "-->" {
+            4
+        } else {
+            2
+        };
+        let body = &tail[body_start..];
+        let Some(end) = body.find(terminator) else {
+            return out;
+        };
+        if is_cdata {
+            for c in body[..end].chars() {
+                match c {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    _ => out.push(c),
+                }
+            }
+        }
+        rest = &body[end + terminator.len()..];
     }
 }
 
@@ -344,6 +681,16 @@ fn clean(raw: &str) -> Option<String> {
         cap -= 1;
     }
     let decoded = decode_entities(&raw[..cap]);
+    // Entity-decoded controls/bidi overrides must not reach
+    // the UI/agent reports (&#x202E; in a title reorders the
+    // text around it).
+    let decoded: String = decoded
+        .chars()
+        .filter(|c| {
+            !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+                && (!c.is_control() || c.is_whitespace())
+        })
+        .collect();
     let text = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
     let text: String = text.chars().take(MAX_FIELD_CHARS).collect();
     if text.is_empty() {
@@ -351,6 +698,18 @@ fn clean(raw: &str) -> Option<String> {
     } else {
         Some(text)
     }
+}
+
+/// clean(strip_tags(..)) over a bounded prefix: fields cap
+/// at MAX_FIELD_CHARS, so stripping tags from a megabyte
+/// element body (repeatedly, for nested rdf:li opens
+/// sharing one close) was quadratic work for 512 chars.
+fn clean_markup(s: &str) -> Option<String> {
+    let mut cap = s.len().min(MAX_FIELD_CHARS * 32);
+    while cap > 0 && !s.is_char_boundary(cap) {
+        cap -= 1;
+    }
+    clean(&strip_tags(&s[..cap]))
 }
 
 fn decode_entities(s: &str) -> String {
@@ -362,7 +721,14 @@ fn decode_entities(s: &str) -> String {
         // Search only the entity window: find(';') over the whole
         // tail is quadratic on '&'-dense hostile packets with no
         // semicolons.
-        let window = &tail[..tail.len().min(11)];
+        // Window end must land on a char boundary: a
+        // multibyte char after '&' straddling byte 11
+        // panicked the slice.
+        let mut window_end = tail.len().min(11);
+        while window_end > 0 && !tail.is_char_boundary(window_end) {
+            window_end -= 1;
+        }
+        let window = &tail[..window_end];
         let Some(semi) = window.find(';') else {
             out.push('&');
             rest = &tail[1..];
@@ -395,8 +761,25 @@ fn decode_entities(s: &str) -> String {
     out
 }
 
-/// Inner XML of `<tag ...>...</tag>`, first occurrence.
-fn element_inner<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+/// Inner XML of every `<tag ...>...</tag>` occurrence.
+fn element_inners<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    // Occurrence cap (+1 so callers can tell "too many"
+    // from "exactly at cap"): a packet of 50k duplicate
+    // title elements materialized 50k values to decide
+    // uniqueness.
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while out.len() <= 128 {
+        let Some((inner, after)) = element_inner_from(rest, tag) else {
+            break;
+        };
+        out.push(inner);
+        rest = after;
+    }
+    out
+}
+
+fn element_inner_from<'a>(xml: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
     let open = format!("<{tag}");
     let close = format!("</{tag}>");
     let mut rest = xml;
@@ -423,14 +806,17 @@ fn element_inner<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
         }
         let body = &after[gt + 1..];
         let end = body.find(&close)?;
-        return Some(&body[..end]);
+        return Some((&body[..end], &body[end + close.len()..]));
     }
 }
 
-/// Text of `<tag>text</tag>` with nested markup stripped.
-fn element_text(xml: &str, tag: &str) -> Option<String> {
-    let inner = element_inner(xml, tag)?;
-    clean(&strip_tags(inner))
+/// Text of every `<tag>text</tag>` occurrence, nested
+/// markup stripped.
+fn element_texts(xml: &str, tag: &str) -> Vec<String> {
+    element_inners(xml, tag)
+        .into_iter()
+        .filter_map(|inner| clean_markup(inner))
+        .collect()
 }
 
 fn strip_tags(s: &str) -> String {
@@ -447,11 +833,9 @@ fn strip_tags(s: &str) -> String {
     out
 }
 
-/// All `rdf:li` texts inside `<tag>...</tag>`, capped.
-fn all_li(xml: &str, tag: &str) -> Vec<String> {
-    let Some(inner) = element_inner(xml, tag) else {
-        return Vec::new();
-    };
+/// `(xml:lang, text)` for every `rdf:li` in one element
+/// body, in file order.
+fn li_entries(inner: &str) -> Vec<(Option<String>, String)> {
     let mut out = Vec::new();
     let mut rest = inner;
     while out.len() < MAX_KEYWORDS {
@@ -468,37 +852,61 @@ fn all_li(xml: &str, tag: &str) -> Vec<String> {
             }
         }
         let Some(gt) = after.find('>') else { break };
-        if after[..gt].ends_with('/') {
+        let attrs = &after[..gt];
+        if attrs.ends_with('/') {
             rest = &after[gt + 1..];
             continue;
         }
+        let lang = ["xml:lang=\"", "xml:lang='"].iter().find_map(|prefix| {
+            let start = attrs.find(prefix)? + prefix.len();
+            let quote = prefix.chars().last().unwrap();
+            let end = attrs[start..].find(quote)? + start;
+            Some(attrs[start..end].to_string())
+        });
         let body = &after[gt + 1..];
         let Some(end) = body.find("</rdf:li>") else {
             break;
         };
-        if let Some(text) = clean(&strip_tags(&body[..end])) {
-            if !out.contains(&text) {
-                out.push(text);
-            }
+        if let Some(text) = clean_markup(&body[..end]) {
+            out.push((lang, text));
         }
         rest = &body[end + 9..];
     }
     out
 }
 
-fn first_li(xml: &str, tag: &str) -> Option<String> {
-    all_li(xml, tag).into_iter().next()
+/// All `rdf:li` texts inside every `<tag>...</tag>`,
+/// deduplicated and capped.
+fn all_li(xml: &str, tag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    // HashSet dedup: Vec::contains made a packet of repeated
+    // near-identical keywords quadratic in the cap.
+    let mut seen = std::collections::HashSet::new();
+    for inner in element_inners(xml, tag) {
+        for (_, text) in li_entries(inner) {
+            if out.len() >= MAX_KEYWORDS {
+                return out;
+            }
+            if seen.insert(text.clone()) {
+                out.push(text);
+            }
+        }
+    }
+    out
 }
 
-/// Attribute value `name="..."` or `name='...'`, first match.
-fn attr_value(xml: &str, name: &str) -> Option<String> {
+/// Every attribute value `name="..."` / `name='...'`.
+fn attr_values(xml: &str, name: &str) -> Vec<String> {
     // Search past lookalikes (`xmp:RatingExtra=`, the name
     // mentioned in text) instead of letting the first textual
     // hit veto a real attribute later in the packet. The name
     // must start at a word boundary (whitespace, as in a tag).
+    let mut out = Vec::new();
     let mut rest = xml;
     loop {
-        let at = rest.find(name)?;
+        let Some(at) = rest.find(name) else {
+            return out;
+        };
         let boundary = at == 0
             || rest[..at]
                 .chars()
@@ -511,7 +919,18 @@ fn attr_value(xml: &str, name: &str) -> Option<String> {
                 if let Some(quote) = v.chars().next().filter(|c| *c == '"' || *c == '\'') {
                     let body = &v[quote.len_utf8()..];
                     if let Some(end) = body.find(quote) {
-                        return clean(&body[..end]);
+                        if let Some(value) = clean(&body[..end]) {
+                            if out.len() > 128 {
+                                // Past the occurrence cap the
+                                // field is ambiguous, not
+                                // first-128-wins.
+                                out.push(String::new());
+                                return out;
+                            }
+                            out.push(value);
+                        }
+                        rest = &body[end + quote.len_utf8()..];
+                        continue;
                     }
                 }
             }
@@ -607,33 +1026,39 @@ pub fn iptc_metadata(data: &[u8]) -> IptcMetadata {
 
 fn jpeg_iptc(data: &[u8]) -> Option<&[u8]> {
     const NS: &[u8] = b"Photoshop 3.0\0";
-    let mut pos = 2usize;
-    loop {
-        if data.get(pos) != Some(&0xFF) {
-            return None;
-        }
-        let marker = *data.get(pos + 1)?;
-        if marker == 0xDA || marker == 0xD9 {
-            return None;
-        }
-        let len = u16::from_be_bytes([*data.get(pos + 2)?, *data.get(pos + 3)?]) as usize;
-        if len < 2 {
-            return None;
-        }
-        let seg = data.get(pos + 4..pos + 2 + len)?;
+    let mut found: Option<&[u8]> = None;
+    let mut ambiguous = false;
+    let ok = walk_jpeg_segments(data, &mut |marker, seg| {
         if marker == 0xED && seg.starts_with(NS) {
-            return photoshop_irb_iptc(&seg[NS.len()..]);
+            if found.is_some() {
+                ambiguous = true;
+            }
+            found = photoshop_irb_iptc(&seg[NS.len()..]);
+            if found.is_none() {
+                ambiguous = true;
+            }
         }
-        pos += 2 + len;
+    });
+    if !ok || ambiguous {
+        return None;
     }
+    found
 }
 
 /// Walk Photoshop Image Resource Blocks to resource 0x0404
 /// (IPTC-NAA record). Blocks: "8BIM", u16 id, Pascal name
 /// padded to even, u32 size, data padded to even.
 fn photoshop_irb_iptc(mut data: &[u8]) -> Option<&[u8]> {
-    while data.len() >= 7 {
-        if &data[0..4] != b"8BIM" {
+    // Iterative, never recursive: the duplicate scan used
+    // to recurse once per IPTC block, so a TIFF Photoshop
+    // tag packed with tiny 0x0404 resources overflowed the
+    // stack (recursion depth as an allocation vector).
+    // Exactly one IPTC resource, and every block must
+    // parse: a malformed tail makes the whole IRB
+    // ambiguous rather than leaving the first block clean.
+    let mut found: Option<&[u8]> = None;
+    while !data.is_empty() {
+        if data.len() < 7 || &data[0..4] != b"8BIM" {
             return None;
         }
         let id = u16::from_be_bytes([data[4], data[5]]);
@@ -653,18 +1078,26 @@ fn photoshop_irb_iptc(mut data: &[u8]) -> Option<&[u8]> {
         let start = size_at + 4;
         let block = data.get(start..start.checked_add(size)?)?;
         if id == 0x0404 {
-            return Some(block);
+            if found.is_some() {
+                return None;
+            }
+            found = Some(block);
         }
-        let advance = start + size + (size & 1);
+        let advance = start.checked_add(size)?.checked_add(size & 1)?;
+        // The pad byte is part of the block: a final block
+        // missing it is truncated, not complete.
         data = data.get(advance..)?;
     }
-    None
+    found
 }
 
 /// Parse an IIM dataset stream: 0x1C, record, dataset,
 /// u16 length (high bit = extended length form).
 pub fn parse_iim(data: &[u8]) -> IptcMetadata {
     let mut out = IptcMetadata::default();
+    let mut seen_keywords = std::collections::HashSet::new();
+    let mut seen_singletons = std::collections::HashSet::new();
+    let mut ambiguous = std::collections::HashSet::new();
     let mut pos = 0usize;
     let capped = &data[..data.len().min(MAX_XMP_BYTES)];
     while pos + 5 <= capped.len() {
@@ -696,37 +1129,86 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
         if record != 2 {
             continue;
         }
+        // Singleton datasets (everything but keywords):
+        // a duplicate makes the field ambiguous, exactly
+        // as duplicate EXIF/XMP/ICC blocks already are.
+        // First-wins let entry order choose the headline.
+        if dataset != 25 && !seen_singletons.insert(dataset) {
+            ambiguous.insert(dataset);
+            match dataset {
+                5 => out.headline = None,
+                55 => out.date_created = None,
+                80 => out.byline = None,
+                90 => out.city = None,
+                101 => out.country = None,
+                110 => out.credit = None,
+                116 => out.copyright = None,
+                120 => out.caption = None,
+                _ => {}
+            }
+            continue;
+        }
+        if ambiguous.contains(&dataset) {
+            continue;
+        }
+        // An interior NUL ends the text; filtering it out
+        // would concatenate what follows onto the field.
+        let value = match value.iter().position(|&b| b == 0) {
+            Some(end) => &value[..end],
+            None => value,
+        };
         let text = String::from_utf8_lossy(value)
             .trim()
             .chars()
+            .filter(|c| {
+                !c.is_control()
+                    && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+            })
             .take(MAX_FIELD_CHARS)
             .collect::<String>();
         if text.is_empty() {
             continue;
         }
         match dataset {
-            5 => out.headline = Some(text),
+            5 => {
+                out.headline.get_or_insert(text);
+            }
             25 => {
-                if out.keywords.len() < MAX_KEYWORDS && !out.keywords.contains(&text) {
+                if out.keywords.len() < MAX_KEYWORDS && seen_keywords.insert(text.clone()) {
                     out.keywords.push(text);
                 }
             }
-            55 => out.date_created = Some(format_iim_date(&text)),
-            80 => out.byline = Some(text),
-            90 => out.city = Some(text),
-            101 => out.country = Some(text),
-            110 => out.credit = Some(text),
-            116 => out.copyright = Some(text),
-            120 => out.caption = Some(text),
+            55 => {
+                out.date_created = format_iim_date(&text);
+            }
+            80 => {
+                out.byline.get_or_insert(text);
+            }
+            90 => {
+                out.city.get_or_insert(text);
+            }
+            101 => {
+                out.country.get_or_insert(text);
+            }
+            110 => {
+                out.credit.get_or_insert(text);
+            }
+            116 => {
+                out.copyright.get_or_insert(text);
+            }
+            120 => {
+                out.caption.get_or_insert(text);
+            }
             _ => {}
         }
     }
     out
 }
 
-fn format_iim_date(text: &str) -> String {
-    // CCYYMMDD -> CCYY-MM-DD only for a real calendar date:
-    // 99999999 formatted as 9999-99-99 is a false claim.
+fn format_iim_date(text: &str) -> Option<String> {
+    // CCYYMMDD -> CCYY-MM-DD only for a real calendar
+    // date. 99999999 reported verbatim as "Date created"
+    // is the same false claim as formatting it 9999-99-99.
     if text.len() == 8 && text.bytes().all(|b| b.is_ascii_digit()) {
         let year: u32 = text[0..4].parse().unwrap_or(0);
         let month: u32 = text[4..6].parse().unwrap_or(0);
@@ -739,11 +1221,11 @@ fn format_iim_date(text: &str) -> String {
             2 => 28,
             _ => 0,
         };
-        if (1..=days).contains(&day) {
-            return format!("{}-{}-{}", &text[0..4], &text[4..6], &text[6..8]);
+        if year >= 1 && (1..=days).contains(&day) {
+            return Some(format!("{}-{}-{}", &text[0..4], &text[4..6], &text[6..8]));
         }
     }
-    text.to_string()
+    None
 }
 
 // ------------------------------------------------------ metadata strip
@@ -780,8 +1262,8 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
     let mut out = vec![0xFF, 0xD8];
     let mut removed = Vec::new();
     let mut pos = 2usize;
+    let (mut seen_sof, mut seen_sos, mut seen_eoi) = (false, false, false);
     loop {
-        // Find the next marker (skip fill 0xFF bytes).
         if data.get(pos) != Some(&0xFF) {
             return Err("strip metadata: malformed JPEG (expected marker)".into());
         }
@@ -793,15 +1275,7 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             .get(marker_at)
             .ok_or("strip metadata: truncated JPEG")?;
         if marker == 0xDA {
-            // Start of scan: copy the SOS header, then entropy
-            // data up to the next real marker (FF 00 is a
-            // stuffed data byte, FF D0-D7 restarts, FF fill
-            // bytes pad). Progressive JPEGs interleave further
-            // segments (and further scans) after entropy data,
-            // and anything after EOI is not image data at all:
-            // copying to EOF verbatim would smuggle appended
-            // or interleaved metadata through a "stripped"
-            // file, so resume the segment walk instead.
+            seen_sos = true;
             let len_at = marker_at + 1;
             let len = u16::from_be_bytes([
                 *data.get(len_at).ok_or("strip metadata: truncated JPEG")?,
@@ -822,21 +1296,30 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
                 if data[i] == 0xFF {
                     match data[i + 1] {
                         0x00 | 0xD0..=0xD7 => i += 2,
-                        0xFF => i += 1, // fill byte
+                        0xFF => i += 1,
                         _ => break i,
                     }
                 } else {
                     i += 1;
                 }
             };
+            if end == entropy_at {
+                // SOS immediately followed by EOI: no entropy
+                // data, no MCU, no image to strip clean.
+                return Err("strip metadata: JPEG scan has no entropy data".into());
+            }
             out.extend_from_slice(&data[entropy_at..end]);
             if end >= data.len() {
-                break;
+                // Entropy to EOF with no EOI is a truncated
+                // file; reporting a clean strip of it is a
+                // false-ready claim.
+                return Err("strip metadata: JPEG has no EOI (truncated)".into());
             }
             pos = end;
             continue;
         }
         if marker == 0xD9 {
+            seen_eoi = true;
             out.extend_from_slice(&[0xFF, 0xD9]);
             if marker_at + 1 < data.len() && !removed.iter().any(|r| r == "trailing data after EOI")
             {
@@ -848,6 +1331,9 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             out.extend_from_slice(&[0xFF, marker]);
             pos = marker_at + 1;
             continue;
+        }
+        if marker == 0x00 || marker == 0xD8 {
+            return Err("strip metadata: malformed JPEG marker".into());
         }
         let len_at = marker_at + 1;
         let len = u16::from_be_bytes([
@@ -863,8 +1349,31 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
         let seg = data
             .get(len_at + 2..seg_end)
             .ok_or("strip metadata: truncated JPEG segment")?;
+        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            seen_sof = true;
+        }
+        // DNL/DRI payloads are exactly 2 bytes; kept verbatim
+        // at any length they smuggled arbitrary payload past
+        // the strip. Dropping one would change how the scan
+        // decodes, so a malformed form refuses the strip.
+        if matches!(marker, 0xDC | 0xDD) && seg.len() != 2 {
+            return Err("strip metadata: malformed JPEG DNL/DRI segment length".into());
+        }
         let label = match marker {
-            0xE0 => None, // JFIF header: keep
+            // JFIF APP0 is kept only without a thumbnail:
+            // thumbnail width/height at bytes 12/13, and the
+            // JFXX extension APP0 is a thumbnail outright.
+            // Exact 14-byte no-thumbnail form only: extra
+            // bytes after a JFIF header are smuggled payload
+            // a privacy strip must not carry through.
+            0xE0 if seg.starts_with(b"JFIF\0")
+                && seg.len() == 14
+                && seg[12] == 0
+                && seg[13] == 0 =>
+            {
+                None
+            }
+            0xE0 => Some("JFIF thumbnail/APP0"),
             0xE1 if seg.starts_with(b"Exif\0\0") => Some("EXIF"),
             0xE1 if seg.starts_with(b"http://ns.adobe.com/xap/1.0/") => Some("XMP"),
             0xE1 => Some("APP1"),
@@ -875,11 +1384,23 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
                     None
                 }
             }
+            // Non-ICC APP2 (MP Extension, FlashPix) carries
+            // embedded images/metadata, not colour facts.
+            0xE2 => Some("APP2 metadata"),
             0xED => Some("Photoshop/IPTC"),
-            0xEE => Some("Adobe APP14"),
+            // Adobe APP14 carries the colour transform flag
+            // CMYK/YCCK decoding needs; removing it silently
+            // recolours the "clean" copy. Keep the exact
+            // 12-byte Adobe form, drop anything else.
+            0xEE if seg.len() == 12 && seg.starts_with(b"Adobe") => None,
+            0xEE => Some("APP14 metadata"),
             0xFE => Some("comment"),
             0xE3..=0xEF => Some("APPn metadata"),
-            _ => None,
+            // Coding segments the decoder needs.
+            0xC0..=0xCF | 0xDB | 0xDC | 0xDD => None,
+            // Unknown/reserved markers (JPGn, RES, ...) are
+            // descriptive payload, not image data.
+            _ => Some("unknown JPEG segment"),
         };
         match label {
             Some(name) => {
@@ -891,13 +1412,17 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
         }
         pos = seg_end;
     }
+    if !seen_sof || !seen_sos || !seen_eoi {
+        return Err("strip metadata: JPEG has no complete frame/scan".into());
+    }
+    let bytes_after = out.len();
     Ok((
-        out.clone(),
+        out,
         StripReport {
             format: "JPEG",
             removed,
             bytes_before: data.len(),
-            bytes_after: out.len(),
+            bytes_after,
         },
     ))
 }
@@ -907,6 +1432,11 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
     let mut removed = Vec::new();
     let mut pos = 8usize;
     let mut first = true;
+    let mut seen_idat = false;
+    // IHDR facts the fixed-size ancillary chunks are checked
+    // against, and the palette size hIST/tRNS must agree with.
+    let (mut bit_depth, mut color_type) = (8u8, 2u8);
+    let mut palette_entries: Option<usize> = None;
     loop {
         if pos + 8 > data.len() {
             return Err("strip metadata: truncated PNG".into());
@@ -929,55 +1459,236 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
         if png_crc32(kind, &data[pos + 8..end - 4]) != stored_crc {
             return Err("strip metadata: PNG chunk CRC mismatch".into());
         }
-        let label = match kind {
-            b"eXIf" => Some("EXIF"),
-            b"tEXt" | b"iTXt" | b"zTXt" => Some("text/XMP"),
-            b"tIME" => Some("timestamp"),
-            b"iCCP" if strip_icc => Some("ICC profile"),
-            _ => None,
+        let body = &data[pos + 8..end - 4];
+        // Kept chunks have defined shapes: a gAMA longer than
+        // 4 bytes (etc.) is payload smuggled inside a chunk
+        // the strip carries through verbatim. Malformed
+        // ancillary chunks are dropped and reported; malformed
+        // critical chunks refuse the strip outright.
+        let channels = match color_type {
+            0 => 1,
+            2 => 3,
+            3 => 3,
+            4 => 2,
+            6 => 4,
+            _ => 0,
+        };
+        let malformed_kept = match kind {
+            b"IHDR" => {
+                if len != 13 {
+                    return Err("strip metadata: PNG IHDR is not 13 bytes".into());
+                }
+                bit_depth = body[8];
+                color_type = body[9];
+                false
+            }
+            b"IEND" => {
+                if len != 0 {
+                    return Err("strip metadata: PNG IEND is not empty".into());
+                }
+                false
+            }
+            b"PLTE" => {
+                if len == 0 || len % 3 != 0 || len > 768 {
+                    return Err("strip metadata: PNG PLTE has an invalid length".into());
+                }
+                palette_entries = Some(len / 3);
+                false
+            }
+            b"gAMA" => len != 4,
+            b"cHRM" => len != 32,
+            b"sRGB" => len != 1 || body[0] > 3,
+            b"pHYs" => len != 9,
+            b"acTL" => len != 8,
+            b"fcTL" => len != 26,
+            b"fdAT" => len < 4,
+            b"sBIT" => {
+                len != channels
+                    || body
+                        .iter()
+                        .any(|&v| v == 0 || v > if color_type == 3 { 8 } else { bit_depth })
+            }
+            b"bKGD" => {
+                len != match color_type {
+                    3 => 1,
+                    0 | 4 => 2,
+                    2 | 6 => 6,
+                    _ => usize::MAX,
+                }
+            }
+            b"tRNS" => match color_type {
+                3 => palette_entries.is_none_or(|n| len > n),
+                0 => len != 2,
+                2 => len != 6,
+                _ => true,
+            },
+            b"hIST" => palette_entries.is_none_or(|n| len != n * 2),
+            _ => false,
+        };
+        let label: Option<std::borrow::Cow<'static, str>> = if malformed_kept {
+            Some(format!("malformed {} chunk", String::from_utf8_lossy(kind)).into())
+        } else {
+            match kind {
+                b"eXIf" => Some("EXIF".into()),
+                b"tEXt" | b"iTXt" | b"zTXt" => Some("text/XMP".into()),
+                b"tIME" => Some("timestamp".into()),
+                b"iCCP" if strip_icc => Some("ICC profile".into()),
+                // Rendering/animation chunks are kept; every
+                // other ancillary chunk (private/unknown ones
+                // included) is descriptive data a privacy strip
+                // must not carry through verbatim.
+                b"sPLT" => Some("suggested palette".into()),
+                b"IHDR" | b"PLTE" | b"IDAT" | b"IEND" | b"tRNS" | b"gAMA" | b"cHRM" | b"sRGB"
+                | b"sBIT" | b"bKGD" | b"hIST" | b"pHYs" | b"acTL" | b"fcTL" | b"fdAT" | b"iCCP" => {
+                    None
+                }
+                _ if kind[0].is_ascii_lowercase() => Some("ancillary chunk".into()),
+                // Unknown critical chunk: audit errors on it and
+                // decoders reject it; keeping it would smuggle
+                // arbitrary payload through a privacy strip.
+                _ => Some("unknown critical chunk".into()),
+            }
         };
         match label {
             Some(name) => {
-                if !removed.iter().any(|r| r == name) {
-                    removed.push(name.to_string());
+                if !removed.iter().any(|r| r == &*name) {
+                    removed.push(name.into_owned());
                 }
             }
             None => out.extend_from_slice(&data[pos..end]),
         }
+        if kind == b"IDAT" && len > 0 {
+            seen_idat = true;
+        }
         pos = end;
         if kind == b"IEND" {
+            if pos < data.len() {
+                removed.push("trailing data after IEND".to_string());
+            }
             break;
         }
     }
+    if !seen_idat {
+        return Err("strip metadata: PNG has no image data".into());
+    }
+    let bytes_after = out.len();
     Ok((
-        out.clone(),
+        out,
         StripReport {
             format: "PNG",
             removed,
             bytes_before: data.len(),
-            bytes_after: out.len(),
+            bytes_after,
         },
     ))
+}
+
+/// VP8X feature flags describing a chunk stream exactly:
+/// ICC/alpha/EXIF/XMP/animation bits from the chunks present
+/// (alpha also from an ALPH subchunk inside ANMF, and from a
+/// VP8L bitstream whose flag the caller already set).
+fn webp_vp8x_flags(chunks: &[u8]) -> u8 {
+    let mut flags = 0u8;
+    let mut has_vp8l = false;
+    let mut scan = 0usize;
+    while scan + 8 <= chunks.len() {
+        let kind = &chunks[scan..scan + 4];
+        let len = u32::from_le_bytes(chunks[scan + 4..scan + 8].try_into().unwrap()) as usize;
+        match kind {
+            b"ICCP" => flags |= 0b0010_0000,
+            b"ALPH" => flags |= 0b0001_0000,
+            b"EXIF" => flags |= 0b0000_1000,
+            b"XMP " => flags |= 0b0000_0100,
+            b"ANIM" | b"ANMF" => flags |= 0b0000_0010,
+            b"VP8L" => has_vp8l = true,
+            _ => {}
+        }
+        if kind == b"ANMF" && len >= 16 {
+            // Frame alpha lives in a nested ALPH subchunk.
+            let mut sub = scan + 8 + 16;
+            let stop = (scan + 8 + len).min(chunks.len());
+            while sub + 8 <= stop {
+                let sub_kind = &chunks[sub..sub + 4];
+                let sub_len =
+                    u32::from_le_bytes(chunks[sub + 4..sub + 8].try_into().unwrap()) as usize;
+                if sub_kind == b"ALPH" {
+                    flags |= 0b0001_0000;
+                }
+                match sub.checked_add(8 + sub_len + (sub_len & 1)) {
+                    Some(next) if next > sub => sub = next,
+                    _ => break,
+                }
+            }
+        }
+        match scan.checked_add(8 + len + (len & 1)) {
+            Some(next) if next > scan => scan = next,
+            _ => break,
+        }
+    }
+    // VP8L alpha is in the bitstream, not a chunk: keep an
+    // already-set alpha flag only when a VP8L chunk exists.
+    if has_vp8l && chunks.len() > 8 && chunks[8] & 0b0001_0000 != 0 {
+        flags |= 0b0001_0000;
+    }
+    flags
 }
 
 fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), String> {
     let mut chunks: Vec<u8> = Vec::new();
     let mut removed = Vec::new();
+    // The RIFF size bounds the container; chunks past it are
+    // appended data, reported and dropped.
+    let riff_len = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    let end_limit = if riff_len == 0 {
+        data.len()
+    } else {
+        8usize.saturating_add(riff_len).min(data.len())
+    };
+    if end_limit < data.len() {
+        removed.push("trailing data past RIFF size".to_string());
+    }
     let mut pos = 12usize;
-    while pos + 8 <= data.len() {
+    let mut seen_image = false;
+    let mut seen_vp8x = false;
+    while pos + 8 <= end_limit {
         let kind = &data[pos..pos + 4];
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
         let padded = len + (len & 1);
         let end = pos
             .checked_add(8)
             .and_then(|v| v.checked_add(padded))
-            .filter(|&e| e <= data.len())
+            .filter(|&e| e <= end_limit)
             .ok_or("strip metadata: truncated WebP chunk")?;
+        // Fixed-size kept chunks at any other length smuggle
+        // their tails; a VP8X that is not first (or duplicated)
+        // makes the output a container our own readers reject.
+        match kind {
+            b"VP8X" => {
+                if len != 10 || seen_vp8x || pos != 12 {
+                    return Err("strip metadata: WebP VP8X chunk is malformed".into());
+                }
+                seen_vp8x = true;
+            }
+            b"ANIM" if len != 6 => {
+                return Err("strip metadata: WebP ANIM chunk is not 6 bytes".into());
+            }
+            b"ANMF" if len < 16 => {
+                return Err("strip metadata: WebP ANMF chunk is truncated".into());
+            }
+            _ => {}
+        }
+        if (matches!(kind, b"VP8 " | b"VP8L") && len > 0) || kind == b"ANMF" {
+            seen_image = true;
+        }
         let label = match kind {
             b"EXIF" => Some("EXIF"),
             b"XMP " => Some("XMP"),
             b"ICCP" if strip_icc => Some("ICC profile"),
-            _ => None,
+            // Image/animation/alpha/colour chunks are kept;
+            // unknown chunks are descriptive payload a
+            // privacy strip must not pass through.
+            b"VP8X" | b"VP8 " | b"VP8L" | b"ALPH" | b"ANIM" | b"ANMF" | b"ICCP" => None,
+            _ => Some("unknown chunk"),
         };
         match label {
             Some(name) => {
@@ -986,15 +1697,47 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
                 }
             }
             None => {
-                if kind == b"VP8X" && len >= 1 {
-                    // Clear EXIF/XMP/ICC feature flags we removed.
-                    let mut chunk = data[pos..end].to_vec();
-                    if !strip_icc {
-                        chunk[8] &= !0b0000_1100; // EXIF | XMP bits
-                    } else {
-                        chunk[8] &= !0b0010_1100; // + ICC bit
+                if kind == b"ANMF" {
+                    // Nested subchunks after the 16-byte frame
+                    // header: only ALPH/VP8 /VP8L belong there.
+                    // An EXIF/XMP/unknown subchunk was carried
+                    // through uninspected; drop and report it,
+                    // and require the subchunks to tile the
+                    // frame exactly.
+                    let mut frame = data[pos + 8..pos + 8 + 16].to_vec();
+                    let mut sub = pos + 8 + 16;
+                    let stop = pos + 8 + len;
+                    while sub < stop {
+                        if sub + 8 > stop {
+                            return Err("strip metadata: WebP ANMF subchunk is truncated".into());
+                        }
+                        let sub_kind = &data[sub..sub + 4];
+                        let sub_len =
+                            u32::from_le_bytes(data[sub + 4..sub + 8].try_into().unwrap()) as usize;
+                        let sub_end = sub
+                            .checked_add(8)
+                            .and_then(|v| v.checked_add(sub_len + (sub_len & 1)))
+                            .filter(|&e| e <= stop)
+                            .ok_or("strip metadata: WebP ANMF subchunk is truncated")?;
+                        if matches!(sub_kind, b"ALPH" | b"VP8 " | b"VP8L") {
+                            frame.extend_from_slice(&data[sub..sub_end]);
+                        } else {
+                            let name = format!(
+                                "ANMF {} subchunk",
+                                String::from_utf8_lossy(sub_kind).trim()
+                            );
+                            if !removed.iter().any(|r| r == &name) {
+                                removed.push(name);
+                            }
+                        }
+                        sub = sub_end;
                     }
-                    chunks.extend_from_slice(&chunk);
+                    chunks.extend_from_slice(b"ANMF");
+                    chunks.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+                    chunks.extend_from_slice(&frame);
+                    if frame.len() % 2 == 1 {
+                        chunks.push(0);
+                    }
                 } else {
                     chunks.extend_from_slice(&data[pos..end]);
                 }
@@ -1002,18 +1745,32 @@ fn strip_webp(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
         }
         pos = end;
     }
+    if pos < end_limit {
+        removed.push("trailing partial chunk".to_string());
+    }
+    if !seen_image {
+        return Err("strip metadata: WebP has no image chunk".into());
+    }
+    // VP8X flags must describe the chunks that remain: a
+    // header claiming ICC/alpha/animation with no such
+    // chunk made the "clean" output audit as flag-without-
+    // chunk. Recompute from the kept chunk stream.
+    if chunks.len() >= 18 && &chunks[0..4] == b"VP8X" {
+        chunks[8] = webp_vp8x_flags(&chunks);
+    }
     let mut out = Vec::with_capacity(12 + chunks.len());
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&((4 + chunks.len()) as u32).to_le_bytes());
     out.extend_from_slice(b"WEBP");
     out.extend_from_slice(&chunks);
+    let bytes_after = out.len();
     Ok((
-        out.clone(),
+        out,
         StripReport {
             format: "WebP",
             removed,
             bytes_before: data.len(),
-            bytes_after: out.len(),
+            bytes_after,
         },
     ))
 }
@@ -1046,18 +1803,36 @@ fn xml_escape(text: &str) -> String {
     out
 }
 
-fn bounded_field(value: &Option<String>) -> Option<String> {
-    let v = value.as_deref()?.trim();
+fn bounded_field(value: Option<&str>, name: &str) -> Result<Option<String>, String> {
+    let Some(v) = value else {
+        return Ok(None);
+    };
+    let v = v.trim();
     if v.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(v.chars().take(MAX_FIELD_CHARS).collect())
+    // Never silently truncate/drop: a packet that claims
+    // the caller's metadata while carrying a shortened
+    // title or fewer keywords is a false-ready write.
+    if v.chars().count() > MAX_FIELD_CHARS {
+        return Err(format!("XMP embed: {name} exceeds {MAX_FIELD_CHARS} chars"));
+    }
+    if v.chars().any(|c| {
+        matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{FFFE}' | '\u{FFFF}')
+            || (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    }) {
+        return Err(format!(
+            "XMP embed: {name} contains control/bidi characters"
+        ));
+    }
+    Ok(Some(v.to_string()))
 }
 
 /// Serialize metadata as a standard XMP packet (the same shape
 /// [`parse_xmp`] and Lightroom/Bridge read). Fields are capped
-/// like the parser caps them; an out-of-range rating is a named
-/// error rather than a silently clamped lie.
+/// like the parser caps them; an out-of-range rating or an
+/// over-cap field is a named error rather than a silently
+/// clamped/truncated lie.
 pub fn build_xmp_packet(meta: &XmpMetadata) -> Result<String, String> {
     if let Some(rating) = meta.rating {
         if !(-1..=5).contains(&rating) {
@@ -1068,33 +1843,45 @@ pub fn build_xmp_packet(meta: &XmpMetadata) -> Result<String, String> {
     if let Some(rating) = meta.rating {
         attrs.push_str(&format!(" xmp:Rating=\"{rating}\""));
     }
-    if let Some(label) = bounded_field(&meta.label) {
+    if let Some(label) = bounded_field(meta.label.as_deref(), "label")? {
         attrs.push_str(&format!(" xmp:Label=\"{}\"", xml_escape(&label)));
     }
     let mut body = String::new();
-    let alt = |tag: &str, value: &Option<String>, body: &mut String| {
-        if let Some(v) = bounded_field(value) {
+    let mut alt = |tag: &str, value: &Option<String>, name: &str| -> Result<(), String> {
+        if let Some(v) = bounded_field(value.as_deref(), name)? {
             body.push_str(&format!(
                 "   <{tag}><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></{tag}>\n",
                 xml_escape(&v)
             ));
         }
+        Ok(())
     };
-    alt("dc:title", &meta.title, &mut body);
-    alt("dc:description", &meta.description, &mut body);
-    alt("dc:rights", &meta.rights, &mut body);
-    if let Some(creator) = bounded_field(&meta.creator) {
+    alt("dc:title", &meta.title, "title")?;
+    alt("dc:description", &meta.description, "description")?;
+    alt("dc:rights", &meta.rights, "rights")?;
+    if let Some(creator) = bounded_field(meta.creator.as_deref(), "creator")? {
         body.push_str(&format!(
             "   <dc:creator><rdf:Seq><rdf:li>{}</rdf:li></rdf:Seq></dc:creator>\n",
             xml_escape(&creator)
         ));
     }
-    let keywords: Vec<String> = meta
-        .keywords
-        .iter()
-        .filter_map(|k| bounded_field(&Some(k.clone())))
-        .take(MAX_KEYWORDS)
-        .collect();
+    if meta.keywords.len() > MAX_KEYWORDS {
+        return Err(format!(
+            "XMP embed: {} keywords exceeds {MAX_KEYWORDS}",
+            meta.keywords.len()
+        ));
+    }
+    let mut keywords: Vec<String> = Vec::new();
+    for keyword in &meta.keywords {
+        // By reference: cloning each keyword to check it
+        // copied unbounded caller strings.
+        if let Some(k) = bounded_field(Some(keyword.as_str()), "keyword")? {
+            if keywords.contains(&k) {
+                return Err(format!("XMP embed: duplicate keyword {k:?}"));
+            }
+            keywords.push(k);
+        }
+    }
     if !keywords.is_empty() {
         body.push_str("   <dc:subject><rdf:Bag>");
         for k in &keywords {
@@ -1102,7 +1889,12 @@ pub fn build_xmp_packet(meta: &XmpMetadata) -> Result<String, String> {
         }
         body.push_str("</rdf:Bag></dc:subject>\n");
     }
-    if let Some(date) = bounded_field(&meta.create_date) {
+    if let Some(date) = bounded_field(meta.create_date.as_deref(), "create_date")? {
+        if !valid_xmp_date(&date) {
+            return Err(format!(
+                "XMP embed: create_date {date:?} is not a valid date"
+            ));
+        }
         body.push_str(&format!(
             "   <xmp:CreateDate>{}</xmp:CreateDate>\n",
             xml_escape(&date)
@@ -1139,16 +1931,28 @@ pub fn embed_xmp(data: &[u8], meta: &XmpMetadata) -> Result<(Vec<u8>, EmbedRepor
 
 fn embed_jpeg(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String> {
     const NS: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+    const EXT_NS: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
     let payload_len = NS.len() + packet.len();
     if payload_len + 2 > u16::MAX as usize {
         return Err("embed XMP: packet too large for one JPEG APP1 segment".into());
     }
-    // Walk segments, dropping any existing XMP APP1, and note
-    // where the JFIF APP0 ends so the new APP1 follows it.
-    let mut segments: Vec<&[u8]> = Vec::new();
+    let mut app1 = vec![0xFF, 0xE1];
+    app1.extend_from_slice(&((payload_len + 2) as u16).to_be_bytes());
+    app1.extend_from_slice(NS);
+    app1.extend_from_slice(packet.as_bytes());
+    // Single pass, no per-segment slice collection (a file of
+    // tiny COM segments amplified into a huge Vec of slices).
+    // Old XMP — main and extension packets, before SOS,
+    // between progressive scans, or appended after EOI — is
+    // dropped wherever it sits; the old walk copied
+    // everything from the first SOS verbatim, so the "tagged
+    // copy" carried the old packet alongside the new one.
+    let mut out = vec![0xFF, 0xD8];
     let mut replaced = false;
-    let mut insert_at = 0usize;
+    let mut inserted = false;
+    let (mut seen_sof, mut seen_sos, mut seen_eoi) = (false, false, false);
     let mut pos = 2usize;
+    let mut first_segment = true;
     loop {
         if data.get(pos) != Some(&0xFF) {
             return Err("embed XMP: malformed JPEG (expected marker)".into());
@@ -1158,12 +1962,55 @@ fn embed_jpeg(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
             marker_at += 1;
         }
         let marker = *data.get(marker_at).ok_or("embed XMP: truncated JPEG")?;
-        if marker == 0xDA || marker == 0xD9 {
-            segments.push(&data[pos..]);
+        if marker == 0xD9 {
+            seen_eoi = true;
+            if marker_at + 1 < data.len() {
+                // Appended data after EOI: old XMP APP1
+                // segments there are replaced (proof2
+                // contract), anything else was silently
+                // dropped while embed reported success.
+                let mut tail = marker_at + 1;
+                while tail < data.len() {
+                    if data.get(tail) != Some(&0xFF) {
+                        return Err("embed XMP: trailing data after JPEG EOI".into());
+                    }
+                    let mut m_at = tail + 1;
+                    while data.get(m_at) == Some(&0xFF) {
+                        m_at += 1;
+                    }
+                    let Some(&m) = data.get(m_at) else {
+                        return Err("embed XMP: trailing data after JPEG EOI".into());
+                    };
+                    let len_at = m_at + 1;
+                    let (Some(&hi), Some(&lo)) = (data.get(len_at), data.get(len_at + 1)) else {
+                        return Err("embed XMP: trailing data after JPEG EOI".into());
+                    };
+                    let seg_len = u16::from_be_bytes([hi, lo]) as usize;
+                    if seg_len < 2 {
+                        return Err("embed XMP: trailing data after JPEG EOI".into());
+                    }
+                    let Some(seg) = data.get(len_at + 2..len_at + seg_len) else {
+                        return Err("embed XMP: trailing data after JPEG EOI".into());
+                    };
+                    if m != 0xE1 || !(seg.starts_with(NS) || seg.starts_with(EXT_NS)) {
+                        return Err("embed XMP: trailing data after JPEG EOI".into());
+                    }
+                    replaced = true;
+                    tail = len_at + seg_len;
+                }
+            }
+            if !inserted {
+                out.extend_from_slice(&app1);
+                inserted = true;
+            }
+            out.extend_from_slice(&[0xFF, 0xD9]);
             break;
         }
+        if marker == 0x00 || marker == 0xD8 {
+            return Err("embed XMP: malformed JPEG marker".into());
+        }
         if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
-            segments.push(&data[pos..marker_at + 1]);
+            out.extend_from_slice(&data[pos..marker_at + 1]);
             pos = marker_at + 1;
             continue;
         }
@@ -1179,37 +2026,62 @@ fn embed_jpeg(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
         let seg = data
             .get(len_at + 2..seg_end)
             .ok_or("embed XMP: truncated JPEG segment")?;
-        if marker == 0xE1 && seg.starts_with(NS) {
+        if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            seen_sof = true;
+        }
+        let is_old_xmp = marker == 0xE1 && (seg.starts_with(NS) || seg.starts_with(EXT_NS));
+        if is_old_xmp {
             replaced = true;
         } else {
-            if marker == 0xE0 && segments.is_empty() {
-                insert_at = 1; // after JFIF APP0
+            // Insert after a leading JFIF APP0, else before
+            // the first segment.
+            if !inserted && !(first_segment && marker == 0xE0) {
+                out.extend_from_slice(&app1);
+                inserted = true;
             }
-            segments.push(&data[pos..seg_end]);
+            out.extend_from_slice(&data[pos..seg_end]);
+            if !inserted {
+                out.extend_from_slice(&app1);
+                inserted = true;
+            }
         }
+        first_segment = false;
         pos = seg_end;
-    }
-    let mut app1 = vec![0xFF, 0xE1];
-    app1.extend_from_slice(&((payload_len + 2) as u16).to_be_bytes());
-    app1.extend_from_slice(NS);
-    app1.extend_from_slice(packet.as_bytes());
-    let mut out = vec![0xFF, 0xD8];
-    for (i, seg) in segments.iter().enumerate() {
-        if i == insert_at {
-            out.extend_from_slice(&app1);
+        if marker == 0xDA {
+            seen_sos = true;
+            let mut i = pos;
+            let end = loop {
+                if i + 1 >= data.len() {
+                    return Err("embed XMP: JPEG has no EOI (truncated)".into());
+                }
+                if data[i] == 0xFF {
+                    match data[i + 1] {
+                        0x00 | 0xD0..=0xD7 => i += 2,
+                        0xFF => i += 1,
+                        _ => break i,
+                    }
+                } else {
+                    i += 1;
+                }
+            };
+            if end == pos {
+                return Err("embed XMP: JPEG scan has no entropy data".into());
+            }
+            out.extend_from_slice(&data[pos..end]);
+            pos = end;
         }
-        out.extend_from_slice(seg);
     }
-    if insert_at >= segments.len() {
-        out.extend_from_slice(&app1);
+    if !seen_sof || !seen_sos || !seen_eoi {
+        return Err("embed XMP: JPEG has no complete frame/scan".into());
     }
+    let bytes_after = out.len();
     Ok((
-        out.clone(),
+        out,
         EmbedReport {
             format: "JPEG",
             replaced_existing: replaced,
             bytes_before: data.len(),
-            bytes_after: out.len(),
+            bytes_after,
         },
     ))
 }
@@ -1268,7 +2140,7 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
         if is_old_xmp {
             replaced = true;
         } else {
-            if kind == b"IDAT" && !inserted {
+            if kind == b"IDAT" && len > 0 && !inserted {
                 out.extend_from_slice(&itxt);
                 inserted = true;
             }
@@ -1276,19 +2148,23 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
         }
         pos = end;
         if kind == b"IEND" {
+            if pos < data.len() {
+                return Err("embed XMP: trailing data after PNG IEND".into());
+            }
             break;
         }
     }
     if !inserted {
         return Err("embed XMP: PNG has no IDAT (not an image)".into());
     }
+    let bytes_after = out.len();
     Ok((
-        out.clone(),
+        out,
         EmbedReport {
             format: "PNG",
             replaced_existing: replaced,
             bytes_before: data.len(),
-            bytes_after: out.len(),
+            bytes_after,
         },
     ))
 }
@@ -1297,19 +2173,35 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
     let mut chunks: Vec<u8> = Vec::new();
     let mut replaced = false;
     let mut has_vp8x = false;
+    let mut seen_image = false;
+    let riff_len = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    let end_limit = if riff_len == 0 {
+        data.len()
+    } else {
+        8usize.saturating_add(riff_len).min(data.len())
+    };
     let mut pos = 12usize;
-    while pos + 8 <= data.len() {
+    while pos + 8 <= end_limit {
         let kind = &data[pos..pos + 4];
         let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
         let padded = len + (len & 1);
         let end = pos
             .checked_add(8)
             .and_then(|v| v.checked_add(padded))
-            .filter(|&e| e <= data.len())
+            .filter(|&e| e <= end_limit)
             .ok_or("embed XMP: truncated WebP chunk")?;
+        if (matches!(kind, b"VP8 " | b"VP8L") && len > 0) || (kind == b"ANMF" && len >= 16) {
+            seen_image = true;
+        }
         if kind == b"XMP " {
             replaced = true;
-        } else if kind == b"VP8X" && len >= 1 {
+        } else if kind == b"VP8X" {
+            // A VP8X that is short, duplicated, or not first
+            // produces output our own XMP reader rejects;
+            // refuse instead of reporting a false embed.
+            if len != 10 || has_vp8x || pos != 12 {
+                return Err("embed XMP: WebP VP8X chunk is malformed".into());
+            }
             has_vp8x = true;
             let mut chunk = data[pos..end].to_vec();
             chunk[8] |= 0b0000_0100; // XMP feature flag
@@ -1319,6 +2211,20 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
         }
         pos = end;
     }
+    if pos < end_limit {
+        // Partial trailing chunk inside the RIFF bounds
+        // was silently dropped.
+        return Err("embed XMP: WebP has a partial trailing chunk".into());
+    }
+    if end_limit < data.len() {
+        return Err("embed XMP: trailing data past WebP RIFF size".into());
+    }
+    if riff_len != 0 && 8usize.saturating_add(riff_len) > data.len() {
+        return Err("embed XMP: WebP RIFF size exceeds the file".into());
+    }
+    if !seen_image {
+        return Err("embed XMP: WebP has no image chunk".into());
+    }
     if !has_vp8x {
         // Promote simple -> extended: synthesize VP8X from the
         // first chunk's bitstream header. `chunks` currently
@@ -1326,10 +2232,27 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
         // which a simple file cannot validly carry anyway).
         let (width, height, alpha) = webp_simple_canvas(&chunks)
             .ok_or("embed XMP: WebP has no VP8X and its VP8/VP8L header is unreadable")?;
+        // Promotion flags must describe every chunk being
+        // copied: EXIF/ICCP present with flags clear made
+        // output our own readers reject.
+        let mut flags = 0b0000_0100 | if alpha { 0b0001_0000 } else { 0 };
+        let mut scan = 0usize;
+        while scan + 8 <= chunks.len() {
+            let kind = &chunks[scan..scan + 4];
+            let len = u32::from_le_bytes(chunks[scan + 4..scan + 8].try_into().unwrap()) as usize;
+            match kind {
+                b"ICCP" => flags |= 0b0010_0000,
+                b"EXIF" => flags |= 0b0000_1000,
+                b"ALPH" => flags |= 0b0001_0000,
+                b"ANIM" | b"ANMF" => flags |= 0b0000_0010,
+                _ => {}
+            }
+            scan += 8 + len + (len & 1);
+        }
         let mut vp8x = Vec::with_capacity(18);
         vp8x.extend_from_slice(b"VP8X");
         vp8x.extend_from_slice(&10u32.to_le_bytes());
-        vp8x.push(0b0000_0100 | if alpha { 0b0001_0000 } else { 0 });
+        vp8x.push(flags);
         vp8x.extend_from_slice(&[0, 0, 0]);
         vp8x.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
         vp8x.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
@@ -1342,18 +2265,26 @@ fn embed_webp(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), Strin
     if packet.len() % 2 == 1 {
         chunks.push(0);
     }
+    // Flags must describe the final chunk stream, not the
+    // input header: an EXIF chunk whose flag was clear stayed
+    // hidden from flag-checking readers, and flags claiming
+    // absent ICC/animation chunks survived the embed.
+    if chunks.len() >= 18 && &chunks[0..4] == b"VP8X" {
+        chunks[8] = webp_vp8x_flags(&chunks);
+    }
     let mut out = Vec::with_capacity(12 + chunks.len());
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&((4 + chunks.len()) as u32).to_le_bytes());
     out.extend_from_slice(b"WEBP");
     out.extend_from_slice(&chunks);
+    let bytes_after = out.len();
     Ok((
-        out.clone(),
+        out,
         EmbedReport {
             format: "WebP",
             replaced_existing: replaced,
             bytes_before: data.len(),
-            bytes_after: out.len(),
+            bytes_after,
         },
     ))
 }
@@ -1465,22 +2396,39 @@ mod tests {
         chunk.push(0); // language
         chunk.push(0); // translated
         chunk.extend(PACKET.as_bytes());
+        let ihdr = [0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0];
+        png.extend((ihdr.len() as u32).to_be_bytes());
+        png.extend(b"IHDR");
+        png.extend(ihdr);
+        png.extend(png_crc32(b"IHDR", &ihdr).to_be_bytes());
         png.extend((chunk.len() as u32).to_be_bytes());
         png.extend(b"iTXt");
         png.extend(&chunk);
-        png.extend([0; 4]); // CRC (not verified)
+        png.extend(png_crc32(b"iTXt", &chunk).to_be_bytes());
+        png.extend(0u32.to_be_bytes());
+        png.extend(b"IEND");
+        png.extend(png_crc32(b"IEND", &[]).to_be_bytes());
         assert_eq!(xmp_metadata(&png).rating, Some(4));
 
-        // WebP XMP chunk (odd length exercises padding).
-        let mut webp = b"RIFF".to_vec();
-        webp.extend([0; 4]);
-        webp.extend(b"WEBP");
-        webp.extend(b"XMP ");
-        webp.extend((PACKET.len() as u32).to_le_bytes());
-        webp.extend(PACKET.as_bytes());
+        // WebP XMP chunk in extended form (VP8X flag set;
+        // odd length exercises padding).
+        let mut chunks = Vec::new();
+        chunks.extend(b"VP8X");
+        chunks.extend(10u32.to_le_bytes());
+        chunks.extend([0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        chunks.extend(b"VP8 ");
+        chunks.extend(10u32.to_le_bytes());
+        chunks.extend([0x10, 2, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0]);
+        chunks.extend(b"XMP ");
+        chunks.extend((PACKET.len() as u32).to_le_bytes());
+        chunks.extend(PACKET.as_bytes());
         if PACKET.len() % 2 == 1 {
-            webp.push(0);
+            chunks.push(0);
         }
+        let mut webp = b"RIFF".to_vec();
+        webp.extend(((4 + chunks.len()) as u32).to_le_bytes());
+        webp.extend(b"WEBP");
+        webp.extend(chunks);
         assert_eq!(xmp_metadata(&webp).keywords.len(), 2);
 
         assert!(xmp_metadata(b"plain bytes").is_empty());
@@ -1507,14 +2455,22 @@ mod tests {
         let mut chunk = b"XML:com.adobe.xmp\0".to_vec();
         chunk.extend([1, 0, 0, 0]); // compressed, method 0, lang, translated
         chunk.extend(zlib_stored(PACKET.as_bytes()));
+        let ihdr = [0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0];
+        png.extend((ihdr.len() as u32).to_be_bytes());
+        png.extend(b"IHDR");
+        png.extend(ihdr);
+        png.extend(png_crc32(b"IHDR", &ihdr).to_be_bytes());
         png.extend((chunk.len() as u32).to_be_bytes());
         png.extend(b"iTXt");
         png.extend(&chunk);
-        png.extend([0; 4]);
+        png.extend(png_crc32(b"iTXt", &chunk).to_be_bytes());
+        png.extend(0u32.to_be_bytes());
+        png.extend(b"IEND");
+        png.extend(png_crc32(b"IEND", &[]).to_be_bytes());
         assert_eq!(xmp_metadata(&png).title.as_deref(), Some("Dusk & Coast"));
         // Corrupt compressed payload degrades to empty, no panic.
         let mut bad = png.clone();
-        let at = bad.len() - 6;
+        let at = bad.len() - 18; // inside compressed payload, before CRC+IEND
         bad[at] ^= 0xff;
         let _ = xmp_metadata(&bad);
 
@@ -1537,9 +2493,13 @@ mod tests {
                 out.extend(0u16.to_le_bytes());
                 out.extend(16u64.to_le_bytes());
                 out.extend(2u64.to_le_bytes());
-                for (tag, n, at) in [(700u16, PACKET.len(), xmp_at), (33723, iim.len(), iim_at)] {
+                // XMP is BYTE; IPTC-NAA (33723) is LONG, count in 4-byte units.
+                for (tag, ty, n, at) in [
+                    (700u16, 1u16, PACKET.len(), xmp_at),
+                    (33723, 4, iim.len().div_ceil(4), iim_at),
+                ] {
                     out.extend(tag.to_le_bytes());
-                    out.extend(1u16.to_le_bytes()); // BYTE
+                    out.extend(ty.to_le_bytes());
                     out.extend((n as u64).to_le_bytes());
                     out.extend((at as u64).to_le_bytes());
                 }
@@ -1548,9 +2508,12 @@ mod tests {
                 out.extend(b"II*\0");
                 out.extend(8u32.to_le_bytes());
                 out.extend(2u16.to_le_bytes());
-                for (tag, n, at) in [(700u16, PACKET.len(), xmp_at), (33723, iim.len(), iim_at)] {
+                for (tag, ty, n, at) in [
+                    (700u16, 1u16, PACKET.len(), xmp_at),
+                    (33723, 4, iim.len().div_ceil(4), iim_at),
+                ] {
                     out.extend(tag.to_le_bytes());
-                    out.extend(1u16.to_le_bytes());
+                    out.extend(ty.to_le_bytes());
                     out.extend((n as u32).to_le_bytes());
                     out.extend((at as u32).to_le_bytes());
                 }
@@ -1561,6 +2524,7 @@ mod tests {
                 out.push(0);
             }
             out.extend(iim);
+            out.resize(out.len() + (4 - iim.len() % 4) % 4, 0); // LONG padding
             out
         };
         for big in [false, true] {
@@ -1645,9 +2609,10 @@ mod tests {
             v.extend_from_slice(body);
             v
         };
-        jpeg.extend(seg(0xE0, b"JFIF\0\x01\x01"));
+        jpeg.extend(seg(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0"));
         jpeg.extend(seg(0xE1, b"Exif\0\0gps-data-here"));
         jpeg.extend(seg(0xFE, b"a comment"));
+        jpeg.extend(seg(0xC0, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0])); // SOF0
         jpeg.extend(seg(0xDA, &[1, 1, 0, 0, 63, 0]));
         jpeg.extend_from_slice(&[0x11, 0x22, 0xFF, 0xD9]);
         let (clean, report) = strip_metadata(&jpeg, false).unwrap();
@@ -1715,6 +2680,7 @@ mod tests {
         jpeg.extend([0; 9]);
         jpeg.extend([0xFF, 0xE1, 0, 8]);
         jpeg.extend(b"Exif\0\0");
+        jpeg.extend([0xFF, 0xC0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0]); // SOF0
         jpeg.extend([0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 0x3F, 0, 0x11, 0xFF, 0xD9]);
         let (out, report) = embed_xmp(&jpeg, &meta).unwrap();
         assert_eq!(report.format, "JPEG");
@@ -1850,9 +2816,8 @@ mod chunk4_tests {
         }
         let meta = parse_iim(&stream);
         assert_eq!(
-            meta.date_created.as_deref(),
-            Some("99999999"),
-            "not reformatted as a date"
+            meta.date_created, None,
+            "a non-date is not reported as a date (proof3)"
         );
         assert_eq!(meta.keywords, vec!["dusk"]);
         // A real leap date formats.
