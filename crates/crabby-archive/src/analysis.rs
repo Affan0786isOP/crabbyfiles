@@ -596,6 +596,11 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
             .collect();
         let mut reported: HashSet<String> = HashSet::new();
         for e in entries {
+            // Over-long names are already unsafe-flagged;
+            // hashing every ancestor prefix was quadratic.
+            if e.name.len() > 4096 {
+                continue;
+            }
             let fold = destination_fold(&e.name);
             let mut ancestor = fold.as_str();
             while let Some((parent, _)) = ancestor.rsplit_once('/') {
@@ -888,6 +893,9 @@ pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
     let file_set: HashSet<&str> = file_names.iter().map(|f| f.as_str()).collect();
     let mut reported_parents: HashSet<String> = HashSet::new();
     for key in &item_folds {
+        if key.len() > 4096 {
+            continue; // already an unsafe-name problem
+        }
         // Folded ancestors: `Docs` file + `docs/child` is
         // file-is-parent on case-insensitive filesystems,
         // and NFC/NFD spellings are one tree on APFS.
