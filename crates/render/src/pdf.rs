@@ -27,9 +27,12 @@
 //!   claim, an unreadable Flags/descriptor, or a FontName naming
 //!   another family likewise mints no guessed fallback; a style
 //!   variant of the same family is the same face),
-//!   Type0/CIDFontType2 with
-//!   Identity-H, `/ToUnicode` CMaps, `/Widths`/`/MissingWidth` and CID
-//!   `/W` widths,
+//!   Type0/CID fonts only with an identifiable descendant
+//!   (exactly one CIDFontType0/2, matching BaseFont, readable
+//!   CIDSystemInfo) and Identity-H encoding -- any other
+//!   descendant/encoding claim mints no glyphs or metrics,
+//!   exact `/ToUnicode` text aside -- `/Widths`/`/MissingWidth`
+//!   and CID `/DW`/`/W` widths,
 //!   embedded TrueType (`FontFile2`) and OpenType (`FontFile3`)
 //!   glyphs (a present but unusable/mismatched descriptor or
 //!   font-file stream mints no substitute glyphs or guessed
@@ -3383,12 +3386,29 @@ struct FontInfo {
     /// or duplicate-differing) that mints no glyph.
     cid_to_gid: Option<Vec<u16>>,
     cid_to_gid_identity: bool,
+    /// A Type0 font whose descendant or code-to-CID map
+    /// is ambiguous/unreadable (DescendantFonts not
+    /// exactly one readable CIDFontType0/2 descendant
+    /// with matching BaseFont and a readable
+    /// CIDSystemInfo, Encoding not Identity-H, or
+    /// descendant/parent placement confusion): no glyph
+    /// face and no metric are minted, exact ToUnicode
+    /// text still extracts.
+    cid_unusable: bool,
+    /// A trusted descendant's DW or W was present but
+    /// unreadable: exact W entries still apply when DW
+    /// alone is unreadable, but no code falls back to a
+    /// guessed default/face metric.
+    cid_width_unusable: bool,
     /// Lazily loaded system substitute.
     system: std::cell::RefCell<Option<Option<Rc<Font>>>>,
 }
 
 impl FontInfo {
     fn glyph_font(&self) -> Option<Rc<Font>> {
+        if self.cid_unusable {
+            return None;
+        }
         if let Some(f) = &self.embedded {
             return Some(f.clone());
         }
@@ -3404,26 +3424,38 @@ impl FontInfo {
 
     fn width_of(&self, code: u32, unicode: Option<&str>) -> f32 {
         if self.cid {
+            // An unidentifiable descendant/encoding mints
+            // no metric at all; a trusted descendant's
+            // exact W, then its declared DW (or the spec
+            // 1000 default when DW is absent), are the
+            // metric -- never the glyph face's advance.
+            // An unreadable DW/W mints no fallback metric.
+            // An unusable embedded claim does not disturb
+            // these declared widths.
+            if self.cid_unusable {
+                return 0.0;
+            }
             if let Some(w) = self.cid_widths.get(&code) {
                 return *w;
             }
-        } else if let Some(w) = self.widths.get(&code) {
+            if self.cid_width_unusable {
+                return 0.0;
+            }
+            return self.default_width;
+        }
+        if let Some(w) = self.widths.get(&code) {
             return *w;
         }
         // The descriptor's declared missing width beats
         // the glyph face's advance and the 500/600 guess,
         // the same way a Widths entry does.
-        if !self.cid {
-            if let Some(w) = self.missing_width {
-                return w;
-            }
+        if let Some(w) = self.missing_width {
+            return w;
         }
         // An unusable embedded claim mints no guessed
-        // metric: simple codes advance zero (the CID
-        // default width is the spec-declared DW default,
-        // not a guess, so it stands).
+        // metric: uncovered simple codes advance zero.
         if self.embedded_unusable {
-            return if self.cid { self.default_width } else { 0.0 };
+            return 0.0;
         }
         if let (Some(font), Some(text)) = (self.glyph_font(), unicode) {
             if let Some(ch) = text.chars().next() {
@@ -3433,9 +3465,7 @@ impl FontInfo {
                 }
             }
         }
-        if self.cid {
-            self.default_width
-        } else if self.base_font.contains("Courier") {
+        if self.base_font.contains("Courier") {
             600.0
         } else {
             500.0
@@ -4907,26 +4937,125 @@ impl<'a> Interp<'a> {
                 .filter(|w| w.is_finite() && *w >= 0.0)
         };
         let subtype = clean_name(unique(dict, "Subtype"));
-        let mut base_font = clean_name(unique(dict, "BaseFont"));
+        let base_font = clean_name(unique(dict, "BaseFont"));
         let cid = subtype == "Type0";
-        // Font descriptor (direct, or via the descendant
-        // for Type0). DescendantFonts names exactly one
-        // descendant; any other count makes the descendant
-        // untrusted.
+        // Type0 identity (proof185): the descendant and
+        // the code-to-CID map must both be identifiable
+        // before any glyph or metric is minted from them.
+        // DescendantFonts names exactly one readable
+        // CIDFontType0/2 descendant whose BaseFont is the
+        // same family as the parent's and whose
+        // CIDSystemInfo is a readable
+        // Registry/Ordering/Supplement triple; the parent
+        // BaseFont must be readable; Encoding must be
+        // Identity-H, the one carried code-to-CID map (a
+        // named/stream CMap, Identity-V, a simple-font
+        // encoding, a wrong-type or differing-duplicate
+        // Encoding leaves the CID a written code indexes
+        // unknown); and descendant-only entries
+        // (DW/W/FontDescriptor/CIDSystemInfo/CIDToGIDMap,
+        // simple-font Widths) in the parent, or
+        // parent-only entries (Encoding/ToUnicode/Widths)
+        // in the descendant, are placement confusion about
+        // which dict governs. Any failure poisons glyphs
+        // and metrics whole -- never the first descendant,
+        // never parent DW/W/FontDescriptor as a fallback,
+        // never WinAnsi/simple guessing -- while exact
+        // ToUnicode text still extracts. A present /Type
+        // naming a non-font on either side is likewise
+        // contradictory; an absent /Type or descendant
+        // FontDescriptor keeps the established lenient
+        // reading. CIDToGIDMap belongs to CIDFontType2
+        // only.
         let mut descendant_dict: Option<Vec<(String, Obj)>> = None;
+        let mut descendant_subtype = String::new();
+        let mut cid_unusable = false;
         if cid {
-            if let Some(Obj::Array(desc)) = unique(dict, "DescendantFonts") {
-                if desc.len() == 1 {
-                    if let Some(d) = self.doc.resolve(&desc[0]).as_dict().cloned() {
-                        if base_font.is_empty() {
-                            base_font = clean_name(unique(&d, "BaseFont"));
+            let type_ok = |d: &[(String, Obj)]| {
+                !d.iter().any(|(k, _)| k == "Type")
+                    || matches!(unique(d, "Type"), Some(Obj::Name(ref n)) if n == "Font")
+            };
+            let clean_string = |o: Option<Obj>| match o {
+                Some(Obj::Str(bytes)) => std::str::from_utf8(&bytes).is_ok_and(|t| {
+                    !t.is_empty() && t.chars().all(|c| !c.is_control() && !is_spoofing_format(c))
+                }),
+                _ => false,
+            };
+            cid_unusable = !type_ok(dict)
+                || base_font.is_empty()
+                || !matches!(
+                    unique(dict, "Encoding"),
+                    Some(Obj::Name(ref n)) if n == "Identity-H"
+                )
+                || dict.iter().any(|(k, _)| {
+                    matches!(
+                        k.as_str(),
+                        "DW" | "W"
+                            | "FontDescriptor"
+                            | "CIDSystemInfo"
+                            | "CIDToGIDMap"
+                            | "Widths"
+                            | "FirstChar"
+                            | "LastChar"
+                    )
+                });
+            let descendant = match unique(dict, "DescendantFonts") {
+                Some(Obj::Array(desc)) if desc.len() == 1 => match self.doc.resolve(&desc[0]) {
+                    Obj::Dict(d) => Some(d),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match descendant {
+                Some(d) => {
+                    let d_subtype = clean_name(unique(&d, "Subtype"));
+                    let d_base = clean_name(unique(&d, "BaseFont"));
+                    let system_info_ok = match unique(&d, "CIDSystemInfo") {
+                        Some(Obj::Dict(info)) => {
+                            clean_string(unique(&info, "Registry"))
+                                && clean_string(unique(&info, "Ordering"))
+                                && matches!(
+                                    unique(&info, "Supplement"),
+                                    Some(Obj::Int(i)) if i >= 0
+                                )
                         }
+                        _ => false,
+                    };
+                    if !type_ok(&d)
+                        || !matches!(d_subtype.as_str(), "CIDFontType0" | "CIDFontType2")
+                        || d_base.is_empty()
+                        || (!base_font.is_empty()
+                            && family_core(&d_base, true) != family_core(&base_font, true))
+                        || !system_info_ok
+                        || d.iter().any(|(k, _)| {
+                            matches!(
+                                k.as_str(),
+                                "Encoding" | "ToUnicode" | "Widths" | "FirstChar" | "LastChar"
+                            )
+                        })
+                        || (d_subtype == "CIDFontType0"
+                            && d.iter().any(|(k, _)| k == "CIDToGIDMap"))
+                    {
+                        cid_unusable = true;
+                    } else {
+                        descendant_subtype = d_subtype;
                         descendant_dict = Some(d);
                     }
                 }
+                None => cid_unusable = true,
+            }
+            if cid_unusable {
+                descendant_dict = None;
             }
         }
-        let width_source = descendant_dict.clone().unwrap_or_else(|| dict.to_vec());
+        // An unusable Type0 reads DW/W/FontDescriptor from
+        // nowhere: the parent dict is not a fallback
+        // descendant.
+        let width_source = if cid {
+            descendant_dict.clone().unwrap_or_default()
+        } else {
+            dict.to_vec()
+        };
         // A present but unusable FontDescriptor (wrong-type
         // or duplicate-differing) could be claiming a
         // symbolic face; a descriptor whose FontName names
@@ -5047,12 +5176,14 @@ impl<'a> Interp<'a> {
             differences_poisoned: HashSet::new(),
             widths: HashMap::new(),
             cid_widths: HashMap::new(),
-            default_width: 1000.0,
+            default_width: if cid_unusable { 0.0 } else { 1000.0 },
             missing_width: None,
             embedded: None,
             embedded_unusable: false,
             cid_to_gid: None,
             cid_to_gid_identity: false,
+            cid_unusable,
+            cid_width_unusable: false,
             system: std::cell::RefCell::new(None),
         };
         // Encoding: a named base, or a dict whose
@@ -5193,11 +5324,29 @@ impl<'a> Interp<'a> {
                 }
             }
         }
-        if let Some(dw) = unique(&width_source, "DW").and_then(|o| valid_width(&o)) {
-            info.default_width = dw;
+        // DW/W in a trusted descendant: absent DW keeps
+        // the spec 1000 default, but a present DW/W that
+        // is wrong-type, out of range or a differing
+        // duplicate mints no fallback metric (exact W
+        // entries survive an unreadable DW; an unreadable
+        // W leaves its covered set unknown, so DW does
+        // not resurrect any code).
+        if width_source.iter().any(|(k, _)| k == "DW") {
+            match unique(&width_source, "DW").and_then(|o| valid_width(&o)) {
+                Some(dw) => info.default_width = dw,
+                None if cid => {
+                    info.cid_width_unusable = true;
+                    info.default_width = 0.0;
+                }
+                None => {}
+            }
         }
-        if let Some(Obj::Array(w)) = unique(&width_source, "W") {
-            parse_cid_widths(&w, self.doc, &mut info.cid_widths);
+        if width_source.iter().any(|(k, _)| k == "W") {
+            match unique(&width_source, "W") {
+                Some(Obj::Array(w)) => parse_cid_widths(&w, self.doc, &mut info.cid_widths),
+                _ if cid => info.cid_width_unusable = true,
+                _ => {}
+            }
         }
         // Only a trusted descriptor (readable, FontName
         // matching BaseFont family) contributes its
@@ -5291,14 +5440,20 @@ impl<'a> Interp<'a> {
                                 let l3 = declared(d, "Length3");
                                 let subtype_present = d.iter().any(|(k, _)| k == "Subtype");
                                 coherent = match *kind {
+                                    // The program kind must be
+                                    // the descendant's declared
+                                    // kind: TrueType only under
+                                    // CIDFontType2, no Type1
+                                    // program under a CIDFont.
                                     "FontFile2" => {
-                                        !subtype_present
+                                        descendant_subtype != "CIDFontType0"
+                                            && !subtype_present
                                             && l2 == Some(None)
                                             && l3 == Some(None)
                                             && (l1 == Some(None) || l1 == Some(Some(bytes.len())))
                                     }
                                     "FontFile" => {
-                                        !subtype_present
+                                        !cid && !subtype_present
                                             && match (l1, l2, l3) {
                                                 (Some(Some(a)), Some(Some(b)), Some(Some(c))) => {
                                                     a > 0
@@ -5317,8 +5472,10 @@ impl<'a> Interp<'a> {
                                             && (l1 == Some(None) || l1 == Some(Some(bytes.len())))
                                             && match unique(d, "Subtype") {
                                                 Some(Obj::Name(name))
-                                                    if name == "Type1C"
-                                                        || name == "CIDFontType0C" =>
+                                                    if (name == "Type1C" && !cid)
+                                                        || (name == "CIDFontType0C"
+                                                            && descendant_subtype
+                                                                != "CIDFontType2") =>
                                                 {
                                                     true
                                                 }
@@ -8903,10 +9060,14 @@ mod tests {
                 Obj::Array(vec![descendant.clone(), descendant]),
             ),
         ]);
+        // proof185: an ambiguous descendant mints no
+        // metric at all, not even the spec DW default.
         assert_eq!(
-            info.default_width, 1000.0,
+            info.default_width, 0.0,
             "multi-descendant font trusted first entry"
         );
+        assert_eq!(info.width_of(65, None), 0.0);
+        assert!(info.glyph_font().is_none());
     }
 
     #[test]
@@ -10060,6 +10221,7 @@ mod tests {
             proof180_font(vec![
                 proof180_kv("Subtype", Obj::Name("Type0".into())),
                 proof180_kv("BaseFont", Obj::Name("ABCDEF+Custom".into())),
+                proof180_kv("Encoding", Obj::Name("Identity-H".into())),
                 proof180_kv(
                     "ToUnicode",
                     proof181_stream(b"1 beginbfchar\n<0041> <03B1>\nendbfchar"),
@@ -10069,6 +10231,7 @@ mod tests {
                     Obj::Array(vec![Obj::Dict(vec![
                         proof180_kv("Subtype", Obj::Name("CIDFontType2".into())),
                         proof180_kv("BaseFont", Obj::Name("ABCDEF+Custom".into())),
+                        proof180_kv("CIDSystemInfo", proof185_cid_system_info()),
                         proof180_kv("FontDescriptor", fd),
                     ])]),
                 ),
@@ -10521,6 +10684,7 @@ mod tests {
         let info = proof180_font(vec![
             proof180_kv("Subtype", Obj::Name("Type0".into())),
             proof180_kv("BaseFont", Obj::Name("ABCDEF+Custom".into())),
+            proof180_kv("Encoding", Obj::Name("Identity-H".into())),
             proof180_kv(
                 "ToUnicode",
                 proof181_stream(b"1 beginbfchar\n<0041> <03B1>\nendbfchar"),
@@ -10528,7 +10692,9 @@ mod tests {
             proof180_kv(
                 "DescendantFonts",
                 Obj::Array(vec![Obj::Dict(vec![
+                    proof180_kv("Subtype", Obj::Name("CIDFontType2".into())),
                     proof180_kv("BaseFont", Obj::Name("ABCDEF+Custom".into())),
+                    proof180_kv("CIDSystemInfo", proof185_cid_system_info()),
                     proof180_kv(
                         "FontDescriptor",
                         proof183_fd(vec![
@@ -10752,19 +10918,649 @@ mod tests {
         assert!(info.embedded.is_some(), "Wingdings embedded refused");
     }
 
-    fn proof181_cid_font(map: Option<Obj>) -> FontInfo {
-        let mut descendant = vec![proof180_kv(
+    fn proof185_cid_system_info() -> Obj {
+        Obj::Dict(vec![
+            proof180_kv("Registry", Obj::Str(b"Adobe".to_vec())),
+            proof180_kv("Ordering", Obj::Str(b"Identity".to_vec())),
+            proof180_kv("Supplement", Obj::Int(0)),
+        ])
+    }
+
+    fn proof185_descendant_entries() -> Vec<(String, Obj)> {
+        vec![
+            proof180_kv("Subtype", Obj::Name("CIDFontType2".into())),
+            proof180_kv("BaseFont", Obj::Name("ABCDEF+Custom".into())),
+            proof180_kv("CIDSystemInfo", proof185_cid_system_info()),
+            proof180_kv("DW", Obj::Int(500)),
+            proof180_kv(
+                "W",
+                Obj::Array(vec![Obj::Int(65), Obj::Array(vec![Obj::Int(600)])]),
+            ),
+            proof180_kv(
+                "FontDescriptor",
+                proof183_fd(vec![
+                    proof180_kv("FontName", Obj::Name("Custom".into())),
+                    proof180_kv("Flags", Obj::Int(32)),
+                    proof180_kv("FontFile2", proof181_stream(proof184_ttf())),
+                ]),
+            ),
+        ]
+    }
+
+    fn proof185_parent_entries() -> Vec<(String, Obj)> {
+        vec![
+            proof180_kv("Subtype", Obj::Name("Type0".into())),
+            proof180_kv("BaseFont", Obj::Name("ABCDEF+Custom".into())),
+            proof180_kv("Encoding", Obj::Name("Identity-H".into())),
+            proof180_kv(
+                "ToUnicode",
+                proof181_stream(b"1 beginbfchar\n<0041> <03B1>\nendbfchar"),
+            ),
+            proof180_kv(
+                "DescendantFonts",
+                Obj::Array(vec![Obj::Dict(proof185_descendant_entries())]),
+            ),
+        ]
+    }
+
+    /// Replace (or, with `None`, remove) every entry for
+    /// `key`, so a variant differs from the valid font in
+    /// exactly the named claim.
+    fn proof185_set(
+        mut entries: Vec<(String, Obj)>,
+        key: &str,
+        value: Option<Obj>,
+    ) -> Vec<(String, Obj)> {
+        entries.retain(|(k, _)| k != key);
+        if let Some(value) = value {
+            entries.push(proof180_kv(key, value));
+        }
+        entries
+    }
+
+    fn proof185_with_descendant(descendant: Vec<(String, Obj)>) -> FontInfo {
+        proof180_font(proof185_set(
+            proof185_parent_entries(),
+            "DescendantFonts",
+            Some(Obj::Array(vec![Obj::Dict(descendant)])),
+        ))
+    }
+
+    /// An ambiguous/unreadable descendant (or code-to-CID
+    /// map) mints no glyph face and no metric, exact W/DW
+    /// included: those numbers belong to a descendant we
+    /// cannot identify. Exact ToUnicode text, which maps
+    /// the written code directly, still extracts; nothing
+    /// else is guessed.
+    fn proof185_assert_poisoned(info: &FontInfo, what: &str) {
+        assert!(info.cid, "{what}: not CID");
+        assert!(info.embedded.is_none(), "{what}: embedded loaded");
+        assert!(info.glyph_font().is_none(), "{what}: substitute glyphs");
+        assert_eq!(info.width_of(65, Some("\u{03b1}")), 0.0, "{what}: W metric");
+        assert_eq!(info.width_of(66, None), 0.0, "{what}: DW metric");
+        assert_eq!(
+            info.unicode_of(65).as_deref(),
+            Some("\u{03b1}"),
+            "{what}: exact ToUnicode lost"
+        );
+        assert_eq!(info.unicode_of(66), None, "{what}: guessed text");
+    }
+
+    #[test]
+    fn proof185_valid_type0_identity_keeps() {
+        // Spec-complete Type0/Identity-H/CIDFontType2 keeps
+        // embedded glyphs, exact W, declared DW (never the
+        // face advance) and exact ToUnicode.
+        let info = proof180_font(proof185_parent_entries());
+        assert!(info.embedded.is_some(), "valid descendant refused");
+        assert!(info.glyph_font().is_some());
+        assert_eq!(info.width_of(65, Some("\u{03b1}")), 600.0, "exact W");
+        assert_eq!(info.width_of(66, Some("b")), 500.0, "declared DW");
+        assert_eq!(info.unicode_of(65).as_deref(), Some("\u{03b1}"));
+        assert_eq!(info.unicode_of(66), None);
+        // Identical duplicates of the identity claims keep.
+        let mut parent = proof185_parent_entries();
+        parent.push(proof180_kv("Encoding", Obj::Name("Identity-H".into())));
+        let descendant = Obj::Array(vec![Obj::Dict(proof185_descendant_entries())]);
+        parent.push(proof180_kv("DescendantFonts", descendant));
+        let info = proof180_font(parent);
+        assert!(info.embedded.is_some(), "identical duplicates refused");
+        assert_eq!(info.width_of(65, None), 600.0);
+        // A style variant of the same family in the
+        // descendant BaseFont is the same face.
+        let info = proof185_with_descendant(proof185_set(
+            proof185_descendant_entries(),
+            "BaseFont",
+            Some(Obj::Name("ABCDEF+Custom-Bold".into())),
+        ));
+        assert!(info.embedded.is_some(), "style-variant descendant refused");
+        // CIDFontType0 with a coherent CIDFontType0C program
+        // keeps the documented no-decode limit: substitution
+        // glyphs and exact widths, no embedded face.
+        let mut descendant = proof185_set(
+            proof185_descendant_entries(),
+            "Subtype",
+            Some(Obj::Name("CIDFontType0".into())),
+        );
+        descendant = proof185_set(
+            descendant,
             "FontDescriptor",
-            Obj::Dict(vec![proof180_kv(
+            Some(proof183_fd(vec![
+                proof180_kv("FontName", Obj::Name("Custom".into())),
+                proof180_kv("Flags", Obj::Int(32)),
+                proof180_kv(
+                    "FontFile3",
+                    Obj::Stream(
+                        vec![proof180_kv("Subtype", Obj::Name("CIDFontType0C".into()))],
+                        b"coherent cff program".to_vec(),
+                    ),
+                ),
+            ])),
+        );
+        let info = proof185_with_descendant(descendant);
+        assert!(info.embedded.is_none());
+        assert!(info.glyph_font().is_some(), "CIDFontType0 refused");
+        assert_eq!(info.width_of(65, None), 600.0);
+        assert_eq!(info.width_of(66, None), 500.0);
+    }
+
+    #[test]
+    fn proof185_descendant_count_and_type() {
+        // Missing DescendantFonts: DW/W/FontDescriptor
+        // planted in the Type0 parent (where they do not
+        // belong) must not be read as the descendant's.
+        let mut parent = proof185_set(proof185_parent_entries(), "DescendantFonts", None);
+        parent.push(proof180_kv("DW", Obj::Int(250)));
+        parent.push(proof180_kv(
+            "W",
+            Obj::Array(vec![Obj::Int(65), Obj::Array(vec![Obj::Int(250)])]),
+        ));
+        parent.push(proof180_kv(
+            "FontDescriptor",
+            proof183_fd(vec![proof180_kv(
                 "FontFile2",
-                proof181_stream(include_bytes!("../../text/assets/crabby-fallback-sans.ttf")),
+                proof181_stream(proof184_ttf()),
             )]),
-        )];
+        ));
+        proof185_assert_poisoned(&proof180_font(parent), "missing DescendantFonts");
+        // Empty, multiple (never silently the first),
+        // wrong-type and differing-duplicate arrays.
+        let valid = Obj::Dict(proof185_descendant_entries());
+        let mut other = proof185_set(proof185_descendant_entries(), "DW", Some(Obj::Int(250)));
+        other = proof185_set(
+            other,
+            "W",
+            Some(Obj::Array(vec![
+                Obj::Int(65),
+                Obj::Array(vec![Obj::Int(250)]),
+            ])),
+        );
+        for (what, value) in [
+            ("empty", Obj::Array(Vec::new())),
+            (
+                "multiple",
+                Obj::Array(vec![valid.clone(), Obj::Dict(other.clone())]),
+            ),
+            ("wrong-type name", Obj::Name("Custom".into())),
+            ("wrong-type dict", valid.clone()),
+            ("wrong-type int", Obj::Int(1)),
+            ("null", Obj::Null),
+        ] {
+            let info = proof180_font(proof185_set(
+                proof185_parent_entries(),
+                "DescendantFonts",
+                Some(value),
+            ));
+            proof185_assert_poisoned(&info, what);
+        }
+        let mut parent = proof185_parent_entries();
+        parent.push(proof180_kv(
+            "DescendantFonts",
+            Obj::Array(vec![Obj::Dict(other)]),
+        ));
+        proof185_assert_poisoned(&proof180_font(parent), "differing duplicate");
+        // Non-dict entries and a broken indirect reference:
+        // the one named descendant cannot be read.
+        for (what, entry) in [
+            ("name entry", Obj::Name("Custom".into())),
+            ("int entry", Obj::Int(1)),
+            ("null entry", Obj::Null),
+            ("array entry", Obj::Array(vec![valid.clone()])),
+            (
+                "stream entry",
+                Obj::Stream(proof185_descendant_entries(), Vec::new()),
+            ),
+            ("broken ref entry", Obj::Ref(999, 0)),
+        ] {
+            let info = proof180_font(proof185_set(
+                proof185_parent_entries(),
+                "DescendantFonts",
+                Some(Obj::Array(vec![entry])),
+            ));
+            proof185_assert_poisoned(&info, what);
+        }
+    }
+
+    #[test]
+    fn proof185_descendant_identity() {
+        // Descendant Subtype must name a CIDFont type:
+        // absent, another font type, a lookalike,
+        // wrong-type and differing duplicates are all an
+        // unidentifiable descendant.
+        for (what, subtype) in [
+            ("subtype absent", None),
+            ("subtype Type1", Some(Obj::Name("Type1".into()))),
+            ("subtype TrueType", Some(Obj::Name("TrueType".into()))),
+            ("subtype Type0", Some(Obj::Name("Type0".into()))),
+            ("subtype lookalike", Some(Obj::Name("CIDFontType2x".into()))),
+            ("subtype wrong-type", Some(Obj::Int(2))),
+        ] {
+            let info = proof185_with_descendant(proof185_set(
+                proof185_descendant_entries(),
+                "Subtype",
+                subtype,
+            ));
+            proof185_assert_poisoned(&info, what);
+        }
+        let mut descendant = proof185_descendant_entries();
+        descendant.push(proof180_kv("Subtype", Obj::Name("CIDFontType0".into())));
+        proof185_assert_poisoned(
+            &proof185_with_descendant(descendant),
+            "subtype differing duplicate",
+        );
+        // BaseFont: required on both sides, readable, and
+        // the same family. A descendant naming another
+        // face is not this font's descendant.
+        for (what, base) in [
+            ("descendant BaseFont absent", None),
+            (
+                "descendant BaseFont mismatch",
+                Some(Obj::Name("ABCDEF+Other".into())),
+            ),
+            ("descendant BaseFont wrong-type", Some(Obj::Int(1))),
+            (
+                "descendant BaseFont spoofing",
+                Some(Obj::Name("Custom\u{202e}".into())),
+            ),
+        ] {
+            let info = proof185_with_descendant(proof185_set(
+                proof185_descendant_entries(),
+                "BaseFont",
+                base,
+            ));
+            proof185_assert_poisoned(&info, what);
+        }
+        let mut descendant = proof185_descendant_entries();
+        descendant.push(proof180_kv("BaseFont", Obj::Name("ABCDEF+Other".into())));
+        proof185_assert_poisoned(
+            &proof185_with_descendant(descendant),
+            "descendant BaseFont differing duplicate",
+        );
+        for (what, base) in [
+            ("parent BaseFont absent", None),
+            ("parent BaseFont wrong-type", Some(Obj::Int(1))),
+        ] {
+            let info = proof180_font(proof185_set(proof185_parent_entries(), "BaseFont", base));
+            proof185_assert_poisoned(&info, what);
+        }
+        // A present /Type naming something other than a
+        // font, on either side, is a contradictory claim.
+        let info = proof185_with_descendant({
+            let mut d = proof185_descendant_entries();
+            d.push(proof180_kv("Type", Obj::Name("XObject".into())));
+            d
+        });
+        proof185_assert_poisoned(&info, "descendant Type XObject");
+        let info = proof180_font({
+            let mut p = proof185_parent_entries();
+            p.push(proof180_kv("Type", Obj::Name("XObject".into())));
+            p
+        });
+        proof185_assert_poisoned(&info, "parent Type XObject");
+        // CIDSystemInfo: required, a dict, and a readable
+        // Registry/Ordering/Supplement triple. Without it
+        // the CID collection the codes index is unknown.
+        for (what, value) in [
+            ("CIDSystemInfo absent", None),
+            ("CIDSystemInfo wrong-type", Some(Obj::Name("Adobe".into()))),
+            (
+                "CIDSystemInfo stream",
+                Some(Obj::Stream(
+                    vec![
+                        proof180_kv("Registry", Obj::Str(b"Adobe".to_vec())),
+                        proof180_kv("Ordering", Obj::Str(b"Identity".to_vec())),
+                        proof180_kv("Supplement", Obj::Int(0)),
+                    ],
+                    Vec::new(),
+                )),
+            ),
+            ("CIDSystemInfo empty dict", Some(Obj::Dict(Vec::new()))),
+        ] {
+            let info = proof185_with_descendant(proof185_set(
+                proof185_descendant_entries(),
+                "CIDSystemInfo",
+                value,
+            ));
+            proof185_assert_poisoned(&info, what);
+        }
+        let mut descendant = proof185_descendant_entries();
+        descendant.push(proof180_kv(
+            "CIDSystemInfo",
+            Obj::Dict(vec![
+                proof180_kv("Registry", Obj::Str(b"Adobe".to_vec())),
+                proof180_kv("Ordering", Obj::Str(b"Japan1".to_vec())),
+                proof180_kv("Supplement", Obj::Int(0)),
+            ]),
+        ));
+        proof185_assert_poisoned(
+            &proof185_with_descendant(descendant),
+            "CIDSystemInfo differing duplicate",
+        );
+        // Subkey claims inside a present CIDSystemInfo.
+        let info_with = |entries: Vec<(String, Obj)>| {
+            proof185_with_descendant(proof185_set(
+                proof185_descendant_entries(),
+                "CIDSystemInfo",
+                Some(Obj::Dict(entries)),
+            ))
+        };
+        let triple = |registry: Obj, ordering: Obj, supplement: Obj| {
+            vec![
+                proof180_kv("Registry", registry),
+                proof180_kv("Ordering", ordering),
+                proof180_kv("Supplement", supplement),
+            ]
+        };
+        let (reg, ord, sup) = (
+            Obj::Str(b"Adobe".to_vec()),
+            Obj::Str(b"Identity".to_vec()),
+            Obj::Int(0),
+        );
+        for (what, entries) in [
+            (
+                "Registry absent",
+                vec![
+                    proof180_kv("Ordering", ord.clone()),
+                    proof180_kv("Supplement", sup.clone()),
+                ],
+            ),
+            (
+                "Ordering absent",
+                vec![
+                    proof180_kv("Registry", reg.clone()),
+                    proof180_kv("Supplement", sup.clone()),
+                ],
+            ),
+            (
+                "Supplement absent",
+                vec![
+                    proof180_kv("Registry", reg.clone()),
+                    proof180_kv("Ordering", ord.clone()),
+                ],
+            ),
+            (
+                "Registry name",
+                triple(Obj::Name("Adobe".into()), ord.clone(), sup.clone()),
+            ),
+            (
+                "Registry empty",
+                triple(Obj::Str(Vec::new()), ord.clone(), sup.clone()),
+            ),
+            (
+                "Ordering spoofing",
+                triple(
+                    reg.clone(),
+                    Obj::Str("Identity\u{202e}".as_bytes().to_vec()),
+                    sup.clone(),
+                ),
+            ),
+            (
+                "Supplement negative",
+                triple(reg.clone(), ord.clone(), Obj::Int(-1)),
+            ),
+            (
+                "Supplement real",
+                triple(reg.clone(), ord.clone(), Obj::Real(0.0)),
+            ),
+        ] {
+            proof185_assert_poisoned(&info_with(entries), what);
+        }
+        let mut entries = triple(reg, ord, sup);
+        entries.push(proof180_kv("Supplement", Obj::Int(7)));
+        proof185_assert_poisoned(&info_with(entries), "Supplement differing duplicate");
+    }
+
+    #[test]
+    fn proof185_encoding_code_to_cid() {
+        // Only Identity-H is a carried code-to-CID map
+        // (code is the CID). A named predefined CMap, an
+        // Encoding stream, Identity-V (vertical metrics
+        // are not carried), a simple-font encoding, a
+        // Differences dict, a wrong-type or a
+        // differing-duplicate Encoding all leave the CID
+        // a written code indexes unknown: descendant
+        // widths/glyphs must not be minted by reading the
+        // code as a CID. Exact ToUnicode still extracts.
+        for (what, encoding) in [
+            ("Encoding absent", None),
+            ("Identity-V", Some(Obj::Name("Identity-V".into()))),
+            ("named CMap", Some(Obj::Name("UniGB-UCS2-H".into()))),
+            ("unknown name", Some(Obj::Name("FooEncoding".into()))),
+            ("WinAnsi", Some(Obj::Name("WinAnsiEncoding".into()))),
+            (
+                "Differences dict",
+                Some(Obj::Dict(vec![proof180_kv(
+                    "Differences",
+                    Obj::Array(vec![Obj::Int(65), Obj::Name("A".into())]),
+                )])),
+            ),
+            (
+                "Encoding stream",
+                Some(proof181_stream(b"1 begincidchar\n<0041> 65\nendcidchar")),
+            ),
+            ("Encoding wrong-type", Some(Obj::Int(1))),
+            ("Encoding null", Some(Obj::Null)),
+        ] {
+            let info = proof180_font(proof185_set(
+                proof185_parent_entries(),
+                "Encoding",
+                encoding,
+            ));
+            proof185_assert_poisoned(&info, what);
+        }
+        let mut parent = proof185_parent_entries();
+        parent.push(proof180_kv("Encoding", Obj::Name("WinAnsiEncoding".into())));
+        proof185_assert_poisoned(&proof180_font(parent), "Encoding differing duplicate");
+        // Without ToUnicode an unidentifiable encoding
+        // mints no text at all (never WinAnsi/simple
+        // guessing over 2-byte codes).
+        let parent = proof185_set(
+            proof185_set(
+                proof185_parent_entries(),
+                "Encoding",
+                Some(Obj::Name("WinAnsiEncoding".into())),
+            ),
+            "ToUnicode",
+            None,
+        );
+        let info = proof180_font(parent);
+        assert_eq!(info.unicode_of(65), None, "WinAnsi text guessed");
+        assert_eq!(info.unicode_of(0x4161), None, "simple text guessed");
+        assert!(info.glyph_font().is_none());
+        assert_eq!(info.width_of(65, None), 0.0);
+    }
+
+    #[test]
+    fn proof185_dw_w_malformed_and_placement() {
+        // DW present but unreadable: uncovered codes mint
+        // no metric (not the 1000 spec default, not the
+        // face advance); exact W and embedded glyphs,
+        // whose identity is not in doubt, still apply.
+        for (what, dw) in [
+            ("DW wrong-type", Some(Obj::Name("500".into()))),
+            ("DW negative", Some(Obj::Int(-500))),
+            ("DW infinite-after-cast", Some(Obj::Real(1e39))),
+        ] {
+            let info =
+                proof185_with_descendant(proof185_set(proof185_descendant_entries(), "DW", dw));
+            assert!(info.embedded.is_some(), "{what}: glyphs poisoned");
+            assert_eq!(info.width_of(65, None), 600.0, "{what}: exact W lost");
+            assert_eq!(info.width_of(66, Some("b")), 0.0, "{what}: guessed DW");
+        }
+        let mut descendant = proof185_descendant_entries();
+        descendant.push(proof180_kv("DW", Obj::Int(250)));
+        let info = proof185_with_descendant(descendant);
+        assert_eq!(info.width_of(66, None), 0.0, "DW differing duplicate");
+        assert_eq!(info.width_of(65, None), 600.0);
+        // DW absent keeps the spec default of 1000.
+        let info =
+            proof185_with_descendant(proof185_set(proof185_descendant_entries(), "DW", None));
+        assert_eq!(info.width_of(66, Some("b")), 1000.0, "spec DW default");
+        assert_eq!(info.width_of(65, None), 600.0);
+        // W present but unreadable: which codes it covered
+        // is unknown, so no code falls back to DW either.
+        for (what, w) in [
+            ("W wrong-type", Some(Obj::Name("600".into()))),
+            ("W dict", Some(Obj::Dict(Vec::new()))),
+            ("W null", Some(Obj::Null)),
+        ] {
+            let info =
+                proof185_with_descendant(proof185_set(proof185_descendant_entries(), "W", w));
+            assert!(info.embedded.is_some(), "{what}: glyphs poisoned");
+            assert_eq!(info.width_of(65, None), 0.0, "{what}: DW fallback");
+            assert_eq!(info.width_of(66, None), 0.0, "{what}: DW fallback");
+        }
+        let mut descendant = proof185_descendant_entries();
+        descendant.push(proof180_kv(
+            "W",
+            Obj::Array(vec![Obj::Int(65), Obj::Array(vec![Obj::Int(250)])]),
+        ));
+        let info = proof185_with_descendant(descendant);
+        assert_eq!(info.width_of(65, None), 0.0, "W differing duplicate");
+        assert_eq!(info.width_of(66, None), 0.0, "W differing duplicate DW");
+        // Placement confusion: DW/W/FontDescriptor in the
+        // Type0 parent, or Encoding/ToUnicode in the
+        // descendant, alongside a valid counterpart is an
+        // ambiguous claim about which dict governs.
+        for (what, key, value) in [
+            ("parent DW", "DW", Obj::Int(250)),
+            (
+                "parent W",
+                "W",
+                Obj::Array(vec![Obj::Int(65), Obj::Array(vec![Obj::Int(250)])]),
+            ),
+            (
+                "parent FontDescriptor",
+                "FontDescriptor",
+                proof183_fd(vec![proof180_kv("Flags", Obj::Int(4))]),
+            ),
+            (
+                "parent CIDSystemInfo",
+                "CIDSystemInfo",
+                proof185_cid_system_info(),
+            ),
+            (
+                "parent CIDToGIDMap",
+                "CIDToGIDMap",
+                Obj::Name("Identity".into()),
+            ),
+            ("parent Widths", "Widths", Obj::Array(vec![Obj::Int(250)])),
+        ] {
+            let mut parent = proof185_parent_entries();
+            parent.push(proof180_kv(key, value));
+            proof185_assert_poisoned(&proof180_font(parent), what);
+        }
+        for (what, key, value) in [
+            (
+                "descendant Encoding",
+                "Encoding",
+                Obj::Name("Identity-H".into()),
+            ),
+            (
+                "descendant ToUnicode",
+                "ToUnicode",
+                proof181_stream(b"1 beginbfchar\n<0041> <0042>\nendbfchar"),
+            ),
+            (
+                "descendant Widths",
+                "Widths",
+                Obj::Array(vec![Obj::Int(250)]),
+            ),
+        ] {
+            let mut descendant = proof185_descendant_entries();
+            descendant.push(proof180_kv(key, value));
+            proof185_assert_poisoned(&proof185_with_descendant(descendant), what);
+        }
+        // CIDToGIDMap belongs to CIDFontType2 only; in a
+        // CIDFontType0 descendant it is a contradictory
+        // glyph-selection claim.
+        let mut descendant = proof185_set(
+            proof185_descendant_entries(),
+            "Subtype",
+            Some(Obj::Name("CIDFontType0".into())),
+        );
+        descendant.push(proof180_kv("CIDToGIDMap", proof181_stream(&[0, 5, 0, 7])));
+        proof185_assert_poisoned(&proof185_with_descendant(descendant), "Type0 CIDToGIDMap");
+        // A TrueType program (FontFile2) under a
+        // CIDFontType0 descendant, or a Type1C program
+        // under CIDFontType2, is not the declared face:
+        // no glyphs, but exact descendant widths stand.
+        let descendant = proof185_set(
+            proof185_descendant_entries(),
+            "Subtype",
+            Some(Obj::Name("CIDFontType0".into())),
+        );
+        let info = proof185_with_descendant(descendant);
+        assert!(info.embedded.is_none(), "FontFile2 in CIDFontType0 loaded");
+        assert!(
+            info.glyph_font().is_none(),
+            "FontFile2 in CIDFontType0 glyphs"
+        );
+        assert_eq!(info.width_of(65, None), 600.0, "exact W lost");
+        assert_eq!(info.width_of(66, None), 500.0, "declared DW lost");
+        let descendant = proof185_set(
+            proof185_descendant_entries(),
+            "FontDescriptor",
+            Some(proof183_fd(vec![
+                proof180_kv("FontName", Obj::Name("Custom".into())),
+                proof180_kv("Flags", Obj::Int(32)),
+                proof180_kv(
+                    "FontFile3",
+                    Obj::Stream(
+                        vec![proof180_kv("Subtype", Obj::Name("Type1C".into()))],
+                        b"coherent type1c program".to_vec(),
+                    ),
+                ),
+            ])),
+        );
+        let info = proof185_with_descendant(descendant);
+        assert!(info.glyph_font().is_none(), "Type1C in CIDFontType2 glyphs");
+        assert_eq!(info.width_of(65, None), 600.0, "exact W lost");
+    }
+
+    fn proof181_cid_font(map: Option<Obj>) -> FontInfo {
+        // Spec-complete Type0/CIDFontType2 identity
+        // (proof185); the map under test is the only
+        // variable claim.
+        let mut descendant = vec![
+            proof180_kv("Subtype", Obj::Name("CIDFontType2".into())),
+            proof180_kv("BaseFont", Obj::Name("ABCDEF+Custom".into())),
+            proof180_kv("CIDSystemInfo", proof185_cid_system_info()),
+            proof180_kv(
+                "FontDescriptor",
+                Obj::Dict(vec![proof180_kv(
+                    "FontFile2",
+                    proof181_stream(include_bytes!("../../text/assets/crabby-fallback-sans.ttf")),
+                )]),
+            ),
+        ];
         if let Some(map) = map {
             descendant.push(proof180_kv("CIDToGIDMap", map));
         }
         proof180_font(vec![
             proof180_kv("Subtype", Obj::Name("Type0".into())),
+            proof180_kv("BaseFont", Obj::Name("ABCDEF+Custom".into())),
+            proof180_kv("Encoding", Obj::Name("Identity-H".into())),
             proof180_kv("DescendantFonts", Obj::Array(vec![Obj::Dict(descendant)])),
         ])
     }
@@ -10805,10 +11601,17 @@ mod tests {
             let font = info.embedded.clone().expect("embedded font");
             assert_eq!(info.glyph_id(&font, 0, Some("A")), 0);
         }
-        let mut descendant = vec![proof180_kv("CIDToGIDMap", proof181_stream(&[0, 5]))];
+        let mut descendant = vec![
+            proof180_kv("Subtype", Obj::Name("CIDFontType2".into())),
+            proof180_kv("BaseFont", Obj::Name("ABCDEF+Custom".into())),
+            proof180_kv("CIDSystemInfo", proof185_cid_system_info()),
+            proof180_kv("CIDToGIDMap", proof181_stream(&[0, 5])),
+        ];
         descendant.push(proof180_kv("CIDToGIDMap", proof181_stream(&[0, 7])));
         let info = proof180_font(vec![
             proof180_kv("Subtype", Obj::Name("Type0".into())),
+            proof180_kv("BaseFont", Obj::Name("ABCDEF+Custom".into())),
+            proof180_kv("Encoding", Obj::Name("Identity-H".into())),
             proof180_kv("DescendantFonts", Obj::Array(vec![Obj::Dict(descendant)])),
         ]);
         assert_eq!(info.cid_to_gid.as_deref(), Some(&[][..]));
