@@ -134,25 +134,30 @@ impl Default for SuiteData {
 /// spoof or blow up the card.
 pub const MAX_CARD_TITLE_CHARS: usize = 120;
 
+/// Canonical invisible/format set for card text and ICS
+/// property names (line/paragraph separators excluded here:
+/// title sanitising treats them as word breaks).
+fn is_format_spoof_card(c: char) -> bool {
+    (c as u32 & 0xffff) >= 0xfffe
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}'
+                | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
+                | '\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
+                | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
+        )
+}
+
 pub fn sanitize_card_title(raw: &str, fallback: &str) -> String {
     let mut out = String::new();
     let mut last_space = true; // also trims leading space
     for c in raw.chars() {
-        if (c.is_control() && !c.is_whitespace())
-            || (c as u32 & 0xffff) >= 0xfffe
-            || matches!(
-                c,
-                '\u{00ad}' | '\u{034f}' | '\u{061c}'
-                    | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-                    | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
-                    | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
-                    | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
-                    | '\u{fffc}' | '\u{1bca0}'..='\u{1bca3}'
-                    | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
-                    | '\u{e0100}'..='\u{e01ef}' | '\u{13430}'..='\u{1343f}' | '\u{fdd0}'..='\u{fdef}' | '\u{fff0}'..='\u{fff8}'
-            )
-        {
+        if (c.is_control() && !c.is_whitespace()) || is_format_spoof_card(c) {
             continue;
         }
         if c.is_whitespace() {
@@ -523,7 +528,11 @@ pub fn parse_clock_alarms(
             .and_then(|v| {
                 // Canonical HH:MM as the writer emits it.
                 let (h, m) = v.split_once(':')?;
-                if h.len() != 2 || m.len() != 2 {
+                if h.len() != 2
+                    || m.len() != 2
+                    || !h.bytes().all(|b| b.is_ascii_digit())
+                    || !m.bytes().all(|b| b.is_ascii_digit())
+                {
                     return None;
                 }
                 let h: u32 = h.parse().ok()?;
@@ -706,7 +715,7 @@ fn parse_dtstart(params: &str, value: &str, offset_min: i32) -> Option<(i64, boo
         || day > crate::time::days_in_month(y, m)
         || hh > 23
         || mm > 59
-        || ss > 60
+        || ss > 59
     {
         return None;
     }
@@ -716,7 +725,7 @@ fn parse_dtstart(params: &str, value: &str, offset_min: i32) -> Option<(i64, boo
         day,
         hour: hh,
         minute: mm,
-        second: ss.min(59),
+        second: ss,
         weekday: 0,
     };
     Some((
@@ -747,11 +756,33 @@ pub fn parse_calendar_ics(
             logical.push(raw.trim_end_matches('\r').to_string());
         }
     }
-    if !logical
-        .iter()
-        .any(|l| l.trim().eq_ignore_ascii_case("BEGIN:VCALENDAR"))
-    {
+    // The calendar envelope must wrap the events: a VEVENT
+    // outside BEGIN/END:VCALENDAR (or a missing END) is not a
+    // calendar other readers would agree on.
+    let mut in_calendar = false;
+    let mut seen_calendar = false;
+    for l in &logical {
+        let l = l.trim();
+        if l.eq_ignore_ascii_case("BEGIN:VCALENDAR") {
+            if seen_calendar {
+                return Err("ics: duplicate BEGIN:VCALENDAR".into());
+            }
+            seen_calendar = true;
+            in_calendar = true;
+        } else if l.eq_ignore_ascii_case("END:VCALENDAR") {
+            if !in_calendar {
+                return Err("ics: END:VCALENDAR without BEGIN".into());
+            }
+            in_calendar = false;
+        } else if l.eq_ignore_ascii_case("BEGIN:VEVENT") && !in_calendar {
+            return Err("ics: VEVENT outside VCALENDAR".into());
+        }
+    }
+    if !seen_calendar {
         return Err("not an ICS calendar file (no BEGIN:VCALENDAR)".into());
+    }
+    if in_calendar {
+        return Err("ics: unterminated VCALENDAR".into());
     }
     let mut upcoming: Vec<UpcomingEvent> = Vec::new();
     let mut recurring_series = 0usize;
@@ -819,6 +850,15 @@ pub fn parse_calendar_ics(
             Some((n, p)) => (n, p),
             None => (name_params, ""),
         };
+        // A format/control-bearing property name must not be
+        // skipped so a clean duplicate wins: readers stripping
+        // the payload would see two of the property.
+        if name.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || is_format_spoof_card(c)
+        }) {
+            ambiguous = true;
+            continue;
+        }
         match name.to_ascii_uppercase().as_str() {
             "SUMMARY" => {
                 if summary_seen {
@@ -1187,6 +1227,46 @@ mod proof108_tests {
                 "ab",
                 "{c:?} kept"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof135_tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+    const OFFSET: i32 = -300;
+
+    #[test]
+    fn proof135_clock_and_ics_canonical_no_spoofed_duplicates() {
+        // Clock HH:MM is digits only: Rust's integer parser
+        // accepting a leading '+' is not the writer's shape.
+        for text in [
+            "crabby-clock-alarms 1\nalarm 1 +7:30 0000000 1 Wake\n",
+            "crabby-clock-alarms 1\nalarm 1 07:+5 0000000 1 Wake\n",
+        ] {
+            assert!(parse_clock_alarms(text, NOW, OFFSET).is_err(), "{text:?}");
+        }
+        // ICS: an event outside BEGIN/END:VCALENDAR, a missing
+        // END:VCALENDAR, a format-spoofed duplicate SUMMARY key,
+        // and a leap-second-clamped DTSTART
+        // must not present as a clean upcoming event.
+        let event = "BEGIN:VEVENT\nSUMMARY:Hi\nDTSTART:20261216T140000Z\nEND:VEVENT\n";
+        assert!(parse_calendar_ics(event, NOW, OFFSET).is_err());
+        assert!(parse_calendar_ics(&format!("BEGIN:VCALENDAR\n{event}"), NOW, OFFSET).is_err());
+        for body in [
+            "BEGIN:VEVENT\nSUMMARY\u{200b}:Evil\nSUMMARY:Good\nDTSTART:20261216T140000Z\nEND:VEVENT\n",
+            "BEGIN:VEVENT\nSUMMARY:Hi\nDTSTART:20261216T140060Z\nEND:VEVENT\n",
+        ] {
+            let s = parse_calendar_ics(
+                &format!("BEGIN:VCALENDAR\n{body}END:VCALENDAR\n"),
+                NOW,
+                OFFSET,
+            )
+            .unwrap();
+            assert!(s.upcoming.is_empty(), "{body:?} -> {s:?}");
+            assert_eq!(s.tz_unresolved, 1, "{body:?} -> {s:?}");
         }
     }
 }
