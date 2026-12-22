@@ -28,6 +28,30 @@ version (currently 0.2.0, pre-release; packaging prep on
 - Honest limits: conflict prompts are still per top-level item
   (no per-file prompt inside a merge yet); real Windows/macOS
   hardware proof for link/hardlink paths is still owed.
+### Browser: HTML form semantics depth (2026-12-21)
+- Constraint validation aligned to spec: WHATWG email grammar
+  (no domain dot required), HTML floating-point grammar for
+  number/min/max/step (invalid step falls back to the default,
+  step base is min else default value, week step counts weeks),
+  strict temporal grammar (fixed-width fields, week-53 years),
+  value sanitization before validation/submission (email/url
+  whitespace, text newline stripping, invalid number/date
+  empty, color/range never suffer constraints), length limits
+  dirty-only and counted in UTF-16 units, bad-input reported
+  only for edited values, required select placeholder rule.
+- Form data: `dirname` direction entries, hidden `_charset_`
+  submits UTF-8, CRLF normalization for every entry name/value,
+  file names submitted as basename only, caller multipart
+  boundaries validated against header injection, submitter
+  overrides only from a real enabled submit button, enumerated
+  attributes (`type`/`method`/`enctype`) no longer trimmed.
+- Reset/defaults: per-control `default_value`/`default_checked`/
+  `default_selected` plus `Form::reset()`; `dirty` tracking on
+  shell edits. Label association: `id` + associated `<label>`
+  texts (`for=` first-id-wins, wrapping, nested labels, hidden
+  inputs not labelable) on every control. `dir=auto` inherits
+  direction rather than resolving content bidi (documented).
+  AI-assisted (Muse, chief lane 2).
 
 ### Performance: sluggish suite apps (2026-12-21)
 - Frame cost was dominated by per-pixel SDF rasterization:
