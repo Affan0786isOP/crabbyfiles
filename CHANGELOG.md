@@ -7,6 +7,38 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Browser: DOM event-dispatch ordering depth
+- WHATWG DOM dispatch vectors (AI-assisted, Muse Spark):
+  capture from the global node through ancestors, target
+  listeners in registration order, bubble back up;
+  `stopPropagation` in capture now stops before the target
+  (same-node listeners still run), `stopImmediatePropagation`,
+  legacy `cancelBubble`, one shared event object with
+  `eventPhase`/`currentTarget`/`composedPath()` (empty after
+  dispatch), and per-type bubbles/cancelable tables (focus/
+  scroll/mouseenter do not bubble; input/change/scroll
+  cannot be canceled).
+- Listener registration depth: duplicate registrations
+  ignored, `removeEventListener` matches capture and never
+  removes `on*` property handlers, removal/addition during
+  dispatch follows inner-invoke snapshot rules, `once`
+  listeners are removed before invocation, `passive`
+  listeners cannot `preventDefault`, the `signal` option
+  removes on abort (already-aborted registers nothing,
+  non-signal throws), and `handleEvent` listener objects
+  work. Detached `createElement` nodes are their own
+  propagation root instead of leaking onto window.
+- Synthetic dispatch: `dispatchEvent` on elements,
+  document, and window/global reuses the script's event
+  object (init bubbles/cancelable/composed, `CustomEvent`
+  detail, untrusted), returns false exactly when a
+  cancelable event was prevented, and hostile inputs fail
+  explicitly (non-Event argument TypeError, re-dispatch
+  while dispatching InvalidStateError instead of unbounded
+  recursion, non-callable listener TypeError). Honest
+  limits: window/document share one merged global listener
+  node, and there is no shadow DOM yet, so no retargeting.
+
 ### Browser: URLSearchParams + Fetch Headers/Request-init spec depth
 - WHATWG URL/Fetch spec vectors (AI-assisted, Muse Spark):
   urlencoded parse/serialize edge cases (invalid percent/UTF-8
