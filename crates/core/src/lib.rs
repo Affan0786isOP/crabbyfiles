@@ -204,6 +204,7 @@ pub mod thumb_cache;
 pub mod transfer_plan;
 pub mod trash;
 pub mod trash_service;
+pub mod unicode_norm;
 pub mod update;
 pub mod viewport;
 pub mod volumes;

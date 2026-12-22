@@ -7,6 +7,32 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Files: batch-rename + undo journal depth (chief lane 1, AI-assisted)
+- Undo/redo/recovery now assess rename-like journal steps
+  jointly as a mapping instead of per-step: swaps, chains, and
+  cycles (both/middle names occupied) no longer read as
+  ambiguous manual-review, and their inverse/forward moves are
+  ordered and staged through temp names like the planner.
+  Genuinely indistinguishable states (pending swap, both names
+  present) still fail closed to manual; recorded step states
+  break occupancy ties, with `Undone` transactions reading
+  `Done` steps as currently reversed so redo of a swap works.
+- Name collision keys are canonical-equivalence keys (new
+  `unicode_norm` module: Unicode 15.0 canonical decomposition,
+  combining-class ordering, Hangul, case folding beyond
+  lowercase): NFC vs NFD, combining-mark order, final sigma,
+  micro sign, and long s spellings now collide in the batch
+  planner, preview analysis, and journal assessment, matching
+  APFS/NTFS; normalization-only renames stage like case-only.
+- Pattern batch rename (`rename.rs`) no longer flags chain
+  targets that are another row's moving source as conflicts
+  (a1->a2, a2->a3 executes), flags duplicate sources in
+  preview, and rejects superscript reserved names
+  (COM\u{b9}..COM\u{b3}, LPT\u{b9}..LPT\u{b3}).
+- Seeded generated tests: 300 random rename mappings vs a
+  naive no-overwrite model, 40 random permutations through
+  execute + journal undo + redo with content checks, hostile
+  journal truncation/byte-flip decode failing closed.
 ### Files: folder-compare + duplicate detection vs naive model (#826)
 - Model/property tests: 120 generated tree pairs vs a naive
   classification model (Always/WhenSizeMatches/Never hashing,
