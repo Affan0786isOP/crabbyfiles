@@ -7,6 +7,41 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail: MIME/message-format hostile corpus (2026-12-21)
+- New corpus (`crates/crabby-mail/tests/mime_hostile_corpus.rs`,
+  15 tests) over RFC 5322/2045-2049 parsing+generation round
+  trips, and the gaps it found are fixed: group addresses
+  (`Team: a@x, b@y;`, empty `undisclosed-recipients:;`) and
+  comments in address lists/`From:` now parse; bare CR is a
+  header/multipart line break (no smuggled-header
+  disagreement); Content-Type CFWS/comments and
+  token/token validation; Content-Transfer-Encoding comments;
+  `multipart/digest` parts default to `message/rfc822`;
+  Content-Disposition filename wins over Content-Type name;
+  charset label aliases (`latin-1`, `cp819`, `ms1252`,
+  `iso-8859-1:1987`, ...) and UTF-8 BOM stripping;
+  quoted-printable transport-padding decode plus a QP
+  encoder used on compose/.eml export when a body line is
+  over-long or carries trailing WSP/controls.
+- Generation hardening: ASCII display-name specials are
+  quoted (`"Doe, John" <...>`), unfoldable subject/extra-
+  header tokens and non-ASCII extra-header values are
+  encoded-words, extra headers may not spoof
+  Received/Authentication-Results/DKIM/ARC/Resent-*,
+  U+2028/U+2029 injection is refused, Message-ID must be
+  exactly one angle pair, a body quoting the predictable
+  MIME boundary lengthens the boundary instead of refusing
+  to send, Autocrypt folding cannot slice mid-char, and
+  .eml export validates attachment content types, emits
+  RFC 2231 filenames, one Content-Type per part, and a
+  single unspoofable Message-ID.
+- Honest limits: offline corpus only — real-server
+  (IMAP/SMTP) interop and other-client .eml import are
+  still owed; multi-byte charsets (Shift_JIS/GB18030/EUC)
+  still fall back to lossy UTF-8; quoted local parts and
+  domain-literal addresses are still refused; duplicate
+  singleton headers (two `From:`) still read first-wins.
+
 ### Performance: sluggish suite apps (2026-12-21)
 - Frame cost was dominated by per-pixel SDF rasterization:
   every hover repaint re-rasterized the full-window background
