@@ -24,7 +24,13 @@
 //! DOM hooks (`getElementById`, `querySelector(All)`,
 //! `textContent`/`innerHTML`, attributes, `classList`, `style`,
 //! `createElement`/`appendChild`, `document.title`/`write`,
-//! `addEventListener` with `DOMContentLoaded`/`load` fired),
+//! `addEventListener` (capture/target/bubble dispatch with
+//! `stopPropagation`/`stopImmediatePropagation`, `once`/
+//! `passive`/`signal`, listener mutation during dispatch,
+//! `composedPath`, synthetic `dispatchEvent` with
+//! `CustomEvent` detail; `DOMContentLoaded`/`load` fired;
+//! window/document share one merged global listener node
+//! and there is no shadow DOM, so no retargeting yet),
 //! and service workers in secure contexts
 //! (`navigator.serviceWorker.register`, worker realm with no
 //! DOM, install/activate/fetch/message/sync events, Cache
@@ -3476,16 +3482,48 @@ enum Microtask {
     Job(Value),
 }
 
+/// Where a listener is registered. `Global` is the merged
+/// window/document node of this subset (the two are not
+/// distinguished as listener targets -- a documented limit:
+/// a document bubble listener and a window bubble listener
+/// both fire on the global node, in registration order).
+/// `Detached` is a `createElement` node not yet in the tree:
+/// it is its own propagation root, so its listeners never
+/// leak onto window/document events.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ListenerTarget {
+    Global,
+    Element(Vec<usize>),
+    Detached(usize),
+}
+
+impl ListenerTarget {
+    fn value(&self) -> Value {
+        match self {
+            ListenerTarget::Global => Value::Document,
+            ListenerTarget::Element(path) => Value::Element(path.clone()),
+            ListenerTarget::Detached(index) => Value::Detached(*index),
+        }
+    }
+    fn is_global(&self) -> bool {
+        matches!(self, ListenerTarget::Global)
+    }
+}
+
 #[derive(Clone)]
 struct Listener {
-    /// Element path, or None for document/window.
-    target: Option<Vec<usize>>,
+    /// Registration identity: dispatch snapshots ids, so a
+    /// listener removed (or removed and re-added) during
+    /// dispatch is told apart from the snapshot entry.
+    id: u64,
+    target: ListenerTarget,
     event: String,
     handler: Value,
     /// `el.onclick = fn` property handler (replaced on set).
     property: bool,
     once: bool,
     capture: bool,
+    passive: bool,
 }
 
 /// Retained page runtime: everything the interpreter keeps
@@ -3499,6 +3537,7 @@ pub struct PageRuntime {
     realm_id: u64,
     globals: EnvRef,
     listeners: Vec<Listener>,
+    next_listener_id: u64,
     detached: Vec<Element>,
     modules: HashMap<String, Value>,
     session_storage: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
@@ -3676,6 +3715,7 @@ struct WorkerRuntime {
     realm_id: u64,
     globals: EnvRef,
     listeners: Vec<Listener>,
+    next_listener_id: u64,
     detached: Vec<Element>,
     modules: HashMap<String, Value>,
     session_storage: Rc<RefCell<std::collections::BTreeMap<String, String>>>,
@@ -3871,6 +3911,21 @@ pub struct DispatchOutcome {
     pub scroll_requests: Vec<ScrollRequest>,
 }
 
+/// How one dispatch behaves: shell events take
+/// bubbles/cancelable from the type tables and are trusted;
+/// synthetic `dispatchEvent` events take them from the
+/// event init, reuse the script's event object, and are
+/// untrusted. `finalize` runs the outermost-dispatch
+/// checkpoint (microtasks/timers/scroll/messages).
+struct DispatchSpec {
+    bubbles: bool,
+    cancelable: bool,
+    composed: bool,
+    trusted: bool,
+    event_object: Option<Value>,
+    finalize: bool,
+}
+
 /// One extra field for a dispatched event object
 /// (`animationName`, `elapsedTime`, `propertyName`, ...),
 /// supplied by the shell for Leap-21 animation/transition
@@ -3910,6 +3965,7 @@ pub struct Interp<'d> {
     this_stack: Vec<Value>,
     detached: Vec<Element>,
     listeners: Vec<Listener>,
+    next_listener_id: u64,
     session_storage: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
     timers: Vec<Value>,
     microtasks: Vec<Microtask>,
@@ -4112,6 +4168,7 @@ impl<'d> Interp<'d> {
             this_stack: vec![Value::Window],
             detached: Vec::new(),
             listeners: Vec::new(),
+            next_listener_id: 1,
             session_storage: std::rc::Rc::new(std::cell::RefCell::new(
                 std::collections::BTreeMap::new(),
             )),
@@ -4162,6 +4219,7 @@ impl<'d> Interp<'d> {
             realm_id: self.realm_id,
             globals: self.globals,
             listeners: self.listeners,
+            next_listener_id: self.next_listener_id,
             detached: self.detached,
             modules: self.modules,
             session_storage: self.session_storage,
@@ -4206,6 +4264,7 @@ impl<'d> Interp<'d> {
             this_stack: vec![Value::Window],
             detached: runtime.detached,
             listeners: runtime.listeners,
+            next_listener_id: runtime.next_listener_id,
             session_storage: runtime.session_storage,
             timers: Vec::new(),
             microtasks: Vec::new(),
@@ -4235,6 +4294,7 @@ impl<'d> Interp<'d> {
             realm_id: self.realm_id,
             globals: self.globals,
             listeners: self.listeners,
+            next_listener_id: self.next_listener_id,
             detached: self.detached,
             modules: self.modules,
             session_storage: self.session_storage,
@@ -4263,6 +4323,7 @@ impl<'d> Interp<'d> {
             this_stack: vec![Value::Window],
             detached: runtime.detached,
             listeners: runtime.listeners,
+            next_listener_id: runtime.next_listener_id,
             session_storage: runtime.session_storage,
             timers: Vec::new(),
             microtasks: Vec::new(),
@@ -4293,13 +4354,107 @@ impl<'d> Interp<'d> {
             .unwrap_or_else(|| self.timeline_epoch.elapsed().as_secs_f64() * 1000.0)
     }
 
-    /// Dispatch one event at `target` (element path, or None
-    /// for document/window) with capture/bubble phases,
-    /// inline `on*` handlers, and `preventDefault` /
-    /// `stopPropagation` / `stopImmediatePropagation`.
-    /// `key` fills KeyboardEvent fields; `value` syncs a form
-    /// control's current value into the DOM before handlers
-    /// run (so `this.value` is what the user typed).
+    /// Register one listener (DOM `addEventListener`):
+    /// duplicate (target, type, callback, capture) is
+    /// ignored even if `once`/`passive` differ; `null`
+    /// callback is a no-op; a non-callable callback or a
+    /// non-`AbortSignal` `signal` option throws TypeError;
+    /// an already-aborted signal registers nothing, and a
+    /// later abort removes the listener.
+    fn add_listener(
+        &mut self,
+        target: ListenerTarget,
+        event: String,
+        handler: Value,
+        options: Option<&Value>,
+    ) -> JsResult<()> {
+        if !callback_kind(&handler)? {
+            return Ok(());
+        }
+        let opts = listener_options(options);
+        if let Some(signal) = &opts.signal {
+            if abort_state(signal).is_none() {
+                return Err(type_error(
+                    "addEventListener: signal is not an AbortSignal".into(),
+                ));
+            }
+            if signal_aborted(signal) {
+                return Ok(());
+            }
+        }
+        let duplicate = self.listeners.iter().any(|l| {
+            !l.property
+                && l.target == target
+                && l.event == event
+                && l.capture == opts.capture
+                && same_handler(&l.handler, &handler)
+        });
+        if duplicate {
+            return Ok(());
+        }
+        let id = self.next_listener_id;
+        self.next_listener_id += 1;
+        self.listeners.push(Listener {
+            id,
+            target,
+            event,
+            handler,
+            property: false,
+            once: opts.once,
+            capture: opts.capture,
+            passive: opts.passive,
+        });
+        if let Some(signal) = &opts.signal {
+            if let Some(state) = abort_state(signal) {
+                if let Some(Value::Array(listeners)) = &object_get_own(&state, "listeners") {
+                    listeners.borrow_mut().push(Value::arr(vec![
+                        Value::Str("abort".into()),
+                        Value::native("abort-remove-listener", move |interp, _t, _a| {
+                            interp.listeners.retain(|l| l.id != id);
+                            Ok(Value::Undefined)
+                        }),
+                    ]));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// DOM `removeEventListener`: only a registration with
+    /// the same capture flag is removed, and property
+    /// (`on*`) handlers are a separate registration that
+    /// this never removes. Removing during dispatch stops
+    /// a not-yet-invoked listener on the current node too
+    /// (dispatch checks registration identity per invoke).
+    fn remove_listener(
+        &mut self,
+        target: &ListenerTarget,
+        event: &str,
+        handler: &Value,
+        options: Option<&Value>,
+    ) -> JsResult<()> {
+        if !callback_kind(handler)? {
+            return Ok(());
+        }
+        let capture = listener_options(options).capture;
+        self.listeners.retain(|l| {
+            l.property
+                || !(l.target == *target
+                    && l.event == event
+                    && l.capture == capture
+                    && same_handler(&l.handler, handler))
+        });
+        Ok(())
+    }
+
+    /// Dispatch one shell event at `target` (element path,
+    /// or None for document/window) with capture/target/
+    /// bubble phases, inline `on*` handlers, and
+    /// `preventDefault` / `stopPropagation` /
+    /// `stopImmediatePropagation`. `key` fills KeyboardEvent
+    /// fields; `value` syncs a form control's current value
+    /// into the DOM before handlers run (so `this.value` is
+    /// what the user typed).
     pub fn dispatch_event(
         &mut self,
         target: Option<&[usize]>,
@@ -4320,9 +4475,111 @@ impl<'d> Interp<'d> {
         value: Option<&str>,
         detail: &[(String, EventDetailValue)],
     ) -> DispatchOutcome {
+        let target = match target {
+            Some(path) => ListenerTarget::Element(path.to_vec()),
+            None => ListenerTarget::Global,
+        };
+        self.dispatch_core(
+            target,
+            event_type,
+            key,
+            value,
+            detail,
+            DispatchSpec {
+                bubbles: event_bubbles(event_type),
+                cancelable: event_cancelable(event_type),
+                composed: false,
+                trusted: true,
+                event_object: None,
+                finalize: true,
+            },
+        )
+    }
+
+    /// Script `dispatchEvent(event)`: the same event object
+    /// reaches every handler with its init
+    /// (`bubbles`/`cancelable`/`composed`/`detail`), the
+    /// return value is `false` exactly when a cancelable
+    /// event was prevented, a non-Event argument throws
+    /// TypeError, and re-dispatching an event that is
+    /// currently being dispatched throws InvalidStateError
+    /// (instead of recursing until the stack gives out).
+    fn dispatch_synthetic(&mut self, target: ListenerTarget, event: &Value) -> JsResult<bool> {
+        let is_event = object_get_own(event, "__crabby_event")
+            .map(|v| v.truthy())
+            .unwrap_or(false);
+        if !is_event {
+            return Err(type_error("dispatchEvent: argument is not an Event".into()));
+        }
+        if object_get_own(event, "__crabby_dispatching")
+            .map(|v| v.truthy())
+            .unwrap_or(false)
+        {
+            return Err(throw_dom(
+                "InvalidStateError",
+                "dispatchEvent: event is already being dispatched",
+            ));
+        }
+        let event_type = object_get_own(event, "type")
+            .map(|v| v.to_js_string())
+            .unwrap_or_default();
+        let flag = |name: &str| {
+            object_get_own(event, name)
+                .map(|v| v.truthy())
+                .unwrap_or(false)
+        };
+        let (bubbles, cancelable, composed) =
+            (flag("bubbles"), flag("cancelable"), flag("composed"));
+        object_set_own(event, "__crabby_dispatching", Value::Bool(true));
+        let outcome = self.dispatch_core(
+            target,
+            &event_type,
+            None,
+            None,
+            &[],
+            DispatchSpec {
+                bubbles,
+                cancelable,
+                composed,
+                trusted: false,
+                event_object: Some(event.clone()),
+                finalize: true,
+            },
+        );
+        object_set_own(event, "__crabby_dispatching", Value::Bool(false));
+        Ok(!(cancelable && outcome.default_prevented))
+    }
+
+    /// The DOM dispatch algorithm for this subset: capture
+    /// from the global node down through ancestors, target
+    /// listeners in registration order (capture and bubble
+    /// alike), then bubble back up when the event bubbles.
+    /// One event object is shared by every handler;
+    /// `currentTarget`/`eventPhase` move with the phase and
+    /// reset after dispatch, `composedPath()` is the full
+    /// propagation path during dispatch and empty after.
+    /// There is no shadow DOM in the engine yet, so there is
+    /// no retargeting: `target` is the real target at every
+    /// node and `composed` has nothing to cross.
+    /// Listener mutation follows "inner invoke": the list
+    /// is snapshotted per node, a listener removed before
+    /// its turn (even on the current node) does not run, a
+    /// listener added to the current node waits for the
+    /// next dispatch while one added to a not-yet-reached
+    /// node runs, and `once` listeners are removed before
+    /// they are invoked.
+    fn dispatch_core(
+        &mut self,
+        target: ListenerTarget,
+        event_type: &str,
+        key: Option<&str>,
+        value: Option<&str>,
+        detail: &[(String, EventDetailValue)],
+        spec: DispatchSpec,
+    ) -> DispatchOutcome {
         self.dispatch_depth += 1;
         let mut outcome = DispatchOutcome::default();
-        if let (Some(path), Some(value)) = (target, value) {
+        if let (ListenerTarget::Element(path), Some(value)) = (&target, value) {
             if let Some(el) = element_at_mut(&mut self.doc.root, path) {
                 if el.tag == "textarea" {
                     el.children = vec![Node::Text(value.to_string())];
@@ -4331,35 +4588,214 @@ impl<'d> Interp<'d> {
                 }
             }
         }
-        let prevented = std::rc::Rc::new(std::cell::Cell::new(false));
-        let stopped = std::rc::Rc::new(std::cell::Cell::new(false));
-        let immediate = std::rc::Rc::new(std::cell::Cell::new(false));
-        let chain: Vec<Vec<usize>> = match target {
-            Some(path) => (0..path.len()).map(|n| path[..n].to_vec()).collect(),
-            None => Vec::new(),
+        // A re-dispatched synthetic event keeps its canceled
+        // flag; a fresh event starts unprevented.
+        let initially_prevented = match &spec.event_object {
+            Some(event) => match object_get_own(event, "__crabby_get_defaultPrevented") {
+                Some(getter) => self
+                    .call_value(&getter, event.clone(), &[])
+                    .map(|v| v.truthy())
+                    .unwrap_or(false),
+                None => object_get_own(event, "defaultPrevented")
+                    .map(|v| v.truthy())
+                    .unwrap_or(false),
+            },
+            None => false,
         };
-        // `scroll`/`scrollend` do not bubble (capture ancestors
-        // still see them, as in the DOM); every other event in
-        // this subset bubbles to the window.
-        let bubbles = !matches!(event_type, "scroll" | "scrollend");
-        let mut phases: Vec<(Option<Vec<usize>>, bool)> = Vec::new();
-        for ancestor in &chain {
-            phases.push((Some(ancestor.clone()), true));
-        }
-        phases.push((target.map(|t| t.to_vec()), false));
-        if bubbles {
-            for ancestor in chain.iter().rev() {
-                phases.push((Some(ancestor.clone()), false));
+        let prevented = Rc::new(Cell::new(initially_prevented));
+        let stopped = Rc::new(Cell::new(false));
+        let immediate = Rc::new(Cell::new(false));
+        let passive_now = Rc::new(Cell::new(false));
+        // Ancestor element paths, root first, parent last.
+        // The tree root is the `#document` node: it is the
+        // document step of the path (the Global node), not
+        // an element ancestor, so it is excluded here.
+        let ancestors: Vec<Vec<usize>> = match &target {
+            ListenerTarget::Element(path) => (0..path.len())
+                .map(|n| path[..n].to_vec())
+                .filter(|ancestor| {
+                    element_at(&self.doc.root, ancestor)
+                        .map(|el| el.tag != "#document")
+                        .unwrap_or(false)
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let composed_path: Vec<Value> = match &target {
+            ListenerTarget::Element(path) => {
+                let mut path_values = vec![Value::Element(path.clone())];
+                for ancestor in ancestors.iter().rev() {
+                    path_values.push(Value::Element(ancestor.clone()));
+                }
+                path_values.push(Value::Document);
+                path_values.push(Value::Window);
+                path_values
             }
-            phases.push((None, false));
+            ListenerTarget::Detached(index) => vec![Value::Detached(*index)],
+            ListenerTarget::Global => vec![Value::Document, Value::Window],
+        };
+        let path_cell = Rc::new(RefCell::new(composed_path));
+        let event = spec
+            .event_object
+            .clone()
+            .unwrap_or_else(|| Value::obj(Vec::new()));
+        // `defaultPrevented`/`cancelBubble` are accessors,
+        // not data properties: drop any stale own data slot
+        // so the getters below are what script reads.
+        if let Value::Object(pairs) = &event {
+            pairs
+                .borrow_mut()
+                .retain(|(k, _)| k != "defaultPrevented" && k != "cancelBubble");
         }
-        for (current, capture_phase) in phases {
-            if stopped.get() && current.as_deref() != target {
+        let target_value = target.value();
+        object_set_own(&event, "type", Value::Str(event_type.to_string()));
+        object_set_own(&event, "target", target_value.clone());
+        object_set_own(&event, "srcElement", target_value.clone());
+        object_set_own(&event, "currentTarget", Value::Null);
+        object_set_own(&event, "eventPhase", Value::Num(0.0));
+        object_set_own(&event, "bubbles", Value::Bool(spec.bubbles));
+        object_set_own(&event, "cancelable", Value::Bool(spec.cancelable));
+        object_set_own(&event, "composed", Value::Bool(spec.composed));
+        object_set_own(&event, "isTrusted", Value::Bool(spec.trusted));
+        if spec.event_object.is_none() {
+            object_set_own(&event, "timeStamp", Value::Num(self.timeline_now_ms()));
+        }
+        for (name, phase) in [
+            ("NONE", 0.0),
+            ("CAPTURING_PHASE", 1.0),
+            ("AT_TARGET", 2.0),
+            ("BUBBLING_PHASE", 3.0),
+        ] {
+            object_set_own(&event, name, Value::Num(phase));
+        }
+        let (p1, s1, s2, i1, passive_flag) = (
+            prevented.clone(),
+            stopped.clone(),
+            stopped.clone(),
+            immediate.clone(),
+            passive_now.clone(),
+        );
+        let cancelable = spec.cancelable;
+        object_set_own(
+            &event,
+            "__crabby_get_defaultPrevented",
+            Value::native("defaultPrevented", move |_i, _t, _a| {
+                Ok(Value::Bool(p1.get()))
+            }),
+        );
+        let prevented_setter = prevented.clone();
+        object_set_own(
+            &event,
+            "preventDefault",
+            Value::native("preventDefault", move |_i, _t, _a| {
+                // Passive listeners cannot cancel: the call
+                // is ignored, as in browsers.
+                if cancelable && !passive_flag.get() {
+                    prevented_setter.set(true);
+                }
+                Ok(Value::Undefined)
+            }),
+        );
+        object_set_own(
+            &event,
+            "stopPropagation",
+            Value::native("stopPropagation", move |_i, _t, _a| {
+                s1.set(true);
+                Ok(Value::Undefined)
+            }),
+        );
+        object_set_own(
+            &event,
+            "stopImmediatePropagation",
+            Value::native("stopImmediatePropagation", move |_i, _t, _a| {
+                i1.set(true);
+                s2.set(true);
+                Ok(Value::Undefined)
+            }),
+        );
+        let cancel_getter = stopped.clone();
+        object_set_own(
+            &event,
+            "__crabby_get_cancelBubble",
+            Value::native("cancelBubble", move |_i, _t, _a| {
+                Ok(Value::Bool(cancel_getter.get()))
+            }),
+        );
+        let cancel_setter = stopped.clone();
+        object_set_own(
+            &event,
+            "__crabby_set_cancelBubble",
+            Value::native("cancelBubble", move |_i, _t, args| {
+                if args.first().map(|v| v.truthy()).unwrap_or(false) {
+                    cancel_setter.set(true);
+                }
+                Ok(Value::Undefined)
+            }),
+        );
+        let path_for_method = path_cell.clone();
+        object_set_own(
+            &event,
+            "composedPath",
+            Value::native("composedPath", move |_i, _t, _a| {
+                Ok(Value::arr(path_for_method.borrow().clone()))
+            }),
+        );
+        if let Some(key) = key {
+            object_set_own(&event, "key", Value::Str(key.to_string()));
+            object_set_own(&event, "code", Value::Str(key.to_string()));
+        }
+        for (name, field) in detail {
+            object_set_own(
+                &event,
+                name,
+                match field {
+                    EventDetailValue::Str(v) => Value::Str(v.clone()),
+                    EventDetailValue::Num(n) => Value::Num(*n),
+                    EventDetailValue::Bool(b) => Value::Bool(*b),
+                },
+            );
+        }
+        // Propagation path as (node, eventPhase) steps.
+        let mut phases: Vec<(ListenerTarget, u8)> = Vec::new();
+        match &target {
+            ListenerTarget::Element(_) => {
+                phases.push((ListenerTarget::Global, 1));
+                for ancestor in &ancestors {
+                    phases.push((ListenerTarget::Element(ancestor.clone()), 1));
+                }
+                phases.push((target.clone(), 2));
+                if spec.bubbles {
+                    for ancestor in ancestors.iter().rev() {
+                        phases.push((ListenerTarget::Element(ancestor.clone()), 3));
+                    }
+                    phases.push((ListenerTarget::Global, 3));
+                }
+            }
+            ListenerTarget::Detached(_) | ListenerTarget::Global => {
+                phases.push((target.clone(), 2));
+            }
+        }
+        enum Snapshot {
+            Inline(String),
+            Listener {
+                id: u64,
+                handler: Value,
+                property: bool,
+                once: bool,
+                passive: bool,
+            },
+        }
+        for (current, phase) in phases {
+            // stopPropagation ends the walk between nodes --
+            // including capture stopping before the target --
+            // while remaining listeners on the same node have
+            // already run.
+            if stopped.get() {
                 break;
             }
-            let mut handlers: Vec<(Value, bool)> = Vec::new();
-            if !capture_phase {
-                if let Some(path) = &current {
+            let mut handlers: Vec<Snapshot> = Vec::new();
+            if phase != 1 {
+                if let ListenerTarget::Element(path) = &current {
                     if let Some(el) = element_at(&self.doc.root, path) {
                         if let Some(source) = el.attr(&format!("on{event_type}")) {
                             // CSP script-src-attr, checked at
@@ -4374,111 +4810,98 @@ impl<'d> Interp<'d> {
                                     source,
                                 )
                             {
-                                handlers.push((Value::Str(source.to_string()), true));
+                                handlers.push(Snapshot::Inline(source.to_string()));
                             }
                         }
                     }
                 }
             }
-            let mut once_indices: Vec<usize> = Vec::new();
-            for (index, listener) in self.listeners.iter().enumerate() {
-                if listener.event != event_type {
+            for listener in &self.listeners {
+                if listener.event != event_type || listener.target != current {
                     continue;
                 }
-                let at_node = match (&listener.target, &current) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => a == b,
-                    _ => false,
-                };
-                if !at_node {
+                if phase != 2 && listener.capture != (phase == 1) {
                     continue;
                 }
-                let is_target = current.as_deref() == target;
-                if !is_target && listener.capture != capture_phase {
-                    continue;
-                }
-                handlers.push((listener.handler.clone(), listener.property));
-                if listener.once {
-                    once_indices.push(index);
-                }
+                handlers.push(Snapshot::Listener {
+                    id: listener.id,
+                    handler: listener.handler.clone(),
+                    property: listener.property,
+                    once: listener.once,
+                    passive: listener.passive,
+                });
             }
-            for (handler, is_inline_or_property) in handlers {
+            for handler in handlers {
                 if immediate.get() {
                     break;
                 }
-                let (p1, s1, s2, i1) = (
-                    prevented.clone(),
-                    stopped.clone(),
-                    stopped.clone(),
-                    immediate.clone(),
-                );
-                let mut pairs: Vec<(String, Value)> = vec![
-                    ("type".into(), Value::Str(event_type.to_string())),
-                    (
-                        "target".into(),
-                        target
-                            .map(|t| Value::Element(t.to_vec()))
-                            .unwrap_or(Value::Document),
-                    ),
-                    (
-                        "currentTarget".into(),
-                        current
-                            .as_ref()
-                            .map(|t| Value::Element(t.clone()))
-                            .unwrap_or(Value::Document),
-                    ),
-                    ("bubbles".into(), Value::Bool(bubbles)),
-                    ("cancelable".into(), Value::Bool(bubbles)),
-                    (
-                        "preventDefault".into(),
-                        Value::native("preventDefault", move |_i, _t, _a| {
-                            p1.set(true);
-                            Ok(Value::Undefined)
-                        }),
-                    ),
-                    (
-                        "stopPropagation".into(),
-                        Value::native("stopPropagation", move |_i, _t, _a| {
-                            s1.set(true);
-                            Ok(Value::Undefined)
-                        }),
-                    ),
-                    (
-                        "stopImmediatePropagation".into(),
-                        Value::native("stopImmediatePropagation", move |_i, _t, _a| {
-                            i1.set(true);
-                            s2.set(true);
-                            Ok(Value::Undefined)
-                        }),
-                    ),
-                ];
-                if let Some(key) = key {
-                    pairs.push(("key".into(), Value::Str(key.to_string())));
-                    pairs.push(("code".into(), Value::Str(key.to_string())));
-                }
-                for (name, field) in detail {
-                    pairs.push((
-                        name.clone(),
-                        match field {
-                            EventDetailValue::Str(v) => Value::Str(v.clone()),
-                            EventDetailValue::Num(n) => Value::Num(*n),
-                            EventDetailValue::Bool(b) => Value::Bool(*b),
-                        },
-                    ));
-                }
-                let event = Value::obj(pairs);
-                let this = current
-                    .as_ref()
-                    .map(|p| Value::Element(p.clone()))
-                    .unwrap_or(Value::Document);
-                let result = if let Value::Str(source) = &handler {
-                    self.run_inline_handler(source, this, event)
-                } else {
-                    self.call_value(&handler, this, &[event])
+                let (handler_value, is_inline_or_property, passive) = match &handler {
+                    Snapshot::Inline(source) => {
+                        // An inline handler whose attribute was
+                        // removed/changed by an earlier handler
+                        // on this node no longer runs.
+                        let still_present = match &current {
+                            ListenerTarget::Element(path) => {
+                                element_at(&self.doc.root, path)
+                                    .and_then(|el| el.attr(&format!("on{event_type}")))
+                                    == Some(source.as_str())
+                            }
+                            _ => false,
+                        };
+                        if !still_present {
+                            continue;
+                        }
+                        (Value::Str(source.clone()), true, false)
+                    }
+                    Snapshot::Listener {
+                        id,
+                        handler,
+                        property,
+                        once,
+                        passive,
+                    } => {
+                        // Removed (or removed and re-added as
+                        // a new registration) since the
+                        // snapshot: does not run.
+                        if !self.listeners.iter().any(|l| l.id == *id) {
+                            continue;
+                        }
+                        if *once {
+                            let id = *id;
+                            self.listeners.retain(|l| l.id != id);
+                        }
+                        (handler.clone(), *property, *passive)
+                    }
                 };
+                passive_now.set(passive);
+                object_set_own(&event, "target", target_value.clone());
+                object_set_own(&event, "srcElement", target_value.clone());
+                object_set_own(&event, "currentTarget", current.value());
+                object_set_own(&event, "eventPhase", Value::Num(phase as f64));
+                let this = current.value();
+                let result = if let Value::Str(source) = &handler_value {
+                    self.run_inline_handler(source, this, event.clone())
+                } else if is_callable(&handler_value) {
+                    self.call_value(&handler_value, this, std::slice::from_ref(&event))
+                } else {
+                    // `handleEvent` listener object: `this`
+                    // is the object itself.
+                    match self.get_prop(&handler_value, "handleEvent") {
+                        Ok(method) => self.call_value(
+                            &method,
+                            handler_value.clone(),
+                            std::slice::from_ref(&event),
+                        ),
+                        Err(flow) => Err(flow),
+                    }
+                };
+                passive_now.set(false);
                 match result {
                     Ok(value) => {
-                        if is_inline_or_property && matches!(value, Value::Bool(false)) {
+                        if is_inline_or_property
+                            && spec.cancelable
+                            && matches!(value, Value::Bool(false))
+                        {
                             prevented.set(true);
                         }
                     }
@@ -4490,25 +4913,19 @@ impl<'d> Interp<'d> {
                     Err(_) => {}
                 }
             }
-            if !once_indices.is_empty() {
-                let mut kept = Vec::new();
-                for (index, listener) in self.listeners.drain(..).enumerate() {
-                    if !once_indices.contains(&index) {
-                        kept.push(listener);
-                    }
-                }
-                self.listeners = kept;
-            }
             if immediate.get() {
                 break;
             }
         }
+        path_cell.borrow_mut().clear();
+        object_set_own(&event, "currentTarget", Value::Null);
+        object_set_own(&event, "eventPhase", Value::Num(0.0));
         self.dispatch_depth -= 1;
         // A scroll-checkpoint dispatch is nested inside whatever
         // checkpoint fired it (load, an outer dispatch, or
         // `dispatch_scroll_events`): it must not finalize/take
         // the accumulated outcome itself.
-        if self.dispatch_depth == 0 && !self.draining_scroll_events {
+        if spec.finalize && self.dispatch_depth == 0 && !self.draining_scroll_events {
             for _ in 0..100 {
                 if !self.drain_round(&mut outcome.errors) {
                     break;
@@ -4576,19 +4993,22 @@ impl<'d> Interp<'d> {
     pub fn finish_load(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
         for event in ["DOMContentLoaded", "load"] {
-            let handlers: Vec<Value> = self
-                .listeners
-                .iter()
-                .filter(|l| l.target.is_none() && l.event == event)
-                .map(|l| l.handler.clone())
-                .collect();
-            for handler in handlers {
-                if let Err(flow) = self.call_value(&handler, Value::Document, &[]) {
-                    if let Flow::Throw(value) = flow {
-                        errors.push(format!("{event} handler: {}", describe_thrown(&value)));
-                    }
-                }
-            }
+            let outcome = self.dispatch_core(
+                ListenerTarget::Global,
+                event,
+                None,
+                None,
+                &[],
+                DispatchSpec {
+                    bubbles: event_bubbles(event),
+                    cancelable: false,
+                    composed: false,
+                    trusted: true,
+                    event_object: None,
+                    finalize: false,
+                },
+            );
+            errors.extend(outcome.errors);
         }
         // Worker mailbox + message tasks deliver after load
         // events, then the drain runs microtasks/tasks/timers
@@ -8374,7 +8794,7 @@ impl<'d> Interp<'d> {
             }
             Value::Document => {
                 if name.starts_with("on") && name.len() > 2 {
-                    self.set_property_handler(None, &name[2..], value.clone());
+                    self.set_property_handler(ListenerTarget::Global, &name[2..], value.clone());
                 }
                 if name == "cookie" {
                     // Real jar write; HttpOnly from script refused.
@@ -8395,7 +8815,7 @@ impl<'d> Interp<'d> {
                 if name == "location" {
                     self.navigation = Some(value.to_js_string());
                 } else if name.starts_with("on") && name.len() > 2 {
-                    self.set_property_handler(None, &name[2..], value.clone());
+                    self.set_property_handler(ListenerTarget::Global, &name[2..], value.clone());
                     self.globals.declare(name, value);
                 } else {
                     self.globals.declare(name, value);
@@ -8566,28 +8986,31 @@ impl<'d> Interp<'d> {
             }),
             "addEventListener" => Value::native("addEventListener", |interp, _t, args| {
                 if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                    let (once, capture) = listener_options(args.get(2));
-                    interp.listeners.push(Listener {
-                        target: None,
-                        event: event.to_js_string(),
-                        handler: handler.clone(),
-                        property: false,
-                        once,
-                        capture,
-                    });
+                    interp.add_listener(
+                        ListenerTarget::Global,
+                        event.to_js_string(),
+                        handler.clone(),
+                        args.get(2),
+                    )?;
                 }
                 Ok(Value::Undefined)
             }),
             "removeEventListener" => Value::native("removeEventListener", |interp, _t, args| {
                 if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                    let event = event.to_js_string();
-                    interp.listeners.retain(|l| {
-                        !(l.target.is_none()
-                            && l.event == event
-                            && same_handler(&l.handler, handler))
-                    });
+                    interp.remove_listener(
+                        &ListenerTarget::Global,
+                        &event.to_js_string(),
+                        handler,
+                        args.get(2),
+                    )?;
                 }
                 Ok(Value::Undefined)
+            }),
+            "dispatchEvent" => Value::native("dispatchEvent", |interp, _t, args| {
+                let event = args.first().cloned().unwrap_or(Value::Undefined);
+                Ok(Value::Bool(
+                    interp.dispatch_synthetic(ListenerTarget::Global, &event)?,
+                ))
             }),
             _ => Value::Undefined,
         }
@@ -8788,6 +9211,11 @@ impl<'d> Interp<'d> {
             Value::Element(path) => Some(path.clone()),
             _ => None,
         };
+        let listener_target = match object {
+            Value::Element(path) => ListenerTarget::Element(path.clone()),
+            Value::Detached(index) => ListenerTarget::Detached(*index),
+            _ => ListenerTarget::Global,
+        };
         Ok(match name {
             "tagName" | "nodeName" => Value::Str(el.tag.to_ascii_uppercase()),
             "id" => Value::Str(el.attr("id").unwrap_or("").into()),
@@ -8946,51 +9374,62 @@ impl<'d> Interp<'d> {
                 })
             }
             "addEventListener" => {
-                let target = path.clone();
+                let target = listener_target.clone();
                 Value::native("addEventListener", move |interp, _t, args| {
                     if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                        let (once, capture) = listener_options(args.get(2));
-                        interp.listeners.push(Listener {
-                            target: target.clone(),
-                            event: event.to_js_string(),
-                            handler: handler.clone(),
-                            property: false,
-                            once,
-                            capture,
-                        });
+                        interp.add_listener(
+                            target.clone(),
+                            event.to_js_string(),
+                            handler.clone(),
+                            args.get(2),
+                        )?;
                     }
                     Ok(Value::Undefined)
                 })
             }
             "removeEventListener" => {
-                let target = path.clone();
+                let target = listener_target.clone();
                 Value::native("removeEventListener", move |interp, _t, args| {
                     if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                        let event = event.to_js_string();
-                        interp.listeners.retain(|l| {
-                            !(l.target == target
-                                && l.event == event
-                                && same_handler(&l.handler, handler))
-                        });
+                        interp.remove_listener(
+                            &target,
+                            &event.to_js_string(),
+                            handler,
+                            args.get(2),
+                        )?;
                     }
                     Ok(Value::Undefined)
                 })
             }
             "dispatchEvent" => {
-                let target = path.clone();
+                let target = listener_target.clone();
                 Value::native("dispatchEvent", move |interp, _t, args| {
                     let event = args.first().cloned().unwrap_or(Value::Undefined);
-                    let event_type = object_get_own(&event, "type")
-                        .map(|v| v.to_js_string())
-                        .unwrap_or_default();
-                    let outcome = interp.dispatch_event(target.as_deref(), &event_type, None, None);
-                    Ok(Value::Bool(!outcome.default_prevented))
+                    Ok(Value::Bool(
+                        interp.dispatch_synthetic(target.clone(), &event)?,
+                    ))
                 })
             }
             "click" => {
-                let target = path.clone();
+                let target = listener_target.clone();
                 Value::native("click", move |interp, _t, _args| {
-                    interp.dispatch_event(target.as_deref(), "click", None, None);
+                    // Synthetic click: untrusted, bubbles,
+                    // cancelable, as in browsers.
+                    interp.dispatch_core(
+                        target.clone(),
+                        "click",
+                        None,
+                        None,
+                        &[],
+                        DispatchSpec {
+                            bubbles: true,
+                            cancelable: true,
+                            composed: false,
+                            trusted: false,
+                            event_object: None,
+                            finalize: true,
+                        },
+                    );
                     Ok(Value::Undefined)
                 })
             }
@@ -9087,9 +9526,7 @@ impl<'d> Interp<'d> {
             _ if name.starts_with("on") && name.len() > 2 => self
                 .listeners
                 .iter()
-                .find(|l| {
-                    l.property && l.target.as_deref() == path.as_deref() && l.event == name[2..]
-                })
+                .find(|l| l.property && l.target == listener_target && l.event == name[2..])
                 .map(|l| l.handler.clone())
                 .unwrap_or(Value::Null),
             "animate" if matches!(self.realm, Realm::Page) => {
@@ -9192,17 +9629,21 @@ impl<'d> Interp<'d> {
     /// `target.onscroll = fn` style property handler: replaces
     /// any previous property handler for that event/target;
     /// assigning a non-callable clears it.
-    fn set_property_handler(&mut self, target: Option<Vec<usize>>, event: &str, value: Value) {
+    fn set_property_handler(&mut self, target: ListenerTarget, event: &str, value: Value) {
         self.listeners
             .retain(|l| !(l.property && l.target == target && l.event == event));
         if is_callable(&value) {
+            let id = self.next_listener_id;
+            self.next_listener_id += 1;
             self.listeners.push(Listener {
+                id,
                 target,
                 event: event.to_string(),
                 handler: value,
                 property: true,
                 once: false,
                 capture: false,
+                passive: false,
             });
         }
     }
@@ -9271,9 +9712,13 @@ impl<'d> Interp<'d> {
                 }
             }
             _ if name.starts_with("on") && name.len() > 2 => {
-                if let Value::Element(path) = object {
-                    let path = path.clone();
-                    self.set_property_handler(Some(path), &name[2..], value);
+                let target = match object {
+                    Value::Element(path) => Some(ListenerTarget::Element(path.clone())),
+                    Value::Detached(index) => Some(ListenerTarget::Detached(*index)),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    self.set_property_handler(target, &name[2..], value);
                 }
             }
             _ => {
@@ -12636,7 +13081,7 @@ fn listener_props(listeners: Rc<RefCell<Vec<MsgListener>>>) -> Vec<(String, Valu
                 if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
                     if is_callable(handler) {
                         let event = event.to_js_string();
-                        let (once, _capture) = listener_options(args.get(2));
+                        let once = listener_options(args.get(2)).once;
                         let mut listeners = add_listeners.borrow_mut();
                         if !listeners
                             .iter()
@@ -13316,7 +13761,7 @@ fn deliver_one_task(interp: &mut Interp, task: MessageTask, errors: &mut Vec<Str
             let mut handlers: Vec<Value> = Vec::new();
             let mut kept = Vec::new();
             for listener in interp.listeners.drain(..) {
-                if listener.target.is_none() && listener.event == "message" {
+                if listener.target.is_global() && listener.event == "message" {
                     handlers.push(listener.handler.clone());
                     if !listener.once {
                         kept.push(listener);
@@ -14142,7 +14587,7 @@ fn deliver_pending_page_messages(interp: &mut Interp) {
             let mut handlers: Vec<Value> = Vec::new();
             let mut kept = Vec::new();
             for listener in interp.listeners.drain(..) {
-                if listener.target.is_none() && listener.event == message.kind {
+                if listener.target.is_global() && listener.event == message.kind {
                     handlers.push(listener.handler.clone());
                     if !listener.once {
                         kept.push(listener);
@@ -14704,7 +15149,7 @@ fn dispatch_worker_event(
     let mut handlers: Vec<Value> = Vec::new();
     let mut kept_listeners = Vec::new();
     for listener in interp.listeners.drain(..) {
-        if listener.target.is_none() && listener.event == event_type {
+        if listener.target.is_global() && listener.event == event_type {
             handlers.push(listener.handler.clone());
             if !listener.once {
                 kept_listeners.push(listener);
@@ -15243,17 +15688,12 @@ fn service_worker_container(page_url: &str, base_url: &str) -> Value {
             "addEventListener".into(),
             Value::native("addEventListener", |interp, _t, args| {
                 if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                    if is_callable(handler) {
-                        let (once, capture) = listener_options(args.get(2));
-                        interp.listeners.push(Listener {
-                            target: None,
-                            event: event.to_js_string(),
-                            handler: handler.clone(),
-                            property: false,
-                            once,
-                            capture,
-                        });
-                    }
+                    interp.add_listener(
+                        ListenerTarget::Global,
+                        event.to_js_string(),
+                        handler.clone(),
+                        args.get(2),
+                    )?;
                 }
                 Ok(Value::Undefined)
             }),
@@ -15262,12 +15702,12 @@ fn service_worker_container(page_url: &str, base_url: &str) -> Value {
             "removeEventListener".into(),
             Value::native("removeEventListener", |interp, _t, args| {
                 if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                    let event = event.to_js_string();
-                    interp.listeners.retain(|l| {
-                        !(l.target.is_none()
-                            && l.event == event
-                            && same_handler(&l.handler, handler))
-                    });
+                    interp.remove_listener(
+                        &ListenerTarget::Global,
+                        &event.to_js_string(),
+                        handler,
+                        args.get(2),
+                    )?;
                 }
                 Ok(Value::Undefined)
             }),
@@ -16526,15 +16966,12 @@ impl<'d> Interp<'d> {
             "addEventListener",
             Value::native("addEventListener", |interp, _t, args| {
                 if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                    let (once, capture) = listener_options(args.get(2));
-                    interp.listeners.push(Listener {
-                        target: None,
-                        event: event.to_js_string(),
-                        handler: handler.clone(),
-                        property: false,
-                        once,
-                        capture,
-                    });
+                    interp.add_listener(
+                        ListenerTarget::Global,
+                        event.to_js_string(),
+                        handler.clone(),
+                        args.get(2),
+                    )?;
                 }
                 Ok(Value::Undefined)
             }),
@@ -16543,14 +16980,23 @@ impl<'d> Interp<'d> {
             "removeEventListener",
             Value::native("removeEventListener", |interp, _t, args| {
                 if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
-                    let event = event.to_js_string();
-                    interp.listeners.retain(|l| {
-                        !(l.target.is_none()
-                            && l.event == event
-                            && same_handler(&l.handler, handler))
-                    });
+                    interp.remove_listener(
+                        &ListenerTarget::Global,
+                        &event.to_js_string(),
+                        handler,
+                        args.get(2),
+                    )?;
                 }
                 Ok(Value::Undefined)
+            }),
+        );
+        set(
+            "dispatchEvent",
+            Value::native("dispatchEvent", |interp, _t, args| {
+                let event = args.first().cloned().unwrap_or(Value::Undefined);
+                Ok(Value::Bool(
+                    interp.dispatch_synthetic(ListenerTarget::Global, &event)?,
+                ))
             }),
         );
         // confirm/prompt cannot block the synchronous
@@ -16615,7 +17061,13 @@ impl<'d> Interp<'d> {
                     let prevented_getter = prevented.clone();
                     let prevented_setter = prevented.clone();
                     let mut pairs: Vec<(String, Value)> = vec![
+                        ("__crabby_event".into(), Value::Bool(true)),
                         ("type".into(), Value::Str(event_type)),
+                        ("eventPhase".into(), Value::Num(0.0)),
+                        ("NONE".into(), Value::Num(0.0)),
+                        ("CAPTURING_PHASE".into(), Value::Num(1.0)),
+                        ("AT_TARGET".into(), Value::Num(2.0)),
+                        ("BUBBLING_PHASE".into(), Value::Num(3.0)),
                         ("bubbles".into(), Value::Bool(init_bool("bubbles"))),
                         ("cancelable".into(), Value::Bool(cancelable)),
                         ("composed".into(), Value::Bool(init_bool("composed"))),
@@ -17759,18 +18211,46 @@ impl<'d> Interp<'d> {
     }
 }
 
-fn listener_options(options: Option<&Value>) -> (bool, bool) {
+/// Parsed `addEventListener` options dictionary (DOM
+/// `AddEventListenerOptions`): the boolean form is
+/// `capture`; a non-object primitive converts to boolean
+/// capture, as the WebIDL union conversion does.
+struct ListenerOptions {
+    once: bool,
+    capture: bool,
+    passive: bool,
+    signal: Option<Value>,
+}
+
+fn listener_options(options: Option<&Value>) -> ListenerOptions {
+    let flag = |value: &Value, name: &str| {
+        object_get_own(value, name)
+            .map(|v| v.truthy())
+            .unwrap_or(false)
+    };
     match options {
-        Some(Value::Bool(capture)) => (false, *capture),
-        Some(value) => (
-            object_get_own(value, "once")
-                .map(|v| v.truthy())
-                .unwrap_or(false),
-            object_get_own(value, "capture")
-                .map(|v| v.truthy())
-                .unwrap_or(false),
-        ),
-        None => (false, false),
+        Some(Value::Object(_)) => {
+            let value = options.unwrap();
+            ListenerOptions {
+                once: flag(value, "once"),
+                capture: flag(value, "capture"),
+                passive: flag(value, "passive"),
+                signal: object_get_own(value, "signal")
+                    .filter(|v| !matches!(v, Value::Null | Value::Undefined)),
+            }
+        }
+        Some(value) => ListenerOptions {
+            once: false,
+            capture: value.truthy(),
+            passive: false,
+            signal: None,
+        },
+        None => ListenerOptions {
+            once: false,
+            capture: false,
+            passive: false,
+            signal: None,
+        },
     }
 }
 
@@ -17778,8 +18258,106 @@ fn same_handler(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Func(x), Value::Func(y)) => std::rc::Rc::ptr_eq(x, y),
         (Value::Native(x), Value::Native(y)) => std::rc::Rc::ptr_eq(x, y),
+        // `handleEvent` listener objects compare by identity.
+        (Value::Object(x), Value::Object(y)) => std::rc::Rc::ptr_eq(x, y),
         _ => false,
     }
+}
+
+/// Whether `handler` is a legal event callback: callable,
+/// or an object with a callable `handleEvent`. `null` /
+/// `undefined` are the legal no-op; anything else (a string,
+/// a number, a plain object) is a TypeError, as in browsers,
+/// instead of a silently dead registration.
+fn callback_kind(handler: &Value) -> Result<bool, Flow> {
+    match handler {
+        Value::Null | Value::Undefined => Ok(false),
+        _ if is_callable(handler) => Ok(true),
+        Value::Object(_) => {
+            let own = object_get_own(handler, "handleEvent");
+            let member = instance_class(handler)
+                .and_then(|class| lookup_member(&class, "handleEvent", false));
+            if own.map(|v| is_callable(&v)).unwrap_or(false) || member.is_some() {
+                Ok(true)
+            } else {
+                Err(type_error(
+                    "addEventListener: listener object has no callable handleEvent".into(),
+                ))
+            }
+        }
+        _ => Err(type_error(
+            "addEventListener: listener is not callable".into(),
+        )),
+    }
+}
+
+/// Bubbling for shell-dispatched event types (UI Events /
+/// HTML): `focus`/`blur`, `mouseenter`/`mouseleave` (and the
+/// pointer pair), `load`/`unload`, `resize`, `scroll` and
+/// friends do not bubble, though capture ancestors still see
+/// them. Unknown types bubble, matching the previous subset
+/// behavior for shell input. Synthetic `dispatchEvent`
+/// events use their own init instead of this table.
+fn event_bubbles(event_type: &str) -> bool {
+    !matches!(
+        event_type,
+        "scroll"
+            | "scrollend"
+            | "focus"
+            | "blur"
+            | "load"
+            | "unload"
+            | "abort"
+            | "error"
+            | "resize"
+            | "mouseenter"
+            | "mouseleave"
+            | "pointerenter"
+            | "pointerleave"
+            | "readystatechange"
+    )
+}
+
+/// Cancelability for shell-dispatched event types:
+/// `preventDefault` (and a property handler returning
+/// `false`) only counts for cancelable events -- `input`,
+/// `change`, `scroll`, `focus`, animation/transition events
+/// and the like cannot be canceled. Unknown types are
+/// cancelable, matching the previous subset behavior.
+fn event_cancelable(event_type: &str) -> bool {
+    !matches!(
+        event_type,
+        "scroll"
+            | "scrollend"
+            | "focus"
+            | "blur"
+            | "focusin"
+            | "focusout"
+            | "load"
+            | "unload"
+            | "abort"
+            | "error"
+            | "resize"
+            | "mouseenter"
+            | "mouseleave"
+            | "pointerenter"
+            | "pointerleave"
+            | "input"
+            | "change"
+            | "animationstart"
+            | "animationend"
+            | "animationiteration"
+            | "transitionrun"
+            | "transitionstart"
+            | "transitionend"
+            | "transitioncancel"
+            | "DOMContentLoaded"
+            | "readystatechange"
+            | "message"
+            | "hashchange"
+            | "popstate"
+            | "storage"
+    )
 }
 
 fn storage_object(
@@ -23630,6 +24208,355 @@ mod tests {
             dispatch_page_event(&mut doc, runtime, Some(&btn), "click", None, None);
         assert_eq!(outcome.navigation.as_deref(), Some("/there"));
         assert_eq!(outcome.alerts, vec!["hi".to_string()]);
+    }
+
+    // DOM event-dispatch ordering depth (WHATWG DOM "dispatch"
+    // / "inner invoke" examples): capture from window/document
+    // down, target listeners in registration order regardless
+    // of capture, bubble back up; one event object throughout.
+    #[test]
+    fn event_dispatch_phases_composed_path_and_identity() {
+        let html = r#"<html><body>
+            <div id="outer"><div id="mid"><button id="btn">Go</button></div></div>
+            <p id="out">idle</p>
+            <script>
+              const log = [];
+              const name = (e) => e.currentTarget === document ? "global"
+                : e.currentTarget.id;
+              const note = (label) => (e) =>
+                log.push(label + ":" + e.eventPhase + ":" + name(e));
+              window.addEventListener("click", note("win-cap"), true);
+              document.addEventListener("click", note("doc-cap"), true);
+              const outer = document.getElementById("outer");
+              const mid = document.getElementById("mid");
+              const btn = document.getElementById("btn");
+              outer.addEventListener("click", note("outer-cap"), true);
+              mid.addEventListener("click", note("mid-cap"), true);
+              btn.addEventListener("click", (e) => {
+                note("btn-bubble-reg")(e);
+                e.mark = 7;
+                window.__ev = e;
+                log.push("path:" + e.composedPath().map((n) =>
+                  n.id || (n.tagName ? n.tagName.toLowerCase()
+                    : n === document ? "document" : "window")).join(">"));
+                log.push("trusted:" + e.isTrusted + " bubbles:" + e.bubbles
+                  + " cancelable:" + e.cancelable);
+              });
+              btn.addEventListener("click", note("btn-capture-reg"), true);
+              mid.addEventListener("click", note("mid-bub"));
+              outer.addEventListener("click", (e) => {
+                note("outer-bub")(e);
+                log.push("mark:" + e.mark);
+              });
+              document.addEventListener("click", note("doc-bub"));
+              window.addEventListener("click", note("win-bub"));
+              btn.click();
+              log.push("after:" + window.__ev.currentTarget + ":"
+                + window.__ev.eventPhase + ":"
+                + window.__ev.composedPath().length + ":"
+                + window.__ev.target.id);
+              document.getElementById("out").textContent = log.join("|");
+            </script></body></html>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        // window/document share one merged global node in this
+        // subset, so win-cap/doc-cap both fire on it in
+        // registration order (documented limit); every other
+        // step is the spec order.
+        assert!(
+            doc.plain_text().contains(
+                "win-cap:1:global|doc-cap:1:global|outer-cap:1:outer|mid-cap:1:mid|\
+                 btn-bubble-reg:2:btn|path:btn>mid>outer>body>html>document>window|\
+                 trusted:false bubbles:true cancelable:true|btn-capture-reg:2:btn|\
+                 mid-bub:3:mid|outer-bub:3:outer|mark:7|doc-bub:3:global|\
+                 win-bub:3:global|after:null:0:0:btn"
+            ),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn event_stop_propagation_immediate_and_cancel_bubble() {
+        let html = r#"<html><body>
+            <div id="outer"><button id="btn">Go</button></div>
+            <p id="out">idle</p>
+            <script>
+              const log = [];
+              const outer = document.getElementById("outer");
+              const btn = document.getElementById("btn");
+              // stopPropagation in capture: same-node listeners
+              // still run, target and bubble never see it.
+              outer.addEventListener("a", (e) => {
+                log.push("outer-cap-1"); e.stopPropagation();
+              }, true);
+              outer.addEventListener("a", () => log.push("outer-cap-2"), true);
+              btn.addEventListener("a", () => log.push("btn-a"));
+              outer.addEventListener("a", () => log.push("outer-bub-a"));
+              btn.dispatchEvent(new Event("a", {bubbles: true}));
+              // stopImmediatePropagation at target.
+              btn.addEventListener("b", (e) => {
+                log.push("btn-b-1"); e.stopImmediatePropagation();
+              });
+              btn.addEventListener("b", () => log.push("btn-b-2"));
+              outer.addEventListener("b", () => log.push("outer-bub-b"));
+              btn.dispatchEvent(new Event("b", {bubbles: true}));
+              // stopPropagation at target: sibling runs, no bubble.
+              btn.addEventListener("c", (e) => {
+                log.push("btn-c-1"); e.stopPropagation();
+              });
+              btn.addEventListener("c", () => log.push("btn-c-2"));
+              outer.addEventListener("c", () => log.push("outer-bub-c"));
+              btn.dispatchEvent(new Event("c", {bubbles: true}));
+              // Legacy cancelBubble setter/getter.
+              btn.addEventListener("d", (e) => {
+                e.cancelBubble = true;
+                log.push("btn-d:" + e.cancelBubble);
+              });
+              btn.addEventListener("d", () => log.push("btn-d-2"));
+              outer.addEventListener("d", () => log.push("outer-bub-d"));
+              btn.dispatchEvent(new Event("d", {bubbles: true}));
+              // preventDefault only counts when cancelable;
+              // dispatchEvent reports it.
+              btn.addEventListener("e", (e) => e.preventDefault());
+              log.push("ret-cancelable:" + btn.dispatchEvent(
+                new Event("e", {bubbles: true, cancelable: true})));
+              log.push("ret-plain:" + btn.dispatchEvent(
+                new Event("e", {bubbles: true})));
+              document.getElementById("out").textContent = log.join("|");
+            </script></body></html>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains(
+                "outer-cap-1|outer-cap-2|btn-b-1|btn-c-1|btn-c-2|\
+                 btn-d:true|btn-d-2|ret-cancelable:false|ret-plain:true"
+            ),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn event_listener_mutation_once_passive_dedup_signal() {
+        let html = r#"<html><body>
+            <div id="outer"><button id="btn">Go</button></div>
+            <p id="out">idle</p>
+            <script>
+              const log = [];
+              const outer = document.getElementById("outer");
+              const btn = document.getElementById("btn");
+              // Duplicate registration (same capture) ignored;
+              // capture twin is a distinct listener.
+              const dup = () => log.push("dup");
+              btn.addEventListener("x", dup);
+              btn.addEventListener("x", dup);
+              btn.addEventListener("x", dup, {once: true, passive: true});
+              btn.addEventListener("x", dup, true);
+              btn.dispatchEvent(new Event("x"));
+              // removeEventListener must match capture.
+              const rem = () => log.push("rem");
+              btn.addEventListener("y", rem, true);
+              btn.removeEventListener("y", rem);
+              btn.dispatchEvent(new Event("y"));
+              btn.removeEventListener("y", rem, true);
+              btn.dispatchEvent(new Event("y"));
+              // Mutation during dispatch: removing a later
+              // same-node listener stops it; adding to the
+              // current node waits for the next dispatch;
+              // adding to a not-yet-reached ancestor fires.
+              const late = () => log.push("late");
+              btn.addEventListener("m", () => {
+                log.push("m-1");
+                btn.removeEventListener("m", late);
+                btn.addEventListener("m", () => log.push("added-current"));
+                outer.addEventListener("m", () => log.push("added-ancestor"));
+              });
+              btn.addEventListener("m", late);
+              btn.dispatchEvent(new Event("m", {bubbles: true}));
+              btn.dispatchEvent(new Event("m", {bubbles: true}));
+              // once: removed before invoke, so a re-entrant
+              // dispatch from inside cannot re-fire it.
+              let onceCount = 0;
+              btn.addEventListener("o", () => {
+                onceCount++;
+                btn.dispatchEvent(new Event("o"));
+              }, {once: true});
+              btn.dispatchEvent(new Event("o"));
+              btn.dispatchEvent(new Event("o"));
+              log.push("once:" + onceCount);
+              // passive: preventDefault is ignored.
+              btn.addEventListener("p", (e) => e.preventDefault(),
+                {passive: true});
+              btn.addEventListener("p", (e) =>
+                log.push("passive-prevented:" + e.defaultPrevented));
+              log.push("passive-ret:" + btn.dispatchEvent(
+                new Event("p", {cancelable: true})));
+              // AbortSignal option: abort removes, an
+              // already-aborted signal never registers, a
+              // non-signal fails explicitly.
+              const ctl = new AbortController();
+              btn.addEventListener("s", () => log.push("sig"),
+                {signal: ctl.signal});
+              ctl.abort();
+              btn.dispatchEvent(new Event("s"));
+              btn.addEventListener("s", () => log.push("sig2"),
+                {signal: ctl.signal});
+              btn.dispatchEvent(new Event("s"));
+              try {
+                btn.addEventListener("s", () => {}, {signal: {}});
+                log.push("bad-signal:accepted");
+              } catch (e) { log.push("bad-signal:" + e.name); }
+              // handleEvent objects and hostile callbacks.
+              const obj = {n: 0, handleEvent(e) {
+                this.n++; log.push("handleEvent:" + this.n + ":" + e.type);
+              }};
+              btn.addEventListener("h", obj);
+              btn.dispatchEvent(new Event("h"));
+              btn.removeEventListener("h", obj);
+              btn.dispatchEvent(new Event("h"));
+              btn.addEventListener("h", null);
+              try {
+                btn.addEventListener("h", "not-a-function");
+                log.push("bad-callback:accepted");
+              } catch (e) { log.push("bad-callback:" + e.name); }
+              // removeEventListener does not remove onclick.
+              btn.onclick = () => log.push("onclick");
+              btn.removeEventListener("click", btn.onclick);
+              btn.click();
+              document.getElementById("out").textContent = log.join("|");
+            </script></body></html>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains(
+                "dup|dup|rem|m-1|added-ancestor|m-1|added-current|added-ancestor|added-ancestor|\
+                 once:1|passive-prevented:false|passive-ret:true|\
+                 bad-signal:TypeError|handleEvent:1:h|bad-callback:TypeError|onclick"
+            ),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn event_synthetic_dispatch_semantics_and_hostile_inputs() {
+        let html = r#"<html><body>
+            <div id="outer"><button id="btn">Go</button></div>
+            <p id="out">idle</p>
+            <script>
+              const log = [];
+              const outer = document.getElementById("outer");
+              const btn = document.getElementById("btn");
+              outer.addEventListener("ping", () => log.push("outer-ping"));
+              btn.addEventListener("ping", (e) => {
+                if (e !== ev) { log.push("btn-ping-plain"); return; }
+                log.push("btn-ping:" + e.detail + ":" + (e === ev) + ":"
+                  + e.eventPhase + ":" + (e.target === btn));
+                try {
+                  btn.dispatchEvent(ev);
+                  log.push("redispatch-live:accepted");
+                } catch (err) { log.push("redispatch-live:" + err.name); }
+              });
+              const ev = new CustomEvent("ping", {detail: 7});
+              btn.dispatchEvent(ev);
+              log.push("after:" + ev.currentTarget + ":" + ev.eventPhase
+                + ":" + ev.composedPath().length + ":" + (ev.target === btn));
+              // Re-dispatch after completion is legal.
+              btn.dispatchEvent(ev);
+              // Hostile dispatchEvent arguments fail explicitly.
+              for (const bad of [undefined, null, {type: "ping"}, "ping", 3]) {
+                try {
+                  btn.dispatchEvent(bad);
+                  log.push("bad:accepted");
+                } catch (err) { log.push("bad:" + err.name); }
+              }
+              // document/window/global dispatchEvent exist.
+              document.addEventListener("g", () => log.push("doc-g"));
+              document.dispatchEvent(new Event("g"));
+              window.dispatchEvent(new Event("g"));
+              dispatchEvent(new Event("g"));
+              // Detached nodes are their own target: listeners
+              // do not leak onto window, path is just the node.
+              const detached = document.createElement("div");
+              detached.addEventListener("ping", (e) => log.push(
+                "detached:" + (e.currentTarget === detached) + ":"
+                + e.composedPath().length));
+              detached.dispatchEvent(new Event("ping", {bubbles: true}));
+              btn.dispatchEvent(new Event("ping", {bubbles: true}));
+              document.getElementById("out").textContent = log.join("|");
+            </script></body></html>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains(
+                "btn-ping:7:true:2:true|redispatch-live:InvalidStateError|\
+                 after:null:0:0:true|btn-ping:7:true:2:true|\
+                 redispatch-live:InvalidStateError|\
+                 bad:TypeError|bad:TypeError|bad:TypeError|bad:TypeError|bad:TypeError|\
+                 doc-g|doc-g|doc-g|detached:true:1|btn-ping-plain|outer-ping"
+            ),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn shell_dispatch_non_bubbling_and_cancelable_table() {
+        // focus does not bubble (capture ancestors still see
+        // it) and is not cancelable; input bubbles but is not
+        // cancelable; shell events are trusted.
+        let html = r#"<html><body>
+            <div id="outer"><input id="field"></div>
+            <p id="out">idle</p>
+            <script>
+              const log = [];
+              const outer = document.getElementById("outer");
+              const field = document.getElementById("field");
+              outer.addEventListener("focus", () => log.push("outer-focus-cap"), true);
+              outer.addEventListener("focus", () => log.push("outer-focus-bub"));
+              field.addEventListener("focus", (e) => {
+                e.preventDefault();
+                log.push("field-focus:" + e.bubbles + ":" + e.cancelable
+                  + ":" + e.isTrusted + ":" + e.defaultPrevented);
+              });
+              outer.addEventListener("input", () => log.push("outer-input"));
+              field.addEventListener("input", (e) => {
+                e.preventDefault();
+                log.push("field-input:" + e.bubbles + ":" + e.cancelable
+                  + ":" + e.defaultPrevented);
+              });
+              window.__log = log;
+              document.getElementById("btn2") ;
+            </script>
+            <button id="btn2">x</button>
+            <script>
+              document.getElementById("btn2").addEventListener("click", () => {
+                document.getElementById("out").textContent =
+                  window.__log.join("|");
+              });
+            </script></body></html>"#;
+        let mut doc = parse_html(html, "https://example.com/page.html");
+        let (report, runtime) = run_document_scripts_with_runtime(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let field = path_of_id(&doc.root, "field", &mut Vec::new()).unwrap();
+        let (outcome, runtime) =
+            dispatch_page_event(&mut doc, runtime, Some(&field), "focus", None, None);
+        assert!(!outcome.default_prevented);
+        let (outcome, runtime) =
+            dispatch_page_event(&mut doc, runtime, Some(&field), "input", None, Some("v"));
+        assert!(!outcome.default_prevented);
+        let btn2 = path_of_id(&doc.root, "btn2", &mut Vec::new()).unwrap();
+        let (_outcome, _runtime) =
+            dispatch_page_event(&mut doc, runtime, Some(&btn2), "click", None, None);
+        assert!(
+            doc.plain_text().contains(
+                "outer-focus-cap|field-focus:false:false:true:false|\
+                 field-input:true:false:false|outer-input"
+            ),
+            "{}",
+            doc.plain_text()
+        );
     }
 
     #[test]
