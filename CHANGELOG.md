@@ -86,6 +86,46 @@ version (currently 0.2.0, pre-release; packaging prep on
   still fall back to lossy UTF-8; quoted local parts and
   domain-literal addresses are still refused; duplicate
   singleton headers (two `From:`) still read first-wins.
+### Backup retention/scheduling + restore-point integrity (2026-12-21)
+- Retention planners agree on "newest": future-dated snapshots no
+  longer displace daily/weekly/monthly tier winners or consume
+  keep-last slots in the GFS planner or the simple retention
+  executor (the full retention planner already excluded them);
+  duplicate/empty snapshot ids are keep-wins and never emitted
+  for pruning; simple retention sorts its input instead of
+  trusting catalog order. Seeded model tests pin GFS thinning,
+  retention invariants, and schedule `next_after` against naive
+  spec/minute-stepping models; invalid schedules fail closed
+  (`None`) instead of computing a run time from non-clock numbers.
+- Interrupted backups are visible and discardable:
+  `list_partial_snapshots` / `discard_partial_snapshots`
+  (lock-held, real directories with well-formed partial names
+  only, symlinked/malformed refused, optional minimum age,
+  history recorded). Discard is the resume path -- ingested
+  chunks stay in the store and the next backup reuses them; a
+  partial manifest is never promoted. `catalog_consistency`
+  names chain issues, partials, unparseable and
+  symlinked/non-directory entries; after a prefix prune the
+  oldest remaining parent is the expected warning. The
+  retention executor refuses to prune through a duplicate id,
+  a directory/manifest mismatch, another job's manifest, or
+  the newest snapshot.
+- Restore to a non-empty target: a directory/non-regular entry
+  where a file belongs and a file ancestor are named conflicts
+  in the plan (Fail under Overwrite/FailOnConflict, Skip under
+  SkipExisting/KeepNewer, Rename under KeepBoth) instead of
+  failing mid-restore; KeepBoth renames never land on another
+  manifest entry's destination. Execute preflight hash-verifies
+  every chunk and legacy source before any write, so a corrupt
+  (including same-size) or missing chunk refuses the whole
+  restore with no partial tree; duplicate landing destinations
+  in a fabricated plan refuse. Verify classifies missing vs
+  corrupt chunks exactly when both are present.
+- Honest limits: partial discard is explicit (no daemon
+  auto-discard), age gating trusts directory mtime, GUI/CLI/
+  agent surfaces for partial/catalog reports are not wired yet,
+  and real Windows/macOS restore/retention proof is still owed.
+  AI-assisted (Muse).
 
 ### Performance: sluggish suite apps (2026-12-21)
 - Frame cost was dominated by per-pixel SDF rasterization:
