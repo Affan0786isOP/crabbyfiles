@@ -920,6 +920,91 @@ mod tests {
     }
 
     #[test]
+    fn reference_conversions() {
+        // NIST SP 811, Appendix B.8 (international lengths, avoirdupois
+        // masses, temperature and time), SI decimal prefixes, and NIST
+        // "Prefixes for binary multiples" (IEC). Keep these reference values
+        // independent of UNITS so a wrong factor cannot cancel itself out.
+        let cases: &[(&str, f64)] = &[
+            ("1 in in mm", 25.4),            // inch = 25.4 mm
+            ("50.8 mm to inches", 2.0),      // 25.4 mm/in
+            ("2.5 ft to m", 0.762),          // 0.3048 m/ft
+            ("36 in to yd", 1.0),            // 36 in/yd
+            ("1 yd to cm", 91.44),           // 0.9144 m/yd
+            ("0.5 mi to m", 804.672),        // 1609.344 m/mi
+            ("1 mile in feet", 5280.0),      // 5280 ft/mi
+            ("1760 yd as mi", 1.0),          // 1760 yd/mi
+            ("2 nmi to km", 3.704),          // 1852 m/nmi
+            ("926 m to nmi", 0.5),           // 1852 m/nmi
+            ("0.25 km to cm", 25_000.0),     // 10^5 cm/km
+            ("7.5 cm to mm", 75.0),          // 10 mm/cm
+            ("1 lb to g", 453.59237),        // 453.59237 g/lb
+            ("2.5 lb to oz", 40.0),          // 16 oz/lb
+            ("8 oz to lb", 0.5),             // 16 oz/lb
+            ("1 oz to g", 28.349523125),     // 453.59237 g / 16
+            ("907.18474 g to lb", 2.0),      // 453.59237 g/lb
+            ("0.5 t to kg", 500.0),          // 1000 kg/t
+            ("1500 kg to t", 1.5),           // 1000 kg/t
+            ("1 t to g", 1_000_000.0),       // 10^6 g/t
+            ("250 mg to g", 0.25),           // 1000 mg/g
+            ("0.125 g to mg", 125.0),        // 1000 mg/g
+            ("3 kg to mg", 3_000_000.0),     // 10^6 mg/kg
+            ("750000 mg to kg", 0.75),       // 10^6 mg/kg
+            ("32 °F to °C", 0.0),            // (F - 32) / 1.8
+            ("212 °F to °C", 100.0),         // (F - 32) / 1.8
+            ("-40 °F to °C", -40.0),         // (F - 32) / 1.8
+            ("37 °C to °F", 98.6),           // 1.8 C + 32
+            ("-17.5 °C to °F", 0.5),         // 1.8 C + 32
+            ("0 °C to K", 273.15),           // C + 273.15
+            ("-273.15 °C to K", 0.0),        // C + 273.15
+            ("310.15 K to °C", 37.0),        // K - 273.15
+            ("0 K to °F", -459.67),          // 1.8 K - 459.67
+            ("273.15 K to °F", 32.0),        // 1.8 K - 459.67
+            ("-459.67 °F to K", 0.0),        // (F + 459.67) / 1.8
+            ("68 °F to K", 293.15),          // (F + 459.67) / 1.8
+            ("1 KB to B", 1000.0),           // 10^3 B/KB
+            ("1 KiB to B", 1024.0),          // 2^10 B/KiB
+            ("1 KB to KiB", 0.9765625),      // 1000 / 1024
+            ("1 KiB to KB", 1.024),          // 1024 / 1000
+            ("1 MB to KiB", 976.5625),       // 10^6 / 2^10
+            ("1 MiB to KB", 1048.576),       // 2^20 / 10^3
+            ("1 GiB to MiB", 1024.0),        // 2^30 / 2^20
+            ("1 GB to MB", 1000.0),          // 10^9 / 10^6
+            ("1 TiB to GB", 1099.511627776), // 2^40 / 10^9
+            ("0.5 TB to GB", 500.0),         // 10^12 / 10^9
+            ("2 KiB to bits", 16384.0),      // 1024 B/KiB, 8 bits/B
+            ("4000 bits to KB", 0.5),        // 8 bits/B, 1000 B/KB
+            ("125 ms to s", 0.125),          // 1000 ms/s
+            ("1.25 s to ms", 1250.0),        // 1000 ms/s
+            ("90 s to min", 1.5),            // 60 s/min
+            ("2 min to ms", 120_000.0),      // 60,000 ms/min
+            ("45 min to h", 0.75),           // 60 min/h
+            ("1.5 h to s", 5400.0),          // 3600 s/h
+            ("7200 s to hours", 2.0),        // 3600 s/h
+            ("36 h to days", 1.5),           // 24 h/day
+            ("1 day to min", 1440.0),        // 24 * 60 min/day
+            ("0.5 day to s", 43_200.0),      // 86,400 s/day
+            ("2 weeks to days", 14.0),       // 7 days/week
+            ("168 h to week", 1.0),          // 7 * 24 h/week
+        ];
+        for &(query, expected) in cases {
+            let actual = conv(query).result;
+            let tolerance = 1e-12 * expected.abs().max(1.0);
+            assert!(
+                (actual - expected).abs() <= tolerance,
+                "{query}: got {actual}, expected {expected} ± {tolerance}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_unit_produces_no_quick_answer() {
+        let query = "5 blorks to kg";
+        assert!(crate::providers::conversion_item(query).is_none());
+        assert!(crate::providers::calculator_item(query).is_none());
+    }
+
+    #[test]
     fn length_mass_volume_time() {
         approx(conv("5 km in miles").result, 3.106_855_961_186_669_7);
         approx(conv("100 cm to m").result, 1.0);

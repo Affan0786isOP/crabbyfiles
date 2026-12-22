@@ -19,6 +19,9 @@ version (currently 0.2.0, pre-release; packaging prep on
   bench (1280x820, this VM): ~990ms -> ~17ms Light/Dark,
   Glass ~65ms (blur remains the next step). Real-Windows
   smoothness retest still owed.
+- Search: check 60 unit conversions and eight compound calculations
+  against reference values, and reject a nonsense unit in both quick
+  answer paths (#822, tests only).
 
 ### Browser TLS on Windows: native ROOT certificate store
 - Fix for the v0.2.0 real-Windows failure where every HTTPS page
