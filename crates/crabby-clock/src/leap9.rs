@@ -1758,7 +1758,9 @@ pub fn weighted_interval_scheduling(intervals: &[WeightedInterval]) -> WeightedS
     let mut items: Vec<WeightedInterval> = intervals
         .iter()
         .copied()
-        .filter(|iv| iv.end_min > iv.start_min)
+        // Span must be representable: end-start overflowing
+        // i64 is not a busy-minutes figure.
+        .filter(|iv| iv.end_min > iv.start_min && iv.end_min.checked_sub(iv.start_min).is_some())
         .collect();
     items.sort_by_key(|iv| (iv.end_min, iv.start_min, iv.id));
     let n = items.len();
@@ -2048,6 +2050,12 @@ pub fn pack_focus_blocks(
     if block_min == 0 || max_blocks == 0 || tasks.len() > MAX_SCHEDULE_JOBS {
         return empty;
     }
+    // Block/break arithmetic is u32 in the result; refuse
+    // shapes whose timeline cannot be represented instead
+    // of wrapping start/finish minutes.
+    if u64::from(block_min) + u64::from(break_min) > u64::from(u32::MAX) / 64 {
+        return empty;
+    }
     let max_blocks = max_blocks.min(64);
     let mut order: Vec<(u64, u32)> = tasks.iter().copied().filter(|t| t.1 > 0).collect();
     order.sort_by_key(|t| (std::cmp::Reverse(t.1), t.0));
@@ -2211,16 +2219,15 @@ fn clean_habit_days(days: &[HabitDay]) -> Option<Vec<HabitDay>> {
     if days.is_empty() || days.len() > MAX_HABIT_DAYS {
         return None;
     }
-    if days.iter().any(|d| !d.value.is_finite()) {
+    // Invalid dates and out-of-range values are refused,
+    // not laundered to the epoch / clamped to full credit.
+    if days
+        .iter()
+        .any(|d| !d.date.is_valid() || !(0.0..=1.0).contains(&d.value))
+    {
         return None;
     }
-    let mut out: Vec<HabitDay> = days
-        .iter()
-        .map(|d| HabitDay {
-            date: d.date,
-            value: d.value.clamp(0.0, 1.0),
-        })
-        .collect();
+    let mut out: Vec<HabitDay> = days.to_vec();
     out.sort_by_key(|d| d.date.to_days());
     // Same-day duplicates: keep the best value.
     out.dedup_by(|b, a| {

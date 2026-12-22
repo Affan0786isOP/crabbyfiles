@@ -23,8 +23,13 @@
 
 use crate::table::{parse_cell_number, Table, MAX_TABLE_COLS, MAX_TABLE_ROWS};
 
-/// Most cells one formula range may span.
+/// Most cells one formula evaluation may span across *all*
+/// its ranges combined (a per-range cap let a repeated range
+/// expand without bound).
 pub const MAX_FORMULA_RANGE_CELLS: usize = 10_000;
+/// Most range cells one computed column may visit across all
+/// its rows combined.
+pub const MAX_COMPUTED_RANGE_CELLS: usize = 4_000_000;
 /// Most chars in one formula.
 pub const MAX_FORMULA_CHARS: usize = 4_096;
 /// Deepest formula nesting (parentheses / unary / calls).
@@ -137,7 +142,9 @@ pub fn infer_schema(table: &Table, has_header: bool) -> Vec<ColumnSchema> {
     (0..table.col_count())
         .map(|col| {
             let mut counts = [0usize; 6];
-            let mut distinct: Vec<&str> = Vec::new();
+            // Hash-indexed: a Vec contains-scan per cell was
+            // quadratic at the row cap, per column.
+            let mut distinct: std::collections::HashSet<&str> = std::collections::HashSet::new();
             let (mut non_empty, mut empty) = (0usize, 0usize);
             for row in &table.rows[start..] {
                 let cell = row.get(col).map(|s| s.as_str()).unwrap_or("");
@@ -147,8 +154,8 @@ pub fn infer_schema(table: &Table, has_header: bool) -> Vec<ColumnSchema> {
                     empty += 1;
                 } else {
                     non_empty += 1;
-                    if !distinct.contains(&cell) && distinct.len() < MAX_TABLE_ROWS {
-                        distinct.push(cell);
+                    if distinct.len() < MAX_TABLE_ROWS {
+                        distinct.insert(cell);
                     }
                 }
             }
@@ -560,15 +567,19 @@ pub fn group_by(
     };
     let mut keys: Vec<String> = Vec::new();
     let mut groups: Vec<Vec<String>> = Vec::new();
+    // Hash index into keys/groups: a position scan per row
+    // was quadratic in distinct keys.
+    let mut key_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for row in &table.rows[start..] {
         let key = row.get(key_col).cloned().unwrap_or_default();
         let value = row.get(value_col).cloned().unwrap_or_default();
-        match keys.iter().position(|k| *k == key) {
-            Some(i) => groups[i].push(value),
+        match key_index.get(&key) {
+            Some(&i) => groups[i].push(value),
             None => {
                 if keys.len() >= MAX_GROUP_KEYS {
                     return Err(format!("group-by exceeds key cap ({MAX_GROUP_KEYS})"));
                 }
+                key_index.insert(key.clone(), keys.len());
                 keys.push(key);
                 groups.push(vec![value]);
             }
@@ -794,7 +805,7 @@ pub fn validate_table(
             overflow += 1;
         }
     };
-    let mut seen_unique: Vec<&str> = Vec::new();
+    let mut seen_unique: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (offset, row) in table.rows[start..].iter().enumerate() {
         let r = start + offset;
         for &col in required_cols {
@@ -835,7 +846,7 @@ pub fn validate_table(
                         },
                     );
                 } else if seen_unique.len() < MAX_TABLE_ROWS {
-                    seen_unique.push(cell);
+                    seen_unique.insert(cell);
                 }
             }
         }
@@ -1103,6 +1114,9 @@ struct Parser<'a> {
     base_row: usize,
     target_row: usize,
     depth: usize,
+    /// Range cells visited by this evaluation, across all
+    /// ranges (see MAX_FORMULA_RANGE_CELLS).
+    range_cells: usize,
 }
 
 impl Parser<'_> {
@@ -1291,8 +1305,11 @@ impl Parser<'_> {
                 let (c_lo, c_hi) = (col.min(col2), col.max(col2));
                 let (r_lo, r_hi) = (r1.min(r2), r1.max(r2));
                 let cells = (c_hi - c_lo + 1).saturating_mul(r_hi - r_lo + 1);
-                if cells > MAX_FORMULA_RANGE_CELLS {
-                    return Err(format!("range exceeds {MAX_FORMULA_RANGE_CELLS} cells"));
+                self.range_cells = self.range_cells.saturating_add(cells);
+                if self.range_cells > MAX_FORMULA_RANGE_CELLS {
+                    return Err(format!(
+                        "formula ranges exceed {MAX_FORMULA_RANGE_CELLS} cells in total"
+                    ));
                 }
                 // A range wholly outside the table is an
                 // error like a direct reference, not a silent
@@ -1496,7 +1513,7 @@ pub fn eval_formula(
     }
     let toks = tokenize(formula)?;
     let cache = Default::default();
-    eval_tokens(table, &toks, base_row, target_row, &cache)
+    eval_tokens(table, &toks, base_row, target_row, &cache).map(|(v, _)| v)
 }
 
 fn eval_tokens(
@@ -1505,7 +1522,7 @@ fn eval_tokens(
     base_row: usize,
     target_row: usize,
     cache: &std::cell::RefCell<std::collections::HashMap<(usize, usize), Option<f64>>>,
-) -> Result<f64, String> {
+) -> Result<(f64, usize), String> {
     let mut parser = Parser {
         toks,
         pos: 0,
@@ -1514,6 +1531,7 @@ fn eval_tokens(
         base_row,
         target_row,
         depth: 0,
+        range_cells: 0,
     };
     let v = parser.expr()?;
     if parser.pos != toks.len() {
@@ -1522,7 +1540,7 @@ fn eval_tokens(
     if !v.is_finite() {
         return Err("formula result is not finite".to_string());
     }
-    Ok(v)
+    Ok((v, parser.range_cells))
 }
 
 /// Append a computed column: `formula` is written for the
@@ -1556,13 +1574,25 @@ pub fn computed_column(
     let toks = tokenize(formula)?;
     let cache = Default::default();
     let mut errors = 0usize;
+    // Total range work across rows is budgeted too: a
+    // per-row cap times the row cap was still tens of
+    // millions of lookups for one computed column.
+    let mut range_cells_total = 0usize;
     for (i, row) in out.rows.iter_mut().enumerate() {
         if has_header && i == 0 {
             row.push(name.to_string());
             continue;
         }
         match eval_tokens(&source, &toks, start, i, &cache) {
-            Ok(v) => row.push(format_number(v)),
+            Ok((v, cells)) => {
+                range_cells_total = range_cells_total.saturating_add(cells);
+                if range_cells_total > MAX_COMPUTED_RANGE_CELLS {
+                    return Err(format!(
+                        "computed column ranges exceed {MAX_COMPUTED_RANGE_CELLS} cells in total"
+                    ));
+                }
+                row.push(format_number(v))
+            }
             Err(_) => {
                 errors += 1;
                 row.push("#ERR".to_string());
@@ -1839,5 +1869,41 @@ mod tests {
         let p = pivot(&t, true, 0, 1, 2, Agg::Sum).unwrap();
         assert_eq!(p.rows.len(), 501);
         assert_eq!(p.rows[1][1], "1");
+    }
+
+    #[test]
+    fn proof6_formula_range_budget_is_aggregate() {
+        // The range cap was per-argument: repeating one range
+        // expanded without bound, per evaluation and again
+        // per computed-column row.
+        let rows: Vec<Vec<String>> = (0..1_000)
+            .map(|_| (0..10).map(|_| "1".to_string()).collect())
+            .collect();
+        let table = Table {
+            rows,
+            delimiter: ',',
+            diagnostics: Vec::new(),
+            truncated: false,
+        };
+        let repeated = format!("SUM({})", vec!["A1:J1000"; 20].join(","));
+        assert!(eval_formula(&table, &repeated, 0, 0).is_err());
+        assert_eq!(
+            eval_formula(&table, "SUM(A1:J1000)", 0, 0).unwrap(),
+            10_000.0
+        );
+        assert!(computed_column(&table, false, "x", "SUM($A$1:$J$1000)").is_err());
+        // Distinct tracking was a linear scan per cell.
+        let rows: Vec<Vec<String>> = (0..10_000)
+            .map(|i| (0..64).map(|c| format!("v{i}_{c}")).collect())
+            .collect();
+        let table = Table {
+            rows,
+            delimiter: ',',
+            diagnostics: Vec::new(),
+            truncated: false,
+        };
+        let schema = infer_schema(&table, false);
+        assert_eq!(schema.len(), 64);
+        assert!(schema.iter().all(|c| c.distinct == 10_000));
     }
 }

@@ -256,6 +256,8 @@ fn fold_char(c: char, out: &mut Vec<char>) {
         // and composed spellings fold identically.
         '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{20d0}'..='\u{20ff}' => {}
         'ß' | 'ẞ' => out.extend(['s', 's']),
+        // Greek final sigma is the same letter as sigma.
+        'ς' => out.push('σ'),
         'æ' | 'Æ' => out.extend(['a', 'e']),
         'œ' | 'Œ' => out.extend(['o', 'e']),
         'ﬀ' => out.extend(['f', 'f']),
@@ -276,6 +278,14 @@ fn fold_char(c: char, out: &mut Vec<char>) {
         }
         _ => {
             for lower in c.to_lowercase() {
+                // Lowercasing can itself produce a combining
+                // mark (`İ` -> `i` + U+0307); it must fold
+                // away like a decomposed mark, not survive
+                // and break the contiguous match.
+                if matches!(lower, '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{20d0}'..='\u{20ff}')
+                {
+                    continue;
+                }
                 out.push(strip_diacritic(lower));
             }
         }
@@ -440,8 +450,11 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<(i32, Vec<usize>)> {
         } else if is_boundary(&t, orig(start)) {
             score += 200;
         }
-        score -= ((tl.len() - q.len()) as i32).saturating_mul(2);
-        return Some((score, matched));
+        // Length penalty is capped: an exact/prefix hit in a
+        // very long field is still a strong match, never a
+        // negative score ranking below scattered letters.
+        score -= ((tl.len() - q.len()) as i32).saturating_mul(2).min(500);
+        return Some((score.max(1), matched));
     }
     // Subsequence with bonuses.
     let mut score = 0i32;
@@ -474,10 +487,15 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<(i32, Vec<usize>)> {
     }
     // Penalize spread: tight matches beat scattered ones.
     let span = matched.last().unwrap() - matched.first().unwrap() + 1;
-    score -= ((span - q.len().min(span)) as i32).saturating_mul(6);
-    score -= (matched.first().copied().unwrap_or(0) as i32).saturating_mul(4);
+    score -= ((span - q.len().min(span)) as i32)
+        .saturating_mul(6)
+        .min(500);
+    score -= (matched.first().copied().unwrap_or(0) as i32)
+        .saturating_mul(4)
+        .min(200);
     matched.dedup();
-    Some((score, matched))
+    // A match that exists never scores negative.
+    Some((score.max(1), matched))
 }
 
 fn is_boundary(t: &[char], i: usize) -> bool {
@@ -607,18 +625,30 @@ pub fn tokenize_query(query: &str) -> Vec<QueryToken> {
 /// the item's searchable fields. Negations use containment,
 /// not fuzzy subsequence: `-cat` must not exclude every item
 /// whose title merely contains c…a…t in order.
-fn token_contained(token: &str, item: &SearchItem) -> bool {
+fn contained_in(token: &str, field: &str) -> bool {
     let needle = fold_query(token);
     if needle.is_empty() {
         return false;
     }
+    let (folded, _) = fold_with_map(field, MAX_FUZZY_TEXT_CHARS);
+    find_subslice(&folded, &needle).is_some()
+}
+
+fn token_contained(token: &str, item: &SearchItem) -> bool {
     let fields = std::iter::once(&item.title)
         .chain(std::iter::once(&item.subtitle))
         .chain(item.keywords.iter().take(MAX_KEYWORDS_SCORED));
-    fields.into_iter().any(|f| {
-        let (folded, _) = fold_with_map(f, MAX_FUZZY_TEXT_CHARS);
-        find_subslice(&folded, &needle).is_some()
-    })
+    fields.into_iter().any(|f| contained_in(token, f))
+}
+
+/// Score one token against one field. A quoted phrase is a
+/// unit: it must appear contiguously (folded) in the field —
+/// scattered subsequence letters do not satisfy a phrase.
+fn field_score(token: &QueryToken, field: &str) -> Option<(i32, Vec<usize>)> {
+    if token.phrase && !contained_in(&token.text, field) {
+        return None;
+    }
+    fuzzy_score(&token.text, field)
 }
 
 /// Score one item against a query. Every positive token must
@@ -640,15 +670,15 @@ pub fn score_item(query: &str, item: &SearchItem) -> Option<(i32, Vec<usize>)> {
             }
             continue;
         }
-        let title = fuzzy_score(&token.text, &item.title);
+        let title = field_score(token, &item.title);
         let keyword = item
             .keywords
             .iter()
             .take(MAX_KEYWORDS_SCORED)
-            .filter_map(|k| fuzzy_score(&token.text, k))
+            .filter_map(|k| field_score(token, k))
             .map(|(s, _)| s)
             .max();
-        let subtitle = fuzzy_score(&token.text, &item.subtitle).map(|(s, _)| s);
+        let subtitle = field_score(token, &item.subtitle).map(|(s, _)| s);
         let best = [
             title.as_ref().map(|(s, _)| *s),
             keyword.map(|s| s.saturating_mul(3) / 4),
@@ -1098,7 +1128,19 @@ impl Engine {
                 });
             }
         } else {
+            let query_tokens = tokenize_query(&parsed.text);
             for item in items {
+                // A provider rank hint replaces positive-token
+                // judging, never negation: `-draft` excludes
+                // hinted items exactly like scored ones.
+                if item.rank_hint.is_some()
+                    && query_tokens
+                        .iter()
+                        .filter(|t| t.negated)
+                        .any(|t| token_contained(&t.text, &item))
+                {
+                    continue;
+                }
                 let judged = match item.rank_hint {
                     Some(hint) => {
                         // Highlight plain title words when they
@@ -1106,7 +1148,7 @@ impl Engine {
                         // A provider hint is clamped so it cannot
                         // overflow the score or bury every exact
                         // match from honest providers.
-                        let mut matched = tokenize_query(&parsed.text)
+                        let mut matched = query_tokens
                             .iter()
                             .filter(|t| !t.negated && !t.text.contains(':'))
                             .filter_map(|t| fuzzy_score(&t.text, &item.title))
@@ -1198,7 +1240,8 @@ pub fn relative_time(now: i64, then: i64) -> String {
             60..=3599 => format!("in {} min", ahead / 60),
             3600..=86_399 => format!("in {} h", ahead / 3600),
             86_400..=2_591_999 => format!("in {} d", ahead / 86_400),
-            _ => format!("in {} mo", ahead / 2_592_000),
+            2_592_000..=31_535_999 => format!("in {} mo", ahead / 2_592_000),
+            _ => format!("in {} y", ahead / 31_536_000),
         };
     }
     match secs.max(0) {
@@ -1206,7 +1249,8 @@ pub fn relative_time(now: i64, then: i64) -> String {
         60..=3599 => format!("{} min ago", secs / 60),
         3600..=86_399 => format!("{} h ago", secs / 3600),
         86_400..=2_591_999 => format!("{} d ago", secs / 86_400),
-        _ => format!("{} mo ago", secs / 2_592_000),
+        2_592_000..=31_535_999 => format!("{} mo ago", secs / 2_592_000),
+        _ => format!("{} y ago", secs / 31_536_000),
     }
 }
 
@@ -1214,7 +1258,9 @@ pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
     let mut v = bytes as f64;
     let mut u = 0;
-    while v >= 1024.0 && u < UNITS.len() - 1 {
+    // Promote at the rounding boundary too: 1023.999 KB must
+    // render as 1.0 MB, never "1024.0 KB".
+    while v >= 1023.95 && u < UNITS.len() - 1 {
         v /= 1024.0;
         u += 1;
     }
@@ -1671,5 +1717,102 @@ mod chief0025_lane5_tests {
         assert!(!valid_history_id("apps:my\u{a0}app"));
         assert!(!valid_history_id("apps:my\u{3000}app"));
         assert!(valid_history_id("apps:my app"));
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5_tests {
+    use super::*;
+
+    fn item(id: &str, title: &str, rank_hint: Option<i32>) -> SearchItem {
+        SearchItem {
+            id: id.into(),
+            title: title.into(),
+            subtitle: String::new(),
+            category: Category::File,
+            keywords: Vec::new(),
+            provider: "test".into(),
+            status: SourceStatus::Live,
+            action: ItemAction::Info,
+            preview: Preview {
+                heading: title.into(),
+                body: Vec::new(),
+                meta: Vec::new(),
+            },
+            sensitive: false,
+            rank_hint,
+        }
+    }
+
+    struct One(SearchItem);
+    impl Provider for One {
+        fn id(&self) -> &'static str {
+            "test"
+        }
+        fn label(&self) -> &'static str {
+            "Test"
+        }
+        fn category(&self) -> Category {
+            Category::File
+        }
+        fn status(&self) -> SourceStatus {
+            SourceStatus::Live
+        }
+        fn note(&self) -> String {
+            String::new()
+        }
+        fn items(&self, _q: &str) -> Vec<SearchItem> {
+            vec![self.0.clone()]
+        }
+    }
+
+    #[test]
+    fn chief1541_phrase_is_contiguous_and_hint_honours_negation() {
+        // A quoted phrase is a unit: scattered subsequence
+        // letters must not satisfy it.
+        let scattered = item("files:a", "q3 stuff final", None);
+        assert!(score_item("\"q3 final\"", &scattered).is_none());
+        let exact = item("files:b", "the q3 final report", None);
+        assert!(score_item("\"q3 final\"", &exact).is_some());
+        // A provider rank hint must not bypass negations.
+        let engine = Engine::new(vec![Box::new(One(item(
+            "files:c",
+            "draft report",
+            Some(2_000),
+        )))]);
+        assert!(engine.search("report -draft", None, 10, 0).is_empty());
+        assert_eq!(engine.search("report -final", None, 10, 0).len(), 1);
+    }
+
+    #[test]
+    fn chief1541_fold_turkish_i_final_sigma_and_score_floor() {
+        // İ lowercases to i + combining dot; the mark must not
+        // survive folding and break the contiguous match.
+        assert!(fuzzy_score("istanbul", "İstanbul").is_some());
+        let (score, idx) = fuzzy_score("istanbul", "İstanbul").unwrap();
+        assert!(score > 600, "{score}");
+        assert_eq!(idx, (0..8).collect::<Vec<_>>());
+        // Greek final sigma folds to sigma.
+        assert!(fuzzy_score("οδοσ", "ΟΔΟΣ").is_some());
+        // A real match never scores negative, however long the
+        // field or scattered the subsequence.
+        let long = format!("a{}", "x".repeat(8_000));
+        assert!(fuzzy_score("a", &long).unwrap().0 > 0);
+        let scattered = format!("a{}z", "x".repeat(2_000));
+        assert!(fuzzy_score("az", &scattered).unwrap().0 > 0);
+        // Exact still beats prefix-in-long-field.
+        assert!(fuzzy_score("a", "a").unwrap().0 > fuzzy_score("a", &long).unwrap().0);
+    }
+
+    #[test]
+    fn chief1541_human_size_and_relative_time_boundaries() {
+        // Rounding must not render 1024.0 of a unit.
+        assert_eq!(human_size(1_048_575), "1.0 MB");
+        assert_eq!(human_size(1_023), "1023 B");
+        assert_eq!(human_size(1_024), "1.0 KB");
+        // Years, not a wall of months.
+        assert_eq!(relative_time(10 * 365 * 86_400, 0), "10 y ago");
+        assert_eq!(relative_time(0, 2 * 365 * 86_400), "in 2 y");
+        assert_eq!(relative_time(40 * 86_400, 0), "1 mo ago");
     }
 }

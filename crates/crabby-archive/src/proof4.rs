@@ -225,7 +225,11 @@ fn proof4_zip_audit_local_crc_and_aes_extra() {
     extra.extend_from_slice(&8u16.to_le_bytes()); // deflate
                                                   // Packed size covers AES-256 salt+verifier+auth
                                                   // overhead (round 5 refuses undersized AES entries).
-    let bytes = manual_zip(&[("secret.txt", 1, 99, &[7u8; 40], &extra)]);
+    let mut bytes = manual_zip(&[("secret.txt", 1, 99, &[7u8; 40], &extra)]);
+    // AE-2 carries CRC 0 (round 6 refuses a non-zero one).
+    bytes[14..18].copy_from_slice(&0u32.to_le_bytes());
+    let cd = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    bytes[cd + 16..cd + 20].copy_from_slice(&0u32.to_le_bytes());
     let audit = audit_zip(&bytes);
     assert!(
         !audit.findings.iter().any(|f| f.code.contains("aes")),

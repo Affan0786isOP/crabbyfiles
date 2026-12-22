@@ -828,3 +828,16 @@ mod proof57_tests {
         assert!(!is_clean_label("a\u{180c}b", 80));
     }
 }
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::*;
+    #[test]
+    fn proof6_invisible_operators_are_stripped() {
+        assert_eq!(
+            sanitize_display_text("Ros\u{2061}han\u{206a}\u{2064}", 64),
+            "Roshan"
+        );
+        assert!(!is_clean_label("Ros\u{2061}han", 64));
+    }
+}

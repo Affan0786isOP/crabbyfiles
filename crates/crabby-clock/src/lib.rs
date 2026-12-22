@@ -266,6 +266,7 @@ pub mod proof2;
 pub mod proof3;
 pub mod proof4;
 pub mod proof5;
+pub mod proof6;
 pub mod solar;
 pub mod strings;
 pub use crabby_suite_ui::png;

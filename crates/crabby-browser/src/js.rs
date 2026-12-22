@@ -99,7 +99,14 @@
 //! (including programmatic scroll of a `hidden` viewport axis
 //! being refused by that clamp, as in browsers). Smooth
 //! behavior is accepted and applied instantly (labeled: no
-//! scroll animation yet), and there are no scroll/view
+//! scroll animation yet). Element scroll boxes are real too:
+//! `el.scrollTop/scrollLeft` read/write, `el.scrollTo/scroll/
+//! scrollBy`, and shell-synced `clientWidth/clientHeight/
+//! scrollWidth/scrollHeight` (0 until the shell's first layout
+//! sync -- no forced layout on read, labeled), with coalesced
+//! non-bubbling `scroll` + `scrollend` events at dispatch/load
+//! checkpoints for programmatic and shell (wheel/drag) scrolls.
+//! There are no scroll/view
 //! timelines or pseudo-element
 //! targets. The CSSOM surface is real: `getComputedStyle`
 //! (incl. `::before`/`::after`) reads the cascade with
@@ -3485,6 +3492,68 @@ pub struct PageRuntime {
     /// Live window scroll position in CSS px, shared with the
     /// interpreter so `scrollX/scrollY` and the shell agree.
     scroll_pos: Rc<RefCell<(f64, f64)>>,
+    /// Live per-element scroll positions (CSS px) by DOM path,
+    /// shared with the interpreter (`el.scrollTop`).
+    element_scroll: ElementScrollMap,
+    /// Shell-synced per-element scroll metrics by DOM path.
+    element_metrics: ElementMetricsMap,
+    /// Coalesced pending `scroll` targets (`None` = window),
+    /// fired at the next dispatch/load checkpoint.
+    pending_scroll_events: PendingScrollEvents,
+}
+
+/// Shared per-element scroll positions: DOM path -> (x, y) CSS px.
+type ElementScrollMap = Rc<RefCell<HashMap<Vec<usize>, (f64, f64)>>>;
+/// Shared per-element scroll metrics by DOM path.
+type ElementMetricsMap = Rc<RefCell<HashMap<Vec<usize>, ElementScrollMetrics>>>;
+/// Coalesced scroll-event targets awaiting a checkpoint.
+type PendingScrollEvents = Rc<RefCell<Vec<Option<Vec<usize>>>>>;
+
+/// Layout metrics for one scrolling element, in CSS px, synced
+/// by the shell after layout (`client*` = padding-box size,
+/// `scroll*` = scrollable content extent). Drives the JS
+/// `clientWidth/clientHeight/scrollWidth/scrollHeight` reads
+/// and clamps programmatic element scrolls.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ElementScrollMetrics {
+    pub client_width: f64,
+    pub client_height: f64,
+    pub scroll_width: f64,
+    pub scroll_height: f64,
+}
+
+impl ElementScrollMetrics {
+    /// Largest legal (x, y) scroll offset under these metrics.
+    pub fn max_scroll(&self) -> (f64, f64) {
+        (
+            (self.scroll_width - self.client_width).max(0.0),
+            (self.scroll_height - self.client_height).max(0.0),
+        )
+    }
+}
+
+/// Queue a coalesced scroll event for `target` (`None` =
+/// window): repeated scrolls before the checkpoint fire once,
+/// with the final position, as in browsers.
+fn queue_scroll_event(pending: &PendingScrollEvents, target: Option<Vec<usize>>) {
+    let mut pending = pending.borrow_mut();
+    if !pending.contains(&target) {
+        pending.push(target);
+    }
+}
+
+/// Clamp a scroll offset to >= 0 and, when metrics are known,
+/// to the scrollable range. Non-finite becomes 0.
+fn clamp_scroll_offset(metrics: Option<ElementScrollMetrics>, x: f64, y: f64) -> (f64, f64) {
+    let x = if x.is_finite() { x.max(0.0) } else { 0.0 };
+    let y = if y.is_finite() { y.max(0.0) } else { 0.0 };
+    match metrics {
+        Some(m) => {
+            let (max_x, max_y) = m.max_scroll();
+            (x.min(max_x), y.min(max_y))
+        }
+        None => (x, y),
+    }
 }
 
 impl PageRuntime {
@@ -3492,7 +3561,14 @@ impl PageRuntime {
     /// keyboard, scrollbar, fragment): `scrollX/scrollY` and
     /// the bare globals read this on the next dispatch.
     pub fn set_scroll(&mut self, x: f64, y: f64) {
-        *self.scroll_pos.borrow_mut() = (x.max(0.0), y.max(0.0));
+        let next = (
+            if x.is_finite() { x.max(0.0) } else { 0.0 },
+            if y.is_finite() { y.max(0.0) } else { 0.0 },
+        );
+        if *self.scroll_pos.borrow() != next {
+            queue_scroll_event(&self.pending_scroll_events, None);
+        }
+        *self.scroll_pos.borrow_mut() = next;
         self.globals.declare("scrollX", Value::Num(x.max(0.0)));
         self.globals.declare("pageXOffset", Value::Num(x.max(0.0)));
         self.globals.declare("scrollY", Value::Num(y.max(0.0)));
@@ -3500,6 +3576,42 @@ impl PageRuntime {
     }
     pub fn scroll_pos(&self) -> (f64, f64) {
         *self.scroll_pos.borrow()
+    }
+    /// Live scroll position of the element at `path` (CSS px);
+    /// (0, 0) if it has never scrolled.
+    pub fn element_scroll(&self, path: &[usize]) -> (f64, f64) {
+        self.element_scroll
+            .borrow()
+            .get(path)
+            .copied()
+            .unwrap_or((0.0, 0.0))
+    }
+    /// Tell the page where the shell scrolled an element to
+    /// (wheel, scrollbar drag/track, layout clamp): the next
+    /// `el.scrollTop` read sees it and a coalesced `scroll`
+    /// event queues for the next checkpoint (or an immediate
+    /// [`dispatch_scroll_events`] call).
+    pub fn set_element_scroll(&mut self, path: &[usize], x: f64, y: f64) {
+        let metrics = self.element_metrics.borrow().get(path).copied();
+        let next = clamp_scroll_offset(metrics, x, y);
+        if self.element_scroll(path) != next {
+            self.element_scroll.borrow_mut().insert(path.to_vec(), next);
+            queue_scroll_event(&self.pending_scroll_events, Some(path.to_vec()));
+        }
+    }
+    /// Sync one element's layout metrics after layout. If the
+    /// content shrank past the current offset, the offset
+    /// clamps and a scroll event queues, as in browsers.
+    pub fn set_element_scroll_metrics(&mut self, path: &[usize], metrics: ElementScrollMetrics) {
+        self.element_metrics
+            .borrow_mut()
+            .insert(path.to_vec(), metrics);
+        let (x, y) = self.element_scroll(path);
+        self.set_element_scroll(path, x, y);
+    }
+    /// Whether coalesced scroll events await a checkpoint.
+    pub fn has_pending_scroll_events(&self) -> bool {
+        !self.pending_scroll_events.borrow().is_empty()
     }
     pub fn listener_count(&self) -> usize {
         self.listeners.len()
@@ -3704,6 +3816,11 @@ pub enum ScrollRequest {
     /// `element.scrollIntoView`: DOM path + block alignment
     /// ("start" | "center" | "end" | "nearest").
     IntoView { path: Vec<usize>, block: String },
+    /// Absolute CSS-px position for one element's scroll box
+    /// (`el.scrollTop =` / `el.scrollTo` / `el.scrollBy`).
+    /// The shell applies it to that box's [`crate::engine::ScrollState`]
+    /// entry (layout clamps again) and syncs the result back.
+    Element { path: Vec<usize>, x: f64, y: f64 },
 }
 
 /// Outcome of one shell-dispatched page event.
@@ -3714,6 +3831,11 @@ pub struct DispatchOutcome {
     pub alerts: Vec<String>,
     pub errors: Vec<String>,
     pub scroll_request: Option<ScrollRequest>,
+    /// Every programmatic scroll asked for during the dispatch,
+    /// in order (window and element scrolls alike). The shell
+    /// applies all of them; `scroll_request` is the last one,
+    /// kept for older callers.
+    pub scroll_requests: Vec<ScrollRequest>,
 }
 
 /// One extra field for a dispatched event object
@@ -3783,7 +3905,62 @@ pub struct Interp<'d> {
     modules: HashMap<String, Value>,
     current_module_url: Option<String>,
     scroll_pos: Rc<RefCell<(f64, f64)>>,
-    scroll_request: Option<ScrollRequest>,
+    element_scroll: ElementScrollMap,
+    element_metrics: ElementMetricsMap,
+    pending_scroll_events: PendingScrollEvents,
+    scroll_requests: Vec<ScrollRequest>,
+    /// Reentrancy guard while firing scroll checkpoints.
+    draining_scroll_events: bool,
+    /// Nested `dispatch_event` depth: only the outermost
+    /// dispatch finalizes its outcome (alerts/navigation/scroll
+    /// requests), so a scroll/click handler's effects are not
+    /// stolen by a nested dispatch's discarded outcome.
+    dispatch_depth: usize,
+}
+
+/// Parse `scrollTo/scroll/scrollBy` arguments: numeric
+/// `(x, y)` or options `({left, top, behavior})`. Missing
+/// axes keep the current position (absolute) or 0 (relative);
+/// non-finite values become 0. `behavior` is accepted and
+/// applied instantly (no scroll animation, labeled).
+fn parse_scroll_args(args: &[Value], current: (f64, f64), relative: bool) -> (f64, f64) {
+    let num = |v: Option<&Value>, fallback: f64| -> f64 {
+        match v {
+            Some(value) => {
+                let n = value.to_number();
+                if n.is_finite() {
+                    n
+                } else {
+                    0.0
+                }
+            }
+            None => fallback,
+        }
+    };
+    let (x, y) = match args.first() {
+        Some(Value::Object(_)) => {
+            let opts = args.first().unwrap();
+            (
+                num(
+                    object_get_own(opts, "left").as_ref(),
+                    if relative { 0.0 } else { current.0 },
+                ),
+                num(
+                    object_get_own(opts, "top").as_ref(),
+                    if relative { 0.0 } else { current.1 },
+                ),
+            )
+        }
+        _ => (
+            num(args.first(), if relative { 0.0 } else { current.0 }),
+            num(args.get(1), if relative { 0.0 } else { current.1 }),
+        ),
+    };
+    if relative {
+        (current.0 + x, current.1 + y)
+    } else {
+        (x, y)
+    }
 }
 
 impl<'d> Interp<'d> {
@@ -3792,14 +3969,79 @@ impl<'d> Interp<'d> {
     /// `scrollY` read in the same script sees it) and queue
     /// the request for the shell to apply/clamp.
     fn request_scroll_to(&mut self, x: f64, y: f64) {
-        let x = if x.is_finite() { x.max(0.0) } else { 0.0 };
-        let y = if y.is_finite() { y.max(0.0) } else { 0.0 };
+        let (x, y) = clamp_scroll_offset(None, x, y);
+        if *self.scroll_pos.borrow() != (x, y) {
+            queue_scroll_event(&self.pending_scroll_events, None);
+        }
         *self.scroll_pos.borrow_mut() = (x, y);
         self.globals.declare("scrollX", Value::Num(x));
         self.globals.declare("pageXOffset", Value::Num(x));
         self.globals.declare("scrollY", Value::Num(y));
         self.globals.declare("pageYOffset", Value::Num(y));
-        self.scroll_request = Some(ScrollRequest::To { x, y });
+        self.scroll_requests.push(ScrollRequest::To { x, y });
+    }
+
+    /// Record a programmatic element scroll: update the shared
+    /// position immediately (a following `el.scrollTop` read in
+    /// the same script sees it, clamped by synced metrics when
+    /// known), queue the coalesced scroll event, and queue the
+    /// request for the shell to apply to the laid-out box.
+    /// An unchanged position queues nothing.
+    fn request_element_scroll(&mut self, path: Vec<usize>, x: f64, y: f64) {
+        let metrics = self.element_metrics.borrow().get(&path).copied();
+        let next = clamp_scroll_offset(metrics, x, y);
+        let current = self
+            .element_scroll
+            .borrow()
+            .get(&path)
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        if current == next {
+            return;
+        }
+        self.element_scroll.borrow_mut().insert(path.clone(), next);
+        queue_scroll_event(&self.pending_scroll_events, Some(path.clone()));
+        self.scroll_requests.push(ScrollRequest::Element {
+            path,
+            x: next.0,
+            y: next.1,
+        });
+    }
+
+    fn element_scroll_pos(&self, path: &[usize]) -> (f64, f64) {
+        self.element_scroll
+            .borrow()
+            .get(path)
+            .copied()
+            .unwrap_or((0.0, 0.0))
+    }
+
+    /// Fire coalesced `scroll` (+ `scrollend`, since scrolling
+    /// here is instant) events for every target scrolled since
+    /// the last checkpoint. Bounded rounds: a handler that
+    /// scrolls again queues a fresh event for the next round;
+    /// past the bound the rest stay queued for the next
+    /// checkpoint instead of looping forever.
+    fn fire_scroll_events(&mut self, errors: &mut Vec<String>) {
+        if self.draining_scroll_events {
+            return;
+        }
+        self.draining_scroll_events = true;
+        for _ in 0..16 {
+            let pending: Vec<Option<Vec<usize>>> =
+                std::mem::take(&mut *self.pending_scroll_events.borrow_mut());
+            if pending.is_empty() {
+                break;
+            }
+            for target in pending {
+                for event in ["scroll", "scrollend"] {
+                    let outcome =
+                        self.dispatch_event_detailed(target.as_deref(), event, None, None, &[]);
+                    errors.extend(outcome.errors);
+                }
+            }
+        }
+        self.draining_scroll_events = false;
     }
 
     pub fn new(doc: &'d mut Document) -> Interp<'d> {
@@ -3854,7 +4096,12 @@ impl<'d> Interp<'d> {
             modules: HashMap::new(),
             current_module_url: None,
             scroll_pos: Rc::new(RefCell::new((0.0, 0.0))),
-            scroll_request: None,
+            element_scroll: Rc::new(RefCell::new(HashMap::new())),
+            element_metrics: Rc::new(RefCell::new(HashMap::new())),
+            pending_scroll_events: Rc::new(RefCell::new(Vec::new())),
+            scroll_requests: Vec::new(),
+            draining_scroll_events: false,
+            dispatch_depth: 0,
         };
         interp.install_globals();
         interp
@@ -3893,6 +4140,9 @@ impl<'d> Interp<'d> {
             next_anim_id: self.next_anim_id,
             timeline_facade: self.timeline_facade,
             scroll_pos: self.scroll_pos,
+            element_scroll: self.element_scroll,
+            element_metrics: self.element_metrics,
+            pending_scroll_events: self.pending_scroll_events,
         }
     }
 
@@ -3938,7 +4188,12 @@ impl<'d> Interp<'d> {
             modules: runtime.modules,
             current_module_url: None,
             scroll_pos: Rc::new(RefCell::new((0.0, 0.0))),
-            scroll_request: None,
+            element_scroll: Rc::new(RefCell::new(HashMap::new())),
+            element_metrics: Rc::new(RefCell::new(HashMap::new())),
+            pending_scroll_events: Rc::new(RefCell::new(Vec::new())),
+            scroll_requests: Vec::new(),
+            draining_scroll_events: false,
+            dispatch_depth: 0,
         }
     }
 
@@ -3990,7 +4245,12 @@ impl<'d> Interp<'d> {
             modules: runtime.modules,
             current_module_url: None,
             scroll_pos: runtime.scroll_pos,
-            scroll_request: None,
+            element_scroll: runtime.element_scroll,
+            element_metrics: runtime.element_metrics,
+            pending_scroll_events: runtime.pending_scroll_events,
+            scroll_requests: Vec::new(),
+            draining_scroll_events: false,
+            dispatch_depth: 0,
         }
     }
 
@@ -4027,6 +4287,7 @@ impl<'d> Interp<'d> {
         value: Option<&str>,
         detail: &[(String, EventDetailValue)],
     ) -> DispatchOutcome {
+        self.dispatch_depth += 1;
         let mut outcome = DispatchOutcome::default();
         if let (Some(path), Some(value)) = (target, value) {
             if let Some(el) = element_at_mut(&mut self.doc.root, path) {
@@ -4044,15 +4305,21 @@ impl<'d> Interp<'d> {
             Some(path) => (0..path.len()).map(|n| path[..n].to_vec()).collect(),
             None => Vec::new(),
         };
+        // `scroll`/`scrollend` do not bubble (capture ancestors
+        // still see them, as in the DOM); every other event in
+        // this subset bubbles to the window.
+        let bubbles = !matches!(event_type, "scroll" | "scrollend");
         let mut phases: Vec<(Option<Vec<usize>>, bool)> = Vec::new();
         for ancestor in &chain {
             phases.push((Some(ancestor.clone()), true));
         }
         phases.push((target.map(|t| t.to_vec()), false));
-        for ancestor in chain.iter().rev() {
-            phases.push((Some(ancestor.clone()), false));
+        if bubbles {
+            for ancestor in chain.iter().rev() {
+                phases.push((Some(ancestor.clone()), false));
+            }
+            phases.push((None, false));
         }
-        phases.push((None, false));
         for (current, capture_phase) in phases {
             if stopped.get() && current.as_deref() != target {
                 break;
@@ -4127,8 +4394,8 @@ impl<'d> Interp<'d> {
                             .map(|t| Value::Element(t.clone()))
                             .unwrap_or(Value::Document),
                     ),
-                    ("bubbles".into(), Value::Bool(true)),
-                    ("cancelable".into(), Value::Bool(true)),
+                    ("bubbles".into(), Value::Bool(bubbles)),
+                    ("cancelable".into(), Value::Bool(bubbles)),
                     (
                         "preventDefault".into(),
                         Value::native("preventDefault", move |_i, _t, _a| {
@@ -4203,20 +4470,38 @@ impl<'d> Interp<'d> {
                 break;
             }
         }
-        for _ in 0..100 {
-            if !self.drain_round(&mut outcome.errors) {
-                break;
+        self.dispatch_depth -= 1;
+        // A scroll-checkpoint dispatch is nested inside whatever
+        // checkpoint fired it (load, an outer dispatch, or
+        // `dispatch_scroll_events`): it must not finalize/take
+        // the accumulated outcome itself.
+        if self.dispatch_depth == 0 && !self.draining_scroll_events {
+            for _ in 0..100 {
+                if !self.drain_round(&mut outcome.errors) {
+                    break;
+                }
             }
-        }
-        // Shell-event checkpoint: worker mailbox messages
-        // queued while the page was idle deliver now.
-        if matches!(self.realm, Realm::Page) {
-            deliver_pending_page_messages(self);
+            // Shell-event checkpoint: worker mailbox messages
+            // queued while the page was idle deliver now, then
+            // coalesced scroll events fire (handlers may scroll
+            // again or queue timers; one more drain settles
+            // those before the outcome is finalized).
+            if matches!(self.realm, Realm::Page) {
+                deliver_pending_page_messages(self);
+            }
+            self.fire_scroll_events(&mut outcome.errors);
+            for _ in 0..100 {
+                if !self.drain_round(&mut outcome.errors) {
+                    break;
+                }
+            }
+            self.fire_scroll_events(&mut outcome.errors);
+            outcome.navigation = self.navigation.take();
+            outcome.alerts = std::mem::take(&mut self.alerts);
+            outcome.scroll_requests = std::mem::take(&mut self.scroll_requests);
+            outcome.scroll_request = outcome.scroll_requests.last().cloned();
         }
         outcome.default_prevented = prevented.get();
-        outcome.navigation = self.navigation.take();
-        outcome.alerts = std::mem::take(&mut self.alerts);
-        outcome.scroll_request = self.scroll_request.take();
         outcome
     }
 
@@ -4279,6 +4564,12 @@ impl<'d> Interp<'d> {
             deliver_pending_page_messages(self);
         }
         errors.extend(self.drain_all());
+        // Load checkpoint: scrolls asked for during load (or by
+        // load/timer handlers) fire their coalesced events now;
+        // timers those handlers queue drain after.
+        self.fire_scroll_events(&mut errors);
+        errors.extend(self.drain_all());
+        self.fire_scroll_events(&mut errors);
         errors
     }
 
@@ -7868,6 +8159,9 @@ impl<'d> Interp<'d> {
                 Ok(())
             }
             Value::Document => {
+                if name.starts_with("on") && name.len() > 2 {
+                    self.set_property_handler(None, &name[2..], value.clone());
+                }
                 if name == "cookie" {
                     // Real jar write; HttpOnly from script refused.
                     set_document_cookie(&self.doc.source_url.clone(), &value.to_js_string());
@@ -7886,6 +8180,9 @@ impl<'d> Interp<'d> {
             Value::Window => {
                 if name == "location" {
                     self.navigation = Some(value.to_js_string());
+                } else if name.starts_with("on") && name.len() > 2 {
+                    self.set_property_handler(None, &name[2..], value.clone());
+                    self.globals.declare(name, value);
                 } else {
                     self.globals.declare(name, value);
                 }
@@ -8499,24 +8796,88 @@ impl<'d> Interp<'d> {
                             }
                             _ => "start".to_string(),
                         };
-                        interp.scroll_request = Some(ScrollRequest::IntoView { path, block });
+                        interp
+                            .scroll_requests
+                            .push(ScrollRequest::IntoView { path, block });
                     }
                     Ok(Value::Undefined)
                 })
             }
-            // Viewport scroll offsets on the root/body element;
-            // other elements report 0 (their own scroll boxes
-            // are shell state the interpreter does not own).
+            // Scroll offsets: root/body report the window
+            // position; other elements report their own scroll
+            // box position (programmatic writes and shell
+            // wheel/drag sync share this state).
             "scrollTop" => Value::Num(if matches!(el.tag.as_str(), "html" | "body") {
                 self.scroll_pos.borrow().1
             } else {
-                0.0
+                path.as_deref()
+                    .map(|p| self.element_scroll_pos(p).1)
+                    .unwrap_or(0.0)
             }),
             "scrollLeft" => Value::Num(if matches!(el.tag.as_str(), "html" | "body") {
                 self.scroll_pos.borrow().0
             } else {
-                0.0
+                path.as_deref()
+                    .map(|p| self.element_scroll_pos(p).0)
+                    .unwrap_or(0.0)
             }),
+            // Shell-synced layout metrics (0 until first sync;
+            // no forced layout on read, labeled in the header).
+            "clientWidth" => Value::Num(
+                path.as_deref()
+                    .and_then(|p| self.element_metrics.borrow().get(p).map(|m| m.client_width))
+                    .unwrap_or(0.0),
+            ),
+            "clientHeight" => Value::Num(
+                path.as_deref()
+                    .and_then(|p| {
+                        self.element_metrics
+                            .borrow()
+                            .get(p)
+                            .map(|m| m.client_height)
+                    })
+                    .unwrap_or(0.0),
+            ),
+            "scrollWidth" => Value::Num(
+                path.as_deref()
+                    .and_then(|p| self.element_metrics.borrow().get(p).map(|m| m.scroll_width))
+                    .unwrap_or(0.0),
+            ),
+            "scrollHeight" => Value::Num(
+                path.as_deref()
+                    .and_then(|p| {
+                        self.element_metrics
+                            .borrow()
+                            .get(p)
+                            .map(|m| m.scroll_height)
+                    })
+                    .unwrap_or(0.0),
+            ),
+            "scrollTo" | "scroll" | "scrollBy" => {
+                let relative = name == "scrollBy";
+                let target = path.clone();
+                let is_root = matches!(el.tag.as_str(), "html" | "body");
+                Value::native(name, move |interp, _t, args| {
+                    if is_root {
+                        let current = *interp.scroll_pos.borrow();
+                        let (x, y) = parse_scroll_args(args, current, relative);
+                        interp.request_scroll_to(x, y);
+                    } else if let Some(path) = target.clone() {
+                        let current = interp.element_scroll_pos(&path);
+                        let (x, y) = parse_scroll_args(args, current, relative);
+                        interp.request_element_scroll(path, x, y);
+                    }
+                    Ok(Value::Undefined)
+                })
+            }
+            _ if name.starts_with("on") && name.len() > 2 => self
+                .listeners
+                .iter()
+                .find(|l| {
+                    l.property && l.target.as_deref() == path.as_deref() && l.event == name[2..]
+                })
+                .map(|l| l.handler.clone())
+                .unwrap_or(Value::Null),
             "animate" if matches!(self.realm, Realm::Page) => {
                 let target = path.clone();
                 Value::native("animate", move |interp, _t, args| {
@@ -8614,6 +8975,24 @@ impl<'d> Interp<'d> {
         }
     }
 
+    /// `target.onscroll = fn` style property handler: replaces
+    /// any previous property handler for that event/target;
+    /// assigning a non-callable clears it.
+    fn set_property_handler(&mut self, target: Option<Vec<usize>>, event: &str, value: Value) {
+        self.listeners
+            .retain(|l| !(l.property && l.target == target && l.event == event));
+        if is_callable(&value) {
+            self.listeners.push(Listener {
+                target,
+                event: event.to_string(),
+                handler: value,
+                property: true,
+                once: false,
+                capture: false,
+            });
+        }
+    }
+
     fn set_element_prop(&mut self, object: &Value, name: &str, value: Value) -> JsResult<()> {
         match name {
             "scrollTop" | "scrollLeft" => {
@@ -8621,16 +9000,25 @@ impl<'d> Interp<'d> {
                     .handle_element(object)
                     .map(|el| matches!(el.tag.as_str(), "html" | "body"))
                     .unwrap_or(false);
+                let n = value.to_number();
+                let n = if n.is_finite() { n } else { 0.0 };
                 if is_root {
-                    let n = value.to_number();
-                    let n = if n.is_finite() { n } else { 0.0 };
                     let (x, y) = *self.scroll_pos.borrow();
                     if name == "scrollTop" {
                         self.request_scroll_to(x, n);
                     } else {
                         self.request_scroll_to(n, y);
                     }
+                } else if let Value::Element(path) = object {
+                    let path = path.clone();
+                    let (x, y) = self.element_scroll_pos(&path);
+                    if name == "scrollTop" {
+                        self.request_element_scroll(path, x, n);
+                    } else {
+                        self.request_element_scroll(path, n, y);
+                    }
                 }
+                // Detached elements have no scroll box: no-op.
             }
             "textContent" | "innerText" => {
                 let text = value.to_js_string();
@@ -8669,25 +9057,9 @@ impl<'d> Interp<'d> {
                 }
             }
             _ if name.starts_with("on") && name.len() > 2 => {
-                // Property event handler: replaces any previous
-                // property handler for this event on this element.
                 if let Value::Element(path) = object {
-                    let event = name[2..].to_string();
-                    self.listeners.retain(|l| {
-                        !(l.property
-                            && l.target.as_deref() == Some(path.as_slice())
-                            && l.event == event)
-                    });
-                    if is_callable(&value) {
-                        self.listeners.push(Listener {
-                            target: Some(path.clone()),
-                            event,
-                            handler: value,
-                            property: true,
-                            once: false,
-                            capture: false,
-                        });
-                    }
+                    let path = path.clone();
+                    self.set_property_handler(Some(path), &name[2..], value);
                 }
             }
             _ => {
@@ -14831,51 +15203,12 @@ impl<'d> Interp<'d> {
         // ({left, top, behavior}) forms. Behavior is accepted;
         // smooth scrolling applies instantly (no scroll
         // animation in this engine slice, labeled in docs).
-        fn scroll_args(args: &[Value], current: (f64, f64), relative: bool) -> (f64, f64) {
-            let num = |v: Option<&Value>, fallback: f64| -> f64 {
-                match v {
-                    Some(value) => {
-                        let n = value.to_number();
-                        if n.is_finite() {
-                            n
-                        } else {
-                            0.0
-                        }
-                    }
-                    None => fallback,
-                }
-            };
-            let (x, y) = match args.first() {
-                Some(Value::Object(_)) => {
-                    let opts = args.first().unwrap();
-                    (
-                        num(
-                            object_get_own(opts, "left").as_ref(),
-                            if relative { 0.0 } else { current.0 },
-                        ),
-                        num(
-                            object_get_own(opts, "top").as_ref(),
-                            if relative { 0.0 } else { current.1 },
-                        ),
-                    )
-                }
-                _ => (
-                    num(args.first(), if relative { 0.0 } else { current.0 }),
-                    num(args.get(1), if relative { 0.0 } else { current.1 }),
-                ),
-            };
-            if relative {
-                (current.0 + x, current.1 + y)
-            } else {
-                (x, y)
-            }
-        }
         for (name, relative) in [("scrollTo", false), ("scroll", false), ("scrollBy", true)] {
             set(
                 name,
                 Value::native(name, move |interp, _t, args| {
                     let current = *interp.scroll_pos.borrow();
-                    let (x, y) = scroll_args(args, current, relative);
+                    let (x, y) = parse_scroll_args(args, current, relative);
                     interp.request_scroll_to(x, y);
                     Ok(Value::Undefined)
                 }),
@@ -17037,8 +17370,11 @@ pub struct ScriptReport {
     /// `location.href = ...` target, if a script asked to navigate.
     /// The shell decides whether to follow it.
     pub navigation: Option<String>,
-    /// Programmatic scroll asked for during load, if any.
+    /// Programmatic scroll asked for during load, if any
+    /// (the last one; see `scroll_requests` for all of them).
     pub scroll_request: Option<ScrollRequest>,
+    /// Every programmatic scroll asked for during load, in order.
+    pub scroll_requests: Vec<ScrollRequest>,
 }
 
 impl ScriptReport {
@@ -17295,7 +17631,8 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
     report.alert_messages = interp.alerts.clone();
     report.listeners = interp.listener_count();
     report.navigation = interp.navigation.clone();
-    report.scroll_request = interp.scroll_request.clone();
+    report.scroll_requests = interp.scroll_requests.clone();
+    report.scroll_request = report.scroll_requests.last().cloned();
     let runtime = interp.into_runtime();
 
     // Reflect script effects: title element, new <style> blocks,
@@ -20728,9 +21065,44 @@ pub fn drain_page_animations(
             interp.doc.title = title;
         }
     }
+    interp.fire_scroll_events(&mut outcome.errors);
     outcome.navigation = interp.navigation.take();
     outcome.alerts = std::mem::take(&mut interp.alerts);
-    outcome.scroll_request = interp.scroll_request.take();
+    outcome.scroll_requests = std::mem::take(&mut interp.scroll_requests);
+    outcome.scroll_request = outcome.scroll_requests.last().cloned();
+    let runtime = interp.into_runtime();
+    (outcome, runtime)
+}
+
+/// Shell entry: fire coalesced `scroll`/`scrollend` events
+/// queued by shell scrolls (wheel, scrollbar drag/track,
+/// keyboard, layout clamp) synced through
+/// [`PageRuntime::set_scroll`] / [`PageRuntime::set_element_scroll`].
+/// Handlers may scroll again; those requests return in the
+/// outcome for the shell to apply.
+pub fn dispatch_scroll_events(
+    doc: &mut Document,
+    runtime: PageRuntime,
+) -> (DispatchOutcome, PageRuntime) {
+    let mut interp = Interp::with_runtime(doc, runtime);
+    let mut outcome = DispatchOutcome::default();
+    interp.fire_scroll_events(&mut outcome.errors);
+    for _ in 0..100 {
+        if !interp.drain_round(&mut outcome.errors) {
+            break;
+        }
+    }
+    interp.fire_scroll_events(&mut outcome.errors);
+    if let Some(title_el) = interp.doc.root.find_first("title") {
+        let title = collapse_ws(&title_el.text_content());
+        if !title.is_empty() {
+            interp.doc.title = title;
+        }
+    }
+    outcome.navigation = interp.navigation.take();
+    outcome.alerts = std::mem::take(&mut interp.alerts);
+    outcome.scroll_requests = std::mem::take(&mut interp.scroll_requests);
+    outcome.scroll_request = outcome.scroll_requests.last().cloned();
     let runtime = interp.into_runtime();
     (outcome, runtime)
 }
@@ -22344,6 +22716,214 @@ mod tests {
         assert_eq!(
             report4.scroll_request,
             Some(ScrollRequest::To { x: 0.0, y: 0.0 })
+        );
+    }
+
+    #[test]
+    fn element_scroll_boxes_read_write_queue_and_events() {
+        // Element scrollTop/scrollLeft/scrollTo/scrollBy are real,
+        // every request queues (window + two elements), and scroll
+        // events coalesce to one per target at the checkpoint.
+        let html = r#"<html><body><p id="out">x</p>
+            <div id="a"></div><div id="b"></div><button id="btn">Go</button>
+            <script>
+              const a = document.getElementById("a");
+              const b = document.getElementById("b");
+              let events = [];
+              a.addEventListener("scroll", (e) => {
+                events.push("a:" + a.scrollTop + ":" + e.bubbles + ":" + e.cancelable);
+              });
+              a.addEventListener("scrollend", () => events.push("a-end"));
+              b.onscroll = () => events.push("b:" + b.scrollLeft);
+              window.addEventListener("scroll", () => events.push("win:" + scrollY));
+              a.scrollTop = 120;
+              a.scrollTop = 140;
+              a.scrollLeft = 30;
+              b.scrollBy({left: 15, top: 5});
+              b.scrollTo(20, 25);
+              window.scrollTo(0, 300);
+              a.scrollTop = 140;
+              document.getElementById("out").textContent =
+                a.scrollLeft + "/" + a.scrollTop + "/" + b.scrollLeft + "/" + b.scrollTop;
+              document.getElementById("btn").addEventListener("click", () => {
+                document.getElementById("out").textContent = events.join("|");
+              });
+            </script></body></html>"#;
+        let mut doc = parse_html(html, "https://example.com/page.html");
+        let (report, runtime) = run_document_scripts_with_runtime(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("30/140/20/25"),
+            "{}",
+            doc.plain_text()
+        );
+        let a_path = path_of_id(&doc.root, "a", &mut Vec::new()).unwrap();
+        let b_path = path_of_id(&doc.root, "b", &mut Vec::new()).unwrap();
+        assert_eq!(runtime.element_scroll(&a_path), (30.0, 140.0));
+        assert_eq!(runtime.element_scroll(&b_path), (20.0, 25.0));
+        // Coalesced: a fires once with the final position (not per
+        // write, and the unchanged final write adds nothing), then
+        // scrollend; b and window fire once each.
+        assert_eq!(
+            report.scroll_requests,
+            vec![
+                ScrollRequest::Element {
+                    path: a_path.clone(),
+                    x: 0.0,
+                    y: 120.0
+                },
+                ScrollRequest::Element {
+                    path: a_path.clone(),
+                    x: 0.0,
+                    y: 140.0
+                },
+                ScrollRequest::Element {
+                    path: a_path.clone(),
+                    x: 30.0,
+                    y: 140.0
+                },
+                ScrollRequest::Element {
+                    path: b_path.clone(),
+                    x: 15.0,
+                    y: 5.0
+                },
+                ScrollRequest::Element {
+                    path: b_path.clone(),
+                    x: 20.0,
+                    y: 25.0
+                },
+                ScrollRequest::To { x: 0.0, y: 300.0 },
+            ]
+        );
+        let btn = path_of_id(&doc.root, "btn", &mut Vec::new()).unwrap();
+        let (outcome, _runtime) =
+            dispatch_page_event(&mut doc, runtime, Some(&btn), "click", None, None);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert!(
+            doc.plain_text()
+                .contains("a:140:false:false|a-end|b:20|win:300"),
+            "{}",
+            doc.plain_text()
+        );
+    }
+
+    #[test]
+    fn element_scroll_metrics_clamp_and_shell_sync() {
+        // Shell-synced metrics drive client/scroll sizes and clamp
+        // programmatic writes; shell-synced positions (wheel/drag)
+        // read back and queue a scroll event for dispatch.
+        let html = r#"<html><body><div id="a"></div><button id="btn">Go</button>
+            <p id="out">x</p><button id="btn2">Read</button><script>
+              const a = document.getElementById("a");
+              let seen = [];
+              a.addEventListener("scroll", () => seen.push(a.scrollTop));
+              document.getElementById("btn").addEventListener("click", () => {
+                a.scrollTop = 9999;
+                a.scrollLeft = -5;
+                document.getElementById("out").textContent =
+                  a.clientWidth + "/" + a.clientHeight + "/" +
+                  a.scrollWidth + "/" + a.scrollHeight + "/" +
+                  a.scrollLeft + "/" + a.scrollTop;
+              });
+              document.getElementById("btn2").addEventListener("click", () => {
+                document.getElementById("out").textContent += "/" + seen.join(",");
+              });
+            </script></body></html>"#;
+        let mut doc = parse_html(html, "https://example.com/page.html");
+        let (_report, mut runtime) = run_document_scripts_with_runtime(&mut doc);
+        let a_path = path_of_id(&doc.root, "a", &mut Vec::new()).unwrap();
+        runtime.set_element_scroll_metrics(
+            &a_path,
+            ElementScrollMetrics {
+                client_width: 200.0,
+                client_height: 100.0,
+                scroll_width: 260.0,
+                scroll_height: 400.0,
+            },
+        );
+        // Wheel/drag sync: position moves, event queued, not yet fired.
+        runtime.set_element_scroll(&a_path, 10.0, 80.0);
+        assert_eq!(runtime.element_scroll(&a_path), (10.0, 80.0));
+        let (outcome, runtime) = dispatch_scroll_events(&mut doc, runtime);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        let btn = path_of_id(&doc.root, "btn", &mut Vec::new()).unwrap();
+        let (outcome, runtime) =
+            dispatch_page_event(&mut doc, runtime, Some(&btn), "click", None, None);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        // Clamped to scrollHeight-clientHeight=300. The click
+        // scroll event is async (checkpoint after the handler),
+        // so a second click observes both firings: the queued
+        // shell scroll (80) and the click scroll (300).
+        let btn2 = path_of_id(&doc.root, "btn2", &mut Vec::new()).unwrap();
+        let (outcome2, runtime) =
+            dispatch_page_event(&mut doc, runtime, Some(&btn2), "click", None, None);
+        assert!(outcome2.errors.is_empty(), "{:?}", outcome2.errors);
+        assert!(
+            doc.plain_text().contains("200/100/260/400/0/300/80,300"),
+            "{}",
+            doc.plain_text()
+        );
+        assert_eq!(runtime.element_scroll(&a_path), (0.0, 300.0));
+        assert_eq!(
+            outcome.scroll_requests,
+            vec![
+                ScrollRequest::Element {
+                    path: a_path.clone(),
+                    x: 10.0,
+                    y: 300.0
+                },
+                ScrollRequest::Element {
+                    path: a_path,
+                    x: 0.0,
+                    y: 300.0
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn scroll_events_capture_onscroll_and_handler_rescroll() {
+        // Capture ancestors see element scroll (no bubble to
+        // window), window.onscroll fires for window scroll, a
+        // scroll handler that scrolls again queues one more
+        // coalesced event, and detached elements are inert.
+        let html = r#"<html><body><div id="outer"><div id="a"></div></div>
+            <button id="btn">Go</button><p id="out">x</p><script>
+              const a = document.getElementById("a");
+              let log = [];
+              document.getElementById("outer").addEventListener("scroll",
+                () => log.push("outer-capture"), true);
+              document.getElementById("outer").addEventListener("scroll",
+                () => log.push("outer-bubble"));
+              window.addEventListener("scroll", () => log.push("win-bubble"));
+              window.onscroll = () => log.push("win-onscroll:" + scrollY);
+              let hops = 0;
+              a.addEventListener("scroll", () => {
+                log.push("a:" + a.scrollTop);
+                if (hops++ === 0) a.scrollTop = 50;
+              });
+              const detached = document.createElement("div");
+              detached.scrollTop = 99;
+              detached.scrollTo(10, 10);
+              a.scrollTop = 20;
+              window.scrollTo(0, 10);
+              document.getElementById("btn").addEventListener("click", () => {
+                document.getElementById("out").textContent =
+                  log.join("|") + "/" + detached.scrollTop + "/" + a.scrollTop;
+              });
+            </script></body></html>"#;
+        let mut doc = parse_html(html, "https://example.com/page.html");
+        let (report, runtime) = run_document_scripts_with_runtime(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let btn = path_of_id(&doc.root, "btn", &mut Vec::new()).unwrap();
+        let (outcome, _runtime) =
+            dispatch_page_event(&mut doc, runtime, Some(&btn), "click", None, None);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert!(
+            doc.plain_text()
+                .contains("outer-capture|a:20|win-bubble|win-onscroll:10|outer-capture|a:50/0/50"),
+            "{}",
+            doc.plain_text()
         );
     }
 

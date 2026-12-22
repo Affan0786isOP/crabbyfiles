@@ -957,25 +957,32 @@ fn strip_html(text: &str) -> String {
             // ASCII-lowercasing preserves byte length.
             let tag = text[i + 1..j].trim_start().to_ascii_lowercase();
             i = j + 1;
-            // Drop script/style bodies entirely.
+            // Drop script/style bodies entirely. Tag-name
+            // boundaries include CR and form feed (HTML tag
+            // whitespace), and a fake close (`</scriptx>`)
+            // inside the body does not end the drop.
             for name in ["script", "style"] {
-                if tag == name
-                    || tag.starts_with(&format!("{name} "))
-                    || tag.starts_with(&format!("{name}\t"))
-                    || tag.starts_with(&format!("{name}\n"))
-                    || tag.starts_with(&format!("{name}/"))
-                {
+                let is_drop_tag = tag == name
+                    || tag.strip_prefix(name).is_some_and(|rest| {
+                        rest.starts_with([' ', '\t', '\n', '\r', '\u{c}', '/'])
+                    });
+                if is_drop_tag {
                     let close = format!("</{name}");
-                    match find_ci(&bytes[i..], &close) {
-                        Some(end) => {
-                            i += end;
-                            if let Some(gt) = bytes[i..].iter().position(|&b| b == b'>') {
-                                i += gt + 1;
-                            } else {
-                                i = bytes.len();
-                            }
+                    let mut search = i;
+                    i = bytes.len();
+                    while let Some(end) = find_ci(&bytes[search..], &close) {
+                        let at = search + end;
+                        let after = bytes.get(at + close.len());
+                        if after.is_none_or(|b| {
+                            matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b'/' | b'>')
+                        }) {
+                            i = match bytes[at..].iter().position(|&b| b == b'>') {
+                                Some(gt) => at + gt + 1,
+                                None => bytes.len(),
+                            };
+                            break;
                         }
-                        None => i = bytes.len(),
+                        search = at + close.len();
                     }
                 }
             }

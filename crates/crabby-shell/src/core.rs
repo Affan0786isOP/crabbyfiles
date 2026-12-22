@@ -510,11 +510,33 @@ pub const MAX_DESKTOP_LAYOUT_ENTRIES: usize = 4096;
 pub const MAX_PERSISTED_BYTES: u64 = 1024 * 1024;
 const MAX_FIELD_CHARS: usize = 512;
 
+fn spoof_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{00ad}' | '\u{034f}' | '\u{180e}' | '\u{061c}'
+            | '\u{feff}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
 fn field_ok(s: &str) -> bool {
     !s.trim().is_empty()
         && s.chars().count() <= MAX_FIELD_CHARS
         && s.chars()
-            .all(|c| !c.is_control() || matches!(c, '\t' | '\n'))
+            .all(|c| (!c.is_control() || matches!(c, '\t' | '\n')) && !spoof_char(c))
+}
+
+/// Approval fields are rendered to a human deciding whether
+/// to approve: no controls at all (tab/newline included, so
+/// a summary cannot forge an extra approval line) and no
+/// bidi/format spoofing kit (identity confusion).
+fn approval_field_ok(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.chars().count() <= MAX_FIELD_CHARS
+        && s.chars().all(|c| !c.is_control() && !spoof_char(c))
 }
 
 /// Bounded read: oversized/non-UTF8/missing all read as empty
@@ -970,7 +992,7 @@ impl ApprovalInbox {
         }
         if ![&req.id, &req.actor, &req.action, &req.summary]
             .iter()
-            .all(|f| field_ok(f))
+            .all(|f| approval_field_ok(f))
         {
             return Err(
                 "approval request fields must be non-empty, bounded, and control-free".into(),
@@ -1146,7 +1168,7 @@ impl ApprovalInbox {
                     if inbox.pending.len() < MAX_PENDING_APPROVALS
                         && [&req.id, &req.actor, &req.action, &req.summary]
                             .iter()
-                            .all(|f| field_ok(f))
+                            .all(|f| approval_field_ok(f))
                         && req.expires_at > req.requested_at
                         && req.expires_at <= req.requested_at.saturating_add(24 * 3600)
                         && !inbox.pending.iter().any(|p| p.id == req.id)
@@ -1173,7 +1195,7 @@ impl ApprovalInbox {
                     };
                     if [&entry.request_id, &entry.actor, &entry.action]
                         .iter()
-                        .all(|f| field_ok(f))
+                        .all(|f| approval_field_ok(f))
                     {
                         inbox.audit.push(entry);
                         // Trim during parse, not only after: the
@@ -3702,7 +3724,7 @@ mod tests {
     fn approval_serialize_round_trip() {
         let mut inbox = ApprovalInbox::new();
         inbox
-            .enqueue(req("r\t1", ApprovalRisk::High, 500), 100)
+            .enqueue(req("r-1", ApprovalRisk::High, 500), 100)
             .unwrap();
         inbox
             .enqueue(req("r2", ApprovalRisk::Low, 500), 100)
@@ -4101,5 +4123,42 @@ mod proof3_tests {
         assert_eq!(unescape_field("%a\u{e9}"), "%a\u{e9}");
         assert_eq!(unescape_field("%2\u{e9}x"), "%2\u{e9}x");
         assert_eq!(unescape_field("a%09b%25c"), "a\tb%c");
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::*;
+
+    fn req(summary: &str, actor: &str) -> ApprovalRequest {
+        ApprovalRequest {
+            id: "r1".into(),
+            actor: actor.into(),
+            action: "delete".into(),
+            summary: summary.into(),
+            risk: ApprovalRisk::High,
+            requested_at: 1000,
+            expires_at: 2000,
+        }
+    }
+
+    #[test]
+    fn proof6_approval_text_cannot_forge_lines_or_identity() {
+        for (summary, actor) in [
+            ("Read files\nAPPROVED BY ADMIN: delete everything", "agent"),
+            ("Read\tfiles", "agent"),
+            ("Read files", "agent\u{202e}nimda"),
+            ("Read\u{200b}files", "agent"),
+        ] {
+            let mut inbox = ApprovalInbox::new();
+            assert!(
+                inbox.enqueue(req(summary, actor), 1000).is_err(),
+                "spoof accepted: {summary:?} {actor:?}"
+            );
+        }
+        let mut inbox = ApprovalInbox::new();
+        assert!(inbox
+            .enqueue(req("Read project files", "agent"), 1000)
+            .is_ok());
     }
 }

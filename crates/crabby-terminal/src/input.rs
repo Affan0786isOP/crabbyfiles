@@ -570,7 +570,7 @@ fn decode_code_checked(
     // Wheel release is the other report `encode_mouse`
     // refuses to emit; refuse it on decode too so the two
     // directions accept exactly the same reports.
-    if released && matches!(code & (64 | 3), 64 | 65) {
+    if released && matches!(code & !(4 | 8 | 16 | 32), 64 | 65 | 66 | 67) {
         return None;
     }
     Some(decode_code(code, col, row, released, encoding))
@@ -790,11 +790,20 @@ impl ModeTracker {
     /// order (capped at [`MAX_EVENTS_PER_FEED`]).
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<ModeEvent> {
         let mut events = Vec::new();
+        // Scratch for events past the cap: state still
+        // advances, but every unsurfaced event is counted in
+        // `dropped_sequences` instead of vanishing silently
+        // (a mode/OSC event past the cap otherwise desynced
+        // the tracker from the grid with no trace; proof
+        // round 6). The scratch is cleared per byte, so it
+        // stays bounded by one sequence's event count.
+        let mut scratch: Vec<ModeEvent> = Vec::new();
         for &byte in bytes {
             if events.len() >= MAX_EVENTS_PER_FEED {
-                // Still consume state correctly for the rest of
-                // the chunk, just stop surfacing.
-                self.step(byte, None);
+                scratch.clear();
+                self.step(byte, Some(&mut scratch));
+                self.dropped_sequences =
+                    self.dropped_sequences.saturating_add(scratch.len() as u64);
             } else {
                 self.step(byte, Some(&mut events));
             }

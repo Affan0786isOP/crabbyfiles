@@ -300,8 +300,17 @@ pub fn validate_portal_image(src: &Path) -> Result<String, String> {
             src.display()
         ));
     }
-    let meta = std::fs::metadata(src)
+    // symlink_metadata, not metadata: a portal-returned
+    // shot.png -> ~/.ssh/id_rsa must refuse, not copy the
+    // target into Pictures under an image extension.
+    let meta = std::fs::symlink_metadata(src)
         .map_err(|e| format!("portal file {} unreadable: {e}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "portal path {} is a symlink; refusing to copy its target",
+            src.display()
+        ));
+    }
     if !meta.is_file() {
         return Err(format!(
             "portal path {} is not a regular file",
@@ -887,5 +896,32 @@ mod proof3_tests {
         assert!(out.is_empty() && w == 0 && h == 0);
         let (out, w, h) = crop_pixels(&[1, 2, 3, 4], 2, 2, 1, 1, 1, 1);
         assert_eq!((out, w, h), (vec![4], 1, 1));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod proof6_tests {
+    use super::*;
+
+    #[test]
+    fn proof6_portal_symlink_to_secret_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-proof6-portal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("id_rsa");
+        std::fs::write(&secret, b"secret").unwrap();
+        let shot = dir.join("shot.png");
+        std::os::unix::fs::symlink(&secret, &shot).unwrap();
+        assert!(
+            validate_portal_image(&shot).is_err(),
+            "symlink copied as screenshot"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

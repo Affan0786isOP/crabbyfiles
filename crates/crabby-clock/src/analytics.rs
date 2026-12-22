@@ -94,6 +94,17 @@ impl<'a> Participant<'a> {
     }
 
     fn validate(&self) -> Result<(), String> {
+        // A forged city (impossible offset for its DST rule,
+        // absurd name echoed into errors) must not produce
+        // plausible slots.
+        if self.city.name.len() > 128
+            || !crate::dst::valid_std_offset(
+                crate::dst::rule_for_city(self.city),
+                self.city.offset_min,
+            )
+        {
+            return Err("participant city is not a real catalogue city".into());
+        }
         if self.work_start_min >= self.work_end_min || self.work_end_min > 1440 {
             return Err(format!(
                 "{}: working window must satisfy start < end <= 24:00",
@@ -141,11 +152,17 @@ pub struct MeetingSlot {
 /// for ranking/rotation, not a physiological claim.
 pub fn meeting_pain(local_start_min: u32, duration_min: u32) -> u32 {
     let start = local_start_min.min(1440);
-    let end = start.saturating_add(duration_min).min(1440);
-    let mut pain = 0u32;
-    // Minute-by-minute is at most 1440 steps and keeps the
-    // band logic obviously correct.
-    for m in start..end {
+    if start >= 1440 {
+        return 0;
+    }
+    // Whole days contribute the same band total (3240);
+    // the remainder is walked minute-by-minute across
+    // midnight instead of truncating at 24:00, so a 23:00
+    // meeting's post-midnight minutes are not free.
+    let full_days = (duration_min / 1440) as u64;
+    let mut pain = full_days.saturating_mul(3240);
+    for i in 0..duration_min % 1440 {
+        let m = (start + i) % 1440;
         pain += match m {
             0..=419 => 4,    // before 07:00
             420..=539 => 2,  // 07:00..09:00
@@ -154,7 +171,7 @@ pub fn meeting_pain(local_start_min: u32, duration_min: u32) -> u32 {
             _ => 4, // from 20:00
         };
     }
-    pain
+    pain.min(u32::MAX as u64) as u32
 }
 
 /// Feasible, scored meeting slots for `participants` over the
@@ -469,30 +486,29 @@ pub fn summarize_adherence(logs: &[DayLog], today: CivilDate) -> Result<Adherenc
     // transparent, unlogged/missed days breaking.
     let mut longest_streak = 0u32;
     let mut longest_gap = 0u32;
-    if let (Some((&first, _)), Some((&last, _))) = (by_day.iter().next(), by_day.iter().next_back())
     {
+        // Entry-to-entry arithmetic, not a day-by-day scan:
+        // two logs at the calendar extremes would otherwise
+        // walk ~7.3M days of BTree lookups.
         let mut run = 0u32;
-        let mut gap = 0u32;
-        let mut day = first;
-        while day <= last {
-            match by_day.get(&day) {
-                Some((0, _)) => {} // rest: transparent
-                Some((planned, done)) if met(*planned, *done) => {
-                    run += 1;
-                    longest_streak = longest_streak.max(run);
-                    gap = 0;
-                }
-                Some(_) => {
-                    run = 0;
-                    gap = 0;
-                }
-                None => {
-                    run = 0;
-                    gap += 1;
-                    longest_gap = longest_gap.max(gap);
+        let mut prev_day: Option<i64> = None;
+        for (day, (planned, done)) in &by_day {
+            if let Some(prev) = prev_day {
+                let unlogged = day - prev - 1;
+                if unlogged > 0 {
+                    longest_gap = longest_gap.max(unlogged as u32);
+                    run = 0; // an unlogged day breaks a streak
                 }
             }
-            day += 1;
+            if *planned == 0 {
+                // rest: transparent
+            } else if met(*planned, *done) {
+                run += 1;
+                longest_streak = longest_streak.max(run);
+            } else {
+                run = 0;
+            }
+            prev_day = Some(*day);
         }
     }
 
@@ -890,17 +906,20 @@ impl WorkSchedule {
         if self.holidays.len() > MAX_SCHEDULE_HOLIDAYS {
             return Err(format!("at most {MAX_SCHEDULE_HOLIDAYS} holidays"));
         }
+        if self.holidays.iter().any(|d| !d.is_valid()) {
+            return Err("holiday is not a valid date".into());
+        }
         Ok(())
     }
 
-    fn is_work_date(&self, days: i64) -> bool {
-        if !self.work_days[weekday_from_days(days) as usize] {
-            return false;
-        }
-        match CivilDate::from_days(days) {
-            Some(date) => !self.holidays.contains(&date),
-            None => false,
-        }
+    fn holiday_days(&self) -> std::collections::BTreeSet<i64> {
+        self.holidays.iter().map(|d| d.to_days()).collect()
+    }
+
+    fn is_work_date(&self, days: i64, holiday_days: &std::collections::BTreeSet<i64>) -> bool {
+        // Set lookup: a linear `contains` per scanned day is
+        // quadratic in days x holidays on a hostile list.
+        self.work_days[weekday_from_days(days) as usize] && !holiday_days.contains(&days)
     }
 
     /// UTC instant of local midnight starting day-count `days`.
@@ -933,10 +952,11 @@ pub fn business_seconds_between(
     if last_day - first_day > MAX_BUSINESS_SPAN_DAYS {
         return None;
     }
+    let holiday_days = schedule.holiday_days();
     let mut total = 0i64;
     let mut day = first_day;
     while day <= last_day {
-        if schedule.is_work_date(day) {
+        if schedule.is_work_date(day, &holiday_days) {
             let win_start = schedule.day_start_unix(day) + schedule.start_min as i64 * 60;
             let win_end = schedule.day_start_unix(day) + schedule.end_min as i64 * 60;
             let lo = win_start.max(from_unix);
@@ -963,6 +983,7 @@ pub fn add_business_minutes(schedule: &WorkSchedule, start_unix: i64, minutes: i
     {
         return None;
     }
+    let holiday_days = schedule.holiday_days();
     let mut remaining = minutes.unsigned_abs() as i64 * 60; // seconds to consume
     let forward = minutes >= 0;
     let offset_secs = schedule.offset_min as i64 * 60;
@@ -972,7 +993,7 @@ pub fn add_business_minutes(schedule: &WorkSchedule, start_unix: i64, minutes: i
     // the iterations.
     for _ in 0..=(MAX_BUSINESS_SPAN_DAYS + 2) {
         let local_day = (cursor + offset_secs).div_euclid(86_400);
-        if schedule.is_work_date(local_day) {
+        if schedule.is_work_date(local_day, &holiday_days) {
             let win_start = schedule.day_start_unix(local_day) + schedule.start_min as i64 * 60;
             let win_end = schedule.day_start_unix(local_day) + schedule.end_min as i64 * 60;
             if forward {

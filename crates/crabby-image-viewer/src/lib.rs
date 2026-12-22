@@ -43,6 +43,7 @@
 //!   (recursion-as-allocation, duplicate singletons,
 //!   container-flag disagreement, chunk/chain order).
 //! - [`proof5`]: hostile/false-ready depth round 5.
+//! - [`proof6`]: hostile/false-ready depth round 6.
 //! - [`hostile`]: strict structural audit (false-ready /
 //!   hostile-input findings per container) plus the seeded
 //!   mutation/truncation corpus harness over every parser.
@@ -75,6 +76,7 @@ pub mod proof2;
 pub mod proof3;
 pub mod proof4;
 pub mod proof5;
+pub mod proof6;
 pub mod recents;
 pub mod safeio;
 pub mod slideshow;

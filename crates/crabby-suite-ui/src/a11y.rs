@@ -233,11 +233,7 @@ impl SuiteA11y {
     /// preference honoured) in the palette's focus colour.
     pub fn draw_focus_ring(&self, p: &mut Painter, pal: &Pal) {
         if let Some(ring) = self.surface.focus_ring(crate::density::metrics().radius_md) {
-            let color = if self.surface.high_contrast().is_some() {
-                pal.accent
-            } else {
-                crate::chrome::CRAB
-            };
+            let color = pal.focus;
             p.border(ring.rect, ring.radius, ring.thickness, color);
         }
     }
@@ -285,9 +281,14 @@ impl SuiteA11y {
             hover: theme.control_hover,
             pressed: theme.surface_selected,
             accent: theme.accent,
-            accent_top: theme.accent,
+            accent_top: theme.accent_pressed,
             accent_soft: theme.surface_selected,
             on_accent: theme.accent_text,
+            accent_ink: theme.accent,
+            focus: theme.focus_ring,
+            divider: theme.divider,
+            disabled_ink: theme.text_disabled,
+            shadow: theme.shadow,
             info: theme.accent,
             on_chrome: theme.text,
             on_chrome_muted: theme.text_muted,
@@ -426,6 +427,10 @@ fn opaque_palette(mut pal: Pal) -> Pal {
     pal.accent_top = solid(pal.accent_top);
     pal.accent_soft = solid(pal.accent_soft);
     pal.on_accent = solid(pal.on_accent);
+    pal.accent_ink = solid(pal.accent_ink);
+    pal.focus = solid(pal.focus);
+    pal.divider = solid(pal.divider);
+    pal.disabled_ink = solid(pal.disabled_ink);
     pal.info = solid(pal.info);
     pal.on_chrome = solid(pal.on_chrome);
     pal.on_chrome_muted = solid(pal.on_chrome_muted);

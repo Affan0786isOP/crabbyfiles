@@ -476,8 +476,33 @@ fn dict_entries<'a>(value: &'a Value, cap: usize) -> Vec<(&'a str, Option<&'a Va
     let Value::Array { items, .. } = unvariant(value) else {
         return Vec::new();
     };
+    // Scan the whole already-received dict, retaining at most
+    // `cap` ordinary entries plus any known property keys
+    // wherever they sit (proof6): taking the first `cap` raw
+    // entries let junk properties push CanControl=false past
+    // the cap, where absent reads as the MPRIS default true
+    // and controls re-enabled. Already-retained keys are
+    // always re-examined so a differing duplicate past the cap
+    // still poisons (proof176).
+    const KNOWN_KEYS: &[&str] = &[
+        "PlaybackStatus",
+        "Metadata",
+        "Position",
+        "CanControl",
+        "CanPlay",
+        "CanPause",
+        "CanGoNext",
+        "CanGoPrevious",
+        "CanSeek",
+        "Identity",
+        "xesam:title",
+        "xesam:artist",
+        "xesam:album",
+        "mpris:length",
+        "mpris:trackid",
+    ];
     let mut out: Vec<(&str, Option<&Value>)> = Vec::new();
-    for item in items.iter().take(cap) {
+    for item in items {
         if let Value::DictEntry(key, val) = item {
             if let Value::String(k) = &**key {
                 if k.len() > 128 {
@@ -485,7 +510,11 @@ fn dict_entries<'a>(value: &'a Value, cap: usize) -> Vec<(&'a str, Option<&'a Va
                 }
                 let value = unvariant(val);
                 match out.iter_mut().find(|(seen, _)| *seen == k.as_str()) {
-                    None => out.push((k.as_str(), Some(value))),
+                    None => {
+                        if out.len() < cap || KNOWN_KEYS.contains(&k.as_str()) {
+                            out.push((k.as_str(), Some(value)));
+                        }
+                    }
                     Some((_, slot)) => {
                         if slot.is_some_and(|prev| prev != value) {
                             *slot = None;
@@ -1089,9 +1118,19 @@ pub fn session_from_mpris_properties(
     let mut duration_secs = None;
     let mut track_id = None;
     let mut seen_keys: Vec<(&str, &V)> = Vec::new();
-    for item in metadata.iter().take(64) {
+    // Scan the whole already-received metadata (proof6): a raw
+    // prefix cap let junk entries push known keys, or a
+    // differing duplicate title that must poison, past it.
+    // Only known keys are tracked, so work stays bounded.
+    for item in metadata {
         let V::DictEntry(k, v) = item else { continue };
         let V::String(key) = k.as_ref() else { continue };
+        if !matches!(
+            key.as_str(),
+            "xesam:title" | "xesam:album" | "xesam:artist" | "mpris:length" | "mpris:trackid"
+        ) {
+            continue;
+        }
         let value = match v.as_ref() {
             V::Variant { value, .. } => value.as_ref(),
             other => other,
@@ -1245,35 +1284,46 @@ fn mpris_current() -> Option<MediaState> {
             continue;
         };
         let props: Vec<(String, V)> = match reply.first() {
-            Some(V::Array { items, .. }) => items
-                .iter()
-                .take(MAX_PROPERTIES)
-                .filter_map(|i| match i {
-                    V::DictEntry(k, v) => match k.as_ref() {
-                        // Only keys the extractor reads are cloned;
-                        // a hostile player cannot make us clone
-                        // megabytes of junk property values.
-                        V::String(key)
-                            if matches!(
-                                key.as_str(),
-                                "PlaybackStatus"
-                                    | "Metadata"
-                                    | "Position"
-                                    | "CanControl"
-                                    | "CanPlay"
-                                    | "CanPause"
-                                    | "CanGoNext"
-                                    | "CanGoPrevious"
-                                    | "CanSeek"
-                            ) =>
-                        {
-                            Some((key.clone(), (**v).clone()))
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .collect(),
+            Some(V::Array { items, .. }) => {
+                // Scan the whole reply (proof6): capping raw
+                // entries before filtering let junk properties
+                // push CanControl=false past the cap, where
+                // absent reads as the MPRIS default true. Only
+                // keys the extractor reads are cloned, and per
+                // key only the first value plus the first
+                // differing duplicate (which poisons in
+                // variant()), so cloning stays bounded.
+                let mut props: Vec<(String, V)> = Vec::new();
+                for item in items {
+                    let V::DictEntry(k, v) = item else { continue };
+                    let V::String(key) = k.as_ref() else { continue };
+                    if !matches!(
+                        key.as_str(),
+                        "PlaybackStatus"
+                            | "Metadata"
+                            | "Position"
+                            | "CanControl"
+                            | "CanPlay"
+                            | "CanPause"
+                            | "CanGoNext"
+                            | "CanGoPrevious"
+                            | "CanSeek"
+                    ) {
+                        continue;
+                    }
+                    let retained: Vec<&V> = props
+                        .iter()
+                        .filter(|(seen, _)| seen == key)
+                        .map(|(_, value)| value)
+                        .collect();
+                    let already_poisoned = retained.len() > 1;
+                    let identical = retained.iter().any(|prev| *prev == &**v);
+                    if !already_poisoned && !identical {
+                        props.push((key.clone(), (**v).clone()));
+                    }
+                }
+                props
+            }
             _ => continue,
         };
         let Some(session) = session_from_mpris_properties(&bus_name, &props) else {
@@ -2246,5 +2296,84 @@ mod proof176_tests {
             let s = session_from_mpris_properties(bus, &props).unwrap();
             assert!(!s.can_control && !s.can_play);
         }
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::*;
+
+    fn dict(entries: Vec<(&str, Value)>) -> Value {
+        Value::dict(
+            "s",
+            "v",
+            entries
+                .into_iter()
+                .map(|(k, v)| (Value::String(k.to_string()), Value::variant(v).unwrap()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn proof6_can_control_beyond_property_cap_fails_closed() {
+        let mut entries: Vec<(&str, Value)> = vec![
+            ("PlaybackStatus", Value::String("Playing".into())),
+            ("CanPlay", Value::Bool(true)),
+            ("CanPause", Value::Bool(true)),
+            ("CanGoNext", Value::Bool(true)),
+        ];
+        let junk: Vec<String> = (0..140).map(|i| format!("Junk{i}")).collect();
+        for key in &junk {
+            entries.push((key.as_str(), Value::Bool(true)));
+        }
+        entries.push(("CanControl", Value::Bool(false)));
+        let s = session_from_properties("org.mpris.MediaPlayer2.evil", &dict(entries), None, None)
+            .unwrap();
+        assert!(!s.can_control, "CanControl=false hidden past the cap");
+        assert!(!MediaCommand::Next.allowed_on(&s));
+        // A differing duplicate past the cap still poisons
+        // (proof176 union): true-then-false beyond junk is not
+        // first-wins.
+        let mut entries: Vec<(&str, Value)> =
+            vec![("PlaybackStatus", Value::String("Playing".into()))];
+        for key in &junk {
+            entries.push((key.as_str(), Value::Bool(true)));
+        }
+        entries.push(("CanControl", Value::Bool(true)));
+        entries.push(("CanControl", Value::Bool(false)));
+        entries.push(("CanPlay", Value::Bool(true)));
+        let s = session_from_properties("org.mpris.MediaPlayer2.evil", &dict(entries), None, None)
+            .unwrap();
+        assert!(!s.can_control && !s.can_play);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof6_unix_metadata_title_beyond_junk_cap() {
+        use platform::dbus::Value as V;
+        let mut metadata: Vec<(Value, Value)> = (0..80)
+            .map(|i| {
+                (
+                    Value::String(format!("junk:{i}")),
+                    Value::variant(Value::Bool(true)).unwrap(),
+                )
+            })
+            .collect();
+        metadata.push((
+            Value::String("xesam:title".into()),
+            Value::variant(Value::String("Real".into())).unwrap(),
+        ));
+        let props = vec![
+            (
+                "PlaybackStatus".to_string(),
+                V::variant(V::String("Playing".into())).unwrap(),
+            ),
+            (
+                "Metadata".to_string(),
+                V::variant(Value::dict("s", "v", metadata)).unwrap(),
+            ),
+        ];
+        let s = session_from_mpris_properties("org.mpris.MediaPlayer2.evil", &props).unwrap();
+        assert_eq!(s.title, "Real");
     }
 }

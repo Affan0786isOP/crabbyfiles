@@ -46,6 +46,7 @@ pub fn evaluate(expr: &str) -> Option<f64> {
         chars: s.chars().collect(),
         pos: 0,
         depth: 0,
+        implicit_digit_ok: false,
     };
     let v = p.expr()?;
     p.ws();
@@ -123,6 +124,12 @@ struct Parser {
     chars: Vec<char>,
     pos: usize,
     depth: usize,
+    /// Set when the last atom ended in `)` or `!`, so a
+    /// following number multiplies implicitly (`(2)3`,
+    /// `sqrt(4)2`, `3!2`) the way `(2)(3)` already did. A
+    /// bare `2 3` stays invalid: two numbers are not a
+    /// product anyone typed on purpose.
+    implicit_digit_ok: bool,
 }
 
 impl Parser {
@@ -218,6 +225,18 @@ impl Parser {
             .iter()
             .position(|c| !matches!(c, ' ' | '\t'))
             .unwrap_or(rest.len());
+        // A signed factor counts (`2x-3` like `2*-3`): skip
+        // one sign before judging the value start.
+        let start = if matches!(rest.get(start), Some('-' | '+' | '\u{2212}')) {
+            let after = start + 1;
+            after
+                + rest[after..]
+                    .iter()
+                    .position(|c| !matches!(c, ' ' | '\t'))
+                    .unwrap_or(rest.len() - after)
+        } else {
+            start
+        };
         let value_start = match rest.get(start) {
             Some(c) if c.is_ascii_digit() || *c == '.' || *c == '(' => true,
             Some(c) if c.is_ascii_alphabetic() => {
@@ -240,6 +259,7 @@ impl Parser {
     fn starts_implicit_factor(&mut self) -> bool {
         match self.peek() {
             Some('(') => true,
+            Some(c) if (c.is_ascii_digit() || c == '.') && self.implicit_digit_ok => true,
             Some(c) if c.is_ascii_alphabetic() => {
                 // Only known constants/functions multiply
                 // implicitly; unknown names stay invalid.
@@ -276,6 +296,7 @@ impl Parser {
         }
     }
     fn atom(&mut self) -> Option<f64> {
+        let mut group_like = false;
         let mut v = match self.peek()? {
             '(' => {
                 self.pos += 1;
@@ -283,6 +304,7 @@ impl Parser {
                 if !self.eat(')') {
                     return None;
                 }
+                group_like = true;
                 v
             }
             c if c.is_ascii_digit() || c == '.' => self.number()?,
@@ -300,6 +322,7 @@ impl Parser {
                     "e" => std::f64::consts::E,
                     "tau" => std::f64::consts::TAU,
                     _ if FUNCTIONS.contains(&name.as_str()) => {
+                        group_like = true;
                         if !self.eat('(') {
                             return None;
                         }
@@ -374,14 +397,17 @@ impl Parser {
                         break;
                     }
                     v /= 100.0;
+                    group_like = false;
                 }
                 Some('!') => {
                     self.pos += 1;
                     v = factorial(v)?;
+                    group_like = true;
                 }
                 _ => break,
             }
         }
+        self.implicit_digit_ok = group_like;
         Some(v)
     }
     fn number(&mut self) -> Option<f64> {
@@ -643,5 +669,27 @@ mod proof128_tests {
         assert_eq!(evaluate("0,001+1"), None);
         assert_eq!(evaluate("0_001+1"), None);
         assert_eq!(evaluate("1,000+1"), Some(1001.0));
+    }
+}
+
+#[cfg(test)]
+mod chief1541_lane5_tests {
+    use super::*;
+    #[test]
+    fn chief1541_implicit_digit_after_group_and_signed_x() {
+        // Implicit multiplication is consistent: `2(3)` and
+        // `(2)(3)` work, so `(2)3` and `sqrt(4)2` must too.
+        assert_eq!(evaluate("(2)3"), Some(6.0));
+        assert_eq!(evaluate("(2+1)4"), Some(12.0));
+        assert_eq!(evaluate("sqrt(4)2"), Some(4.0));
+        assert_eq!(evaluate("3!2"), Some(12.0));
+        // `x` multiply takes a signed factor like `*` does.
+        assert_eq!(evaluate("2x-3"), Some(-6.0));
+        assert_eq!(evaluate("2 x -3"), Some(-6.0));
+        assert_eq!(evaluate("2x+3"), Some(6.0));
+        // Still not math: bare trailing x, unknown names.
+        assert_eq!(evaluate("2x"), None);
+        assert_eq!(evaluate("(2)x"), None);
+        assert_eq!(evaluate("2 xylophone"), None);
     }
 }

@@ -936,7 +936,9 @@ pub fn cocoa_to_unix(cocoa_secs: f64) -> Option<i64> {
 
 /// Unix seconds to Cocoa/Core Data seconds.
 pub fn unix_to_cocoa(unix_secs: i64) -> f64 {
-    (unix_secs - COCOA_EPOCH_UNIX) as f64
+    // Float subtraction: i64 subtraction overflows at
+    // i64::MIN and wraps to the wrong sign.
+    unix_secs as f64 - COCOA_EPOCH_UNIX as f64
 }
 
 /// Excel 1900-system serial to Unix seconds. Serial 1 is
@@ -1150,8 +1152,18 @@ impl QuietWindow {
         self.start_min > self.end_min
     }
 
-    /// Length of one window occurrence in minutes.
+    /// Whether the (public) fields form a window `new`
+    /// would accept.
+    fn is_valid(self) -> bool {
+        QuietWindow::new(self.start_min, self.end_min, self.days_mask).is_some()
+    }
+
+    /// Length of one window occurrence in minutes (0 for a
+    /// forged window outside `new`'s contract).
     pub fn duration_min(self) -> u32 {
+        if !self.is_valid() {
+            return 0;
+        }
         if self.wraps() {
             (1440 - self.start_min as u32) + self.end_min as u32
         } else {
@@ -1167,7 +1179,7 @@ impl QuietWindow {
     /// the window. `weekday` is 0=Sunday..6=Saturday and
     /// `minute` is minutes after local midnight.
     pub fn contains_local(self, weekday: u32, minute: u32) -> bool {
-        if weekday > 6 || minute >= 1440 {
+        if weekday > 6 || minute >= 1440 || !self.is_valid() {
             return false;
         }
         let (start, end) = (self.start_min as u32, self.end_min as u32);
@@ -1248,10 +1260,28 @@ fn local_reading(unix_secs: i64, offset_min: i32) -> Option<(u32, u32, u32)> {
 /// the quiet window (the instant itself when already
 /// outside). Works at a fixed UTC offset.
 pub fn next_allowed_instant(unix_secs: i64, offset_min: i32, window: QuietWindow) -> Option<i64> {
-    let (weekday, minute, second) = local_reading(unix_secs, offset_min)?;
-    match window.minutes_until_end(weekday, minute) {
-        None => Some(unix_secs),
-        Some(minutes) => unix_secs.checked_add(minutes as i64 * 60 - second as i64),
+    if !window.is_valid() {
+        return None;
+    }
+    // Step occurrence by occurrence: consecutive all-day
+    // windows chain (weekday-only quiet lifts Saturday),
+    // and a window that never lifts within a week is None
+    // rather than a deferral into itself.
+    let mut cursor = unix_secs;
+    for _ in 0..8 {
+        let (weekday, minute, second) = local_reading(cursor, offset_min)?;
+        match window.minutes_until_end(weekday, minute) {
+            None => return Some(cursor),
+            Some(minutes) => {
+                cursor = cursor.checked_add(minutes as i64 * 60 - second as i64)?;
+            }
+        }
+    }
+    let (weekday, minute, _) = local_reading(cursor, offset_min)?;
+    if window.contains_local(weekday, minute) {
+        None
+    } else {
+        Some(cursor)
     }
 }
 
@@ -1762,13 +1792,20 @@ fn parse_interval_parts(start: &str, end: &str) -> Option<IsoInterval> {
         let s = s.strip_prefix(['-', '+']).unwrap_or(s);
         s.starts_with('P')
     };
+    // Whole-second storage: fractional endpoints are
+    // refused rather than truncated (truncation accepted
+    // reversed intervals whose ends differed sub-second).
+    let instant = |s: &str| -> Option<i64> {
+        let parsed = parse_rfc3339(s)?;
+        (parsed.nanos == 0).then_some(parsed.unix_secs)
+    };
     let interval = match (is_duration(start), is_duration(end)) {
         (false, false) => IsoInterval {
-            start_unix: parse_rfc3339(start)?.unix_secs,
-            end_unix: parse_rfc3339(end)?.unix_secs,
+            start_unix: instant(start)?,
+            end_unix: instant(end)?,
         },
         (false, true) => {
-            let start_unix = parse_rfc3339(start)?.unix_secs;
+            let start_unix = instant(start)?;
             let duration = parse_iso_duration(end)?.total_seconds()?;
             IsoInterval {
                 start_unix,
@@ -1776,7 +1813,7 @@ fn parse_interval_parts(start: &str, end: &str) -> Option<IsoInterval> {
             }
         }
         (true, false) => {
-            let end_unix = parse_rfc3339(end)?.unix_secs;
+            let end_unix = instant(end)?;
             let duration = parse_iso_duration(start)?.total_seconds()?;
             IsoInterval {
                 start_unix: end_unix.checked_sub(duration)?,

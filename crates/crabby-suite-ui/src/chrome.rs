@@ -1,8 +1,9 @@
 //! Shared window chrome for Crabby suite apps: glyph-cached text,
-//! the Crabby design system (harbor navy / crab orange / warm paper
-//! / sea-teal info accent, layered Fluent-style materials: gradient
-//! surfaces, hairline borders, top-light sheen, soft shadows) in
-//! Light, Dark and Glass,
+//! the Crabby design system (neutral OS surfaces in the WinUI /
+//! Explorer family — mica chrome, white/charcoal content, hairline
+//! dividers, flat control fills with a stronger bottom stroke —
+//! with crab orange reserved for primary actions, selection and
+//! focus) in Light, Dark and Glass,
 //! a drawn crab mark (vector shapes, never an emoji or image),
 //! title bar with theme switcher, status bar, buttons, tabs,
 //! chips / status pills, search bar, modal dialog panel and a
@@ -24,8 +25,8 @@ use ui::{ThemeKind, UiScaleSettings};
 pub const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
 #[allow(dead_code)]
 pub const NAVY: Color = Color::rgb(0x10, 0x24, 0x3e);
-pub const TITLE_H: f32 = 56.0;
-pub const STATUS_H: f32 = 32.0;
+pub const TITLE_H: f32 = 48.0;
+pub const STATUS_H: f32 = 28.0;
 /// Density-scaled title-bar height (layout code should use this,
 /// not the 100% [`TITLE_H`] constant).
 pub fn title_h() -> f32 {
@@ -39,21 +40,21 @@ pub fn status_h() -> f32 {
 /// apps stop inventing sizes: display > title > heading > body >
 /// caption > micro. Bold is the weight axis (see `Text::draw_bold`).
 pub mod type_scale {
-    pub const DISPLAY: f32 = 34.0;
-    pub const TITLE: f32 = 17.0;
-    pub const SUBTITLE: f32 = 11.5;
-    pub const HEADING: f32 = 13.5;
-    pub const BODY: f32 = 13.0;
-    pub const BODY_LG: f32 = 14.5;
-    pub const CAPTION: f32 = 11.5;
+    pub const DISPLAY: f32 = 32.0;
+    pub const TITLE: f32 = 16.0;
+    pub const SUBTITLE: f32 = 12.0;
+    pub const HEADING: f32 = 14.0;
+    pub const BODY: f32 = 14.0;
+    pub const BODY_LG: f32 = 16.0;
+    pub const CAPTION: f32 = 12.0;
     pub const MICRO: f32 = 11.0;
 }
 
 /// Corner-radius scale: controls < cards < dialogs.
 pub mod radius {
-    pub const CONTROL: f32 = 8.0;
-    pub const CARD: f32 = 12.0;
-    pub const DIALOG: f32 = 16.0;
+    pub const CONTROL: f32 = 6.0;
+    pub const CARD: f32 = 8.0;
+    pub const DIALOG: f32 = 12.0;
     pub const PILL: f32 = 11.0;
 }
 
@@ -123,7 +124,11 @@ pub fn theme_name(kind: ThemeKind) -> &'static str {
 // ---------- text (glyph cache, same approach as explorer/shell) ----------
 pub struct Text {
     font: Option<Font>,
-    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
+    /// Real semibold/bold face when the system has one; emphasis
+    /// drawn with it instead of double-striking the regular face
+    /// (which reads as blur at UI sizes).
+    font_bold: Option<Font>,
+    cache: RefCell<HashMap<(char, u32, bool), (AlphaBitmap, f32)>>,
 }
 
 impl Text {
@@ -138,6 +143,7 @@ impl Text {
         });
         Self {
             font: crabby_text::load_ui_font(),
+            font_bold: crabby_text::load_ui_font_semibold(),
             cache: RefCell::new(HashMap::new()),
         }
     }
@@ -159,6 +165,28 @@ impl Text {
             .unwrap_or(s.len() as f32 * size * 0.55);
         // A hostile string/font metric must not hand callers an
         // infinite or NaN width to lay out against.
+        if w.is_finite() {
+            w.clamp(0.0, 10_000_000.0)
+        } else {
+            0.0
+        }
+    }
+    /// Measured width in the weight it will be drawn in
+    /// (semibold is wider; fitting bold labels against regular
+    /// metrics overflowed button padding).
+    pub fn width_styled(&self, s: &str, size: f32, bold: bool) -> f32 {
+        if !valid_text_size(size) {
+            return 0.0;
+        }
+        let size = size * crate::density::current().text();
+        let font = if bold {
+            self.font_bold.as_ref().or(self.font.as_ref())
+        } else {
+            self.font.as_ref()
+        };
+        let w = font
+            .map(|f| f.measure(s, size))
+            .unwrap_or(s.len() as f32 * size * 0.55);
         if w.is_finite() {
             w.clamp(0.0, 10_000_000.0)
         } else {
@@ -197,7 +225,7 @@ impl Text {
         color: Color,
         bold: bool,
     ) {
-        let w = self.width(s, size);
+        let w = self.width_styled(s, size, bold);
         self.draw_styled(p, s, right - w, baseline, size, color, bold);
     }
     /// Draw centered on `cx`.
@@ -211,7 +239,7 @@ impl Text {
         color: Color,
         bold: bool,
     ) {
-        let w = self.width(s, size);
+        let w = self.width_styled(s, size, bold);
         self.draw_styled(p, s, cx - w / 2.0, baseline, size, color, bold);
     }
     fn draw_styled(
@@ -227,7 +255,14 @@ impl Text {
         if !valid_text_size(size) || !x.is_finite() || !baseline.is_finite() {
             return;
         }
-        let Some(font) = &self.font else { return };
+        let real_bold = bold && self.font_bold.is_some();
+        let Some(font) = (if real_bold {
+            self.font_bold.as_ref()
+        } else {
+            self.font.as_ref()
+        }) else {
+            return;
+        };
         let size = size * crate::density::current().text();
         let k = p.scale();
         let ds = size * k;
@@ -241,7 +276,7 @@ impl Text {
             if ch == '\n' {
                 continue;
             }
-            let key = (ch, (ds * 16.0).round() as u32);
+            let key = (ch, (ds * 16.0).round() as u32, real_bold);
             let mut cache = self.cache.borrow_mut();
             if !cache.contains_key(&key) {
                 // Bound the glyph cache: hostile text at many
@@ -261,10 +296,13 @@ impl Text {
                 baseline - bmp.top as f32 / k,
                 color,
             );
-            if bold {
+            if bold && !real_bold {
+                // No heavier face on this system: synthetic
+                // emphasis, offset scaled with size so small
+                // text does not smear.
                 p.glyph_at(
                     bmp,
-                    pen + bmp.left as f32 / k + 0.7,
+                    pen + bmp.left as f32 / k + (size * 0.035).clamp(0.3, 0.7),
                     baseline - bmp.top as f32 / k,
                     color,
                 );
@@ -286,15 +324,48 @@ impl Text {
         if self.width("…", size) > max {
             return String::new();
         }
+        // Incremental widths: re-measuring the whole trial
+        // string per char made fit O(n^2) cmap lookups, and
+        // fit runs per row label per frame. Advance widths
+        // sum (no kerning in `measure`), so this matches.
+        // Account for the candidate char too: checking only
+        // `out + ellipsis` let the fitted string overflow its
+        // box by one glyph (visual QA, v0.2 prep).
+        let ellipsis_w = self.width("…", size);
+        let mut out = String::new();
+        let mut out_w = 0.0f32;
+        for ch in s.chars() {
+            let mut buf = [0u8; 4];
+            let ch_w = self.width(ch.encode_utf8(&mut buf), size);
+            if out_w + ch_w + ellipsis_w > max {
+                break;
+            }
+            out_w += ch_w;
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    }
+    /// [`Text::fit`] in the drawn weight.
+    pub fn fit_styled(&self, s: &str, size: f32, max: f32, bold: bool) -> String {
+        if !bold || self.font_bold.is_none() {
+            return self.fit(s, size, max);
+        }
+        if !valid_text_size(size) || !max.is_finite() || max <= 0.0 {
+            return String::new();
+        }
+        if self.width_styled(s, size, true) <= max {
+            return s.into();
+        }
+        if self.width_styled("…", size, true) > max {
+            return String::new();
+        }
         let mut out = String::new();
         for ch in s.chars() {
-            // Account for the candidate char too: checking only
-            // `out + ellipsis` let the fitted string overflow its
-            // box by one glyph (visual QA, v0.2 prep).
             let mut trial = out.clone();
             trial.push(ch);
             trial.push('…');
-            if self.width(&trial, size) > max {
+            if self.width_styled(&trial, size, true) > max {
                 break;
             }
             out.push(ch);
@@ -395,9 +466,13 @@ impl Text {
 // ---------- palette ----------
 /// Semantic palette. Consumers must draw from these tokens, never
 /// hardcode hex: that is what lets one design-system change lift
-/// every suite app at once. `*_top`/`*_bottom` pairs are the
-/// gradient stops for layered material depth; the plain token is
-/// the mid/flat equivalent for fills that cannot gradient.
+/// every suite app at once. Surfaces are flat (WinUI/Explorer
+/// family); `*_top`/`*_bottom` pairs remain for the few places a
+/// caller still asks for a gradient and differ only slightly.
+/// `accent` is a *fill* (white text on it meets AA in every
+/// theme); `accent_ink` is the same hue as *text* on resting
+/// surfaces (also AA) — conflating the two made dark-theme
+/// accent text and light-theme button labels fail contrast.
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
 pub struct Pal {
@@ -428,9 +503,21 @@ pub struct Pal {
     /// Primary-action fill (deepened crab so white bold text meets
     /// WCAG AA; brand `CRAB` itself is for marks/decoration).
     pub accent: Color,
+    /// Deeper accent for pressed/hover fill steps (white text
+    /// on it also meets AA).
     pub accent_top: Color,
     pub accent_soft: Color,
     pub on_accent: Color,
+    /// Accent as text/icon ink on resting surfaces (AA).
+    pub accent_ink: Color,
+    /// Keyboard focus ring.
+    pub focus: Color,
+    /// Hairline pane/section separator.
+    pub divider: Color,
+    /// Disabled label ink.
+    pub disabled_ink: Color,
+    /// Floating-surface shadow colour.
+    pub shadow: Color,
     /// Sea-teal secondary accent (info, links, focus in charts).
     pub info: Color,
     pub on_chrome: Color,
@@ -450,142 +537,163 @@ pub struct Pal {
 
 pub fn palette(kind: ThemeKind) -> Pal {
     match kind {
+        // Light: mica chrome (#f3f3f3), near-white nav pane,
+        // white content — the Explorer layering. Crab orange
+        // appears only on primary actions/selection/focus.
         ThemeKind::Light => Pal {
-            chrome: hex(0x122a47),
-            chrome_top: hex(0x1a3a5f),
-            chrome_bottom: hex(0x0d2038),
-            sidebar: hex(0x16304f),
-            sidebar_top: hex(0x1d4066),
-            sidebar_bottom: hex(0x10263f),
-            bg: hex(0xf2ecdf),
-            bg_top: hex(0xf8f3e8),
-            bg_bottom: hex(0xe9dfca),
+            chrome: hex(0xf3f3f3),
+            chrome_top: hex(0xf3f3f3),
+            chrome_bottom: hex(0xf3f3f3),
+            sidebar: hex(0xf9f9f9),
+            sidebar_top: hex(0xf9f9f9),
+            sidebar_bottom: hex(0xf9f9f9),
+            bg: hex(0xf3f3f3),
+            bg_top: hex(0xf3f3f3),
+            bg_bottom: hex(0xf3f3f3),
             card: hex(0xffffff),
             card_top: hex(0xffffff),
-            card_sel: hex(0xffe3d1),
-            paper: hex(0xfffdf6),
-            ink: hex(0x17263a),
-            muted: hex(0x4f6076),
-            faint: hex(0x75859a),
-            border: hex(0xddd2bc),
-            border_strong: hex(0xc4b48f),
-            chip: hex(0xefe5d2),
+            card_sel: hex(0xfdeadd),
+            paper: hex(0xffffff),
+            ink: hex(0x1b1b1b),
+            muted: hex(0x4d4d4d),
+            faint: hex(0x595959),
+            border: hex(0xe0e0e0),
+            border_strong: hex(0xc4c4c4),
+            chip: hex(0xf0f0f0),
             field: hex(0xffffff),
-            key: hex(0xffffff),
-            key_op: hex(0xf3ead9),
-            hover: hex(0xf7efe0),
-            pressed: hex(0xece0c9),
+            key: hex(0xfbfbfb),
+            key_op: hex(0xf3f3f3),
+            hover: hex(0xf0f0f0),
+            pressed: hex(0xe6e6e6),
             accent: hex(0xb93f0c),
-            accent_top: hex(0xe85a1e),
-            accent_soft: hex(0xffe3d1),
+            accent_top: hex(0xa8380a),
+            accent_soft: hex(0xfdeadd),
             on_accent: Color::WHITE,
-            info: hex(0x0e7c86),
-            on_chrome: hex(0xf2f6fb),
-            on_chrome_muted: hex(0xb9c9dc),
-            good: hex(0x177245),
-            warn: hex(0x9a5b00),
+            accent_ink: hex(0xa8380a),
+            focus: hex(0xa8380a),
+            divider: hex(0xe5e5e5),
+            disabled_ink: hex(0x8a8a8a),
+            shadow: Color::BLACK.with_alpha(28),
+            info: hex(0x0b6e7a),
+            on_chrome: hex(0x1b1b1b),
+            on_chrome_muted: hex(0x4d4d4d),
+            good: hex(0x146c43),
+            warn: hex(0x8a5200),
             danger: hex(0xb3261e),
-            surface0: hex(0xf2ecdf),
-            surface1: hex(0xf8f3e8),
+            surface0: hex(0xf3f3f3),
+            surface1: hex(0xf9f9f9),
             surface2: hex(0xffffff),
             surface3: hex(0xffffff),
-            selected: CRAB.with_alpha(38),
-            stroke_strong: Color::BLACK.with_alpha(52),
-            acrylic: Color::rgb(0xf4, 0xf7, 0xfb).with_alpha(216),
+            selected: CRAB.with_alpha(36),
+            stroke_strong: Color::BLACK.with_alpha(90),
+            acrylic: Color::rgb(0xf3, 0xf3, 0xf3).with_alpha(232),
         },
+        // Dark: neutral charcoal layering (#202020 chrome,
+        // #2b2b2b nav, #272727 content), not navy.
         ThemeKind::Dark => Pal {
-            chrome: hex(0x0d1e33),
-            chrome_top: hex(0x16304f),
-            chrome_bottom: hex(0x081527),
-            sidebar: hex(0x11273f),
-            sidebar_top: hex(0x183453),
-            sidebar_bottom: hex(0x0c1d31),
-            bg: hex(0x12253d),
-            bg_top: hex(0x17304e),
-            bg_bottom: hex(0x0a1829),
-            card: hex(0x1c334f),
-            card_top: hex(0x24405f),
-            card_sel: hex(0x2e4a6e),
-            paper: hex(0x142a44),
-            ink: hex(0xeef3fa),
-            muted: hex(0xb3c2d4),
-            faint: hex(0x8498af),
-            border: hex(0x2e4a6c),
-            border_strong: hex(0x40648c),
-            chip: hex(0x213a57),
-            field: hex(0x0f2239),
-            key: hex(0x213a57),
-            key_op: hex(0x182f49),
-            hover: hex(0x274463),
-            pressed: hex(0x1a3049),
+            chrome: hex(0x202020),
+            chrome_top: hex(0x202020),
+            chrome_bottom: hex(0x202020),
+            sidebar: hex(0x2b2b2b),
+            sidebar_top: hex(0x2b2b2b),
+            sidebar_bottom: hex(0x2b2b2b),
+            bg: hex(0x202020),
+            bg_top: hex(0x202020),
+            bg_bottom: hex(0x202020),
+            card: hex(0x2d2d2d),
+            card_top: hex(0x2d2d2d),
+            card_sel: hex(0x453022),
+            paper: hex(0x272727),
+            ink: hex(0xffffff),
+            muted: hex(0xd0d0d0),
+            faint: hex(0xb3b3b3),
+            border: hex(0x3d3d3d),
+            border_strong: hex(0x555555),
+            chip: hex(0x383838),
+            field: hex(0x2d2d2d),
+            key: hex(0x2d2d2d),
+            key_op: hex(0x262626),
+            hover: hex(0x383838),
+            pressed: hex(0x242424),
             accent: hex(0xb93f0c),
-            accent_top: hex(0xe85a1e),
-            accent_soft: CRAB.with_alpha(52),
+            accent_top: hex(0xa8380a),
+            accent_soft: hex(0x453022),
             on_accent: Color::WHITE,
-            info: hex(0x3ec6d4),
-            on_chrome: hex(0xf2f6fb),
-            on_chrome_muted: hex(0xaec2d8),
-            good: hex(0x4cc38a),
-            warn: hex(0xe8a33d),
-            danger: hex(0xf0857a),
-            surface0: hex(0x12253d),
-            surface1: hex(0x1c334f),
-            surface2: hex(0x24405f),
-            surface3: hex(0x2e4a6e),
-            selected: CRAB.with_alpha(56),
-            stroke_strong: Color::WHITE.with_alpha(58),
-            acrylic: Color::rgb(0x18, 0x22, 0x30).with_alpha(222),
-        },
-        ThemeKind::Glass => Pal {
-            chrome: Color::rgb(0x16, 0x30, 0x4f).with_alpha(168),
-            chrome_top: Color::rgb(0x22, 0x42, 0x68).with_alpha(178),
-            chrome_bottom: Color::rgb(0x0e, 0x22, 0x3c).with_alpha(168),
-            sidebar: Color::rgb(0x14, 0x2c, 0x4c).with_alpha(152),
-            sidebar_top: Color::rgb(0x1e, 0x3d, 0x63).with_alpha(160),
-            sidebar_bottom: Color::rgb(0x0d, 0x20, 0x38).with_alpha(152),
-            bg: Color::rgb(0x1a, 0x34, 0x56).with_alpha(120),
-            bg_top: hex(0x21456e),
-            bg_bottom: hex(0x081426),
-            card: Color::WHITE.with_alpha(30),
-            card_top: Color::WHITE.with_alpha(44),
-            card_sel: CRAB.with_alpha(84),
-            paper: hex(0x162c47), // opaque: content never bleeds through
-            ink: hex(0xf2f6fb),
-            muted: hex(0xc9d8e8),
-            faint: hex(0x9db2c8),
-            border: Color::WHITE.with_alpha(64),
-            border_strong: Color::WHITE.with_alpha(110),
-            chip: Color::WHITE.with_alpha(36),
-            field: Color::WHITE.with_alpha(34),
-            key: Color::WHITE.with_alpha(38),
-            key_op: Color::WHITE.with_alpha(22),
-            hover: Color::WHITE.with_alpha(52),
-            pressed: Color::WHITE.with_alpha(24),
-            accent: hex(0xb93f0c),
-            accent_top: hex(0xe85a1e),
-            accent_soft: CRAB.with_alpha(64),
-            on_accent: Color::WHITE,
-            info: hex(0x4fd8e4),
-            on_chrome: hex(0xf2f6fb),
-            on_chrome_muted: hex(0xc4d4e6),
-            good: hex(0x5fd39b),
+            accent_ink: hex(0xf59a5f),
+            focus: hex(0xf59a5f),
+            divider: hex(0x333333),
+            disabled_ink: hex(0x7a7a7a),
+            shadow: Color::BLACK.with_alpha(90),
+            info: hex(0x4cc2ff),
+            on_chrome: hex(0xffffff),
+            on_chrome_muted: hex(0xc8c8c8),
+            good: hex(0x6ccb8f),
             warn: hex(0xf0b35e),
-            danger: hex(0xff9585),
-            surface0: Color::rgb(0x12, 0x26, 0x42).with_alpha(150),
-            surface1: Color::rgb(0x18, 0x32, 0x54).with_alpha(168),
-            surface2: Color::WHITE.with_alpha(30),
-            surface3: Color::WHITE.with_alpha(46),
-            selected: CRAB.with_alpha(84),
-            stroke_strong: Color::WHITE.with_alpha(104),
-            acrylic: Color::rgb(0x16, 0x2f, 0x4e).with_alpha(196),
+            danger: hex(0xf5a49a),
+            surface0: hex(0x202020),
+            surface1: hex(0x2b2b2b),
+            surface2: hex(0x2d2d2d),
+            surface3: hex(0x383838),
+            selected: CRAB.with_alpha(56),
+            stroke_strong: Color::WHITE.with_alpha(70),
+            acrylic: Color::rgb(0x20, 0x20, 0x20).with_alpha(236),
+        },
+        // Glass: neutral frosted chrome over a deep neutral
+        // gradient; reading surfaces stay opaque (Glass rule).
+        ThemeKind::Glass => Pal {
+            chrome: Color::rgb(0x20, 0x20, 0x20).with_alpha(172),
+            chrome_top: Color::rgb(0x20, 0x20, 0x20).with_alpha(172),
+            chrome_bottom: Color::rgb(0x20, 0x20, 0x20).with_alpha(172),
+            sidebar: Color::rgb(0x28, 0x28, 0x28).with_alpha(156),
+            sidebar_top: Color::rgb(0x28, 0x28, 0x28).with_alpha(156),
+            sidebar_bottom: Color::rgb(0x28, 0x28, 0x28).with_alpha(156),
+            bg: Color::rgb(0x20, 0x20, 0x20).with_alpha(110),
+            bg_top: hex(0x33383f),
+            bg_bottom: hex(0x14171c),
+            card: Color::WHITE.with_alpha(24),
+            card_top: Color::WHITE.with_alpha(24),
+            card_sel: CRAB.with_alpha(72),
+            paper: hex(0x272727),
+            ink: hex(0xffffff),
+            muted: hex(0xd8d8d8),
+            faint: hex(0xbcbcbc),
+            border: Color::WHITE.with_alpha(48),
+            border_strong: Color::WHITE.with_alpha(96),
+            chip: Color::WHITE.with_alpha(28),
+            field: Color::WHITE.with_alpha(22),
+            key: Color::WHITE.with_alpha(28),
+            key_op: Color::WHITE.with_alpha(16),
+            hover: Color::WHITE.with_alpha(38),
+            pressed: Color::WHITE.with_alpha(16),
+            accent: hex(0xb93f0c),
+            accent_top: hex(0xa8380a),
+            accent_soft: CRAB.with_alpha(72),
+            on_accent: Color::WHITE,
+            accent_ink: hex(0xffa26b),
+            focus: hex(0xffa26b),
+            divider: Color::WHITE.with_alpha(34),
+            disabled_ink: hex(0x9a9a9a),
+            shadow: Color::BLACK.with_alpha(110),
+            info: hex(0x7dd3fc),
+            on_chrome: hex(0xffffff),
+            on_chrome_muted: hex(0xd0d0d0),
+            good: hex(0x7fd6a4),
+            warn: hex(0xf5c26b),
+            danger: hex(0xffa79c),
+            surface0: Color::rgb(0x20, 0x20, 0x20).with_alpha(150),
+            surface1: Color::rgb(0x28, 0x28, 0x28).with_alpha(168),
+            surface2: Color::WHITE.with_alpha(24),
+            surface3: Color::WHITE.with_alpha(38),
+            selected: CRAB.with_alpha(72),
+            stroke_strong: Color::WHITE.with_alpha(96),
+            acrylic: Color::rgb(0x20, 0x20, 0x20).with_alpha(210),
         },
     }
 }
 
 /// The suite design system as a `ui::Theme`, for apps that still
-/// carry the shared `Theme` struct (Recipe C): harbor-navy /
-/// crab-orange / warm-paper palette tokens instead of the generic
-/// grey/blue defaults, with spacing/radius/row/control metrics
+/// carry the shared `Theme` struct (Recipe C): the neutral OS
+/// palette tokens above, with spacing/radius/row/control metrics
 /// from the current density sliders. Glass keeps translucent
 /// chrome over an opaque-enough content surface (the Glass rule).
 pub fn theme_for(kind: ThemeKind) -> ui::Theme {
@@ -616,15 +724,36 @@ pub fn theme_for(kind: ThemeKind) -> ui::Theme {
     t.text = pal.ink;
     t.text_muted = pal.muted;
     t.text_faint = pal.faint;
-    // Theme.accent doubles as small text: deep crab on warm paper
-    // (AA), bright crab on harbor navy. Button fills use the deep
-    // gradient via button_surface regardless.
-    t.accent = if kind == ThemeKind::Light {
-        pal.accent
+    // Theme.accent doubles as small text, so it takes the
+    // text-safe accent ink (AA on resting surfaces in every
+    // theme); button fills use pal.accent via button_surface.
+    t.accent = pal.accent_ink;
+    t.accent_hover = pal.accent_ink.lerp(
+        if kind == ThemeKind::Light {
+            Color::BLACK
+        } else {
+            Color::WHITE
+        },
+        0.10,
+    );
+    t.accent_pressed = pal.accent_ink.lerp(
+        if kind == ThemeKind::Light {
+            Color::BLACK
+        } else {
+            Color::WHITE
+        },
+        0.20,
+    );
+    t.focus_ring = pal.focus;
+    t.divider = pal.divider;
+    t.text_disabled = pal.disabled_ink;
+    t.shadow = pal.shadow;
+    t.control_pressed = pal.pressed;
+    t.accent_text = if kind == ThemeKind::Light {
+        Color::WHITE
     } else {
-        CRAB
+        hex(0x2a1503)
     };
-    t.accent_text = pal.on_accent;
     t.danger = pal.danger;
     t.danger_text = if kind == ThemeKind::Light {
         Color::WHITE
@@ -889,35 +1018,26 @@ impl Hits {
 
 // ---------- drawing helpers ----------
 pub fn draw_background(p: &mut Painter, w: f32, h: f32, kind: ThemeKind, pal: &Pal) {
-    // Every theme gets the procedural OS wallpaper scene (Light is
-    // a light scene); content cards/dialogs stay opaque on top.
-    let tok = crate::os::tokens(kind, pal.accent);
-    crate::os::draw_wallpaper(p, Rect::new(0.0, 0.0, w, h), &tok, "ocean");
-    if kind != ThemeKind::Glass {
-        // Calm the scene under app content so text surfaces win.
-        p.fill_rect(
-            Rect::new(0.0, 0.0, w, h),
-            pal.bg
-                .with_alpha(if kind == ThemeKind::Light { 150 } else { 168 }),
-        );
+    // App windows sit on a flat OS surface, not a wallpaper
+    // scene: the old procedural wallpaper calmed by a translucent
+    // wash made every app look muddy and cost a full-window
+    // paint. Glass keeps a deep neutral gradient for the frost
+    // to refract; Light/Dark are flat mica/charcoal.
+    if kind == ThemeKind::Glass {
+        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, pal.bg_top, pal.bg_bottom);
+    } else {
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), pal.bg);
     }
 }
 pub fn panel(p: &mut Painter, r: Rect, fill: Color, glass: bool) {
+    // Flat pane fill. (The old derived gradient + white top
+    // sheen on every sidebar/toolbar was the main "web theme"
+    // tell; OS panes separate with hairline dividers, which
+    // callers draw, not with shading.)
     if glass {
         p.glass_panel(r, 0.0, fill, 7.0);
     } else {
-        // Derive a top-lit gradient from the flat token so every
-        // existing sidebar/toolbar call gains material depth.
-        p.rounded_rect_gradient(
-            r,
-            0.0,
-            fill.lerp(Color::WHITE, 0.07),
-            fill.lerp(Color::BLACK, 0.07),
-        );
-        p.fill_rect(
-            Rect::new(r.x(), r.y(), r.width(), 1.0),
-            Color::WHITE.with_alpha(26),
-        );
+        p.fill_rect(r, fill);
     }
 }
 
@@ -926,72 +1046,41 @@ pub fn panel_gradient(p: &mut Painter, r: Rect, top: Color, bottom: Color, glass
     if glass {
         p.glass_panel(r, 0.0, top, 7.0);
     } else {
-        p.rounded_rect_gradient(r, 0.0, top, bottom);
-        p.fill_rect(
-            Rect::new(r.x(), r.y(), r.width(), 1.0),
-            Color::WHITE.with_alpha(30),
-        );
+        // Flat mid-tone: gradient chrome is gone, but callers
+        // passing a top/bottom pair keep a sensible fill.
+        p.fill_rect(r, top.lerp(bottom, 0.5));
     }
 }
 
-/// Layered card: soft shadow, gradient surface, hairline border
-/// and a 1px top-light highlight. Glass cards frost instead and
-/// keep a brighter rim so they separate from the wallpaper.
+/// Resting card: flat surface + hairline border (glass cards
+/// frost). No shadow/sheen — elevation is reserved for floating
+/// surfaces (dialogs, menus).
 pub fn card(p: &mut Painter, r: Rect, pal: &Pal, glass: bool) {
+    // Resting card: flat fill + hairline border, no shadow or
+    // sheen (WinUI layering). Shadow is for floating surfaces.
     let rad = crate::density::metrics().radius_lg;
     if glass {
-        p.shadow(
-            r,
-            rad,
-            Point::new(0.0, 3.0),
-            10.0,
-            Color::BLACK.with_alpha(46),
-        );
         p.glass_panel(r, rad, pal.card, 7.0);
-        p.border(r, rad, 1.0, pal.border);
     } else {
-        p.shadow(
-            r,
-            rad,
-            Point::new(0.0, 3.0),
-            10.0,
-            Color::BLACK.with_alpha(26),
-        );
-        p.rounded_rect_gradient(r, rad, pal.card_top, pal.card);
-        p.border(r, rad, 1.0, pal.border);
-        p.fill_rect(
-            Rect::new(
-                r.x() + rad,
-                r.y() + 1.0,
-                (r.width() - rad * 2.0).max(0.0),
-                1.0,
-            ),
-            Color::WHITE.with_alpha(90),
-        );
+        p.rounded_rect(r, rad, pal.card);
     }
+    p.border(r, rad, 1.0, pal.border);
 }
 
-/// Selected card/row surface: accent-soft fill, accent border and
-/// a left accent bar (the suite's selection language).
+/// Selected card/row surface: accent-soft fill, 1px accent-ink
+/// border and a left accent bar (the suite's selection language).
 pub fn card_selected(p: &mut Painter, r: Rect, pal: &Pal, glass: bool) {
     let rad = crate::density::metrics().radius_lg;
     if glass {
         p.glass_panel(r, rad, pal.card_sel, 7.0);
     } else {
-        p.shadow(
-            r,
-            rad,
-            Point::new(0.0, 3.0),
-            10.0,
-            Color::BLACK.with_alpha(26),
-        );
-        p.rounded_rect_gradient(r, rad, pal.card_sel, pal.accent_soft);
+        p.rounded_rect(r, rad, pal.card_sel);
     }
-    p.border(r, rad, 1.4, CRAB);
+    p.border(r, rad, 1.0, pal.accent_ink);
     p.rounded_rect(
-        Rect::new(r.x() + 5.0, r.y() + 9.0, 3.5, (r.height() - 18.0).max(4.0)),
-        1.75,
-        CRAB,
+        Rect::new(r.x() + 4.0, r.y() + 8.0, 3.0, (r.height() - 16.0).max(4.0)),
+        1.5,
+        pal.accent_ink,
     );
 }
 
@@ -1003,9 +1092,9 @@ pub fn list_row(p: &mut Painter, r: Rect, pal: &Pal, hover: bool, selected: bool
     if selected {
         p.rounded_rect(r, rad, pal.accent_soft);
         p.rounded_rect(
-            Rect::new(r.x() + 3.0, r.y() + 6.0, 3.5, (r.height() - 12.0).max(4.0)),
-            1.75,
-            CRAB,
+            Rect::new(r.x() + 3.0, r.y() + 6.0, 3.0, (r.height() - 12.0).max(4.0)),
+            1.5,
+            pal.accent_ink,
         );
     } else if hover {
         p.rounded_rect(r, rad, pal.hover);
@@ -1039,7 +1128,7 @@ pub fn draw_scrollbar(
     } else {
         pos.clamp(0.0, 1.0)
     };
-    p.rounded_rect(track, 3.0, pal.chip);
+    p.rounded_rect(track, 3.0, pal.divider);
     // The 28px minimum thumb never exceeds its track, and the
     // cross-axis inset never makes a negative-size thumb.
     let thumb = if vertical {
@@ -1061,7 +1150,7 @@ pub fn draw_scrollbar(
             th,
         )
     };
-    p.rounded_rect(thumb, 3.0, pal.faint.with_alpha(190));
+    p.rounded_rect(thumb, 3.0, pal.faint.with_alpha(170));
 }
 
 /// Window caption controls (minimize / maximize / close) for
@@ -1084,7 +1173,7 @@ pub fn draw_window_controls(
         let r = Rect::new(right - bw * (3 - i) as f32, y, bw, bh);
         let hov = r.contains(hover);
         if hov {
-            p.rounded_rect(r, 6.0, if i == 2 { pal.danger } else { pal.hover });
+            p.fill_rect(r, if i == 2 { pal.danger } else { pal.hover });
         }
         let ink = if hov && i == 2 {
             Color::WHITE
@@ -1178,12 +1267,12 @@ pub fn crab_mark(p: &mut Painter, c: Point, s: f32, color: Color) {
     p.circle(Point::new(x + s * 0.36, y - s * 0.92), s * 0.16, color);
 }
 
-/// Title bar: gradient harbor-navy chrome (frosted in Glass), the
-/// crab mark on a gradient accent app-icon tile, app title +
+/// Title bar: flat mica/charcoal chrome (frosted in Glass), the
+/// crab mark on a solid accent app-icon tile, app title +
 /// subtitle, and a segmented Light/Dark/Glass switcher on the
-/// right (hit ids `theme:light|dark|glass`). A soft shadow and a
-/// 1px accent hairline separate chrome from content. Caption
-/// buttons belong to the host OS/WM (see [`draw_window_controls`]).
+/// right (hit ids `theme:light|dark|glass`). A hairline divider
+/// separates chrome from content. Caption buttons belong to the
+/// host OS/WM (see [`draw_window_controls`]).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_titlebar(
     text: &Text,
@@ -1198,32 +1287,11 @@ pub fn draw_titlebar(
     let glass = kind == ThemeKind::Glass;
     let m = crate::density::metrics();
     let th = m.title_h;
-    panel_gradient(
-        p,
-        Rect::new(0.0, 0.0, w, th),
-        pal.chrome_top,
-        pal.chrome_bottom,
-        glass,
-    );
-    p.shadow(
-        Rect::new(0.0, th - 4.0, w, 4.0),
-        0.0,
-        Point::new(0.0, 3.0),
-        6.0,
-        Color::BLACK.with_alpha(38),
-    );
-    p.fill_rect(Rect::new(0.0, th - 1.0, w, 1.0), CRAB.with_alpha(210));
-    let tile_s = m.icon_tile * 0.82;
+    panel(p, Rect::new(0.0, 0.0, w, th), pal.chrome, glass);
+    p.fill_rect(Rect::new(0.0, th - 1.0, w, 1.0), pal.divider);
+    let tile_s = (th - 16.0).max(20.0);
     let tile = Rect::new(m.space_lg, th / 2.0 - tile_s / 2.0, tile_s, tile_s);
-    p.shadow(
-        tile,
-        9.0,
-        Point::new(0.0, 2.0),
-        5.0,
-        Color::BLACK.with_alpha(70),
-    );
-    p.rounded_rect_gradient(tile, m.radius_md, pal.accent_top, pal.accent);
-    p.border(tile, m.radius_md, 1.0, Color::WHITE.with_alpha(70));
+    p.rounded_rect(tile, m.radius_md, pal.accent);
     crab_mark(
         p,
         Point::new(tile.center().x, tile.center().y + 1.0),
@@ -1237,25 +1305,37 @@ pub fn draw_titlebar(
     let seg_bw = (62.0 * crate::density::current().ui())
         .max(text.width("Glass", 12.5) + m.button_pad_x * 1.4);
     let title_max = (w - tx - (seg_bw * 3.0 + 8.0) - m.space_lg - m.space_md).max(0.0);
-    let title_fit = text.fit(title, type_scale::TITLE, title_max);
-    text.draw_bold(
-        p,
-        &title_fit,
-        tx,
-        th / 2.0 - 2.0,
-        type_scale::TITLE,
-        pal.on_chrome,
-    );
+    let title_fit = text.fit_styled(title, type_scale::TITLE, title_max, true);
     let sub_fit = text.fit(subtitle, type_scale::SUBTITLE, title_max);
-    text.draw(
-        p,
-        &sub_fit,
-        tx,
-        th / 2.0 + 16.0 * crate::density::current().text(),
-        type_scale::SUBTITLE,
-        pal.on_chrome_muted,
-    );
-    // Segmented theme switcher: one track, raised active segment.
+    if sub_fit.is_empty() {
+        text.draw_bold(
+            p,
+            &title_fit,
+            tx,
+            th / 2.0 + text.scaled(type_scale::TITLE) * 0.36,
+            type_scale::TITLE,
+            pal.on_chrome,
+        );
+    } else {
+        text.draw_bold(
+            p,
+            &title_fit,
+            tx,
+            th / 2.0 - 2.0,
+            type_scale::TITLE,
+            pal.on_chrome,
+        );
+        text.draw(
+            p,
+            &sub_fit,
+            tx,
+            th / 2.0 + 14.0 * crate::density::current().text(),
+            type_scale::SUBTITLE,
+            pal.on_chrome_muted,
+        );
+    }
+    // Segmented theme switcher: quiet track, raised active
+    // segment in the card fill (not an orange pill).
     let labels = [
         ("Light", ThemeKind::Light),
         ("Dark", ThemeKind::Dark),
@@ -1269,22 +1349,15 @@ pub fn draw_titlebar(
         bw * 3.0 + 8.0,
         bh + 8.0,
     );
-    p.rounded_rect(track, m.radius_md, Color::BLACK.with_alpha(52));
-    p.border(track, m.radius_md, 1.0, Color::WHITE.with_alpha(48));
+    p.rounded_rect(track, m.radius_md, pal.key_op);
+    p.border(track, m.radius_md, 1.0, pal.divider);
     let mut x = track.x() + 4.0;
     for (label, k) in labels {
         let r = Rect::new(x, track.y() + 4.0, bw, bh);
         let active = k == kind;
         if active {
-            p.shadow(
-                r,
-                m.radius_sm + 1.0,
-                Point::new(0.0, 1.5),
-                4.0,
-                Color::BLACK.with_alpha(80),
-            );
-            p.rounded_rect_gradient(r, m.radius_sm + 1.0, pal.accent_top, pal.accent);
-            p.border(r, m.radius_sm + 1.0, 1.0, Color::WHITE.with_alpha(60));
+            p.rounded_rect(r, m.radius_sm + 1.0, pal.surface3);
+            p.border(r, m.radius_sm + 1.0, 1.0, pal.border);
         }
         text.draw_center(
             p,
@@ -1293,7 +1366,7 @@ pub fn draw_titlebar(
             r.center().y + text.scaled(12.5) * 0.36,
             12.5,
             if active {
-                Color::WHITE
+                pal.on_chrome
             } else {
                 pal.on_chrome_muted
             },
@@ -1312,9 +1385,10 @@ pub fn draw_titlebar(
     }
 }
 
-/// Status bar: opaque gradient navy in every theme (even Glass —
-/// status text is reading material), accent hairline on top, a
-/// small accent status dot before the left message.
+/// Status bar: flat chrome with a hairline divider on top and a
+/// small accent status dot before the left message. In Glass the
+/// chrome token is translucent but the bar still sits over the
+/// window's own gradient, so text stays readable.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_statusbar(
     text: &Text,
@@ -1326,16 +1400,16 @@ pub fn draw_statusbar(
     kind: ThemeKind,
     pal: &Pal,
 ) {
-    let (top, bottom) = if kind == ThemeKind::Glass {
-        (hex(0x16304f), hex(0x0b1c30))
-    } else {
-        (pal.chrome_top, pal.chrome_bottom)
-    };
+    let _ = kind;
     let m = crate::density::metrics();
     let sh = m.status_h;
-    p.rounded_rect_gradient(Rect::new(0.0, h - sh, w, sh), 0.0, top, bottom);
-    p.fill_rect(Rect::new(0.0, h - sh, w, 1.0), CRAB.with_alpha(160));
-    p.circle(Point::new(m.space_lg + 3.0, h - sh / 2.0), 3.5, CRAB);
+    p.fill_rect(Rect::new(0.0, h - sh, w, sh), pal.chrome);
+    p.fill_rect(Rect::new(0.0, h - sh, w, 1.0), pal.divider);
+    p.circle(
+        Point::new(m.space_lg + 3.0, h - sh / 2.0),
+        3.0,
+        pal.accent_ink,
+    );
     // Fit the right message too (capped at 45% of the bar): an
     // unfitted long right string used to overlap the left one.
     let right_fit = text.fit(right, 12.0, (w * 0.45).max(0.0));
@@ -1348,7 +1422,7 @@ pub fn draw_statusbar(
         m.space_lg + 14.0,
         baseline,
         12.0,
-        Color::WHITE.with_alpha(228),
+        pal.on_chrome,
     );
     text.draw_right(
         p,
@@ -1356,23 +1430,21 @@ pub fn draw_statusbar(
         w - m.space_lg,
         baseline,
         12.0,
-        Color::WHITE.with_alpha(175),
+        pal.on_chrome_muted,
         false,
     );
 }
 
 /// OS header band for the admin/system suite apps (Firewall,
 /// Services, Event Viewer, Disk Management, Task Manager) whose
-/// layouts predate [`draw_titlebar`]: the same harbor-navy gradient
-/// chrome, gradient crab app tile, white title/subtitle, segmented
+/// layouts predate [`draw_titlebar`]: the same flat chrome,
+/// solid crab app tile, title/subtitle, segmented
 /// Light/Dark/Glass switcher and a ghost Refresh button, fitted to
 /// the apps' existing 68px header geometry and click rects (hit
 /// handling stays in each app, unchanged). Text goes through
 /// closures because those apps carry a local glyph-cache `Text`.
-/// The band is opaque navy in every theme (Glass included: header
-/// text is reading material), with the accent hairline + soft
-/// shadow separating chrome from content, exactly like the
-/// titlebar/status bar pair the newer apps use.
+/// A hairline divider separates the band from content, exactly
+/// like the titlebar/status bar pair the newer apps use.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_os_header(
     p: &mut Painter,
@@ -1423,33 +1495,12 @@ pub fn draw_os_header_ex(
     text_width: &dyn Fn(&str, f32) -> f32,
 ) {
     const BAND_H: f32 = 68.0;
-    let (top, bottom) = if kind == ThemeKind::Glass {
-        (hex(0x1b3a5f), hex(0x0b1c30))
-    } else {
-        (pal.chrome_top, pal.chrome_bottom)
-    };
-    p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, BAND_H), 0.0, top, bottom);
-    // Top-light sheen + accent hairline + soft drop shadow.
-    p.fill_rect(Rect::new(0.0, 0.0, w, 1.0), Color::WHITE.with_alpha(36));
-    p.shadow(
-        Rect::new(0.0, BAND_H - 4.0, w, 4.0),
-        0.0,
-        Point::new(0.0, 3.0),
-        6.0,
-        Color::BLACK.with_alpha(38),
-    );
-    p.fill_rect(Rect::new(0.0, BAND_H - 1.0, w, 1.0), CRAB.with_alpha(210));
+    let _ = kind;
+    p.fill_rect(Rect::new(0.0, 0.0, w, BAND_H), pal.chrome);
+    p.fill_rect(Rect::new(0.0, BAND_H - 1.0, w, 1.0), pal.divider);
     // Crab app tile.
     let tile = Rect::new(24.0, 14.0, 40.0, 40.0);
-    p.shadow(
-        tile,
-        10.0,
-        Point::new(0.0, 2.0),
-        5.0,
-        Color::BLACK.with_alpha(80),
-    );
-    p.rounded_rect_gradient(tile, 10.0, pal.accent_top, pal.accent);
-    p.border(tile, 10.0, 1.0, Color::WHITE.with_alpha(80));
+    p.rounded_rect(tile, 8.0, pal.accent);
     crab_mark(
         p,
         Point::new(tile.center().x, tile.center().y + 1.0),
@@ -1483,15 +1534,15 @@ pub fn draw_os_header_ex(
         12.5,
         pal.on_chrome_muted,
     );
-    // Segmented theme switcher on a dark track.
+    // Segmented theme switcher on a quiet track.
     let seg = Rect::new(
         theme_btns[0].x(),
         theme_btns[0].y(),
         theme_btns[2].right() - theme_btns[0].x(),
         theme_btns[0].height(),
     );
-    p.rounded_rect(seg, 10.0, Color::BLACK.with_alpha(56));
-    p.border(seg, 10.0, 1.0, Color::WHITE.with_alpha(52));
+    p.rounded_rect(seg, 8.0, pal.key_op);
+    p.border(seg, 8.0, 1.0, pal.divider);
     for (i, (label, k)) in [
         ("Light", ThemeKind::Light),
         ("Dark", ThemeKind::Dark),
@@ -1504,15 +1555,8 @@ pub fn draw_os_header_ex(
         let active = kind == *k;
         if active {
             let inner = Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0);
-            p.shadow(
-                inner,
-                8.0,
-                Point::new(0.0, 1.5),
-                4.0,
-                Color::BLACK.with_alpha(90),
-            );
-            p.rounded_rect_gradient(inner, 8.0, pal.accent_top, pal.accent);
-            p.border(inner, 8.0, 1.0, Color::WHITE.with_alpha(70));
+            p.rounded_rect(inner, 6.0, pal.surface3);
+            p.border(inner, 6.0, 1.0, pal.border);
         }
         let tw = text_width(label, 13.0);
         draw_text(
@@ -1522,42 +1566,23 @@ pub fn draw_os_header_ex(
             r.center().y + 4.5,
             13.0,
             if active {
-                Color::WHITE
+                pal.on_chrome
             } else {
                 pal.on_chrome_muted
             },
         );
     }
-    // Header action on navy: ghost by default, accent gradient for
+    // Header action: ghost control by default, solid accent for
     // the app's primary action (e.g. Backup's Run demo backup).
     if let Some((label, rect, hover, accent)) = action {
-        if accent {
-            p.shadow(
-                rect,
-                10.0,
-                Point::new(0.0, 2.0),
-                5.0,
-                Color::BLACK.with_alpha(70),
-            );
-            p.rounded_rect_gradient(
-                rect,
-                10.0,
-                if hover {
-                    pal.accent_top.lerp(Color::WHITE, 0.12)
-                } else {
-                    pal.accent_top
-                },
-                pal.accent,
-            );
-            p.border(rect, 10.0, 1.0, Color::WHITE.with_alpha(90));
+        let ink = if accent {
+            p.rounded_rect(rect, 6.0, if hover { pal.accent_top } else { pal.accent });
+            Color::WHITE
         } else {
-            p.rounded_rect(
-                rect,
-                10.0,
-                Color::WHITE.with_alpha(if hover { 44 } else { 26 }),
-            );
-            p.border(rect, 10.0, 1.0, Color::WHITE.with_alpha(90));
-        }
+            p.rounded_rect(rect, 6.0, if hover { pal.hover } else { pal.key });
+            p.border(rect, 6.0, 1.0, pal.border);
+            pal.on_chrome
+        };
         let label = fit(label, 13.0, rect.width() - 24.0);
         let tw = text_width(&label, 13.0);
         draw_text(
@@ -1566,7 +1591,7 @@ pub fn draw_os_header_ex(
             rect.center().x - tw / 2.0,
             rect.center().y + 4.5,
             13.0,
-            Color::WHITE,
+            ink,
         );
     }
 }
@@ -1601,8 +1626,8 @@ pub struct BtnState {
 }
 
 /// A rounded button; returns nothing, caller registers the hit.
-/// Layered material: gradient fill, hairline border; Accent is the
-/// primary action (gradient crab, white bold, soft shadow).
+/// Flat control material (see [`button_surface`]); Accent is the
+/// primary action (solid crab, white semibold).
 /// Label is fitted inside the density button padding.
 #[allow(clippy::too_many_arguments)]
 pub fn button(
@@ -1700,122 +1725,104 @@ pub fn button_surface(
     pal: &Pal,
     state: BtnState,
 ) -> (Color, bool) {
+    // Flat WinUI control material: solid fill, hairline stroke
+    // with a stronger bottom edge on resting controls, accent
+    // solid for primary. No gradients, sheen or drop shadows —
+    // those made every button look like a web CTA.
     let hover = state.hover && style != Btn::Disabled;
-    let (top, bottom, ink, bold, border) = match style {
-        Btn::Normal => {
-            let base = if state.pressed {
+    let (fill, ink, bold, border, bottom_stroke) = match style {
+        Btn::Normal => (
+            if state.pressed {
                 pal.pressed
             } else if hover {
                 pal.hover
             } else {
                 pal.key
-            };
-            (
-                base,
-                base.lerp(pal.ink, 0.05),
-                pal.ink,
-                false,
-                Some(pal.border),
-            )
-        }
-        Btn::Op => {
-            let base = if state.pressed {
+            },
+            pal.ink,
+            false,
+            Some(pal.border),
+            !state.pressed,
+        ),
+        Btn::Op => (
+            if state.pressed {
                 pal.pressed
             } else if hover {
-                pal.card_sel
+                pal.hover
             } else {
                 pal.key_op
-            };
-            (
-                base,
-                base.lerp(pal.ink, 0.05),
-                pal.ink,
-                false,
-                Some(pal.border),
-            )
-        }
-        Btn::Accent => {
-            let (t, b) = if state.pressed {
-                (pal.accent, pal.accent.lerp(Color::BLACK, 0.12))
-            } else if hover {
-                (
-                    pal.accent_top.lerp(Color::WHITE, 0.10),
-                    pal.accent.lerp(Color::WHITE, 0.06),
-                )
+            },
+            pal.ink,
+            false,
+            Some(pal.border),
+            !state.pressed,
+        ),
+        Btn::Accent => (
+            if state.pressed || hover {
+                pal.accent_top
             } else {
-                (pal.accent_top, pal.accent.lerp(pal.accent_top, 0.30))
-            };
-            (
-                t,
-                b,
-                pal.on_accent,
-                true,
-                Some(pal.accent.lerp(Color::BLACK, 0.18)),
-            )
-        }
+                pal.accent
+            },
+            pal.on_accent,
+            true,
+            None,
+            false,
+        ),
         Btn::Ghost => (
             if state.pressed {
                 pal.pressed
             } else if hover {
-                pal.chip
-            } else {
-                Color::TRANSPARENT
-            },
-            if state.pressed {
-                pal.pressed
-            } else if hover {
-                pal.chip
+                pal.hover
             } else {
                 Color::TRANSPARENT
             },
             if hover { pal.ink } else { pal.muted },
             false,
             None,
+            false,
         ),
         Btn::Danger => {
             let a = if state.pressed {
-                64
+                52
             } else if hover {
-                46
+                36
             } else {
-                30
+                20
             };
             (
                 pal.danger.with_alpha(a),
-                pal.danger.with_alpha(a),
                 pal.danger,
                 false,
-                Some(pal.danger.with_alpha(120)),
+                Some(pal.danger.with_alpha(140)),
+                false,
             )
         }
-        Btn::Selected => (pal.card_sel, pal.accent_soft, pal.ink, true, Some(CRAB)),
-        Btn::Disabled => (
-            pal.key.with_alpha(110),
-            pal.key.with_alpha(110),
-            pal.faint,
-            false,
-            Some(pal.border.with_alpha(120)),
-        ),
+        Btn::Selected => (pal.accent_soft, pal.ink, true, Some(pal.accent_ink), false),
+        Btn::Disabled => (pal.chip, pal.disabled_ink, false, Some(pal.divider), false),
     };
     let m = crate::density::metrics();
     let rad = m.radius_md;
-    if style == Btn::Accent && !state.pressed {
-        p.shadow(
-            r,
-            rad,
-            Point::new(0.0, if hover { 3.0 } else { 2.0 }),
-            6.0,
-            CRAB.with_alpha(64),
-        );
-    }
-    if top.a > 0 {
-        p.rounded_rect_gradient(r, rad, top, bottom);
+    if fill.a > 0 {
+        p.rounded_rect(r, rad, fill);
     }
     if let Some(bc) = border {
-        p.border(r, rad, if style == Btn::Selected { 1.5 } else { 1.0 }, bc);
+        p.border(r, rad, 1.0, bc);
+    }
+    if bottom_stroke {
+        // WinUI control stroke: the bottom edge carries the
+        // depth cue instead of a shadow.
+        p.fill_rect(
+            Rect::new(
+                r.x() + rad,
+                r.bottom() - 1.0,
+                (r.width() - rad * 2.0).max(0.0),
+                1.0,
+            ),
+            pal.border_strong,
+        );
     }
     if state.focused && style != Btn::Disabled {
-        p.border(r.inflate(2.5), rad + 2.5, 2.0, CRAB.with_alpha(220));
+        p.border(r.inflate(2.0), rad + 2.0, 2.0, pal.focus);
     }
     (ink, bold)
 }
@@ -1843,12 +1850,12 @@ fn button_impl(
     } else {
         settings.metrics().button_pad_x
     };
-    let label = text.fit(label, size, (r.width() - pad_x * 2.0).max(8.0));
+    let label = text.fit_styled(label, size, (r.width() - pad_x * 2.0).max(8.0), bold);
     text.draw_center(
         p,
         &label,
         r.x() + r.width() / 2.0,
-        r.y() + r.height() / 2.0 + text.scaled(size) * 0.36 + if state.pressed { 0.7 } else { 0.0 },
+        r.y() + r.height() / 2.0 + text.scaled(size) * 0.36,
         size,
         ink,
         bold,
@@ -1861,7 +1868,7 @@ pub fn chip(text: &Text, p: &mut Painter, label: &str, x: f32, y: f32, pal: &Pal
     let w = text.width(label, type_scale::CAPTION) + m.button_pad_x * 1.5;
     let r = Rect::new(x, y, w, m.chip_h);
     p.rounded_rect(r, m.chip_h / 2.0, pal.chip);
-    p.border(r, m.chip_h / 2.0, 1.0, pal.border);
+    p.border(r, m.chip_h / 2.0, 1.0, pal.divider);
     text.draw(
         p,
         label,
@@ -1895,24 +1902,17 @@ pub fn tab_strip(
         let r = Rect::new(cx, y, w, m.tab_h);
         let is_active = i == active;
         if is_active {
-            p.shadow(
-                r,
-                m.radius_md,
-                Point::new(0.0, 2.0),
-                5.0,
-                Color::BLACK.with_alpha(24),
-            );
-            p.rounded_rect_gradient(r, m.radius_md, pal.card_top, pal.card);
+            p.rounded_rect(r, m.radius_md, pal.card);
             p.border(r, m.radius_md, 1.0, pal.border);
             p.rounded_rect(
                 Rect::new(
                     cx + m.space_md,
                     y + m.tab_h - 5.0,
                     (w - m.space_md * 2.0).max(8.0),
-                    3.5,
+                    3.0,
                 ),
-                1.75,
-                CRAB,
+                1.5,
+                pal.accent_ink,
             );
         } else if r.contains(hover) {
             p.rounded_rect(r, m.radius_md, pal.hover);
@@ -1939,15 +1939,14 @@ pub fn tab_strip(
     m.tab_h
 }
 
-/// Section heading inside a card: rounded gradient accent bar.
+/// Section heading inside a card: solid accent bar + semibold.
 pub fn heading(text: &Text, p: &mut Painter, label: &str, x: f32, y: f32, pal: &Pal) {
     let m = crate::density::metrics();
     let s = text.scaled(type_scale::HEADING);
-    p.rounded_rect_gradient(
-        Rect::new(x, y - s * 0.82, 4.0, s * 1.12),
-        2.0,
-        pal.accent_top,
-        pal.accent,
+    p.rounded_rect(
+        Rect::new(x, y - s * 0.82, 3.0, s * 1.12),
+        1.5,
+        pal.accent_ink,
     );
     text.draw_bold(p, label, x + m.space_md, y, type_scale::HEADING, pal.ink);
 }
@@ -1980,16 +1979,12 @@ pub fn status_pill(
         PillTone::Neutral => chip(text, p, label, x, y, pal),
         PillTone::Accent | PillTone::Good | PillTone::Warn | PillTone::Danger => {
             let ink = match tone {
-                PillTone::Accent => CRAB,
+                PillTone::Accent => pal.accent_ink,
                 PillTone::Good => pal.good,
                 PillTone::Warn => pal.warn,
                 _ => pal.danger,
             };
-            let text_ink = if tone == PillTone::Accent && pal.paper.luminance() > 0.6 {
-                pal.accent
-            } else {
-                ink
-            };
+            let text_ink = ink;
             let m = crate::density::metrics();
             let w = text.width(label, type_scale::MICRO) + m.button_pad_x * 1.5 + 12.0;
             let r = Rect::new(x, y, w, m.chip_h);
@@ -2009,25 +2004,39 @@ pub fn status_pill(
     }
 }
 
-/// Sunken field material (search/text inputs): top inner shade,
-/// hairline border, accent focus ring with soft glow. The surface
-/// half of [`search_bar`], for apps with their own text type.
+/// Field material (search/text inputs): flat fill, hairline
+/// stroke, accent underline when focused. The surface half of
+/// [`search_bar`], for apps with their own text type.
 pub fn field_surface(p: &mut Painter, r: Rect, pal: &Pal, focused: bool) {
+    // WinUI text-box material: flat field fill, hairline stroke,
+    // and a 2px accent underline when focused (no glow ring).
     let m = crate::density::metrics();
-    if focused {
-        p.border(r.inflate(2.5), m.radius_md + 2.5, 2.0, CRAB.with_alpha(90));
-    }
-    p.rounded_rect_gradient(r, m.radius_md, pal.field.lerp(pal.ink, 0.04), pal.field);
+    p.rounded_rect(r, m.radius_md, pal.field);
     p.border(
         r,
         m.radius_md,
-        if focused { 1.8 } else { 1.0 },
-        if focused { CRAB } else { pal.border },
+        1.0,
+        if focused {
+            pal.border_strong
+        } else {
+            pal.border
+        },
     );
+    if focused {
+        p.fill_rect(
+            Rect::new(
+                r.x() + m.radius_md,
+                r.bottom() - 2.0,
+                (r.width() - m.radius_md * 2.0).max(0.0),
+                2.0,
+            ),
+            pal.focus,
+        );
+    }
 }
 
-/// Search field: sunken rounded field (top inner shade), accent
-/// focus ring with soft glow when focused, query or placeholder
+/// Search field: flat rounded field, accent underline when
+/// focused, query or placeholder
 /// text starting at `text_inset` from the left edge (room for a
 /// caller-drawn icon). Caller registers the hit rect.
 #[allow(clippy::too_many_arguments)]
@@ -2046,10 +2055,14 @@ pub fn search_bar(
     let shown = if query.is_empty() { placeholder } else { query };
     text.draw(
         p,
-        &text.fit(shown, 14.5, r.width() - text_inset - m.button_pad_x),
+        &text.fit(
+            shown,
+            type_scale::BODY,
+            r.width() - text_inset - m.button_pad_x,
+        ),
         r.x() + text_inset,
-        r.y() + r.height() / 2.0 + text.scaled(14.5) * 0.36,
-        14.5,
+        r.y() + r.height() / 2.0 + text.scaled(type_scale::BODY) * 0.36,
+        type_scale::BODY,
         if query.is_empty() { pal.faint } else { pal.ink },
     );
 }
@@ -2069,7 +2082,7 @@ pub fn dialog_rect(w: f32, h: f32, dw: f32, dh: f32) -> Rect {
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 
-/// Modal dialog: dim backdrop, then a fully opaque layered panel
+/// Modal dialog: dim backdrop, then a fully opaque flat panel
 /// (the Glass rule — dialogs carry reading material, so they never
 /// go translucent), a [`heading`] title and wrapped body text.
 /// Returns the dialog rect so the caller can place its buttons
@@ -2086,32 +2099,19 @@ pub fn draw_dialog(
     body: &str,
     pal: &Pal,
 ) -> Rect {
-    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(138));
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
     let m = crate::density::metrics();
     let d = dialog_rect(w, h, dw, dh);
+    // Floating surface: this one earns a shadow.
     p.shadow(
         d,
         m.radius_xl,
-        Point::new(0.0, 10.0),
-        26.0,
-        Color::BLACK.with_alpha(90),
+        Point::new(0.0, 8.0),
+        24.0,
+        Color::BLACK.with_alpha(64),
     );
-    let top = if pal.card_top.a < 255 {
-        pal.paper.lerp(Color::WHITE, 0.07)
-    } else {
-        pal.card_top
-    };
-    p.rounded_rect_gradient(d, m.radius_xl, top, pal.paper);
+    p.rounded_rect(d, m.radius_xl, pal.paper);
     p.border(d, m.radius_xl, 1.0, pal.border_strong);
-    p.fill_rect(
-        Rect::new(
-            d.x() + m.radius_xl,
-            d.y() + 1.0,
-            (d.width() - m.radius_xl * 2.0).max(0.0),
-            1.0,
-        ),
-        Color::WHITE.with_alpha(100),
-    );
     let title_fit = text.fit(
         title,
         type_scale::HEADING,
@@ -2220,6 +2220,68 @@ mod tests {
             capped[1].ends_with('…'),
             "dropped content unmarked: {capped:?}"
         );
+    }
+
+    #[test]
+    fn palette_text_tokens_meet_wcag_aa() {
+        // Every text ink on every surface it can sit on, all
+        // themes. Glass surfaces composite over the gradient's
+        // lightest stop (worst case for light text).
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let pal = palette(kind);
+            let base = pal.bg_bottom.with_alpha(255);
+            let surfaces = [
+                ("bg", pal.bg.blend_over(base)),
+                ("chrome", pal.chrome.blend_over(base)),
+                ("sidebar", pal.sidebar.blend_over(base)),
+                ("paper", pal.paper.blend_over(base)),
+                ("card", pal.card.blend_over(pal.paper.blend_over(base))),
+                ("hover", pal.hover.blend_over(base)),
+                ("chip", pal.chip.blend_over(base)),
+                ("accent_soft", pal.accent_soft.blend_over(base)),
+                ("field", pal.field.blend_over(base)),
+            ];
+            for (ink_name, ink) in [
+                ("ink", pal.ink),
+                ("muted", pal.muted),
+                ("faint", pal.faint),
+                ("accent_ink", pal.accent_ink),
+                ("info", pal.info),
+                ("good", pal.good),
+                ("warn", pal.warn),
+                ("danger", pal.danger),
+                ("on_chrome", pal.on_chrome),
+                ("on_chrome_muted", pal.on_chrome_muted),
+            ] {
+                for (bg_name, bg) in surfaces {
+                    // on_chrome only sits on chrome/sidebar.
+                    if ink_name.starts_with("on_chrome")
+                        && !matches!(bg_name, "chrome" | "sidebar" | "bg")
+                    {
+                        continue;
+                    }
+                    let ratio = ink.contrast_ratio(bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{kind:?} {ink_name} on {bg_name} = {ratio:.2}:1 < 4.5"
+                    );
+                }
+            }
+            // Primary-action label on both accent fill steps.
+            for fill in [pal.accent, pal.accent_top] {
+                assert!(
+                    pal.on_accent.contrast_ratio(fill) >= 4.5,
+                    "{kind:?} on_accent on accent fill = {:.2}:1",
+                    pal.on_accent.contrast_ratio(fill)
+                );
+            }
+            // Light chrome is light, dark chrome is dark: the
+            // old navy-in-Light palette is gone for good.
+            match kind {
+                ThemeKind::Light => assert!(pal.chrome.luminance() > 0.8),
+                _ => assert!(pal.chrome.blend_over(base).luminance() < 0.2),
+            }
+        }
     }
 
     #[test]

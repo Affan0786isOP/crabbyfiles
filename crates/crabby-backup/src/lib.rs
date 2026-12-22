@@ -288,7 +288,8 @@ pub use backup_set::{
     SetJob,
 };
 pub use catalog_search::{
-    catalog_search_path, load_catalog_search, save_catalog_search, CatalogQuery, CatalogSearchBook,
+    catalog_search_path, load_catalog_search, pattern_matches as catalog_pattern_matches,
+    save_catalog_search, CatalogQuery, CatalogSearchBook,
 };
 pub use encryption_audit::{
     encryption_audit_path, load_encryption_audit, save_encryption_audit, Algorithm, AuditEntry,
@@ -6144,6 +6145,10 @@ pub struct Args {
     pub notification_add: Option<String>,
     pub catalog_search: Option<String>,
     pub catalog_add: Option<String>,
+    /// `--catalog-refresh`: with `--catalog-search <job-dir>`,
+    /// recompute recorded query counts from the job's real
+    /// snapshot manifests and save the refreshed book.
+    pub catalog_refresh: bool,
     /// `--verify-schedule <job-id>`: print the job's
     /// verification schedule + integrity history (Leap-33);
     /// with `--verify-set <schedule>` set it first.
@@ -6810,6 +6815,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             "--window-metered" => a.window_metered = true,
             "--window-battery" => a.window_battery = true,
             "--window-record" => a.window_record = true,
+            "--catalog-refresh" => a.catalog_refresh = true,
             "--service-plan"
             | "--service-exe"
             | "--service-jobs"
@@ -7245,6 +7251,14 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if a.catalog_search.is_none() && a.catalog_add.is_some() {
         return invalid("--catalog-add needs --catalog-search <dir>");
     }
+    if a.catalog_refresh && a.catalog_search.is_none() {
+        return invalid("--catalog-refresh needs --catalog-search <job-dir>");
+    }
+    if a.catalog_refresh && a.catalog_add.is_some() {
+        return invalid(
+            "--catalog-refresh and --catalog-add cannot be combined; record first, then refresh",
+        );
+    }
     if let Some(day) = &a.health_as_of {
         parse_canonical_u64(day).ok_or_else(|| {
             BackupError::Invalid(format!("--health-as-of wants a day number, got {day:?}"))
@@ -7579,11 +7593,14 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    steps. Recorded rules only:
                    nothing is sent
   --catalog-search <dir> [--catalog-add <spec>]
+                   [--catalog-refresh]
                    Recorded catalog search queries
                    (Leap-47). Spec: name|scope|
                    pattern|matches|snapshot|state
-                   or state: step. Recorded only:
-                   no catalog is searched
+                   or state: step. --catalog-refresh
+                   (dir = job dir) recomputes counts
+                   from real snapshot manifests and
+                   saves them; nothing is restored
   --verify-schedule <job-id> [--jobs <path>]
                    [--verify-set <daily|weekly|monthly|off|
                    every:<days>d[:tier][@HH:MM+<mins>m]>]

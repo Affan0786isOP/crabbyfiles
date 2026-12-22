@@ -311,10 +311,15 @@ pub fn pack_bundle(
             payloads,
         });
     }
-    Ok(Bundle {
+    let bundle = Bundle {
         created_unix,
         entries: bundle_entries,
-    })
+    };
+    // Payloads at exactly the byte cap plus manifest
+    // framing serialise past the cap, producing a bundle
+    // its own parser rejects. Refuse at pack time.
+    serialize_bundle(&bundle)?;
+    Ok(bundle)
 }
 
 // ----------------------------------------------------------------
@@ -341,7 +346,30 @@ fn kind_from_token(token: &str) -> Option<EntryKind> {
 /// length-prefixed in bytes and followed by exactly one
 /// newline, so payloads may contain any text (including
 /// lines that look like manifest lines) without escaping.
-pub fn serialize_bundle(bundle: &Bundle) -> String {
+/// Fields are public, so a hand-built bundle is re-checked:
+/// a sensitive payload refuses serialisation rather than
+/// riding out in plaintext (`pack_bundle` already refuses
+/// sensitive entries; this closes the hand-built path).
+pub fn serialize_bundle(bundle: &Bundle) -> Result<String, String> {
+    if bundle.entries.len() > MAX_BUNDLE_ENTRIES {
+        return Err(format!(
+            "bundle has {} entries, cap is {MAX_BUNDLE_ENTRIES}",
+            bundle.entries.len()
+        ));
+    }
+    for entry in &bundle.entries {
+        if entry.payloads.len() > MAX_BUNDLE_REPRESENTATIONS {
+            return Err("bundle entry has too many payloads".into());
+        }
+        for payload in &entry.payloads {
+            if payload.text.len() > MAX_BUNDLE_PAYLOAD_BYTES {
+                return Err("bundle payload exceeds the size cap".into());
+            }
+            if looks_sensitive(&payload.text) {
+                return Err("sensitive payload is refused".into());
+            }
+        }
+    }
     let mut out = String::new();
     out.push_str(BUNDLE_HEADER);
     out.push('\n');
@@ -368,7 +396,10 @@ pub fn serialize_bundle(bundle: &Bundle) -> String {
         out.push_str("end-entry\n");
     }
     out.push_str("end-bundle\n");
-    out
+    if out.len() > MAX_BUNDLE_BYTES {
+        return Err("serialised bundle exceeds the size cap".into());
+    }
+    Ok(out)
 }
 
 struct Cursor<'a> {
@@ -1245,7 +1276,7 @@ mod tests {
         ];
         let bundle = pack_bundle(&entries, &Representation::ALL, 1_797_100_000).unwrap();
         assert_eq!(bundle.payload_count(), 9);
-        let text = serialize_bundle(&bundle);
+        let text = serialize_bundle(&bundle).unwrap();
         let parsed = parse_bundle(&text).unwrap();
         assert_eq!(parsed, bundle);
         let verification = verify_bundle(&parsed);
@@ -1265,7 +1296,7 @@ mod tests {
     fn bundle_payload_may_look_like_manifest() {
         let entries = vec![entry(1, "end-bundle\nentry 9 text 0 0\npayload plain x 1")];
         let bundle = pack_bundle(&entries, &[Representation::Plain], 0).unwrap();
-        let text = serialize_bundle(&bundle);
+        let text = serialize_bundle(&bundle).unwrap();
         let candidates = unpack_bundle(&text).unwrap();
         assert_eq!(candidates[0].text, entries[0].text);
     }
@@ -1292,7 +1323,7 @@ mod tests {
     fn verify_catches_corruption_and_sensitive_payload() {
         let entries = vec![entry(1, "ordinary note")];
         let bundle = pack_bundle(&entries, &[Representation::Plain], 0).unwrap();
-        let mut text = serialize_bundle(&bundle);
+        let mut text = serialize_bundle(&bundle).unwrap();
         // Flip a payload byte, same length.
         let pos = text.find("ordinary").unwrap();
         text.replace_range(pos..pos + 1, "O");
@@ -1319,7 +1350,17 @@ mod tests {
                 }],
             }],
         };
-        let text = serialize_bundle(&evil);
+        // Serialising the hand-built evil bundle refuses;
+        // verify/unpack still catch the same payload when
+        // it arrives as text from elsewhere.
+        assert!(serialize_bundle(&evil).is_err());
+        let secret_text = &evil.entries[0].payloads[0].text;
+        let text = format!(
+            "{BUNDLE_HEADER}\ncreated 0\nentries 1\nentry 9 text 0 0\npayload plain {} {}\n{}\nend-entry\nend-bundle\n",
+            evil.entries[0].payloads[0].checksum.token(),
+            secret_text.len(),
+            secret_text
+        );
         let v = verify_bundle(&parse_bundle(&text).unwrap());
         assert_eq!(v.sensitive_entry_ids, vec![9]);
         assert!(!v.ok);

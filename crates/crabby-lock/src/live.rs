@@ -1051,7 +1051,11 @@ pub fn parse_notifications_at(content: &str, now_unix: i64) -> Vec<LockNotificat
             }
         }
     }
-    for line in all_lines.into_iter().take(4096) {
+    // Scan the whole byte-bounded file (proof6): a prefix cap
+    // froze append-order history, hiding every newer row past
+    // it. Hash sets/index keep this linear in file size, and
+    // output is still truncated to MAX_NOTIFICATIONS below.
+    for line in all_lines {
         if line.is_empty() || line.len() > 16384 {
             continue;
         }
@@ -3215,5 +3219,45 @@ dave:x:1003:1003:Dave:/home/dave:/bin/bash\n";
         )
         .unwrap();
         assert_eq!(m.title, "Unknown title");
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::*;
+    #[test]
+    fn proof6_read_row_beyond_line_cap_still_suppresses() {
+        let now = 1_700_000_000i64;
+        let mut text = String::from("crabby-shell-notifications 1\n");
+        text.push_str(&format!(
+            "7\t{}\t1\t0\t0\tMail\tSecret\tbody\t\t\t\n",
+            now - 5000
+        ));
+        for i in 0..4095u64 {
+            text.push_str(&format!(
+                "{}\t{}\t1\t1\t0\tMail\tFiller\tbody\t\t\t\n",
+                1000 + i,
+                now - 4000
+            ));
+        }
+        // Data line 4097: the read row for id 7, then a fresh
+        // unread row. Neither may be frozen out by a prefix cap.
+        text.push_str(&format!(
+            "7\t{}\t1\t1\t0\tMail\tSecret\tbody\t\t\t\n",
+            now - 20
+        ));
+        text.push_str(&format!(
+            "99999\t{}\t1\t0\t0\tMail\tFresh\tbody\t\t\t\n",
+            now - 10
+        ));
+        let notes = parse_notifications_at(&text, now);
+        assert!(
+            !notes.iter().any(|n| n.id == 7),
+            "read row resurrects: {notes:?}"
+        );
+        assert!(
+            notes.iter().any(|n| n.id == 99999),
+            "newest row hidden: {notes:?}"
+        );
     }
 }

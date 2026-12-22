@@ -1116,7 +1116,7 @@ pub fn expand_roster(
     days: usize,
 ) -> Option<Vec<RosterDay>> {
     let symbols: Vec<char> = pattern.chars().collect();
-    if symbols.is_empty() || symbols.len() > 64 || days > MAX_ROSTER_DAYS {
+    if symbols.is_empty() || symbols.len() > 64 || days > MAX_ROSTER_DAYS || !start.is_valid() {
         return None;
     }
     if shifts.len() > 32
@@ -1167,12 +1167,13 @@ pub fn min_rest_between_shifts(roster: &[RosterDay]) -> Option<i64> {
     min_rest
 }
 
-/// Total rostered work minutes.
+/// Total rostered work minutes. Forged inverted shifts
+/// contribute nothing rather than underflowing.
 pub fn roster_work_minutes(roster: &[RosterDay]) -> u64 {
     roster
         .iter()
         .filter_map(|d| d.shift_min)
-        .map(|(s, e)| (e - s) as u64)
+        .map(|(s, e)| u64::from(e.saturating_sub(s)))
         .sum()
 }
 
@@ -1553,6 +1554,15 @@ pub fn tide_extrema(
         .map(|c| c.period_hours)
         .fold(f64::INFINITY, f64::min);
     let step = (shortest / 40.0).min(0.25);
+    // A step that underflows to zero, cannot advance t at
+    // the window's magnitude, or needs an unbounded scan
+    // is refused: the loop below used to spin forever.
+    if !(step > 0.0)
+        || start_hours + step == start_hours
+        || (end_hours - start_hours) / step > 1_000_000.0
+    {
+        return None;
+    }
     let height = |t: f64| tide_height(constituents, mean_level, t).unwrap_or(0.0);
     let mut out = Vec::new();
     let mut t = start_hours;

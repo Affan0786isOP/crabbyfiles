@@ -191,9 +191,11 @@ impl AgentApi {
         // after the first: verbs address alarms/timers by id,
         // so a shadow duplicate would survive delete/update
         // while the verb reported success.
+        // One shared id space across alarms and timers (as
+        // persist enforces): a cross-type duplicate would
+        // make id verbs ambiguous and the state unsavable.
         let mut seen = std::collections::HashSet::new();
         let alarms: Vec<Alarm> = alarms.into_iter().filter(|a| seen.insert(a.id)).collect();
-        let mut seen = std::collections::HashSet::new();
         let timers: Vec<CountdownTimer> =
             timers.into_iter().filter(|t| seen.insert(t.id)).collect();
         // Saturating: an existing u64::MAX id must not overflow
@@ -2007,7 +2009,7 @@ impl AgentApi {
         if minutes > 0
             && now
                 .checked_add(minutes * 60)
-                .is_none_or(|until| until > crate::persist::MAX_UNIX_SECS)
+                .is_none_or(|until| !(1..=crate::persist::MAX_UNIX_SECS).contains(&until))
         {
             return self.refuse(
                 now,

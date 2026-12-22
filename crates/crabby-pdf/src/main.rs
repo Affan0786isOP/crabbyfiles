@@ -3766,16 +3766,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         2.0,
         PAPER,
     );
-    text.draw(&mut p, "Crabby PDF", 54.0, 30.0, 16.0, Color::WHITE);
+    text.draw(&mut p, "Crabby PDF", 54.0, 30.0, 16.0, t.text);
     let subtitle = text.fit(&app.doc.title, 11.5, 132.0);
-    text.draw(
-        &mut p,
-        &subtitle,
-        54.0,
-        46.0,
-        11.5,
-        Color::rgb(0xb4, 0xc4, 0xd8),
-    );
+    text.draw(&mut p, &subtitle, 54.0, 46.0, 11.5, t.text_muted);
 
     for (rect, _action, label, enabled, active) in toolbar_buttons(w, app) {
         button(&mut p, text, t, rect, &label, enabled, active, app.hover);
@@ -3785,7 +3778,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &app.page_display_label(),
         page_label_rect(),
         13.0,
-        Color::WHITE,
+        t.text,
     );
     let canvas = canvas_rect(w, h);
     let (pw0, ph0) = app.doc.page_size(app.view.page).unwrap_or((612.0, 792.0));
@@ -3797,7 +3790,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &format!("{}%", (eff * 100.0).round() as i32),
         zoom_label_rect(),
         13.0,
-        Color::WHITE,
+        t.text,
     );
 
     draw_sidebar(app, text, &mut p, h);

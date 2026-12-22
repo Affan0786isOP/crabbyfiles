@@ -416,8 +416,68 @@ fn is_ipv4(host: &str) -> bool {
         })
 }
 
+/// One inet_aton number: decimal, octal (leading 0) or hex
+/// (0x). Browsers/resolvers accept these spellings, so
+/// `127.1` and `0x7f.1` are 127.0.0.1 even though they are
+/// not dotted-quad shaped (proof round 6).
+fn inet_number(label: &str) -> Option<u32> {
+    if label.is_empty() || label.len() > 10 {
+        return None;
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()
+    } else if label.len() > 1 && label.starts_with('0') {
+        if !label.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return None;
+        }
+        u32::from_str_radix(label, 8).ok()
+    } else {
+        if !label.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        label.parse::<u32>().ok()
+    }
+}
+
+/// Host spelled as an inet_aton address: 1-4 numeric labels
+/// (each part range-checked the way inet_aton does: all but
+/// the last are bytes, the last fills the remaining bytes).
+fn is_inet_aton_ip(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.is_empty() || labels.len() > 4 {
+        return false;
+    }
+    let mut values = Vec::new();
+    for label in &labels {
+        match inet_number(label) {
+            Some(v) => values.push(v),
+            None => return false,
+        }
+    }
+    // A single plain decimal label under 256 is as likely a
+    // hostname; inet_aton still reads it as 0.0.0.N, and the
+    // DotlessHost risk already forces confirmation there.
+    let (last, head) = values.split_last().unwrap();
+    if head.iter().any(|v| *v > 255) {
+        return false;
+    }
+    let last_max = match labels.len() {
+        1 => u32::MAX,
+        2 => 0x00FF_FFFF,
+        3 => 0x0000_FFFF,
+        _ => 255,
+    };
+    *last <= last_max
+}
+
 fn is_ip_literal(host: &str) -> bool {
-    is_ipv4(host) || host.contains(':') // v6 (brackets stripped)
+    is_ipv4(host) || is_inet_aton_ip(host) || host.contains(':') // v6 (brackets stripped)
 }
 
 /// Coarse script bucket for homograph detection. Deliberately
@@ -538,6 +598,9 @@ pub fn visible_text_host(text: &str) -> Option<String> {
         .map(|(_, h)| h)
         .unwrap_or(host_part);
     let host = host.split(':').next().unwrap_or("");
+    // A trailing dot is the same host (`bank.example.`):
+    // refusing to name it hid the mismatch (proof round 6).
+    let host = host.strip_suffix('.').unwrap_or(host);
     if host.contains('.')
         && host
             .chars()
@@ -618,12 +681,29 @@ pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
         }
     }
     if scheme == "file" {
-        let path_lower = parsed.path.to_ascii_lowercase();
-        let ext = path_lower.rsplit('.').next().unwrap_or("");
-        let unc = uri.to_ascii_lowercase().starts_with("file://")
+        // Normalise the spellings OS openers normalise:
+        // backslashes are separators (`file:\\evil\share`
+        // is a UNC path), %2e/%5c decode, Windows strips
+        // trailing dots and treats `name.exe:stream` as the
+        // .exe (proof round 6).
+        let normalised = parsed
+            .path
+            .to_ascii_lowercase()
+            .replace("\\", "/")
+            .replace("%5c", "/")
+            .replace("%2e", ".");
+        let last_segment = normalised.rsplit('/').next().unwrap_or("");
+        let last_segment = last_segment.trim_end_matches('.');
+        let stem = last_segment.split(':').next().unwrap_or(last_segment);
+        let ext = stem.rsplit('.').next().unwrap_or("");
+        let unc_authority = uri.to_ascii_lowercase().starts_with("file://")
             && !host.is_empty()
             && host != "localhost";
-        if EXECUTABLE_EXTS.contains(&ext) || unc {
+        let unc_path = normalised.strip_prefix("//").is_some_and(|rest| {
+            let net_host = rest.split('/').next().unwrap_or("");
+            !net_host.is_empty() && net_host != "localhost"
+        });
+        if EXECUTABLE_EXTS.contains(&ext) || unc_authority || unc_path {
             push(Risk::FileExecutableOrNetwork, &mut risks);
         }
     }

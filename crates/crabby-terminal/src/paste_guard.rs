@@ -331,7 +331,15 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
     let text = &text[..end];
 
     let mut findings: Vec<PasteFinding> = Vec::new();
+    // Risk is tracked separately from the stored list: the
+    // findings cap must not downgrade the verdict when a
+    // Danger line arrives after 64 Notice findings filled
+    // the list (proof round 6).
+    let mut max_risk = PasteRisk::Clean;
     let mut push = |risk: PasteRisk, kind: FindingKind, line: Option<usize>| {
+        if risk > max_risk {
+            max_risk = risk;
+        }
         // One finding per (kind, line); duplicates add noise.
         if findings.len() < MAX_FINDINGS
             && !findings.iter().any(|f| f.kind == kind && f.line == line)
@@ -485,11 +493,14 @@ pub fn analyze_paste(text: &str, bracketed: bool) -> PasteReport {
         }
     }
 
-    let risk = findings
-        .iter()
-        .map(|f| f.risk)
-        .max()
-        .unwrap_or(PasteRisk::Clean);
+    // An unanalysed tail that would execute on paste is
+    // Danger until proven otherwise: truncation must not
+    // hide the submitting lines past the analysis cap.
+    let risk = if truncated && submitting > 0 {
+        PasteRisk::Danger
+    } else {
+        max_risk
+    };
     let preview = non_blank
         .first()
         .map(|(_, l, _)| preview_line(l))

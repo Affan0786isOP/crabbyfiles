@@ -179,10 +179,11 @@ pub fn roots_from_foundation(store: &RootStore) -> (RootCertStore, usize, usize)
     (roots, added, skipped)
 }
 
-/// System roots via the same bundle discovery as the shipped TLS
-/// client (`$SSL_CERT_FILE`, then well-known Unix paths). Known
-/// gap, inherited from the shipped path and recorded as a step-2
-/// blocker: no Windows/macOS native root-store loading yet.
+/// System roots via the same discovery as the shipped TLS
+/// client (`$SSL_CERT_FILE` if set, else the Windows `ROOT`
+/// certificate store on Windows, else well-known Unix PEM
+/// bundle paths), so the prototype trusts exactly the anchors
+/// the shipped path trusts on every platform.
 pub fn system_roots() -> Result<RootCertStore> {
     let store =
         RootStore::from_system().map_err(|e| Error::Invalid(format!("system root bundle: {e}")))?;

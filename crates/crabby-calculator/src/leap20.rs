@@ -48,6 +48,13 @@ pub const MAX_KEMENY_CANDIDATES: usize = 8;
 pub const MAX_AUTOMATON_STATES: usize = 2_048;
 pub const MAX_REGEX_PATTERN: usize = 1_024;
 pub const MAX_AUTOMATON_TEXT: usize = 100_000;
+/// Total NFA edges (symbol + epsilon). States/alphabet
+/// caps alone admit a forged NFA with millions of
+/// duplicate edges in one cell, rescanned per character.
+pub const MAX_AUTOMATON_EDGES: usize = 65_536;
+/// Combined automaton work budget (edge visits /
+/// length x states x alphabet DP cells).
+pub const MAX_AUTOMATON_WORK: u128 = 64_000_000;
 pub const MAX_QUBITS: usize = 12;
 pub const MAX_MEASUREMENT_SHOTS: usize = 1_000_000;
 
@@ -1940,6 +1947,9 @@ pub fn dfa_count_accepted(dfa: &Dfa, length: usize) -> Option<u128> {
     if length > 100_000 {
         return None;
     }
+    if length as u128 * n as u128 * dfa.alphabet.len() as u128 > MAX_AUTOMATON_WORK {
+        return None;
+    }
     let mut counts = vec![0u128; n];
     counts[dfa.start] = 1;
     for _ in 0..length {
@@ -1992,28 +2002,46 @@ impl Nfa {
         if self.alphabet.iter().any(|c| !seen.insert(*c)) {
             return None;
         }
+        let mut edges = 0usize;
         for (s, row) in self.transitions.iter().enumerate() {
             if row.len() != self.alphabet.len() {
                 return None;
             }
-            if row.iter().flatten().any(|&t| t >= n) || self.epsilon[s].iter().any(|&t| t >= n) {
+            for cell in row {
+                edges += cell.len();
+                if edges > MAX_AUTOMATON_EDGES {
+                    return None;
+                }
+                if cell.iter().any(|&t| t >= n) {
+                    return None;
+                }
+            }
+            edges += self.epsilon[s].len();
+            if edges > MAX_AUTOMATON_EDGES {
+                return None;
+            }
+            if self.epsilon[s].iter().any(|&t| t >= n) {
                 return None;
             }
         }
         Some(n)
     }
 
-    fn epsilon_closure(&self, seeds: &BTreeSet<usize>) -> BTreeSet<usize> {
+    fn epsilon_closure(&self, seeds: &BTreeSet<usize>, work: &mut u128) -> Option<BTreeSet<usize>> {
         let mut closure = seeds.clone();
         let mut stack: Vec<usize> = seeds.iter().copied().collect();
         while let Some(s) = stack.pop() {
+            *work += self.epsilon[s].len() as u128;
+            if *work > MAX_AUTOMATON_WORK {
+                return None;
+            }
             for &t in &self.epsilon[s] {
                 if closure.insert(t) {
                     stack.push(t);
                 }
             }
         }
-        closure
+        Some(closure)
     }
 }
 
@@ -2023,7 +2051,10 @@ pub fn nfa_accepts(nfa: &Nfa, text: &str) -> Option<bool> {
     if text.chars().count() > MAX_AUTOMATON_TEXT {
         return None;
     }
-    let mut current = nfa.epsilon_closure(&BTreeSet::from([nfa.start]));
+    // Edge-visit work budget: the edge cap alone still
+    // admits 65k edges rescanned over 100k characters.
+    let mut work: u128 = 0;
+    let mut current = nfa.epsilon_closure(&BTreeSet::from([nfa.start]), &mut work)?;
     for c in text.chars() {
         let idx = match nfa.alphabet.iter().position(|&a| a == c) {
             Some(i) => i,
@@ -2031,12 +2062,16 @@ pub fn nfa_accepts(nfa: &Nfa, text: &str) -> Option<bool> {
         };
         let mut moved = BTreeSet::new();
         for &s in &current {
+            work += nfa.transitions[s][idx].len() as u128;
+            if work > MAX_AUTOMATON_WORK {
+                return None;
+            }
             moved.extend(nfa.transitions[s][idx].iter().copied());
         }
         if moved.is_empty() {
             return Some(false);
         }
-        current = nfa.epsilon_closure(&moved);
+        current = nfa.epsilon_closure(&moved, &mut work)?;
     }
     Some(current.iter().any(|&s| nfa.accept[s]))
 }
@@ -2047,7 +2082,8 @@ pub fn nfa_accepts(nfa: &Nfa, text: &str) -> Option<bool> {
 pub fn nfa_to_dfa(nfa: &Nfa) -> Option<Dfa> {
     nfa.validate()?;
     let width = nfa.alphabet.len();
-    let start_set = nfa.epsilon_closure(&BTreeSet::from([nfa.start]));
+    let mut work: u128 = 0;
+    let start_set = nfa.epsilon_closure(&BTreeSet::from([nfa.start]), &mut work)?;
     let mut ids: BTreeMap<BTreeSet<usize>, usize> = BTreeMap::new();
     let mut sets: Vec<BTreeSet<usize>> = Vec::new();
     let mut queue: VecDeque<BTreeSet<usize>> = VecDeque::new();
@@ -2063,12 +2099,16 @@ pub fn nfa_to_dfa(nfa: &Nfa) -> Option<Dfa> {
         for sym in 0..width {
             let mut moved = BTreeSet::new();
             for &s in &set {
+                work += nfa.transitions[s][sym].len() as u128;
+                if work > MAX_AUTOMATON_WORK {
+                    return None;
+                }
                 moved.extend(nfa.transitions[s][sym].iter().copied());
             }
             if moved.is_empty() {
                 continue;
             }
-            let closure = nfa.epsilon_closure(&moved);
+            let closure = nfa.epsilon_closure(&moved, &mut work)?;
             let id = match ids.get(&closure) {
                 Some(&id) => id,
                 None => {
@@ -2111,15 +2151,22 @@ impl RegexBuilder {
         self.epsilon.push(Vec::new());
         Some(self.transitions.len() - 1)
     }
-    fn symbol(&mut self, c: char) -> usize {
+    fn symbol(&mut self, c: char) -> Option<usize> {
         match self.alphabet.iter().position(|&a| a == c) {
-            Some(i) => i,
+            Some(i) => Some(i),
             None => {
+                // Refuse before growing every transition
+                // row: 1024 distinct literals built a
+                // ~2048x1024 table before validate refused
+                // the oversized alphabet.
+                if self.alphabet.len() >= 256 {
+                    return None;
+                }
                 self.alphabet.push(c);
                 for row in self.transitions.iter_mut() {
                     row.push(Vec::new());
                 }
-                self.alphabet.len() - 1
+                Some(self.alphabet.len() - 1)
             }
         }
     }
@@ -2154,7 +2201,7 @@ impl RegexParser {
         let s = self.builder.new_state()?;
         let t = self.builder.new_state()?;
         for &c in set {
-            let idx = self.builder.symbol(c);
+            let idx = self.builder.symbol(c)?;
             self.builder.transitions[s][idx].push(t);
         }
         Some((s, t))
@@ -2354,7 +2401,7 @@ impl RegexParser {
 /// Thompson construction. Dialect: literals, `.` (printable
 /// ASCII), classes `[a-z]` / `[^...]` (negation over
 pub fn regex_to_nfa(pattern: &str) -> Option<Nfa> {
-    let chars: Vec<char> = pattern.chars().collect();
+    let chars: Vec<char> = pattern.chars().take(MAX_REGEX_PATTERN + 1).collect();
     if chars.len() > MAX_REGEX_PATTERN {
         return None;
     }
@@ -2375,7 +2422,7 @@ pub fn regex_to_nfa(pattern: &str) -> Option<Nfa> {
     if parser.builder.alphabet.is_empty() {
         // Pattern matching only the empty string; give the NFA
         // a dummy alphabet symbol so it stays well-formed.
-        parser.builder.symbol('\0');
+        let _ = parser.builder.symbol('\0');
     }
     let n = parser.builder.transitions.len();
     let mut accept = vec![false; n];
@@ -2401,12 +2448,12 @@ pub fn regex_full_match(pattern: &str, text: &str) -> Option<bool> {
 /// `(start, end)` of the earliest-starting, then longest,
 /// match, or `None` inside `Some` when nothing matches.
 pub fn regex_search(pattern: &str, text: &str) -> Option<Option<(usize, usize)>> {
-    let nfa = regex_to_nfa(pattern)?;
-    let dfa = nfa_to_dfa(&nfa)?;
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let chars: Vec<(usize, char)> = text.char_indices().take(10_001).collect();
     if chars.len() > 10_000 {
         return None;
     }
+    let nfa = regex_to_nfa(pattern)?;
+    let dfa = nfa_to_dfa(&nfa)?;
     for start in 0..=chars.len() {
         let mut state = dfa.start;
         let mut best: Option<usize> = if dfa.accept[state] { Some(start) } else { None };

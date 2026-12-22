@@ -75,13 +75,22 @@ const FUTURE_PREFIX: &str = "newer crabby-clock";
 /// newer than this build writes, else `None`.
 fn future_version(header: &str) -> Option<u64> {
     let (kind, version) = header.rsplit_once(' ')?;
-    let version: u64 = version.parse().ok()?;
     let known = match kind {
         "crabby-clock-alarms" => 1,
         "crabby-clock-store" => 5,
         _ => return None,
     };
-    (version > known).then_some(version)
+    // An all-digit version too large for u64 is still a
+    // future version, not generic corruption to fall back
+    // from (and then overwrite).
+    if !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()) {
+        return match version.parse::<u64>() {
+            Ok(v) if v > known => Some(v),
+            Ok(_) => None,
+            Err(_) => Some(u64::MAX),
+        };
+    }
+    None
 }
 
 fn future_error(header: &str) -> String {
@@ -971,6 +980,13 @@ fn parse_flag(value: &str) -> Option<bool> {
 /// the in-memory store: counts, the shared alarm/timer id
 /// space, ranges and caps. Contents-free errors.
 fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
+    // The seen stamp must satisfy the loader's range.
+    if !(0..=MAX_UNIX_SECS).contains(&(now_ms / 1000)) || now_ms < 0 {
+        return Err("save instant out of range; refusing to save".into());
+    }
+    if !(1..=24 * 60).contains(&store.prefs.custom_minutes) {
+        return Err("custom minutes out of range; refusing to save".into());
+    }
     validate_alarms(&store.alarms)?;
     if store.timers.len() > MAX_TIMERS {
         return Err(format!("too many timers to save (cap {MAX_TIMERS})"));
@@ -1027,6 +1043,12 @@ fn validate_store(store: &Store, now_ms: i64) -> Result<(), String> {
             || f.completed_today > f.completed_total
             || !(0..=f.focused_ms_total).contains(&f.focused_ms_today)
             || !(-100_000..=3_000_000).contains(&f.today_stamp)
+            // Mirror the loader's lifetime/daily invariants:
+            // focused time cannot exceed 240 min per
+            // completed session, and daily totals need a
+            // real day stamp.
+            || f.focused_ms_total as i128 > f.completed_total as i128 * 240 * 60_000
+            || (f.today_stamp == 0 && (f.completed_today != 0 || f.focused_ms_today != 0))
         {
             return Err("focus session out of range; refusing to save".into());
         }

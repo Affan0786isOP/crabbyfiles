@@ -8984,6 +8984,12 @@ impl ScrollbarHit {
 pub struct ScrollBox {
     /// Stable per-document key for [`ScrollState`].
     pub key: String,
+    /// Child-index DOM path of the scrolling element (the JS
+    /// realm's element addressing), so the shell can sync
+    /// `el.scrollTop`/`scrollHeight` and route programmatic
+    /// element scrolls back to this box. Empty only if layout
+    /// could not address the element (never in practice).
+    pub path: Vec<usize>,
     /// Padding box (scroll viewport).
     pub x: f32,
     pub y: f32,
@@ -9513,6 +9519,12 @@ impl Layout {
     }
     pub fn control_at(&self, x: f32, y: f32) -> Option<&ControlHit> {
         self.controls.iter().rev().find(|c| c.contains(x, y))
+    }
+    /// The scroll box for the element at a child-index DOM
+    /// path, if that element is a user-scrollable box in this
+    /// layout (JS `el.scrollTop` sync / programmatic scroll).
+    pub fn scroll_box_for_path(&self, path: &[usize]) -> Option<&ScrollBox> {
+        self.scroll_boxes.iter().find(|b| b.path.as_slice() == path)
     }
     /// Topmost scroll box under a point (wheel routing):
     /// innermost/latest wins among stacked boxes.
@@ -11058,6 +11070,11 @@ impl Ctx<'_> {
             }
             pending_scroll_box = Some(ScrollBox {
                 key,
+                path: self
+                    .element_paths
+                    .get(&(el as *const Element as usize))
+                    .cloned()
+                    .unwrap_or_default(),
                 x: pad.x,
                 y: pad.y,
                 w: pad.w,
@@ -18057,6 +18074,46 @@ mod tests {
             (thumb.y + thumb.h - 100.0).abs() < 0.01,
             "thumb ends at track end"
         );
+    }
+
+    #[test]
+    fn scroll_box_carries_dom_path_for_js_sync() {
+        let html = "<html><head><style>body{margin:0}\
+            .scroller{width:200px;height:100px;overflow:auto}\
+            .kid{width:200px;height:300px}\
+            </style></head><body>\
+            <p>hi</p><div class=\"scroller\" id=\"s\"><div class=\"kid\"></div></div>\
+            </body></html>";
+        let doc = parse_html(html, "https://example.com/");
+        let layout = laid_out_scroll(html, &ScrollState::default());
+        assert_eq!(layout.scroll_boxes.len(), 1);
+        let b = &layout.scroll_boxes[0];
+        // Path addresses the same element the JS realm sees:
+        // root children [head, body], body children [p, div#s]
+        // (child indices include every node, as in the JS paths).
+        let mut found = None;
+        fn walk(el: &Element, path: &mut Vec<usize>, found: &mut Option<Vec<usize>>) {
+            if el.attr("id") == Some("s") {
+                *found = Some(path.clone());
+            }
+            for (i, child) in el.children.iter().enumerate() {
+                if let Node::Element(child) = child {
+                    path.push(i);
+                    walk(child, path, found);
+                    path.pop();
+                }
+            }
+        }
+        walk(&doc.root, &mut Vec::new(), &mut found);
+        let expected = found.expect("div#s in DOM");
+        assert_eq!(b.path, expected);
+        assert_eq!(
+            layout
+                .scroll_box_for_path(&expected)
+                .map(|b| b.key.as_str()),
+            Some(b.key.as_str())
+        );
+        assert!(layout.scroll_box_for_path(&[999]).is_none());
     }
 
     #[test]

@@ -321,7 +321,7 @@ mod tests {
         let mut clean = clean;
         clean.add("hello world note", Source::Manual, 0);
         let bundle = pack_bundle(&clean.entries, &[], 0).unwrap();
-        let text = serialize_bundle(&bundle);
+        let text = serialize_bundle(&bundle).unwrap();
         assert_eq!(unpack_bundle(&text).unwrap().len(), 1);
     }
 

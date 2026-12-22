@@ -597,7 +597,9 @@ pub mod xymodem {
         let start = index
             .checked_mul(per)
             .ok_or(XyError::Malformed("block index overflow"))?;
-        if start >= data.len() as u64 && !data.is_empty() {
+        // Empty data still has exactly one (index 0) block;
+        // exempting it let index 1 slice data[128..0] and panic.
+        if start > data.len() as u64 || (start == data.len() as u64 && !data.is_empty()) {
             return Err(XyError::Refused("block index past end of data"));
         }
         let start = start as usize;

@@ -1311,6 +1311,64 @@ fn valid_provider_time(t: &str) -> bool {
         && minute <= 59
 }
 
+/// Strict `YYYY-MM-DDTHH:MM` (optional `:SS`) civil time to
+/// unix seconds as if UTC; caller subtracts the response's
+/// UTC offset. Real calendar dates only. (proof6; the exact
+/// provider shape without seconds is additionally enforced by
+/// `valid_provider_time` in `parse_forecast`.)
+fn parse_observation_unix(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    if !(b.len() == 16 || b.len() == 19)
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || (b.len() == 19 && b[16] != b':')
+    {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| -> Option<i64> {
+        let mut n: i64 = 0;
+        for &c in &b[range] {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            n = n * 10 + i64::from(c - b'0');
+        }
+        Some(n)
+    };
+    let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hour, minute) = (num(11..13)?, num(14..16)?);
+    let second = if b.len() == 19 { num(17..19)? } else { 0 };
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap => 29,
+        _ => 28,
+    };
+    if day < 1 || day > month_days {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
 pub fn parse_forecast(
     bytes: &[u8],
     place_label: &str,
@@ -1324,6 +1382,53 @@ pub fn parse_forecast(
         .get("current")
         .filter(|c| matches!(c, Json::Obj(_)))
         .ok_or_else(|| "forecast response has no current conditions".to_string())?;
+    // Units must be the ones requested (celsius, km/h): a
+    // payload echoing \u{b0}F / mp/h read as \u{b0}C / km/h is a
+    // fabricated reading, and a missing units block cannot
+    // prove otherwise. (proof6)
+    let units = json
+        .get("current_units")
+        .filter(|c| matches!(c, Json::Obj(_)))
+        .ok_or_else(|| "forecast response has no current_units".to_string())?;
+    let temp_unit = units.get("temperature_2m").and_then(Json::as_str);
+    if !matches!(temp_unit, Some("\u{b0}C") | Some("celsius")) {
+        return Err(format!(
+            "forecast temperature unit {temp_unit:?} is not celsius; refusing to relabel it"
+        ));
+    }
+    if current
+        .get("wind_speed_10m")
+        .is_some_and(|v| !matches!(v, Json::Null))
+    {
+        let wind_unit = units.get("wind_speed_10m").and_then(Json::as_str);
+        if !matches!(wind_unit, Some("km/h") | Some("kmh")) {
+            return Err(format!(
+                "forecast wind unit {wind_unit:?} is not km/h; refusing to relabel it"
+            ));
+        }
+    }
+    // Observation time must be present, parseable, and fresh:
+    // stamping fetched_unix=now on a years-old observation
+    // labelled it fresh. (proof6; supersedes proof155's
+    // optional-time rule, whose exact-shape check below still
+    // applies to the now-mandatory field.)
+    let observed = current
+        .get("time")
+        .and_then(Json::as_str)
+        .and_then(parse_observation_unix)
+        .ok_or_else(|| "forecast observation time missing or malformed".to_string())?;
+    let offset = json
+        .get("utc_offset_seconds")
+        .and_then(Json::as_num)
+        .filter(|v| v.fract() == 0.0 && (-64_800.0..=64_800.0).contains(v))
+        .ok_or_else(|| "forecast utc_offset_seconds missing or implausible".to_string())?
+        as i64;
+    let observed_unix = observed - offset;
+    if fetched_unix - observed_unix > 2 * 3600 || observed_unix - fetched_unix > 3600 {
+        return Err(format!(
+            "forecast observation at {observed_unix} is stale or future-dated for fetch at {fetched_unix}; refusing to label it fresh"
+        ));
+    }
     let temp = current
         .get("temperature_2m")
         .and_then(Json::as_num)
@@ -1695,7 +1800,7 @@ mod tests {
     use std::cell::Cell;
 
     const GEOCODE: &[u8] = br#"{"results":[{"id":5183975,"name":"Bethlehem","latitude":40.62593,"longitude":-75.37046,"admin1":"Pennsylvania","country":"United States","population":75781}],"generationtime_ms":0.5}"#;
-    const FORECAST: &[u8] = br#"{"latitude":40.63,"longitude":-75.37,"current":{"time":"2026-12-19T11:00","interval":900,"temperature_2m":4.2,"relative_humidity_2m":55,"weather_code":2,"wind_speed_10m":12.5}}"#;
+    const FORECAST: &[u8] = br#"{"latitude":40.63,"longitude":-75.37,"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","wind_speed_10m":"km/h"},"current":{"time":"1970-01-01T00:10","interval":900,"temperature_2m":4.2,"relative_humidity_2m":55,"weather_code":2,"wind_speed_10m":12.5}}"#;
 
     #[test]
     fn percent_encoding_and_paths() {
@@ -1742,7 +1847,7 @@ mod tests {
         assert_eq!(r.fetched_unix, 1_000);
         assert!(r.validate().is_ok());
         // Optional fields may be absent.
-        let minimal = br#"{"current":{"temperature_2m":-3,"weather_code":71}}"#;
+        let minimal = br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C"},"current":{"time":"1970-01-01T00:00","temperature_2m":-3,"weather_code":71}}"#;
         let r = parse_forecast(minimal, "X", 0).unwrap();
         assert_eq!(r.humidity_percent, None);
         assert_eq!(r.wind_kmh, None);
@@ -2233,12 +2338,14 @@ mod proof155_tests {
         // Humidity is an integer percent as sent; a fractional
         // value must not be rounded into a clean reading.
         let bad =
-            br#"{"current":{"temperature_2m":4,"weather_code":0,"relative_humidity_2m":55.5}}"#;
+            br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C"},"current":{"time":"1970-01-01T00:00","temperature_2m":4,"weather_code":0,"relative_humidity_2m":55.5}}"#;
         assert!(parse_forecast(bad, "X", 0).is_err());
         // A weather code outside the WMO table is malformed,
         // not "Unknown conditions" presented as a reading.
         for code in [4, 50, 98] {
-            let bad = format!("{{\"current\":{{\"temperature_2m\":4,\"weather_code\":{code}}}}}");
+            let bad = format!(
+                "{{\"utc_offset_seconds\":0,\"current_units\":{{\"temperature_2m\":\"\\u00b0C\"}},\"current\":{{\"time\":\"1970-01-01T00:00\",\"temperature_2m\":4,\"weather_code\":{code}}}}}"
+            );
             assert!(parse_forecast(bad.as_bytes(), "X", 0).is_err(), "{code}");
         }
         // Present current.time/interval are judged whole:
@@ -2253,10 +2360,41 @@ mod proof155_tests {
             r#"{"time":"2026-12-19T11:00","interval":900.5,"temperature_2m":4,"weather_code":0}"#,
             r#"{"time":"2026-12-19T11:00","interval":"900","temperature_2m":4,"weather_code":0}"#,
         ] {
-            let bad = format!("{{\"current\":{current}}}");
-            assert!(parse_forecast(bad.as_bytes(), "X", 0).is_err(), "{current}");
+            let bad = format!(
+                "{{\"utc_offset_seconds\":0,\"current_units\":{{\"temperature_2m\":\"\\u00b0C\"}},\"current\":{current}}}"
+            );
+            // Fetched at the fixture's observation time
+            // (2026-12-19T11:00Z) so freshness (proof6) does
+            // not mask the shape/interval judgement.
+            assert!(
+                parse_forecast(bad.as_bytes(), "X", 1_797_678_000).is_err(),
+                "{current}"
+            );
         }
-        let ok = br#"{"current":{"time":"2026-12-19T11:00","interval":900,"temperature_2m":4,"weather_code":0,"relative_humidity_2m":55}}"#;
-        assert!(parse_forecast(ok, "X", 0).is_ok());
+        let ok = br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C"},"current":{"time":"2026-12-19T11:00","interval":900,"temperature_2m":4,"weather_code":0,"relative_humidity_2m":55}}"#;
+        assert!(parse_forecast(ok, "X", 1_797_678_000).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof6_tests {
+    use super::*;
+
+    #[test]
+    fn proof6_forecast_rejects_wrong_units_and_stale_observation() {
+        let wrong_units = br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0F","wind_speed_10m":"mp/h"},"current":{"time":"1970-01-01T00:10","temperature_2m":50,"weather_code":0,"wind_speed_10m":100}}"#;
+        assert!(
+            parse_forecast(wrong_units, "X", 1000).is_err(),
+            "F/mph read as C/kmh"
+        );
+        let stale = br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","wind_speed_10m":"km/h"},"current":{"time":"2020-01-01T00:00","temperature_2m":4,"weather_code":0,"wind_speed_10m":10}}"#;
+        assert!(
+            parse_forecast(stale, "X", 1_800_000_000).is_err(),
+            "years-old obs labelled fresh"
+        );
+        let future = br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","wind_speed_10m":"km/h"},"current":{"time":"2030-01-01T00:00","temperature_2m":4,"weather_code":0}}"#;
+        assert!(parse_forecast(future, "X", 1_800_000_000).is_err());
+        let fresh = br#"{"utc_offset_seconds":0,"current_units":{"temperature_2m":"\u00b0C","wind_speed_10m":"km/h"},"current":{"time":"1970-01-01T00:10","temperature_2m":4,"weather_code":0,"wind_speed_10m":10}}"#;
+        assert!(parse_forecast(fresh, "X", 1000).is_ok());
     }
 }

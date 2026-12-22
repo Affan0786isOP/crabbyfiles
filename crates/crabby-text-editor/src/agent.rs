@@ -3812,38 +3812,59 @@ fn for_each_match(
         }
         return;
     }
-    // Case-insensitive: rolling char window, comparing
-    // per-char lowercase like find_all.
+    // Case-insensitive: KMP over chars (equivalence classes
+    // are lowercase forms, as in Document::find_all). The
+    // old rolling window compared the whole needle at every
+    // position: needle x document quadratic at the query and
+    // document caps, with no matches to trip the early stop.
     let needle: Vec<char> = query.chars().collect();
-    let mut window: std::collections::VecDeque<(usize, char)> = std::collections::VecDeque::new();
-    let mut before: Option<char> = None;
+    let eq = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
+    let mut pi = vec![0usize; needle.len()];
+    let mut j = 0usize;
+    for i in 1..needle.len() {
+        while j > 0 && !eq(needle[i], needle[j]) {
+            j = pi[j - 1];
+        }
+        if eq(needle[i], needle[j]) {
+            j += 1;
+        }
+        pi[i] = j;
+    }
+    // Ring of the last needle.len()+1 (byte, char) pairs, to
+    // recover the match start and the char before it.
+    let mut ring: std::collections::VecDeque<(usize, char)> = std::collections::VecDeque::new();
+    let mut j = 0usize;
     let mut iter = text.char_indices().peekable();
     while let Some((byte, ch)) = iter.next() {
-        window.push_back((byte, ch));
-        if window.len() < needle.len() {
-            continue;
+        ring.push_back((byte, ch));
+        if ring.len() > needle.len() + 1 {
+            ring.pop_front();
         }
-        if window.len() > needle.len() {
-            before = window.pop_front().map(|(_, c)| c);
+        while j > 0 && !eq(ch, needle[j]) {
+            j = pi[j - 1];
         }
-        let matches = window
-            .iter()
-            .zip(&needle)
-            .all(|((_, a), b)| a.to_lowercase().eq(b.to_lowercase()));
-        if !matches {
-            continue;
+        if eq(ch, needle[j]) {
+            j += 1;
         }
-        let next_ch = iter.peek().map(|&(_, c)| c);
-        let ok = !whole_word
-            || (before.map_or(true, |c| !is_word_char(c))
-                && next_ch.map_or(true, |c| !is_word_char(c)));
-        if ok {
-            let start = window.front().map_or(byte, |&(b, _)| b);
-            if !visit(start, byte + ch.len_utf8()) {
-                return;
+        if j == needle.len() {
+            let start = ring[ring.len() - needle.len()].0;
+            let before = if ring.len() > needle.len() {
+                Some(ring[ring.len() - needle.len() - 1].1)
+            } else {
+                None
+            };
+            let next_ch = iter.peek().map(|&(_, c)| c);
+            let ok = !whole_word
+                || (before.map_or(true, |c| !is_word_char(c))
+                    && next_ch.map_or(true, |c| !is_word_char(c)));
+            if ok {
+                if !visit(start, byte + ch.len_utf8()) {
+                    return;
+                }
+                j = 0;
+            } else {
+                j = pi[j - 1];
             }
-            before = Some(ch);
-            window.clear();
         }
     }
 }
@@ -5113,5 +5134,27 @@ mod leap16_agent_tests {
             assert!(names.contains(&name), "{name}");
         }
         assert_eq!(names.len(), 78);
+    }
+
+    #[test]
+    fn proof6_case_insensitive_search_is_linear() {
+        // Rolling-window compare was needle x document: this
+        // shape (2k needle, 2M doc, no match) was ~4B char
+        // comparisons.
+        let text = "a".repeat(2_000_000);
+        let query = format!("{}b", "a".repeat(2_047));
+        let mut count = 0usize;
+        for_each_match(&text, &query, false, false, &mut |_, _| {
+            count += 1;
+            true
+        });
+        assert_eq!(count, 0);
+        // Semantics preserved incl. whole-word fallback.
+        let mut spans = Vec::new();
+        for_each_match("Aa aA aa", "aa", false, true, &mut |s, e| {
+            spans.push((s, e));
+            true
+        });
+        assert_eq!(spans, vec![(0, 2), (3, 5), (6, 8)]);
     }
 }

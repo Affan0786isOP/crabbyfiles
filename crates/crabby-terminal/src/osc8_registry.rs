@@ -240,10 +240,22 @@ impl Osc8Registry {
             || self.spans.len() >= MAX_SPANS
         {
             self.rejected = self.rejected.saturating_add(1);
+            // A rejected open still ends the previous link:
+            // otherwise following text is recorded under the
+            // old URI the program meant to replace (proof
+            // round 6).
+            if self.active.is_some() {
+                self.finish_active(row, col);
+                self.implicit_closes = self.implicit_closes.saturating_add(1);
+            }
             return RegistryEvent::Rejected;
         }
         let Some(uri_id) = self.intern(uri) else {
             self.rejected = self.rejected.saturating_add(1);
+            if self.active.is_some() {
+                self.finish_active(row, col);
+                self.implicit_closes = self.implicit_closes.saturating_add(1);
+            }
             return RegistryEvent::Rejected;
         };
         let parsed = parse_params(params);

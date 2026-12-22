@@ -7,6 +7,82 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Performance: sluggish suite apps (2026-12-21)
+- Frame cost was dominated by per-pixel SDF rasterization:
+  every hover repaint re-rasterized the full-window background
+  scene and every card/button interior. Painter now uses
+  analytic span interiors (SDF only on AA edges), ring-band
+  borders, scanline polygon fill, and a cached-layer path;
+  platform coalesces mouse-move/resize bursts and Windows
+  present skips identical frames. Fast paths are pinned
+  bit-identical to the old rasterizer by test. Headless frame
+  bench (1280x820, this VM): ~990ms -> ~17ms Light/Dark,
+  Glass ~65ms (blur remains the next step). Real-Windows
+  smoothness retest still owed.
+
+### Browser TLS on Windows: native ROOT certificate store
+- Fix for the v0.2.0 real-Windows failure where every HTTPS page
+  (e.g. google.com) failed with "no system CA bundle found (set
+  SSL_CERT_FILE)": `foundation::tls_client::RootStore::from_system`
+  only looked at `$SSL_CERT_FILE` and Unix PEM bundle paths, none
+  of which exist on Windows. On Windows it now loads trust
+  anchors from the OS `ROOT` certificate store (local-machine +
+  current-user, merged and deduplicated) via hand-declared
+  CryptoAPI (`crypt32`) FFI — no new dependency, no embedded
+  roots. `$SSL_CERT_FILE` still wins on every platform; Unix
+  bundle paths remain a later fallback. Because browser, mail,
+  calendar, widgets, and the quarantined rustls prototype all
+  load roots through this one path, they all gain the fix.
+  Honest limit: a Microsoft Trusted Root Program root Windows
+  has not yet cached in `ROOT` (it downloads some on demand
+  during its own chain building) is not enumerated until cached.
+  Real-Windows verification still owed.
+### Mail: blank white window on launch fixed (2026-12-21)
+- Crabby Mail's event loop gated painting on background changes
+  only (sync/poll results, pending sends). On a fresh launch --
+  demo mailbox, no configured account -- all of those are false,
+  and window events never marked the frame dirty, so no frame was
+  ever presented and the window stayed blank white (reported on
+  the v0.2.0 standalone Windows build; other apps painted their
+  first frame unconditionally). The loop now paints the first
+  frame unconditionally and repaints on any window event, like
+  Crabby Calendar; an unhandled key no longer cancels a pending
+  paint, and `present` receives the framebuffer's real (non-zero)
+  size. Regression tests pin the fresh-launch paint decision and
+  assert the first-frame scene is non-blank in Light/Dark/Glass.
+  Real-Windows retest of a rebuilt standalone is still owed.
+### UI library quality pass: neutral OS design system (2026-12-21)
+- **Palette**: suite chrome moves from navy/cream/orange-everywhere
+  to neutral WinUI/Explorer layering (Light: #f3f3f3 mica chrome,
+  #f9f9f9 nav, white content; Dark: #202020/#2b2b2b/#272727
+  charcoal; Glass: neutral frost over a deep neutral gradient,
+  reading surfaces opaque). Crab orange is reserved for primary
+  actions, selection and focus. New tokens: `accent_ink` (accent
+  as AA text, split from the accent fill), `focus`, `divider`,
+  `disabled_ink`, `shadow`; `ui::Theme` gains `control_pressed`,
+  `accent_hover`/`accent_pressed`, `focus_ring`, `divider`,
+  `text_disabled`, `shadow`. Every text ink now meets WCAG AA on
+  every resting surface in all three themes (pinned by test);
+  previously Light faint text measured 3.2:1 and white on the
+  accent gradient top 3.6:1.
+- **Materials**: flat fills + hairline strokes everywhere; the
+  per-panel gradients, white top sheens, card shadows and orange
+  hairlines are gone. Buttons are flat with a stronger bottom
+  stroke, fields get a WinUI accent underline when focused,
+  segmented controls raise a quiet card segment instead of an
+  orange pill, dialogs keep the only real shadow. Radius scale
+  4/6/8/12, title bar 48px, status bar 28px, integer type scale.
+  App windows no longer paint a wallpaper scene under content.
+- **Text**: emphasis uses a real semibold/bold system face
+  (`load_ui_font_semibold`) instead of double-striking the
+  regular face; bold labels are measured/fitted in the drawn
+  weight. Font discovery prefers Segoe UI on Windows and SF on
+  macOS, and never picks a medium/semibold face for body text.
+- **Widgets**: `ui::Button`/`TextField` paint the same rounded
+  flat control material instead of square fills. Notes' forked
+  chrome (hardcoded white-on-navy title/sidebar/status) migrated
+  to the shared tokens; nav selection is soft tint + accent bar.
+
 ### Community contributors: ezherulutas third round + ItsYoshiSaikono (2026-12-21)
 - **Seven more PRs merged from [ezherulutas](https://github.com/ezherulutas)**
   (with Claude / Claude Code, human-reviewed), detailed below:

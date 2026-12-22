@@ -358,8 +358,8 @@ impl Metrics {
             row_h: (40.0 * ui).max(font * 1.9),
             settings_row_h: (64.0 * ui).max(font * 3.2),
             card_gap: 10.0 * pad,
-            title_h: (56.0 * ui).max(font * 2.6),
-            status_h: (32.0 * ui).max(font * 1.9),
+            title_h: (48.0 * ui).max(font * 2.4),
+            status_h: (28.0 * ui).max(font * 1.8),
             taskbar_h: 56.0 * ui * d.taskbar_pct as f32 / 100.0,
             sidebar_w: 232.0 * ui * d.sidebar_pct as f32 / 100.0,
             card_pad: 18.0 * pad,
@@ -368,10 +368,13 @@ impl Metrics {
             space_md: 12.0 * pad,
             space_lg: 16.0 * pad,
             space_xl: 24.0 * pad,
-            radius_sm: 6.0 * rad,
-            radius_md: 10.0 * rad,
-            radius_lg: 14.0 * rad,
-            radius_xl: 18.0 * rad,
+            // WinUI corner scale: controls 4-6, cards 8,
+            // dialogs 12. The old 6/10/14/18 read as bubbly
+            // web cards, not an OS.
+            radius_sm: 4.0 * rad,
+            radius_md: 6.0 * rad,
+            radius_lg: 8.0 * rad,
+            radius_xl: 12.0 * rad,
             icon: 20.0 * icon,
             icon_lg: 28.0 * icon,
             icon_tile: 44.0 * icon,
@@ -477,7 +480,7 @@ mod density_tests {
         let m = UiDensity::default().metrics();
         assert_eq!(
             (m.button_pad_x, m.control_h, m.chip_h, m.title_h),
-            (16.0, 36.0, 26.0, 56.0)
+            (16.0, 36.0, 26.0, 48.0)
         );
         let big = UiDensity::preset("large").unwrap().metrics();
         assert!(big.button_pad_x > m.button_pad_x && big.row_h > m.row_h);
