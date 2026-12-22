@@ -4638,8 +4638,8 @@ mod tests {
     #[test]
     fn explorer_theme_carries_crabby_identity() {
         // Default accent is crab orange, and every theme's surfaces
-        // come from the shared suite palette (warm paper / harbor
-        // navy / glass), never the generic grey/blue defaults.
+        // come from the shared suite palette (neutral mica /
+        // charcoal / glass), never the generic grey/blue defaults.
         assert_eq!(AppSettings::default().accent_hex, "#EA580C");
         for (pref, kind) in [
             (ThemePref::Light, ui::ThemeKind::Light),
@@ -4676,8 +4676,9 @@ mod tests {
             let sel = t.surface_selected.blend_over(content);
             assert!(t.text.contrast_ratio(sel) >= 4.5, "{pref:?} selection");
         }
-        // Light and Dark are visibly different materials, and Dark
-        // is harbor navy (blue-dominant), not neutral grey.
+        // Light and Dark are visibly different materials, both
+        // neutral OS surfaces (mica / charcoal) per the neutral
+        // design system; crab identity rides the accent.
         let light = AppSettings {
             theme_pref: ThemePref::Light,
             ..AppSettings::default()
@@ -4689,8 +4690,10 @@ mod tests {
         }
         .theme();
         assert_ne!(light.background, dark.background);
-        assert!(dark.background.b > dark.background.r + 20);
-        assert!(light.background.r > light.background.b);
+        assert!(dark.background.r.abs_diff(dark.background.b) <= 8);
+        assert!(light.background.r.abs_diff(light.background.b) <= 8);
+        assert!(dark.background.r < 64);
+        assert!(light.background.r > 200);
     }
 
     #[test]
