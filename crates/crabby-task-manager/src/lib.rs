@@ -31,6 +31,7 @@ pub mod bounded;
 pub mod history;
 pub mod insights;
 pub mod inspector;
+pub mod proctree;
 pub mod report;
 pub mod resource;
 pub mod startup;
@@ -78,6 +79,8 @@ pub use insights::{
     state_counts, subtree_summary, AlertThresholds, Finding, HealthReport, Rollup, Severity,
     StateCounts, SubtreeSummary, MAX_FINDINGS_PER_KIND,
 };
+
+pub use proctree::{canonical_rows, parent_link_plausible, protected_reason};
 
 pub use inspector::{
     classify_fd_target, decode_signal_mask, format_cpu_list, inspect_process,
@@ -1447,15 +1450,25 @@ impl SortKey {
     }
 }
 
+fn sane_cpu(v: f32) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(-1_000_000.0, 1_000_000.0)
+    }
+}
+
 /// Sort in place; `descending` is the natural direction for numeric
 /// keys (biggest first) and reversed-alphabetical for Name.
 pub fn sort_rows(rows: &mut [ProcRow], key: SortKey, descending: bool) {
     rows.sort_by(|a, b| {
         let ord = match key {
-            SortKey::Cpu => a
-                .cpu_pct
-                .partial_cmp(&b.cpu_pct)
-                .unwrap_or(std::cmp::Ordering::Equal),
+            // Sanitised before comparing: NaN treated as
+            // equal to everything is a non-transitive
+            // comparator (sort order undefined, may panic).
+            // Non-finite counts as 0, infinities clamp to the
+            // tracker's own cap; real values order as-is.
+            SortKey::Cpu => sane_cpu(a.cpu_pct).total_cmp(&sane_cpu(b.cpu_pct)),
             SortKey::Memory => a.proc.rss_kb.cmp(&b.proc.rss_kb),
             SortKey::Name => a
                 .proc
@@ -1509,25 +1522,28 @@ pub fn filter_rows<'a>(rows: &'a [ProcRow], query: &str) -> Vec<&'a ProcRow> {
 
 // ---------- process tree / priority ----------
 
-/// Direct children of `pid` in this snapshot.
+/// Direct children of `pid` in this snapshot, under the
+/// canonical process-tree model ([`proctree`]): duplicate
+/// pids count once, and a child whose recorded parent pid
+/// has been reused by a younger process is not a child.
 pub fn children_of<'a>(rows: &'a [ProcRow], pid: u32) -> Vec<&'a ProcRow> {
-    rows.iter().filter(|r| r.proc.ppid == pid).collect()
+    let canonical = proctree::canonical_rows(rows);
+    proctree::children_map(&canonical)
+        .remove(&pid)
+        .unwrap_or_default()
 }
 
 /// All descendants of `pid` (children, grandchildren, ...).
 /// Cycle-safe: a corrupt ppid loop cannot spin forever.
 pub fn descendant_count(rows: &[ProcRow], pid: u32) -> usize {
     // Children map first: rescanning all rows per descendant
-    // is O(n^2) on a fork-bomb snapshot.
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for row in rows {
-        if row.proc.ppid != row.proc.pid {
-            children
-                .entry(row.proc.ppid)
-                .or_default()
-                .push(row.proc.pid);
-        }
-    }
+    // is O(n^2) on a fork-bomb snapshot. Canonical model:
+    // duplicates once, reused-parent links severed.
+    let canonical = proctree::canonical_rows(rows);
+    let children: HashMap<u32, Vec<u32>> = proctree::children_map(&canonical)
+        .into_iter()
+        .map(|(parent, kids)| (parent, kids.iter().map(|k| k.proc.pid).collect()))
+        .collect();
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut stack = vec![pid];
     seen.insert(pid);
@@ -1560,9 +1576,12 @@ pub struct TreeRow<'a> {
 ///
 /// Sibling order is the input order, so the caller's sort key
 /// orders siblings (and roots) while children always follow
-/// their parent. A process is a root when its ppid is 0, equals
-/// its own pid, or names a pid absent from `rows` (orphan, or a
-/// search-filtered set whose parent did not match). Pids in
+/// their parent. A process is a root when it has no effective
+/// parent under the canonical model ([`proctree`]): ppid 0,
+/// self-parented, parent absent from `rows` (orphan, or a
+/// search-filtered set whose parent did not match), or parent
+/// pid reused by a process younger than the child. Duplicate
+/// pids appear once (first row), pid 0 never. Pids in
 /// `collapsed` keep their row but hide their descendants.
 /// Cycle-safe: members of a ppid loop unreachable from any root
 /// are appended as extra roots in input order, and every pid is
@@ -1580,15 +1599,17 @@ pub fn tree_rows_refs<'a>(
     rows: &[&'a ProcRow],
     collapsed: &std::collections::HashSet<u32>,
 ) -> Vec<TreeRow<'a>> {
-    use std::collections::{HashMap, HashSet};
-    let present: HashSet<u32> = rows.iter().map(|r| r.proc.pid).collect();
-    let mut children: HashMap<u32, Vec<&ProcRow>> = HashMap::new();
+    use std::collections::HashSet;
+    // Canonical model (see `proctree`): first row per pid,
+    // pid 0 dropped, and a parent link to a reused pid
+    // (parent younger than child) makes the child a root.
+    let canonical = proctree::canonical_refs(rows);
+    let by_pid = proctree::index_by_pid(&canonical);
+    let children = proctree::children_map(&canonical);
     let mut roots: Vec<&ProcRow> = Vec::new();
-    for &r in rows {
-        if r.proc.ppid == 0 || r.proc.ppid == r.proc.pid || !present.contains(&r.proc.ppid) {
+    for &r in &canonical {
+        if proctree::effective_parent(r, &by_pid).is_none() {
             roots.push(r);
-        } else {
-            children.entry(r.proc.ppid).or_default().push(r);
         }
     }
     let mut out = Vec::with_capacity(rows.len());
@@ -1623,7 +1644,7 @@ pub fn tree_rows_refs<'a>(
         visit(root, &mut out, &mut seen);
     }
     // Anything left is in (or hangs below) a ppid cycle.
-    for &r in rows {
+    for &r in &canonical {
         if !seen.contains(&r.proc.pid) {
             visit(r, &mut out, &mut seen);
         }
@@ -1686,6 +1707,21 @@ pub fn kill_guard(pid: u32, self_pid: u32) -> Result<(), String> {
     }
     if pid == self_pid {
         return Err("Refusing to end Crabby Task Manager itself".into());
+    }
+    Ok(())
+}
+
+/// [`kill_guard`] for a snapshot row: also refuses protected
+/// rows ([`proctree::protected_reason`]: kernel/system and
+/// Windows critical processes) that a bare pid cannot see.
+pub fn kill_guard_row(row: &ProcRow, self_pid: u32) -> Result<(), String> {
+    kill_guard(row.proc.pid, self_pid)?;
+    if let Some(reason) = proctree::protected_reason(row, self_pid) {
+        return Err(format!(
+            "Refusing to end {} (pid {}): {reason}",
+            bounded::truncate_chars(&row.proc.name, bounded::MAX_NAME_CHARS),
+            row.proc.pid
+        ));
     }
     Ok(())
 }
@@ -1837,16 +1873,24 @@ pub fn kill_process_verified(
 /// Ancestors of `pid` in this snapshot (parent, grandparent,
 /// ...), nearest first. Cycle-safe; stops at a missing parent.
 pub fn ancestors_of(rows: &[ProcRow], pid: u32) -> Vec<u32> {
-    let by_pid: HashMap<u32, u32> = rows.iter().map(|r| (r.proc.pid, r.proc.ppid)).collect();
+    // Canonical model: a reused parent pid (younger than the
+    // child) ends the chain instead of adopting the child
+    // into an unrelated process's ancestry — this also keeps
+    // the ancestor-of-self kill refusal honest.
+    let canonical = proctree::canonical_rows(rows);
+    let by_pid = proctree::index_by_pid(&canonical);
     let mut out = Vec::new();
     let mut seen: std::collections::HashSet<u32> = [pid].into_iter().collect();
-    let mut cur = pid;
-    while let Some(ppid) = by_pid.get(&cur).copied() {
-        if ppid == 0 || !seen.insert(ppid) {
+    let mut cur = match by_pid.get(&pid) {
+        Some(row) => *row,
+        None => return out,
+    };
+    while let Some(parent) = proctree::effective_parent(cur, &by_pid) {
+        if !seen.insert(parent.proc.pid) {
             break;
         }
-        out.push(ppid);
-        cur = ppid;
+        out.push(parent.proc.pid);
+        cur = parent;
     }
     out
 }
@@ -1888,21 +1932,28 @@ impl EndTreePlan {
 
 /// Build (and safety-check) an end-tree plan for `root_pid`.
 ///
-/// Refuses: pid 0/1, ourselves, any ancestor of ourselves
-/// (ending it would end us mid-operation), a root absent
-/// from the snapshot, and — defensively, for corrupt/cyclic
-/// snapshots — any plan whose targets would include pid 0/1
-/// or ourselves. Cycle-safe; each pid appears at most once.
+/// Refuses: pid 0/1, ourselves, protected rows (kernel/system
+/// and Windows critical processes, root or descendant), any
+/// ancestor of ourselves (ending it would end us
+/// mid-operation), a root absent from the snapshot, and —
+/// defensively, for corrupt/cyclic snapshots — any plan whose
+/// targets would include pid 0/1 or ourselves. Descendants
+/// are the canonical model's ([`proctree`]): a child orphaned
+/// by pid reuse is not swept into the reused pid's tree.
+/// Cycle-safe; each pid appears at most once.
 pub fn end_tree_plan(
     rows: &[ProcRow],
     root_pid: u32,
     self_pid: u32,
 ) -> Result<EndTreePlan, String> {
     kill_guard(root_pid, self_pid)?;
-    let root = rows
+    let canonical = proctree::canonical_rows(rows);
+    let root = canonical
         .iter()
+        .copied()
         .find(|r| r.proc.pid == root_pid)
         .ok_or_else(|| format!("pid {root_pid} is no longer in the process list"))?;
+    kill_guard_row(root, self_pid)?;
     if ancestors_of(rows, self_pid).contains(&root_pid) {
         return Err(format!(
             "Refusing to end the tree of {} (pid {root_pid}): it is an ancestor of Crabby Task Manager",
@@ -1912,12 +1963,9 @@ pub fn end_tree_plan(
     // Iterative post-order DFS; children in snapshot order.
     let mut targets: Vec<(u32, String)> = Vec::new();
     let mut identities: Vec<ProcessIdentity> = Vec::new();
-    let mut children: HashMap<u32, Vec<&ProcRow>> = HashMap::new();
-    for row in rows {
-        if row.proc.ppid != row.proc.pid {
-            children.entry(row.proc.ppid).or_default().push(row);
-        }
-    }
+    // Canonical children: duplicates once, and no descent
+    // into a child whose parent link is a reused pid.
+    let children = proctree::children_map(&canonical);
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut stack: Vec<(&ProcRow, bool)> = vec![(root, false)];
     while let Some((row, expanded)) = stack.pop() {
@@ -1947,10 +1995,14 @@ pub fn end_tree_plan(
             }
         }
     }
-    if let Some((pid, _)) = targets
-        .iter()
-        .find(|(pid, _)| *pid <= 1 || *pid == self_pid)
-    {
+    let by_pid = proctree::index_by_pid(&canonical);
+    if let Some((pid, _)) = targets.iter().find(|(pid, _)| {
+        *pid <= 1
+            || *pid == self_pid
+            || by_pid
+                .get(pid)
+                .is_some_and(|row| proctree::protected_reason(row, self_pid).is_some())
+    }) {
         return Err(format!(
             "Refusing to end tree of pid {root_pid}: it contains protected pid {pid}"
         ));

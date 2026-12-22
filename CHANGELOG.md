@@ -7,6 +7,38 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Task Manager: canonical process-tree model (2026-12-21)
+- One model (`proctree`) now decides what a flat snapshot means
+  as a tree for every consumer — tree view, subtree/rollup
+  accounting, ancestor chains, health findings, agent guards
+  and end-tree plans previously each re-derived it and could
+  disagree on hostile snapshots. Rules: first row per pid wins
+  (duplicates never double-count CPU/RSS or appear twice),
+  pid 0 dropped, and a parent link to a pid reused by a
+  process younger than the child (Linux start-time check) is
+  severed — the child is an orphan/root, so ending the reused
+  pid's tree can no longer sweep in an unrelated older process.
+  Unknown start times (Windows/macOS samplers) keep the link.
+- End-task safety: protected rows (kernel/system parentless
+  processes and Windows critical processes such as
+  `lsass.exe`/`csrss.exe`/`smss.exe`, by name) are refused by
+  the GUI kill, the agent guard, and end-tree plans (root or
+  any descendant) with a clear reason, instead of a failed
+  `taskkill` after confirmation. A user process borrowing a
+  critical name only protects itself.
+- CPU sort is a total order with hostile values: NaN counts
+  as 0 and infinities clamp, instead of NaN comparing equal
+  to everything (non-transitive comparator).
+- Verified by a deterministic hostile-snapshot corpus (300
+  generated snapshots with duplicates, cycles, orphans,
+  self-parents, pid 0, reused parents) checked against a
+  naive reference model for tree shape, descendant counts,
+  subtree CPU/RSS/thread aggregation, ancestor chains and
+  children-first end-tree ordering, plus sort/filter
+  stability across every key. Real-Windows process proof
+  (critical-process refusal, start-time availability) still
+  owed; no process was signalled by the new tests.
+
 ### Performance: sluggish suite apps (2026-12-21)
 - Frame cost was dominated by per-pixel SDF rasterization:
   every hover repaint re-rasterized the full-window background

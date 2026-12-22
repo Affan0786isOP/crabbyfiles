@@ -5475,3 +5475,16 @@ app, the testing still owed before the app can be called done.
       high-DPI; Windows/macOS/Linux real-host equivalents
       for every leg above. Previews and stored prefs here
       claim none of it.
+
+## Task Manager canonical process-tree model (2026-12-21, chief lane 5)
+- [ ] Real Windows proof: critical-process refusal
+      (lsass/csrss/smss/System rows) in GUI + agent guard,
+      end-tree plan refusal, and whether the Windows sampler
+      can report process start times so reused-parent links
+      can be severed there too (today start_ticks=0 keeps
+      the link, documented)
+- [ ] Real macOS proof: parentless-row classification
+      (launchd/kernel_task shapes) does not protect ordinary
+      processes; start-time availability as above
+- [ ] GUI Light/Dark/Glass screenshot: protected-process
+      refusal status line (no UI layout change this bundle)
