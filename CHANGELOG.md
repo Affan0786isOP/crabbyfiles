@@ -7,6 +7,28 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Explorer file operations: conflict/progress semantics depth (2026-12-21)
+- Folder-into-folder copy is a merge under Fail/Skip/Overwrite
+  (policy decides conflicting files inside; Rename keeps both
+  trees), instead of Skip/Fail abandoning the whole subtree.
+  Keep-both naming never clobbers a broken symlink and increments
+  an existing ` (n)` counter. Copy reports count only landed
+  files/bytes, not skipped items or partial failed bytes.
+- Cross-volume move (sequential and parallel queue) preserves
+  symlinks as links and in-tree hardlinks as hardlinks, like a
+  same-volume rename; overwrite-copy onto another link to the
+  same inode is a no-op. Windows hardlink identity is not yet
+  detected, so pairs copy independently there.
+- Pause/cancel now land between delete items, trash copy chunks,
+  and verification hash chunks; sequential verification matches
+  the parallel engine (merge leftovers pass, missing fails,
+  folder links verify as trees). Parallel planning treats
+  case/normalization-colliding destination names (NFC/NFD, ß,
+  ligatures) as duplicates and runs them sequentially.
+- Honest limits: conflict prompts are still per top-level item
+  (no per-file prompt inside a merge yet); real Windows/macOS
+  hardware proof for link/hardlink paths is still owed.
+
 ### Performance: sluggish suite apps (2026-12-21)
 - Frame cost was dominated by per-pixel SDF rasterization:
   every hover repaint re-rasterized the full-window background
