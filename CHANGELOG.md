@@ -82,6 +82,122 @@ version (currently 0.2.0, pre-release; packaging prep on
   flat control material instead of square fills. Notes' forked
   chrome (hardcoded white-on-navy title/sidebar/status) migrated
   to the shared tokens; nav selection is soft tint + accent bar.
+### Files: folder-compare + duplicate detection vs naive model (#826)
+- Model/property tests: 120 generated tree pairs vs a naive
+  classification model (Always/WhenSizeMatches/Never hashing,
+  same-size-different-bytes, case-only spellings, empty
+  files/dirs, type conflicts), 150 generated duplicate-candidate
+  sets vs a naive content model, and 25 generated on-disk trees
+  for the duplicate finder. Symlink policy pinned: links inside
+  a tree are compared by target and never followed; duplicate
+  finder never follows or counts links, including a linked root.
+- Fixes the model exposed: cross-side case-only spellings
+  (`Case.txt` vs `case.txt`) are reported and sync planning
+  conflicts them in every mode instead of copy-then-delete
+  destroying the survivor on case-insensitive volumes;
+  `Always` hashing now covers right-only and type-conflict
+  files; a hash failure never reads Identical; symlink mtimes
+  drive update/two-way planning; an empty folder at the depth
+  bound no longer claims truncation; non-UTF-8 names mark the
+  scan partial instead of lossy-merging entries.
+- Duplicate planner: proven-distinct pending copies are no
+  longer provisional deletes (jointly-possible set only),
+  provisional keeper prefers a known-hash anchor that can
+  duplicate another member, duplicate-path ties resolve
+  input-order-independently, extended-length Windows system
+  paths (`\\?\C:\Windows`) are system paths, and keeper
+  mtime ranking is exact at i64 extremes. Finder: deterministic
+  walk/group order regardless of root order, unreadable folders
+  reported as skipped, cap counts only new files, partial hash
+  refuses changed files, wasted-byte and cleanup reclaim sums
+  saturate.
+### Browser: URLPattern spec vectors + semantics fixes (#828)
+- 50+ WHATWG URLPattern spec vectors (string patterns, init
+  dictionaries, base-URL inheritance, getters, invalid
+  patterns, pathological-pattern bounds) in
+  `crates/crabby-browser/src/urlpattern.rs`, cross-checked
+  against a spec-conformant implementation.
+- Fixes: optional/repeated groups claim their preceding
+  `/`/`.` prefix and repeated captures join with it;
+  absent port/pathname/search/hash default per spec
+  (default port `""`, pathname/search/hash `*`, hash-only
+  pins search `""`); default-port, dot-segment and
+  percent-encoding canonicalization; init delimiter
+  stripping (`https:`, `?q`, `#h`) and base-inheritance
+  matrix; duplicate/invalid group names, empty/non-ASCII/
+  capturing custom-regex groups, stray braces and doubled
+  modifiers are constructor errors; `hasRegExpGroups` only
+  for custom-regex groups; `ignoreCase` option wired
+  through the JS `URLPattern` binding, with spec
+  init-input and `inputs` echo behaviour.
+- Known gaps: no IDNA/punycode; pathname-only string
+  pattern without a base and IPv6 literals in constructor
+  strings are accepted where the spec throws.
+### Calendar VTIMEZONE/JSCalendar corpus + Mail Sieve sweep (#827, #820)
+- Calendar: 18-zone VTIMEZONE round-trip corpus (southern
+  hemisphere, half/quarter-hour, seconds-precision LMT,
+  negative-DST, dateline-skip) and 19-zone JSCalendar corpus pin
+  offsets, 2026 transitions and UTC instants across
+  import/export/re-import with empty warnings/losses. Embedded
+  tz table gains Kathmandu, Tehran, Kabul, Yangon, Pyongyang,
+  Eucla, Lord Howe (half-hour DST), Norfolk, Apia, Kiritimati,
+  Marquesas, Niue, Asuncion and Punta Arenas, which previously
+  imported as offset-unresolved.
+- Calendar fixes: JSCalendar unknown/empty `timeZone` is now a
+  named loss (non-string is malformed) instead of silently
+  floating/unresolved, and a custom zone's VTIMEZONE definition
+  rides in a `crabbyfiles.com:vtimezone` vendor property so it
+  round-trips. Hostile VTIMEZONEs warn explicitly: absurd
+  offsets outside -12:00..=+14:00 (kept as written), repeated
+  singleton properties, observance without DTSTART, floating
+  LAST-MODIFIED (dropped, not re-exported as UTC), RDATE/EXDATE
+  with TZID or non-DATE-TIME VALUE, nested VTIMEZONE, and
+  RDATE/definition floods (capped).
+- Mail: Sieve corpus of 14 RFC 5228-shaped scripts pinned to
+  AST/action shapes, every-prefix truncation + seeded mutation
+  sweep, and nesting/string/script bombs plus unsupported
+  extension commands/tests/tags failing explicitly.
+### Store resolver vs brute-force model (#823) + Backup restore-fidelity diff (#771)
+- **Store:** 400 seeded generated catalogs (cycles, diamonds,
+  conflicts, prerelease-only satisfiers, revoked offers) now
+  check `resolve_install_full` against brute-force enumeration
+  of every installed/offered assignment. Real gaps the model
+  found and fixed: two required ranges could pin the installed
+  build and block instead of updating to the offered build
+  satisfying both; a prerelease-only app could not be requested
+  (the synthetic any-range applied the `*` prerelease gate);
+  a plain-pulled app's own ranged relations were unexamined
+  (mixed plain/ranged cycles invisible, required ranges
+  unchecked); a conflict declared only by an installed app did
+  not block; a revoked offered build blocked a dependency the
+  installed build already satisfied, while a revoked installed
+  build counted as satisfied; duplicate installed records were
+  last-wins in the batch resolver; a recommended inclusion
+  could block a later required conflict instead of dropping;
+  and `plan_optional` recursed without a depth bound
+  (`MAX_OPTIONAL_DEPTH` 128 now refuses by name). Range
+  semantics themselves are unchanged (`*` still excludes
+  prereleases for declared relations).
+- **Backup:** restore onto a clean tree is now diffed entry by
+  entry against the source (kind, bytes/link target, mode,
+  mtime, empty dirs, hard-link inode sharing, anchored /
+  dir-only / negated excludes) on Linux. No fidelity gap
+  found; symlink mtimes remain the documented unrecorded limit.
+### Search quick answers vs reference values (#822) + Task Manager units
+- 65 unit-conversion reference cases (NIST SP 811 exact factors,
+  IEC decimal-vs-binary data units, temperature offsets pinned)
+  and 32 compound calculator cases; nonsense (`5 blorks to kg`)
+  yields no answer card. Fixes found by the audit: bare `ton`
+  silently meant tonne, so it is now refused as ambiguous
+  (`short ton`/`long ton`/`metric ton` answer exactly); spaced
+  fractions (`1 / 2 inch in mm`) parse; digit-free math (`cos(pi)`) evaluates; compound measures
+  (`5 ft 6 in in cm`, `1 h 30 min in minutes`) convert; US
+  volume and thermochemical calorie labels say so. Known calc
+  gaps pinned: `(-8)^(1/3)` has no answer, `200+10%` is postfix
+  percent (200.1), not shopping percent.
+- Task Manager `human_kb`/`human_bytes`: rounding promotion
+  (never `1024 MiB`), TiB/PiB units, and byte counts no longer
+  truncated to KiB before formatting.
 
 ### Community contributors: ezherulutas third round + ItsYoshiSaikono (2026-12-21)
 - **Seven more PRs merged from [ezherulutas](https://github.com/ezherulutas)**

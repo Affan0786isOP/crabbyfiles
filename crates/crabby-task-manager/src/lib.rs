@@ -2520,24 +2520,56 @@ pub fn affinity_presets(online: u32) -> Vec<(&'static str, Vec<u32>)> {
 
 // ---------- formatting ----------
 
-/// Human byte count for I/O totals (binary units, like `human_kb`).
+/// Human byte count for I/O totals (binary units, like
+/// `human_kb`). Formatted from the byte count itself, not
+/// truncated to KiB first: 1535 B is "1.5 KiB", not "1 KiB",
+/// and 1_048_575 B promotes to "1.0 MiB", not "1023 KiB".
 pub fn human_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
     } else {
-        human_kb(bytes / 1024)
+        human_kib(bytes as f64 / 1024.0)
     }
 }
 
 pub fn human_kb(kb: u64) -> String {
-    if kb >= 1_048_576 {
-        format!("{:.1} GiB", kb as f64 / 1_048_576.0)
-    } else if kb >= 1024 {
-        format!("{:.0} MiB", kb as f64 / 1024.0)
-    } else if kb > 0 {
-        format!("{kb} KiB")
-    } else {
+    if kb == 0 {
         "0".into()
+    } else {
+        human_kib(kb as f64)
+    }
+}
+
+/// Binary-unit formatting with rounding promotion: a value
+/// that rounds up to 1024 of one unit is shown as 1.0 of the
+/// next (`1024 MiB` and `2048.0 GiB` are never printed).
+fn human_kib(kib: f64) -> String {
+    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut value = kib;
+    let mut unit = 0;
+    while unit + 1 < UNITS.len() && value >= 1024.0 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 && value >= 1023.95 {
+        "1.0 MiB".into()
+    } else if unit == 0 {
+        // Whole KiB stay exact; fractional (from bytes) get
+        // one decimal.
+        if value == value.trunc() {
+            format!("{} KiB", value as u64)
+        } else {
+            format!("{value:.1} KiB")
+        }
+    } else if unit == 1 && value < 1023.5 {
+        format!("{value:.0} MiB")
+    } else {
+        // Promote when one-decimal rounding would reach 1024.
+        if value >= 1023.95 && unit + 1 < UNITS.len() {
+            format!("1.0 {}", UNITS[unit + 1])
+        } else {
+            format!("{value:.1} {}", UNITS[unit])
+        }
     }
 }
 
@@ -5197,6 +5229,15 @@ mod tests {
         assert_eq!(human_kb(512), "512 KiB");
         assert_eq!(human_kb(2048), "2 MiB");
         assert_eq!(human_kb(1_572_864), "1.5 GiB");
+        // Rounding promotion + TiB/PiB (chief1641 lane5):
+        // never "1024 MiB" or "2048.0 GiB".
+        assert_eq!(human_kb(1_048_575), "1.0 GiB");
+        assert_eq!(human_kb(2_147_483_648), "2.0 TiB");
+        assert_eq!(human_kb(1_099_511_627_776), "1.0 PiB");
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(1535), "1.5 KiB");
+        assert_eq!(human_bytes(1_048_575), "1.0 MiB");
+        assert_eq!(human_bytes(1_073_741_824), "1.0 GiB");
         assert_eq!(human_duration(90_061), "1d 1h");
         assert_eq!(human_duration(3661), "1h 1m");
         assert_eq!(human_cpu_time(3725.0), "1:02:05");
