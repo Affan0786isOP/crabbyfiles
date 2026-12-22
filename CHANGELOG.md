@@ -7,6 +7,30 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Office + Store: round-trip hostile depth, sealed own formats (chief lane 4)
+- Office own formats are now sealed v2 (`CRABDOC 2`,
+  `CRABSHEET 2`, `CRABWORKBOOK 2`, `CRABDECK 2`): an
+  `end|<lines>|<checksum>` terminator makes any truncation
+  or mutation fail explicitly instead of loading as a
+  shorter, different document. Legacy unsealed v1 files
+  still load. The `CRABSHEET` reader is now strict like
+  Writer/Slides (unknown records, bad addresses defaulting
+  to A1, duplicate cells, `NaN` column widths and orphan
+  records are refused), and a filter top/colour/dynamic
+  record no longer replaces the whole filter column, losing
+  its allowed values and custom criteria. Whitespace-only
+  slide shape text survives `.pptx`/`.odp` import.
+- Seeded generated-document round-trips across all six
+  package formats plus the own formats, package truncation
+  sweeps, and mutation sweeps that must never panic
+  (`crates/crabby-office/src/roundtrip.rs`).
+- Store install journal: canonical decode only (exact field
+  order, LF-terminated; truncation/reorder/CRLF refused),
+  `begin_install` creates the journal no-replace (hard-link)
+  so concurrent begins cannot overwrite each other, and an
+  exhaustive recorded-state x artifact recovery matrix
+  test pins roll-forward/roll-back/refusal + idempotence.
+
 ### Files: folder-compare + duplicate detection vs naive model (#826)
 - Model/property tests: 120 generated tree pairs vs a naive
   classification model (Always/WhenSizeMatches/Never hashing,
